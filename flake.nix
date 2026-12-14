@@ -27,6 +27,8 @@
           tokei
           ripgrep
           eza
+          mediainfo
+          bacon
         ];
 
         # C/system libraries linked by crates (e.g., OpenSSL, SDL2, etc.)
