@@ -6,18 +6,19 @@ Last updated: 2026-12-14.
 
 A self-hosted Rust web app that serves an adult media library the owner manages
 by hand. Photos and videos only. No uploads by visitors, no database: **the
-folder layout is the catalogue**. Owner drops files into folders; the site
-reflects them on the next request.
+folder layout is the source of truth**. A process-lifetime, in-memory index
+serves listings, counts and covers; filesystem notifications and hourly
+reconciliation pick up changes. No database or on-disk index is used.
 
 Requirements from the owner:
-- **Pro section**: browse by studio, with sub-categories / sub-studios (nested folders, any depth).
+- **Pro section**: browse by studio, with sub-categories / sub-studios (nested folders, indexed up to depth 16).
 - **Amateur section**: content grouped by the person featured.
 - Thumbnail previews for all content.
 - **Most important: direct download links** to the files.
 - Good web UI with distinct sections.
 - MVP scope: photos and videos attributed to individuals/studios.
 
-Status: MVP complete and tested. No auth.
+Status: MVP complete, indexing and thumbnail tests present. No auth.
 
 ## 2. How to work with me (collaboration rules)
 
@@ -41,6 +42,7 @@ Toolchain: rustc/cargo 1.97.0, edition 2024 (code uses let-chains: `if let … &
 | tower-http | 0.7.1 (`fs`) | `ServeFile` (Range, conditional requests) |
 | maud | 0.28.0 (`axum`) | HTML templates |
 | image | 0.25.10 | photo thumbnails |
+| notify | 8.2 | recursive filesystem notifications and change events |
 | percent-encoding | 2.3.2 | URL path escaping |
 | tracing / tracing-subscriber | 0.1.44 / 0.3.23 | logging |
 
@@ -75,7 +77,9 @@ README.md                 user-facing overview
 NOTES.md                  this file
 static/style.css          dark theme; served at /static/style.css (include_str!)
 src/main.rs               state, routes, handlers, file serving, Content-Disposition
-src/library.rs            filesystem catalogue: path safety, listing, counts, covers
+src/library.rs            path validation, media-file resolution, indexed listing API
+src/index.rs              in-memory catalogue, scanning, watcher, refresh, reconciliation
+src/index/tests.rs        deterministic filesystem-free indexing tests
 src/thumbs.rs             lazy thumbnail cache (image crate / ffmpeg)
 src/views.rs              maud templates + URL/size helpers
 ```
@@ -83,22 +87,36 @@ src/views.rs              maud templates + URL/size helpers
 ### main.rs
 - `AppState { lib: Arc<Library>, thumbs: Arc<Thumbs> }`.
 - Routes: `/`, `/static/style.css`, `/pro`, `/pro/{*path}`, `/amateur`, `/amateur/{*path}`, `/view/{*path}`, `/file/{*path}`, `/download/{*path}`, `/thumb/{*path}`; fallback = 404 page.
-- Sync fs work runs through `blocking()` (`spawn_blocking`).
+- Handlers use `blocking()` (`spawn_blocking`) for synchronous file validation/metadata;
+  catalogue reads are in-memory, while directory scans run on the dedicated index worker.
 - `browse()` shared by the four section routes; `?kind=video|photo` parsed manually from `RawQuery` (no serde dependency).
-- `view()` builds the item page incl. prev/next siblings in the same folder.
+- `view()` builds the item page incl. prev/next siblings from the cached directory
+  files; the selected media file and its size are still checked on disk.
 - `/file` = inline; `/download` = same plus `Content-Disposition: attachment; filename="<ascii fallback>"; filename*=UTF-8''<pct-encoded>`.
 - `/thumb` sets `Cache-Control: public, max-age=86400`.
 
 ### library.rs
-- `Library::new(root)` creates `pro/` and `amateur/`, canonicalizes root.
+- `Library::new(root)` creates `pro/` and `amateur/`, canonicalizes root,
+  then starts `LibraryIndex` (initial scan must succeed before serving requests).
 - `safe_join(rel)`: rejects empty segments, segments starting with `.`, `\`, NUL. Symlinks inside the library are followed on purpose (only the owner can create them).
 - `media_file(rel)`: first segment must be `pro` or `amateur`, extension must be a known media type, must be a file.
-- `list(rel)` → `Listing { dirs: Vec<DirEntry{name, rel, count, cover}>, files: Vec<FileEntry{name, rel, kind, size}> }`, sorted case-insensitively. Directory counts and cover lookup recurse (depth-limited to 16 against symlink loops).
-- `stats(section)` for the home page.
+- `list(rel)` → `Listing { dirs: Vec<DirEntry{name, rel, count, cover}>, files: Vec<FileEntry{name, rel, kind, size}> }`, sorted case-insensitively. Reads the shared index; no per-request recursive walk.
+- `siblings(parent)` returns direct media files in the cached order for prev/next navigation.
+- `stats(section)` uses indexed recursive counts and visible immediate child groups.
+### index.rs
+- `LibraryIndex` holds `Arc<RwLock<Catalogue>>`. Nodes are keyed by `/`-separated paths relative to `MEDIA_ROOT`; each node stores sorted direct files, child directory keys, recursive media count, and selected cover.
+- Startup: register a recursive `notify::RecommendedWatcher` before the initial full scan so startup events are queued; a successful full scan is required to start the app. Watcher setup failure logs a warning and leaves hourly reconciliation available.
+- One dedicated `media-index` worker owns all directory walks, avoiding duplicate scans across simultaneous requests. Events are collected for 500 ms, then affected parent directories are deduplicated; ancestor refreshes subsume descendants.
+- Incremental refresh scans affected subtrees off-lock, replaces their nodes, and recomputes ancestor counts/covers. Successful changes from one batch are committed under a single write lock. A deleted directory triggers a scan of its parent to remove stale children; other I/O failures retain previous entries.
+- Full reconciliation runs every **60 minutes** (or on watcher errors / root events). It scans a fresh catalogue off-lock and swaps it in only after a complete successful scan. An unsuccessful scan retains the last good snapshot. A watcher-error-triggered reconciliation resets the hourly timer; no adaptive scheduling or automatic watcher recreation.
+- Ignore filesystem access events (e.g. reads/streams). File and directory changes can arrive late or be missed on NFS/SMB; periodic reconciliation is the fallback. Updates are eventually consistent, **not immediate on every HTTP request**.
+- `scan()` follows symlinks and stops descending after depth 16. It ignores dot-prefixed entries and non-UTF-8 names; unsupported files are not indexed. The depth limit is not full symlink-cycle detection.
+- The index is **in memory only**, not persisted across restarts; startup always rescans. No eviction or maximum index size is implemented.
 
 ### thumbs.rs
 - Cache key = hash(path, mtime secs, size) → `<hash>.jpg`; replacing a file invalidates it. Video keys also hash `VIDEO_CACHE_VERSION` and the embedded-covers setting (bump the const whenever video thumbnail selection changes; photo keys are unaffected).
-- 480px max side. Semaphore of 4 bounds concurrent work. Temp file + atomic rename; unique temp names via an atomic counter.
+- Photo thumbnails fit within 480×480; embedded video covers also fit within 480×480 without upscaling. Generated video frames use `scale=480:-2` (width fixed at 480, so portrait frames can be taller). Semaphore of 4 bounds concurrent work. Temp file + atomic rename; unique temp names via an atomic counter.
+- Source metadata and thumbnail-cache existence checks in `get()` run via `spawn_blocking` rather than directly on Tokio worker threads.
 - Video: one `ffprobe -of flat=s=_` call yields `format_duration` and any video stream with `disposition_attached_pic=1` (verified for both MP4 `covr` and MKV cover attachments; ffmpeg exposes both as video streams). Order: embedded cover (`-map 0:<idx>`, fit in 480×480, never upscaled, so portrait covers stay portrait) → frame at `duration/2` (`-ss` before `-i`) → frame at 0s. Unknown duration → old fixed 5s then 0s. ffmpeg 30s / ffprobe 10s timeouts, `kill_on_drop`.
 - Photos have no embedded-thumbnail override on purpose: EXIF thumbnails are ~160px and worse than generating from the photo.
 - Tests (`cargo test`): `ffprobe` output parser, cache-key behaviour, and end-to-end mid-frame / embedded-cover tests that build synthetic clips with ffmpeg (skipped if ffmpeg is absent).
@@ -109,6 +127,10 @@ src/views.rs              maud templates + URL/size helpers
 - `url(prefix, rel)` percent-encodes each segment; all text goes through maud escaping.
 - Headings adapt: Pro root = "Studios", deeper = "Sub-studios"; Amateur root = "People", deeper = "Collections".
 
+### Index tests
+- `src/index/tests.rs`: deterministic in-memory tests for counts, covers, sorting, subtree replacement, ancestor propagation, scan-request coalescing, synthetic `notify` events, cached sibling navigation, and concurrent readers / atomic snapshot publication.
+- `src/index.rs` also contains filesystem-backed tests for initial scanning, refresh, directory removal and failed reconciliation, using temporary directories with placeholder bytes (not real media).
+- Run `cargo test index` for index tests, or `cargo test` for the complete suite. These tests do **not** establish actual NFS/SMB watcher reliability or exercise the HTTP routes.
 ## 6. Verified behaviour (tested 2026-12-14 against generated placeholder media)
 
 - All pages return 200; unknown folders 404.
@@ -135,20 +157,23 @@ Use only synthetic/placeholder media when testing in a chat sandbox.
 - No authentication or age gate. Binds to localhost by default. **Put it behind a reverse proxy with auth before exposing it.**
 - No pagination (very large folders render everything; thumbnails are `loading="lazy"`).
 - No search.
-- Directory listings, counts and covers are recomputed on every request (fine for small/medium libraries; add a cache or an index for big ones).
+- Initial indexing blocks server startup; index state lives only in process memory. A large or unavailable media root can delay or prevent startup.
+- Network mounts may not emit usable `notify` events; otherwise missed changes may remain invisible until the hourly reconciliation. The watcher is not automatically recreated if it stops working.
+- Full reconciliation walks the tree and reads metadata; it does not reuse unchanged subtree scans. File-serving routes still validate the requested file on disk.
+- The watcher and background worker do not guarantee instant updates or detect every transient change. Symlink loops are bounded by depth, not tracked by inode/device.
 - Thumbnail failures aren't negatively cached.
 - Filename sort is plain case-insensitive, not natural (`file10` sorts before `file2`).
 - Home page has no "latest additions".
-- Only thumbnail tests exist; no route/integration tests yet.
+- Thumbnail and indexing tests exist (pure in-memory tests plus a few filesystem-backed index tests); no HTTP route integration tests yet.
 
 ## 8. Roadmap (suggested order)
 
 1. **Auth** (HTTP basic auth via a tower layer, or login page + sessions) — next step discussed.
 2. Natural sort; pagination for big folders.
 3. Search (by studio/person/filename).
-4. Directory scan cache or SQLite index, invalidated by mtime.
+4. Improve the existing in-memory index if profiling warrants it (watcher recovery, reconciliation efficiency, and network-mount behavior); do not reintroduce per-request scans.
 5. Latest-additions row on the home page.
-6. Integration tests (axum `Router` + `tower::ServiceExt::oneshot`, temp-dir library).
+6. HTTP route and real filesystem-notification integration tests (axum `Router` + `tower::ServiceExt::oneshot`, temporary media library).
 7. Negative cache for failed thumbnails.
 8. Optional: person/studio cover override (e.g. a `cover.jpg` in the folder), sprite/hover previews for video. A black/blank mid-frame is not detected (could try ffmpeg's `thumbnail` filter).
 
