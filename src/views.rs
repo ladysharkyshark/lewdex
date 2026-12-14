@@ -55,12 +55,12 @@ pub fn page(title: &str, body: Html) -> Html {
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 // Standard adult-content label so parental-control software can filter the site.
                 meta name="rating" content="RTA-5042-1996-1400-1577-RTA";
-                title { (title) " · MediaVault" }
+                title { (title) " · PornVault" }
                 link rel="stylesheet" href="/static/style.css";
             }
             body {
                 header.top {
-                    a.brand href="/" { "MediaVault" }
+                    a.brand href="/" { "PornVault" }
                     nav {
                         a href="/pro" { "Pro" }
                         a href="/amateur" { "Amateur" }
