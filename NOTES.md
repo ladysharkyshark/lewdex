@@ -1,0 +1,163 @@
+# MediaVault — project notes (handoff for a new chat)
+
+Last updated: 2026-12-14.
+
+## 1. What this is
+
+A self-hosted Rust web app that serves an adult media library the owner manages
+by hand. Photos and videos only. No uploads by visitors, no database: **the
+folder layout is the catalogue**. Owner drops files into folders; the site
+reflects them on the next request.
+
+Requirements from the owner:
+- **Pro section**: browse by studio, with sub-categories / sub-studios (nested folders, any depth).
+- **Amateur section**: content grouped by the person featured.
+- Thumbnail previews for all content.
+- **Most important: direct download links** to the files.
+- Good web UI with distinct sections.
+- MVP scope: photos and videos attributed to individuals/studios.
+
+Status: MVP complete and tested. Not yet under git, no remote, no auth.
+
+## 2. How to work with me (collaboration rules)
+
+- Owner programs in Rust, is experienced. Arch Linux, **helix** editor (not VS Code).
+- **Latest versions of everything.** Add deps with `cargo add`; don't pin old versions from memory.
+- **Read the real docs/source before asserting any API shape**, and confirm your own prior assumptions yourself. Crate sources are in `~/.cargo/registry/src/*/`, docs via `cargo doc --open`. Do not guess from training data; several APIs below differ from what older docs say.
+- Prefer FOSS and zero-cost tools. Don't suggest paid or proprietary software when a free/open alternative exists.
+- Workflow is **patch-based, no repo access for the assistant**: the owner pastes/uploads the relevant files or `git diff`; the assistant replies with a `git apply`-able patch or full changed files. The assistant never needs SSH keys, tokens or `.env` contents. Do not ask for them.
+- Keep replies compact: diffs over whole files, specific over exhaustive.
+- Test changes (build + run against generated sample media) before declaring them done, when a shell is available.
+
+## 3. Stack and versions (as of 2026-12-14)
+
+Toolchain: rustc/cargo 1.97.0, edition 2024 (code uses let-chains: `if let … && let …`).
+
+| Crate | Version | Used for |
+|---|---|---|
+| axum | 0.8.9 | HTTP routing/server |
+| tokio | 1.54.2 (full) | runtime, process, sync |
+| tower | 0.5.3 | `ServiceExt::oneshot` |
+| tower-http | 0.7.1 (`fs`) | `ServeFile` (Range, conditional requests) |
+| maud | 0.28.0 (`axum`) | HTML templates |
+| image | 0.25.10 | photo thumbnails |
+| percent-encoding | 2.3.2 | URL path escaping |
+| tracing / tracing-subscriber | 0.1.44 / 0.3.23 | logging |
+
+System dependency: `ffmpeg` on PATH (video thumbnails). Re-run `cargo add`/`cargo update` to check for newer versions before assuming these are current.
+
+### API facts verified from crate source (don't re-assume)
+
+- **maud 0.28**: the type is `maud::Html`. `Markup` is a *deprecated alias*; `PreEscaped` no longer exists. Raw HTML only via `Html::from_already_escaped(..)` / `from_already_escaped_const(..)` (avoided here; CSS is served as a separate file). `Html` implements axum `IntoResponse` (content-type `text/html; charset=utf-8`) under the `axum` feature. `(DOCTYPE)` is an `Html` const. Syntax used: `@if`, `@for`, `@let`, `@match`, class toggle `a.chip.active[cond]`.
+- **axum 0.8**: path params are `/{name}`; wildcard is `/{*path}` and **does not match an empty remainder**, so `/pro` and `/pro/{*path}` are separate routes. `axum::serve(listener, router)` takes the `Router` directly. `Request` extractor must be the last argument.
+- **tower-http 0.7.1**: `ServeFile::new(path)` ignores the request URI and serves that one file; implements `Service<Request<B>>` with `Error = Infallible`. Use with `tower::ServiceExt::oneshot`, then `resp.map(axum::body::Body::new)`.
+- **image 0.25.10**: EXIF-aware thumbnailing = `ImageReader::open(p)?.with_guessed_format()?.into_decoder()?`, `decoder.orientation()?` (needs `use image::ImageDecoder`), `DynamicImage::from_decoder(decoder)?`, `img.apply_orientation(o)`, `img.thumbnail(w, h)`, `.into_rgb8()`, `DynamicImage::ImageRgb8(..).save_with_format(path, ImageFormat::Jpeg)`.
+- **percent-encoding 2.3.2**: `NON_ALPHANUMERIC` is `&AsciiSet`; `AsciiSet::remove` is `const fn`, so `const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-')…;` works.
+
+## 4. Layout on disk
+
+```
+media/                         MEDIA_ROOT (default ./media)
+  pro/<Studio>/<Sub-studio>/…/<file>
+  amateur/<Person>/<file>      (nested "collections" under a person also work)
+cache/thumbs/<hash>.jpg        CACHE_DIR (default ./cache)
+```
+
+- Photos: `jpg jpeg png webp gif avif bmp`. Videos: `mp4 m4v webm mkv mov avi wmv mpg mpeg`.
+- Ignored/never served: other file types, anything starting with `.`, folders with zero media (hidden from listings).
+- Env vars: `MEDIA_ROOT`, `CACHE_DIR`, `BIND` (default `127.0.0.1:3000`).
+
+## 5. Code map
+
+```
+Cargo.toml
+README.md                 user-facing overview
+NOTES.md                  this file
+static/style.css          dark theme; served at /static/style.css (include_str!)
+src/main.rs               state, routes, handlers, file serving, Content-Disposition
+src/library.rs            filesystem catalogue: path safety, listing, counts, covers
+src/thumbs.rs             lazy thumbnail cache (image crate / ffmpeg)
+src/views.rs              maud templates + URL/size helpers
+```
+
+### main.rs
+- `AppState { lib: Arc<Library>, thumbs: Arc<Thumbs> }`.
+- Routes: `/`, `/static/style.css`, `/pro`, `/pro/{*path}`, `/amateur`, `/amateur/{*path}`, `/view/{*path}`, `/file/{*path}`, `/download/{*path}`, `/thumb/{*path}`; fallback = 404 page.
+- Sync fs work runs through `blocking()` (`spawn_blocking`).
+- `browse()` shared by the four section routes; `?kind=video|photo` parsed manually from `RawQuery` (no serde dependency).
+- `view()` builds the item page incl. prev/next siblings in the same folder.
+- `/file` = inline; `/download` = same plus `Content-Disposition: attachment; filename="<ascii fallback>"; filename*=UTF-8''<pct-encoded>`.
+- `/thumb` sets `Cache-Control: public, max-age=86400`.
+
+### library.rs
+- `Library::new(root)` creates `pro/` and `amateur/`, canonicalizes root.
+- `safe_join(rel)`: rejects empty segments, segments starting with `.`, `\`, NUL. Symlinks inside the library are followed on purpose (only the owner can create them).
+- `media_file(rel)`: first segment must be `pro` or `amateur`, extension must be a known media type, must be a file.
+- `list(rel)` → `Listing { dirs: Vec<DirEntry{name, rel, count, cover}>, files: Vec<FileEntry{name, rel, kind, size}> }`, sorted case-insensitively. Directory counts and cover lookup recurse (depth-limited to 16 against symlink loops).
+- `stats(section)` for the home page.
+
+### thumbs.rs
+- Cache key = hash(path, mtime secs, size) → `<hash>.jpg`; replacing a file invalidates it.
+- 480px max side. Semaphore of 4 bounds concurrent work. Temp file + atomic rename; unique temp names via an atomic counter.
+- Video: `ffmpeg -ss 5 …`, falls back to `-ss 0` for short clips; 30s timeout, `kill_on_drop`.
+- Failures are logged and return 404 (the UI shows a striped placeholder); they are **not** negatively cached, so they retry on each request.
+
+### views.rs
+- `page()` layout (includes the standard RTA adult-content meta label), `home()`, `browse()`, `item()`, `not_found()`.
+- `url(prefix, rel)` percent-encodes each segment; all text goes through maud escaping.
+- Headings adapt: Pro root = "Studios", deeper = "Sub-studios"; Amateur root = "People", deeper = "Collections".
+
+## 6. Verified behaviour (tested 2026-12-14 against generated placeholder media)
+
+- All pages return 200; unknown folders 404.
+- Names with spaces, `#`, `&`, and non-ASCII (e.g. `Ünï Person/ünï.jpg`) work end to end.
+- Path traversal attempts (`..`, `%2e%2e`, encoded slashes, dotfiles, non-media files, files outside the two sections) all return 404.
+- `Range` requests return 206 with correct `Content-Range`.
+- Download header correct for ASCII and Unicode names.
+- Thumbnails generate for jpg, png and mp4 (including a 2s clip via the 0s fallback) and are cached.
+
+### How to re-create test media (no real content needed)
+
+```sh
+M=/some/dir/media
+mkdir -p "$M/pro/Example Studio/Sub Studio A" "$M/amateur/Example Person"
+ffmpeg -v error -y -f lavfi -i testsrc=duration=8:size=640x360:rate=15 -pix_fmt yuv420p "$M/pro/Example Studio/clip.mp4"
+ffmpeg -v error -y -f lavfi -i testsrc2=size=800x600:rate=1 -frames:v 1 "$M/amateur/Example Person/photo.jpg"
+MEDIA_ROOT=$M CACHE_DIR=/some/dir/cache BIND=127.0.0.1:3111 cargo run
+```
+
+Use only synthetic/placeholder media when testing in a chat sandbox.
+
+## 7. Known limitations
+
+- No authentication or age gate. Binds to localhost by default. **Put it behind a reverse proxy with auth before exposing it.**
+- No pagination (very large folders render everything; thumbnails are `loading="lazy"`).
+- No search.
+- Directory listings, counts and covers are recomputed on every request (fine for small/medium libraries; add a cache or an index for big ones).
+- Thumbnail failures aren't negatively cached.
+- Filename sort is plain case-insensitive, not natural (`file10` sorts before `file2`).
+- Home page has no "latest additions".
+- No tests yet (only manual curl checks).
+
+## 8. Roadmap (suggested order)
+
+1. **Auth** (HTTP basic auth via a tower layer, or login page + sessions) — next step discussed.
+2. Natural sort; pagination for big folders.
+3. Search (by studio/person/filename).
+4. Directory scan cache or SQLite index, invalidated by mtime.
+5. Latest-additions row on the home page.
+6. Integration tests (axum `Router` + `tower::ServiceExt::oneshot`, temp-dir library).
+7. Negative cache for failed thumbnails.
+8. Optional: person/studio cover override (e.g. a `cover.jpg` in the folder), sprite/hover previews for video.
+
+## 9. Legal/operational reminder (owner has been told)
+
+If publicly hosted: US 2257 record-keeping and state age-verification laws may
+apply, amateur content needs documented consent and age for everyone featured,
+and hosting unlicensed studio content with direct downloads is copyright
+exposure. Don't commit media to git (`.gitignore` already excludes `/media`,
+`/cache`, `/target`).
+
+## 10. Git
+
+The assistant has no repo access; use the patch workflow in section 2.
