@@ -1,0 +1,318 @@
+//! Shared, process-lifetime media catalogue. Only the worker performs directory walks.
+//! HTTP readers take a short read lock and never trigger a scan.
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, RwLock},
+    thread,
+    time::{Duration, Instant},
+};
+
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+
+use crate::library::{DirEntry, FileEntry, Kind, Listing, Stats};
+
+const MAX_DEPTH: usize = 16;
+const RECONCILE_EVERY: Duration = Duration::from_secs(60 * 60);
+const DEBOUNCE: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Default)]
+struct Node {
+    files: Vec<FileEntry>,
+    children: Vec<String>,
+    count: usize,
+    cover: Option<String>,
+}
+
+#[derive(Default)]
+struct Catalogue {
+    nodes: HashMap<String, Node>,
+}
+
+impl Catalogue {
+    fn list(&self, rel: &str) -> Option<Listing> {
+        let node = self.nodes.get(rel)?;
+        let dirs = node.children.iter().filter_map(|child| {
+            let summary = self.nodes.get(child)?;
+            (summary.count > 0).then(|| DirEntry {
+                name: child.rsplit('/').next().unwrap_or(child).to_owned(),
+                rel: child.clone(),
+                count: summary.count,
+                cover: summary.cover.clone(),
+            })
+        }).collect();
+        Some(Listing { dirs, files: node.files.clone() })
+    }
+
+    fn stats(&self, section: &str) -> Stats {
+        Stats {
+            items: self.nodes.get(section).map_or(0, |n| n.count),
+            groups: self.list(section).map_or(0, |l| l.dirs.len()),
+        }
+    }
+
+    fn recompute(&mut self, rel: &str) {
+        let Some(node) = self.nodes.get(rel) else { return };
+        let mut count = node.files.len();
+        let mut cover = node.files.first().map(|f| f.rel.clone());
+        for child in &node.children {
+            if let Some(sub) = self.nodes.get(child) {
+                count += sub.count;
+                if cover.is_none() { cover = sub.cover.clone(); }
+            }
+        }
+        if let Some(node) = self.nodes.get_mut(rel) {
+            node.count = count;
+            node.cover = cover;
+        }
+    }
+}
+
+pub struct LibraryIndex {
+    catalogue: Arc<RwLock<Catalogue>>,
+    // Retain the sender so the worker stays alive for the lifetime of the index.
+    _sender: mpsc::Sender<Message>,
+}
+
+enum Message { Event(Event), WatchError(String) }
+
+impl LibraryIndex {
+    pub fn start(root: PathBuf) -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let callback_tx = tx.clone();
+        // Register before the initial scan so events during startup are queued.
+        // Watcher creation can fail on unsupported mounts; reconciliation still works.
+        let watcher = match notify::recommended_watcher(move |event: notify::Result<Event>| {
+            let message = match event {
+                Ok(event) => Message::Event(event),
+                Err(error) => Message::WatchError(error.to_string()),
+            };
+            let _ = callback_tx.send(message);
+        }) {
+            Ok(mut watcher) => {
+                if let Err(error) = watcher.watch(&root, RecursiveMode::Recursive) {
+                    tracing::warn!(%error, "filesystem watch unavailable; periodic reconciliation remains active");
+                }
+                Some(watcher)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "filesystem watcher creation failed; periodic reconciliation remains active");
+                None
+            }
+        };
+        // Do not publish a partial index if a directory is unreadable.
+        let mut initial = Catalogue::default();
+        scan(&root, "", 0, &mut initial)?;
+        let catalogue = Arc::new(RwLock::new(initial));
+        let shared = Arc::clone(&catalogue);
+        thread::Builder::new().name("media-index".into()).spawn(move || {
+            run(root, shared, rx, watcher);
+        })?;
+        Ok(Self { catalogue, _sender: tx })
+    }
+
+    pub fn list(&self, rel: &str) -> Option<Listing> {
+        self.catalogue.read().unwrap_or_else(|e| e.into_inner()).list(rel)
+    }
+
+    pub fn stats(&self, section: &str) -> Stats {
+        self.catalogue.read().unwrap_or_else(|e| e.into_inner()).stats(section)
+    }
+
+    pub fn siblings(&self, parent: &str) -> Option<Vec<FileEntry>> {
+        self.catalogue.read().unwrap_or_else(|e| e.into_inner())
+            .nodes.get(parent).map(|n| n.files.clone())
+    }
+}
+
+fn run(root: PathBuf, shared: Arc<RwLock<Catalogue>>, rx: mpsc::Receiver<Message>, _watcher: Option<RecommendedWatcher>) {
+    let mut next_full = Instant::now() + RECONCILE_EVERY;
+    loop {
+        let timeout = next_full.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(timeout) {
+            Ok(first) => {
+                let mut dirty = HashSet::new();
+                let mut full = false;
+                collect(first, &root, &mut dirty, &mut full);
+                // Collect bursts before scanning. No concurrent scans can run.
+                let deadline = Instant::now() + DEBOUNCE;
+                while let Ok(message) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    collect(message, &root, &mut dirty, &mut full);
+                }
+                if full {
+                    reconcile(&root, &shared);
+                    next_full = Instant::now() + RECONCILE_EVERY;
+                } else {
+                    refresh(&root, &shared, dirty);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                reconcile(&root, &shared);
+                next_full = Instant::now() + RECONCILE_EVERY;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn collect(message: Message, root: &Path, dirty: &mut HashSet<String>, full: &mut bool) {
+    match message {
+        Message::WatchError(error) => {
+            tracing::warn!(%error, "filesystem watcher error; scheduling full reconciliation");
+            *full = true;
+        }
+        Message::Event(event) => {
+            // An event may refer to a removed path; scan its existing parent.
+            // For directory rename events both old and new parents are included.
+            if event.paths.is_empty() { *full = true; }
+            for path in event.paths {
+                if let Some(parent) = path.parent() {
+                    if let Ok(rel) = parent.strip_prefix(root) {
+                        if let Some(rel) = relative(rel) { dirty.insert(rel); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn relative(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in path.components() {
+        let std::path::Component::Normal(part) = part else { return None };
+        let name = part.to_str()?;
+        if name.starts_with('.') { return None; }
+        parts.push(name);
+    }
+    Some(parts.join("/"))
+}
+
+fn reconcile(root: &Path, shared: &RwLock<Catalogue>) {
+    let mut next = Catalogue::default();
+    match scan(root, "", 0, &mut next) {
+        Ok(()) => {
+            *shared.write().unwrap_or_else(|e| e.into_inner()) = next;
+            tracing::debug!("library index reconciled");
+        }
+        Err(error) => tracing::warn!(%error, "reconciliation failed; retaining previous index"),
+    }
+}
+
+fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) {
+    // Parent scans subsume child scans. Scan off-lock, then commit in one step.
+    let mut dirs: Vec<_> = dirty.into_iter().collect();
+    dirs.sort_by_key(|s| s.len());
+    let mut chosen: Vec<String> = Vec::new();
+    for dir in dirs {
+        if chosen.iter().any(|p| p.is_empty() || dir == *p || dir.starts_with(&format!("{p}/"))) { continue; }
+        chosen.push(dir);
+    }
+    for rel in chosen {
+        let depth = if rel.is_empty() { 0 } else { rel.split('/').count() };
+        let mut replacement = Catalogue::default();
+        let path = root.join(&rel);
+        if !path.exists() {
+            // Parent is still indexed, so refresh its parent instead.
+            let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
+            let mut dirs = HashSet::new();
+            dirs.insert(parent.to_owned());
+            if parent != rel { refresh(root, shared, dirs); }
+            continue;
+        }
+        if let Err(error) = scan(&path, &rel, depth, &mut replacement) {
+            tracing::warn!(path = %path.display(), %error, "index update failed; retaining previous data");
+            continue;
+        }
+        let mut index = shared.write().unwrap_or_else(|e| e.into_inner());
+        index.nodes.retain(|key, _| key != &rel && !key.starts_with(&format!("{rel}/")));
+        index.nodes.extend(replacement.nodes);
+        let mut ancestor = rel.as_str();
+        loop {
+            index.recompute(ancestor);
+            if ancestor.is_empty() { break; }
+            ancestor = ancestor.rsplit_once('/').map_or("", |(p, _)| p);
+        }
+    }
+}
+
+fn scan(path: &Path, rel: &str, depth: usize, out: &mut Catalogue) -> io::Result<()> {
+    if depth > MAX_DEPTH { return Ok(()); }
+    let mut node = Node::default();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if name.starts_with('.') { continue; }
+        let path = entry.path();
+        // Follow symlinks, matching the original library's behavior.
+        let meta = std::fs::metadata(&path)?;
+        let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        if meta.is_dir() {
+            if depth < MAX_DEPTH {
+                scan(&path, &child, depth + 1, out)?;
+                node.children.push(child);
+            }
+        } else if meta.is_file() {
+            if let Some(kind) = Kind::from_path(&path) {
+                node.files.push(FileEntry { name, rel: child, kind, size: meta.len() });
+            }
+        }
+    }
+    node.files.sort_by_cached_key(|f| f.name.to_lowercase());
+    node.children.sort_by_cached_key(|s| s.rsplit('/').next().unwrap_or(s).to_lowercase());
+    out.nodes.insert(rel.to_owned(), node);
+    out.recompute(rel);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn aggregates_and_navigates() {
+        let base = std::env::temp_dir().join(format!("mediavault-index-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("pro/studio")).unwrap();
+        std::fs::write(base.join("pro/studio/a.mp4"), b"a").unwrap();
+        std::fs::create_dir_all(base.join(crate::library::AMATEUR)).unwrap();
+        let mut cat = Catalogue::default();
+        scan(&base, "", 0, &mut cat).unwrap();
+        assert_eq!(cat.stats(crate::library::PRO).items, 1);
+        assert_eq!(cat.list(crate::library::PRO).unwrap().dirs[0].cover.as_deref(), Some("pro/studio/a.mp4"));
+        assert_eq!(cat.list("pro/studio").unwrap().files.len(), 1);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn refresh_updates_ancestor_counts_and_covers() {
+        let base = std::env::temp_dir().join(format!("mediavault-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("pro/studio")).unwrap();
+        let mut initial = Catalogue::default();
+        scan(&base, "", 0, &mut initial).unwrap();
+        let shared = RwLock::new(initial);
+        assert_eq!(shared.read().unwrap().stats("pro").items, 0);
+        std::fs::write(base.join("pro/studio/new.mp4"), b"video").unwrap();
+        refresh(&base, &shared, HashSet::from(["pro/studio".to_owned()]));
+        assert_eq!(shared.read().unwrap().stats("pro").items, 1);
+        assert_eq!(shared.read().unwrap().list("pro").unwrap().dirs[0].cover.as_deref(), Some("pro/studio/new.mp4"));
+        std::fs::remove_file(base.join("pro/studio/new.mp4")).unwrap();
+        refresh(&base, &shared, HashSet::from(["pro/studio".to_owned()]));
+        assert_eq!(shared.read().unwrap().stats("pro").items, 0);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn failed_reconciliation_keeps_last_good_snapshot() {
+        let base = std::env::temp_dir().join(format!("mediavault-failure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("pro")).unwrap();
+        std::fs::write(base.join("pro/a.mp4"), b"video").unwrap();
+        let mut initial = Catalogue::default();
+        scan(&base, "", 0, &mut initial).unwrap();
+        let shared = RwLock::new(initial);
+        std::fs::remove_dir_all(&base).unwrap();
+        reconcile(&base, &shared);
+        assert_eq!(shared.read().unwrap().stats("pro").items, 1);
+    }
+}

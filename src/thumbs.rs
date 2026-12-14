@@ -52,6 +52,10 @@ impl Thumbs {
     }
 
     fn cache_path(&self, src: &Path, kind: Kind) -> Option<PathBuf> {
+        Self::cache_path_for(&self.dir, self.embedded, src, kind)
+    }
+
+    fn cache_path_for(dir: &Path, embedded: bool, src: &Path, kind: Kind) -> Option<PathBuf> {
         let meta = std::fs::metadata(src).map_err(|e| {
             tracing::warn!(path = %src.display(), error = %e, "cannot read thumbnail source metadata");
         }).ok()?;
@@ -68,21 +72,30 @@ impl Thumbs {
         if kind == Kind::Video {
             // Changing the strategy (or toggling embedded covers) must not
             // keep serving thumbnails made the old way.
-            (VIDEO_CACHE_VERSION, self.embedded).hash(&mut h);
+            (VIDEO_CACHE_VERSION, embedded).hash(&mut h);
         }
-        Some(self.dir.join(format!("{:016x}.jpg", h.finish())))
+        Some(dir.join(format!("{:016x}.jpg", h.finish())))
     }
 
     /// Returns the cached thumbnail path, generating it if necessary.
     pub async fn get(&self, src: &Path, kind: Kind) -> Option<PathBuf> {
-        let out = self.cache_path(src, kind)?;
-        if out.is_file() {
+        let source = src.to_owned();
+        let dir = self.dir.clone();
+        let embedded = self.embedded;
+        let out = tokio::task::spawn_blocking(move || {
+            let out = Self::cache_path_for(&dir, embedded, &source, kind)?;
+            let exists = out.is_file();
+            Some((out, exists))
+        }).await.ok()??;
+        let (out, exists) = out;
+        if exists {
             tracing::trace!(path = %src.display(), "thumbnail cache hit");
             return Some(out);
         }
         tracing::debug!(path = %src.display(), ?kind, "thumbnail cache miss");
         let _permit = self.permits.acquire().await.ok()?;
-        if out.is_file() {
+        let cached = out.clone();
+        if tokio::task::spawn_blocking(move || cached.is_file()).await.ok()? {
             tracing::trace!(path = %src.display(), "thumbnail cache hit");
             return Some(out); // another request finished while we waited
         }

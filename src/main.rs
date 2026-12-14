@@ -1,3 +1,4 @@
+mod index;
 mod library;
 mod thumbs;
 mod views;
@@ -181,7 +182,7 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
         let (path, kind) = lib.media_file(&r)?;
         let size = std::fs::metadata(&path).ok()?.len();
         let parent = r.rsplit_once('/').map_or("", |(p, _)| p);
-        let siblings = lib.list(parent)?.files;
+        let siblings = lib.siblings(parent)?;
         Some((kind, size, siblings))
     })
     .await;
