@@ -1,6 +1,6 @@
-# MediaVault
+# PornVault
 
-A small Rust (axum + maud) site for serving a media library you manage yourself.
+A small Rust (axum + maud) site for serving a porn library you manage yourself.
 No uploads, no database: **the folder layout is the catalogue**.
 
 ```
@@ -30,10 +30,10 @@ cargo run --release
 | `BIND`       | `127.0.0.1:3000` | Listen address                           |
 | `EMBEDDED_THUMBS` | `1`         | Use cover art embedded in videos as the thumbnail; `0`/`false`/`no`/`off` always generates a frame |
 
-Logging uses `RUST_LOG` (default: `mediavault=info`). For detailed diagnostics,
-run `RUST_LOG=mediavault=debug cargo run`; use `mediavault=trace` for cache hits,
-or `mediavault=warn` for warnings and errors only. You can add crate-specific
-directives, e.g. `RUST_LOG=mediavault=debug,tower_http=warn`.
+Logging uses `RUST_LOG` (default: `pornvault=info`). For detailed diagnostics,
+run `RUST_LOG=pornvault=debug cargo run`; use `pornvault=trace` for cache hits,
+or `pornvault=warn` for warnings and errors only. You can add crate-specific
+directives, e.g. `RUST_LOG=pornvault=debug,tower_http=warn`.
 Debug logs may include local media paths and filenames; keep logs private.
 
 It binds to localhost by default. There is **no authentication yet**; put it

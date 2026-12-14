@@ -8,14 +8,11 @@
 //!
 //! A shared in-memory index serves listings, counts and covers.
 
-use std::path::{Path, PathBuf};
 use crate::index::LibraryIndex;
+use std::path::{Path, PathBuf};
 
 pub const PRO: &str = "pro";
 pub const AMATEUR: &str = "amateur";
-
-/// Guard against symlink loops when walking trees.
-const MAX_DEPTH: u8 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {

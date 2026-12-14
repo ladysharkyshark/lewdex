@@ -765,22 +765,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mediavault"
-version = "0.1.0"
-dependencies = [
- "axum",
- "image",
- "maud",
- "notify",
- "percent-encoding",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1066,6 +1050,22 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "pornvault"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "image",
+ "maud",
+ "notify",
+ "percent-encoding",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

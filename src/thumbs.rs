@@ -86,7 +86,9 @@ impl Thumbs {
             let out = Self::cache_path_for(&dir, embedded, &source, kind)?;
             let exists = out.is_file();
             Some((out, exists))
-        }).await.ok()??;
+        })
+        .await
+        .ok()??;
         let (out, exists) = out;
         if exists {
             tracing::trace!(path = %src.display(), "thumbnail cache hit");
@@ -95,7 +97,10 @@ impl Thumbs {
         tracing::debug!(path = %src.display(), ?kind, "thumbnail cache miss");
         let _permit = self.permits.acquire().await.ok()?;
         let cached = out.clone();
-        if tokio::task::spawn_blocking(move || cached.is_file()).await.ok()? {
+        if tokio::task::spawn_blocking(move || cached.is_file())
+            .await
+            .ok()?
+        {
             tracing::trace!(path = %src.display(), "thumbnail cache hit");
             return Some(out); // another request finished while we waited
         }
@@ -401,7 +406,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("mediavault-test-{}-{name}", std::process::id()));
+            std::env::temp_dir().join(format!("pornvault-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

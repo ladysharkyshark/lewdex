@@ -34,7 +34,7 @@ struct AppState {
 async fn main() -> std::io::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("mediavault=info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("pornvault=info")),
         )
         .init();
 
@@ -43,7 +43,7 @@ async fn main() -> std::io::Result<()> {
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
     let embedded = env_bool("EMBEDDED_THUMBS", true);
 
-    tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), embedded_thumbs = embedded, "starting MediaVault");
+    tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), embedded_thumbs = embedded, "starting PornVault");
     let state = AppState {
         lib: Arc::new(Library::new(media_root)?),
         thumbs: Arc::new(Thumbs::new(cache_dir.join("thumbs"), embedded)?),

@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, RwLock},
+    sync::{Arc, RwLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -28,7 +28,8 @@ struct Node {
 impl Node {
     fn sort_entries(&mut self) {
         self.files.sort_by_cached_key(|f| f.name.to_lowercase());
-        self.children.sort_by_cached_key(|s| s.rsplit('/').next().unwrap_or(s).to_lowercase());
+        self.children
+            .sort_by_cached_key(|s| s.rsplit('/').next().unwrap_or(s).to_lowercase());
     }
 }
 
@@ -40,16 +41,23 @@ struct Catalogue {
 impl Catalogue {
     fn list(&self, rel: &str) -> Option<Listing> {
         let node = self.nodes.get(rel)?;
-        let dirs = node.children.iter().filter_map(|child| {
-            let summary = self.nodes.get(child)?;
-            (summary.count > 0).then(|| DirEntry {
-                name: child.rsplit('/').next().unwrap_or(child).to_owned(),
-                rel: child.clone(),
-                count: summary.count,
-                cover: summary.cover.clone(),
+        let dirs = node
+            .children
+            .iter()
+            .filter_map(|child| {
+                let summary = self.nodes.get(child)?;
+                (summary.count > 0).then(|| DirEntry {
+                    name: child.rsplit('/').next().unwrap_or(child).to_owned(),
+                    rel: child.clone(),
+                    count: summary.count,
+                    cover: summary.cover.clone(),
+                })
             })
-        }).collect();
-        Some(Listing { dirs, files: node.files.clone() })
+            .collect();
+        Some(Listing {
+            dirs,
+            files: node.files.clone(),
+        })
     }
 
     fn stats(&self, section: &str) -> Stats {
@@ -67,19 +75,25 @@ impl Catalogue {
         let mut ancestor = rel;
         loop {
             self.recompute(ancestor);
-            if ancestor.is_empty() { break; }
+            if ancestor.is_empty() {
+                break;
+            }
             ancestor = ancestor.rsplit_once('/').map_or("", |(p, _)| p);
         }
     }
 
     fn recompute(&mut self, rel: &str) {
-        let Some(node) = self.nodes.get(rel) else { return };
+        let Some(node) = self.nodes.get(rel) else {
+            return;
+        };
         let mut count = node.files.len();
         let mut cover = node.files.first().map(|f| f.rel.clone());
         for child in &node.children {
             if let Some(sub) = self.nodes.get(child) {
                 count += sub.count;
-                if cover.is_none() { cover = sub.cover.clone(); }
+                if cover.is_none() {
+                    cover = sub.cover.clone();
+                }
             }
         }
         if let Some(node) = self.nodes.get_mut(rel) {
@@ -95,7 +109,10 @@ pub struct LibraryIndex {
     _sender: mpsc::Sender<Message>,
 }
 
-enum Message { Event(Event), WatchError(String) }
+enum Message {
+    Event(Event),
+    WatchError(String),
+}
 
 impl LibraryIndex {
     pub fn start(root: PathBuf) -> io::Result<Self> {
@@ -126,27 +143,47 @@ impl LibraryIndex {
         scan(&root, "", 0, &mut initial)?;
         let catalogue = Arc::new(RwLock::new(initial));
         let shared = Arc::clone(&catalogue);
-        thread::Builder::new().name("media-index".into()).spawn(move || {
-            run(root, shared, rx, watcher);
-        })?;
-        Ok(Self { catalogue, _sender: tx })
+        thread::Builder::new()
+            .name("media-index".into())
+            .spawn(move || {
+                run(root, shared, rx, watcher);
+            })?;
+        Ok(Self {
+            catalogue,
+            _sender: tx,
+        })
     }
 
     pub fn list(&self, rel: &str) -> Option<Listing> {
-        self.catalogue.read().unwrap_or_else(|e| e.into_inner()).list(rel)
+        self.catalogue
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .list(rel)
     }
 
     pub fn stats(&self, section: &str) -> Stats {
-        self.catalogue.read().unwrap_or_else(|e| e.into_inner()).stats(section)
+        self.catalogue
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats(section)
     }
 
     pub fn siblings(&self, parent: &str) -> Option<Vec<FileEntry>> {
-        self.catalogue.read().unwrap_or_else(|e| e.into_inner())
-            .nodes.get(parent).map(|n| n.files.clone())
+        self.catalogue
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .nodes
+            .get(parent)
+            .map(|n| n.files.clone())
     }
 }
 
-fn run(root: PathBuf, shared: Arc<RwLock<Catalogue>>, rx: mpsc::Receiver<Message>, _watcher: Option<RecommendedWatcher>) {
+fn run(
+    root: PathBuf,
+    shared: Arc<RwLock<Catalogue>>,
+    rx: mpsc::Receiver<Message>,
+    _watcher: Option<RecommendedWatcher>,
+) {
     let mut next_full = Instant::now() + RECONCILE_EVERY;
     loop {
         let timeout = next_full.saturating_duration_since(Instant::now());
@@ -157,7 +194,9 @@ fn run(root: PathBuf, shared: Arc<RwLock<Catalogue>>, rx: mpsc::Receiver<Message
                 collect(first, &root, &mut dirty, &mut full);
                 // Collect bursts before scanning. No concurrent scans can run.
                 let deadline = Instant::now() + DEBOUNCE;
-                while let Ok(message) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                while let Ok(message) =
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                {
                     collect(message, &root, &mut dirty, &mut full);
                 }
                 if full {
@@ -184,16 +223,23 @@ fn collect(message: Message, root: &Path, dirty: &mut HashSet<String>, full: &mu
         }
         Message::Event(event) => {
             // Reading/streaming media must never invalidate the catalogue.
-            if matches!(event.kind, notify::EventKind::Access(_)) { return; }
+            if matches!(event.kind, notify::EventKind::Access(_)) {
+                return;
+            }
             // An event may refer to a removed path; scan its existing parent.
             // For directory rename events both old and new parents are included.
-            if event.paths.is_empty() { *full = true; }
+            if event.paths.is_empty() {
+                *full = true;
+            }
             for path in event.paths {
                 if path == root {
                     *full = true;
                 } else if let Some(parent) = path.parent()
                     && let Ok(rel) = parent.strip_prefix(root)
-                        && let Some(rel) = relative(rel) { dirty.insert(rel); }
+                    && let Some(rel) = relative(rel)
+                {
+                    dirty.insert(rel);
+                }
             }
         }
     }
@@ -202,9 +248,13 @@ fn collect(message: Message, root: &Path, dirty: &mut HashSet<String>, full: &mu
 fn relative(path: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for part in path.components() {
-        let std::path::Component::Normal(part) = part else { return None };
+        let std::path::Component::Normal(part) = part else {
+            return None;
+        };
         let name = part.to_str()?;
-        if name.starts_with('.') { return None; }
+        if name.starts_with('.') {
+            return None;
+        }
         parts.push(name);
     }
     Some(parts.join("/"))
@@ -226,7 +276,11 @@ fn reconcile(root: &Path, shared: &RwLock<Catalogue>) {
 }
 
 fn within(path: &str, parent: &str) -> bool {
-    parent.is_empty() || path == parent || path.strip_prefix(parent).is_some_and(|tail| tail.starts_with('/'))
+    parent.is_empty()
+        || path == parent
+        || path
+            .strip_prefix(parent)
+            .is_some_and(|tail| tail.starts_with('/'))
 }
 
 fn coalesce(dirty: HashSet<String>) -> Vec<String> {
@@ -249,10 +303,17 @@ fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) {
     while !pending.is_empty() {
         let chosen = coalesce(std::mem::take(&mut pending));
         for rel in chosen {
-            if replacements.iter().any(|(path, _): &(String, Catalogue)| within(&rel, path)) {
+            if replacements
+                .iter()
+                .any(|(path, _): &(String, Catalogue)| within(&rel, path))
+            {
                 continue;
             }
-            let depth = if rel.is_empty() { 0 } else { rel.split('/').count() };
+            let depth = if rel.is_empty() {
+                0
+            } else {
+                rel.split('/').count()
+            };
             let path = root.join(&rel);
             let mut replacement = Catalogue::default();
             match scan(&path, &rel, depth, &mut replacement) {
@@ -260,7 +321,7 @@ fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) {
                     // Only a successful ancestor scan can supersede prepared children.
                     replacements.retain(|(path, _): &(String, Catalogue)| !within(path, &rel));
                     replacements.push((rel, replacement));
-                },
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound && !rel.is_empty() => {
                     let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
                     pending.insert(parent.to_owned());
@@ -281,25 +342,41 @@ fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) {
 }
 
 fn scan(path: &Path, rel: &str, depth: usize, out: &mut Catalogue) -> io::Result<()> {
-    if depth > MAX_DEPTH { return Ok(()); }
+    if depth > MAX_DEPTH {
+        return Ok(());
+    }
     let mut node = Node::default();
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else { continue };
-        if name.starts_with('.') { continue; }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
         let path = entry.path();
         // Follow symlinks, matching the original library's behavior.
         let meta = std::fs::metadata(&path)?;
-        let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        let child = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
         if meta.is_dir() {
             if depth < MAX_DEPTH {
                 scan(&path, &child, depth + 1, out)?;
                 node.children.push(child);
             }
         } else if meta.is_file()
-            && let Some(kind) = Kind::from_path(&path) {
-                node.files.push(FileEntry { name, rel: child, kind, size: meta.len() });
-            }
+            && let Some(kind) = Kind::from_path(&path)
+        {
+            node.files.push(FileEntry {
+                name,
+                rel: child,
+                kind,
+                size: meta.len(),
+            });
+        }
     }
     node.sort_entries();
     out.nodes.insert(rel.to_owned(), node);
@@ -312,7 +389,11 @@ mod tests {
     use super::*;
     #[test]
     fn aggregates_and_navigates() {
-        let base = std::env::temp_dir().join(format!("mediavault-index-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let base = std::env::temp_dir().join(format!(
+            "pornvault-index-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("pro/studio")).unwrap();
         std::fs::write(base.join("pro/studio/a.mp4"), b"a").unwrap();
@@ -320,14 +401,19 @@ mod tests {
         let mut cat = Catalogue::default();
         scan(&base, "", 0, &mut cat).unwrap();
         assert_eq!(cat.stats(crate::library::PRO).items, 1);
-        assert_eq!(cat.list(crate::library::PRO).unwrap().dirs[0].cover.as_deref(), Some("pro/studio/a.mp4"));
+        assert_eq!(
+            cat.list(crate::library::PRO).unwrap().dirs[0]
+                .cover
+                .as_deref(),
+            Some("pro/studio/a.mp4")
+        );
         assert_eq!(cat.list("pro/studio").unwrap().files.len(), 1);
         std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn refresh_updates_ancestor_counts_and_covers() {
-        let base = std::env::temp_dir().join(format!("mediavault-refresh-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("pornvault-refresh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("pro/studio")).unwrap();
         let mut initial = Catalogue::default();
@@ -337,7 +423,12 @@ mod tests {
         std::fs::write(base.join("pro/studio/new.mp4"), b"video").unwrap();
         refresh(&base, &shared, HashSet::from(["pro/studio".to_owned()]));
         assert_eq!(shared.read().unwrap().stats("pro").items, 1);
-        assert_eq!(shared.read().unwrap().list("pro").unwrap().dirs[0].cover.as_deref(), Some("pro/studio/new.mp4"));
+        assert_eq!(
+            shared.read().unwrap().list("pro").unwrap().dirs[0]
+                .cover
+                .as_deref(),
+            Some("pro/studio/new.mp4")
+        );
         std::fs::remove_file(base.join("pro/studio/new.mp4")).unwrap();
         refresh(&base, &shared, HashSet::from(["pro/studio".to_owned()]));
         assert_eq!(shared.read().unwrap().stats("pro").items, 0);
@@ -346,7 +437,7 @@ mod tests {
 
     #[test]
     fn removing_directory_refreshes_parent_without_leaving_orphans() {
-        let base = std::env::temp_dir().join(format!("mediavault-remove-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("pornvault-remove-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("pro/studio/collection")).unwrap();
         std::fs::write(base.join("pro/studio/collection/a.mp4"), b"a").unwrap();
@@ -365,7 +456,7 @@ mod tests {
 
     #[test]
     fn failed_reconciliation_keeps_last_good_snapshot() {
-        let base = std::env::temp_dir().join(format!("mediavault-failure-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("pornvault-failure-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("pro")).unwrap();
         std::fs::write(base.join("pro/a.mp4"), b"video").unwrap();

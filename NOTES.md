@@ -1,4 +1,4 @@
-# MediaVault — project notes (handoff for a new chat)
+# PornVault — project notes (handoff for a new chat)
 
 Last updated: 2026-12-14.
 
