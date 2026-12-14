@@ -183,11 +183,15 @@ fn collect(message: Message, root: &Path, dirty: &mut HashSet<String>, full: &mu
             *full = true;
         }
         Message::Event(event) => {
+            // Reading/streaming media must never invalidate the catalogue.
+            if matches!(event.kind, notify::EventKind::Access(_)) { return; }
             // An event may refer to a removed path; scan its existing parent.
             // For directory rename events both old and new parents are included.
             if event.paths.is_empty() { *full = true; }
             for path in event.paths {
-                if let Some(parent) = path.parent() {
+                if path == root {
+                    *full = true;
+                } else if let Some(parent) = path.parent() {
                     if let Ok(rel) = parent.strip_prefix(root) {
                         if let Some(rel) = relative(rel) { dirty.insert(rel); }
                     }
@@ -240,26 +244,41 @@ fn coalesce(dirty: HashSet<String>) -> Vec<String> {
 }
 
 fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) {
-    // Parent scans subsume child scans. Scan off-lock, then commit in one step.
-    let chosen = coalesce(dirty);
-    for rel in chosen {
-        let depth = if rel.is_empty() { 0 } else { rel.split('/').count() };
-        let mut replacement = Catalogue::default();
-        let path = root.join(&rel);
-        if !path.exists() {
-            // Parent is still indexed, so refresh its parent instead.
-            let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
-            let mut dirs = HashSet::new();
-            dirs.insert(parent.to_owned());
-            if parent != rel { refresh(root, shared, dirs); }
-            continue;
+    // A missing directory means its parent must be rescanned to remove the
+    // stale child reference. Do not mistake other I/O errors for deletions.
+    let mut pending = dirty;
+    let mut replacements = Vec::new();
+    while !pending.is_empty() {
+        let chosen = coalesce(std::mem::take(&mut pending));
+        for rel in chosen {
+            if replacements.iter().any(|(path, _): &(String, Catalogue)| within(&rel, path)) {
+                continue;
+            }
+            let depth = if rel.is_empty() { 0 } else { rel.split('/').count() };
+            let path = root.join(&rel);
+            let mut replacement = Catalogue::default();
+            match scan(&path, &rel, depth, &mut replacement) {
+                Ok(()) => {
+                    // Only a successful ancestor scan can supersede prepared children.
+                    replacements.retain(|(path, _): &(String, Catalogue)| !within(path, &rel));
+                    replacements.push((rel, replacement));
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound && !rel.is_empty() => {
+                    let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
+                    pending.insert(parent.to_owned());
+                }
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "index update failed; retaining previous data");
+                }
+            }
         }
-        if let Err(error) = scan(&path, &rel, depth, &mut replacement) {
-            tracing::warn!(path = %path.display(), %error, "index update failed; retaining previous data");
-            continue;
-        }
+    }
+    // A whole burst is published under one lock, after all successful scans.
+    if !replacements.is_empty() {
         let mut index = shared.write().unwrap_or_else(|e| e.into_inner());
-        index.replace_subtree(&rel, replacement);
+        for (rel, replacement) in replacements {
+            index.replace_subtree(&rel, replacement);
+        }
     }
 }
 
@@ -325,6 +344,25 @@ mod tests {
         std::fs::remove_file(base.join("pro/studio/new.mp4")).unwrap();
         refresh(&base, &shared, HashSet::from(["pro/studio".to_owned()]));
         assert_eq!(shared.read().unwrap().stats("pro").items, 0);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn removing_directory_refreshes_parent_without_leaving_orphans() {
+        let base = std::env::temp_dir().join(format!("mediavault-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("pro/studio/collection")).unwrap();
+        std::fs::write(base.join("pro/studio/collection/a.mp4"), b"a").unwrap();
+        let mut initial = Catalogue::default();
+        scan(&base, "", 0, &mut initial).unwrap();
+        let shared = RwLock::new(initial);
+        std::fs::remove_dir_all(base.join("pro/studio")).unwrap();
+        refresh(&base, &shared, HashSet::from(["pro/studio".to_owned()]));
+        let snapshot = shared.read().unwrap();
+        assert_eq!(snapshot.stats("pro").items, 0);
+        assert!(!snapshot.nodes.contains_key("pro/studio"));
+        assert!(!snapshot.nodes.contains_key("pro/studio/collection"));
+        drop(snapshot);
         std::fs::remove_dir_all(base).unwrap();
     }
 

@@ -471,3 +471,33 @@ fn readers_see_only_complete_snapshots() {
     }
     for handle in handles { handle.join().unwrap(); }
 }
+
+#[test]
+fn root_event_requests_reconciliation() {
+    let mut dirty = HashSet::new();
+    let mut full = false;
+    collect(Message::Event(Event::new(notify::EventKind::Modify(ModifyKind::Any))
+        .add_path(PathBuf::from("/media"))), Path::new("/media"), &mut dirty, &mut full);
+    assert!(full);
+    assert!(dirty.is_empty());
+}
+
+#[test]
+fn root_child_event_refreshes_root() {
+    let mut dirty = HashSet::new();
+    let mut full = false;
+    collect(event(&["/media/pro"]), Path::new("/media"), &mut dirty, &mut full);
+    assert_eq!(dirty, HashSet::from(["".into()]));
+    assert!(!full);
+}
+
+#[test]
+fn media_access_events_do_not_trigger_rescans() {
+    let mut dirty = HashSet::new();
+    let mut full = false;
+    let event = Event::new(notify::EventKind::Access(notify::event::AccessKind::Any))
+        .add_path(PathBuf::from("/media/pro/Studio/video.mp4"));
+    collect(Message::Event(event), Path::new("/media"), &mut dirty, &mut full);
+    assert!(dirty.is_empty());
+    assert!(!full);
+}
