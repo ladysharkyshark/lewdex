@@ -16,7 +16,7 @@ no media are hidden.
 
 ## Run
 
-Needs `ffmpeg` on `PATH` for video thumbnails.
+Needs `ffmpeg` and `ffprobe` on `PATH` for video thumbnails.
 
 ```sh
 cargo run --release
@@ -28,6 +28,7 @@ cargo run --release
 | `MEDIA_ROOT` | `./media`        | Library root (`pro/` and `amateur/` are created if missing) |
 | `CACHE_DIR`  | `./cache`        | Thumbnails live in `<CACHE_DIR>/thumbs`  |
 | `BIND`       | `127.0.0.1:3000` | Listen address                           |
+| `EMBEDDED_THUMBS` | `1`         | Use cover art embedded in videos as the thumbnail; `0`/`false`/`no`/`off` always generates a frame |
 
 It binds to localhost by default. There is **no authentication yet**; put it
 behind a reverse proxy with auth before exposing it.
@@ -46,8 +47,10 @@ behind a reverse proxy with auth before exposing it.
 
 ## Notes
 
-- Thumbnails: photos via the `image` crate (EXIF rotation honoured), videos via
-  `ffmpeg` (frame at 5s, falling back to 0s for short clips). The cache key
+- Thumbnails: photos via the `image` crate (EXIF rotation honoured). Videos use,
+  in order: the cover image embedded in the file (MP4/MOV cover art, MKV cover
+  attachment; disable with `EMBEDDED_THUMBS=0`), else a frame from the middle of
+  the video (duration from `ffprobe`), else the first frame. The cache key
   includes mtime and size, so replacing a file refreshes its thumbnail.
 - Path handling: every segment is validated (no empty, dot-prefixed, `\` or NUL
   segments) and only files under `pro/` or `amateur/` with a known extension are

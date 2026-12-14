@@ -44,7 +44,7 @@ Toolchain: rustc/cargo 1.97.0, edition 2024 (code uses let-chains: `if let … &
 | percent-encoding | 2.3.2 | URL path escaping |
 | tracing / tracing-subscriber | 0.1.44 / 0.3.23 | logging |
 
-System dependency: `ffmpeg` on PATH (video thumbnails). Re-run `cargo add`/`cargo update` to check for newer versions before assuming these are current.
+System dependencies: `ffmpeg` and `ffprobe` on PATH (video thumbnails). Re-run `cargo add`/`cargo update` to check for newer versions before assuming these are current.
 
 ### API facts verified from crate source (don't re-assume)
 
@@ -65,7 +65,7 @@ cache/thumbs/<hash>.jpg        CACHE_DIR (default ./cache)
 
 - Photos: `jpg jpeg png webp gif avif bmp`. Videos: `mp4 m4v webm mkv mov avi wmv mpg mpeg`.
 - Ignored/never served: other file types, anything starting with `.`, folders with zero media (hidden from listings).
-- Env vars: `MEDIA_ROOT`, `CACHE_DIR`, `BIND` (default `127.0.0.1:3000`).
+- Env vars: `MEDIA_ROOT`, `CACHE_DIR`, `BIND` (default `127.0.0.1:3000`), `EMBEDDED_THUMBS` (default on; `0`/`false`/`no`/`off` disables embedded video covers).
 
 ## 5. Code map
 
@@ -97,9 +97,11 @@ src/views.rs              maud templates + URL/size helpers
 - `stats(section)` for the home page.
 
 ### thumbs.rs
-- Cache key = hash(path, mtime secs, size) → `<hash>.jpg`; replacing a file invalidates it.
+- Cache key = hash(path, mtime secs, size) → `<hash>.jpg`; replacing a file invalidates it. Video keys also hash `VIDEO_CACHE_VERSION` and the embedded-covers setting (bump the const whenever video thumbnail selection changes; photo keys are unaffected).
 - 480px max side. Semaphore of 4 bounds concurrent work. Temp file + atomic rename; unique temp names via an atomic counter.
-- Video: `ffmpeg -ss 5 …`, falls back to `-ss 0` for short clips; 30s timeout, `kill_on_drop`.
+- Video: one `ffprobe -of flat=s=_` call yields `format_duration` and any video stream with `disposition_attached_pic=1` (verified for both MP4 `covr` and MKV cover attachments; ffmpeg exposes both as video streams). Order: embedded cover (`-map 0:<idx>`, fit in 480×480, never upscaled, so portrait covers stay portrait) → frame at `duration/2` (`-ss` before `-i`) → frame at 0s. Unknown duration → old fixed 5s then 0s. ffmpeg 30s / ffprobe 10s timeouts, `kill_on_drop`.
+- Photos have no embedded-thumbnail override on purpose: EXIF thumbnails are ~160px and worse than generating from the photo.
+- Tests (`cargo test`): `ffprobe` output parser, cache-key behaviour, and end-to-end mid-frame / embedded-cover tests that build synthetic clips with ffmpeg (skipped if ffmpeg is absent).
 - Failures are logged and return 404 (the UI shows a striped placeholder); they are **not** negatively cached, so they retry on each request.
 
 ### views.rs
@@ -137,7 +139,7 @@ Use only synthetic/placeholder media when testing in a chat sandbox.
 - Thumbnail failures aren't negatively cached.
 - Filename sort is plain case-insensitive, not natural (`file10` sorts before `file2`).
 - Home page has no "latest additions".
-- No tests yet (only manual curl checks).
+- Only thumbnail tests exist; no route/integration tests yet.
 
 ## 8. Roadmap (suggested order)
 
@@ -148,7 +150,7 @@ Use only synthetic/placeholder media when testing in a chat sandbox.
 5. Latest-additions row on the home page.
 6. Integration tests (axum `Router` + `tower::ServiceExt::oneshot`, temp-dir library).
 7. Negative cache for failed thumbnails.
-8. Optional: person/studio cover override (e.g. a `cover.jpg` in the folder), sprite/hover previews for video.
+8. Optional: person/studio cover override (e.g. a `cover.jpg` in the folder), sprite/hover previews for video. A black/blank mid-frame is not detected (could try ffmpeg's `thumbnail` filter).
 
 ## 9. Legal/operational reminder (owner has been told)
 

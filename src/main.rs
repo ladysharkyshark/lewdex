@@ -33,9 +33,11 @@ async fn main() -> std::io::Result<()> {
     let cache_dir = env_path("CACHE_DIR", "cache");
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
 
+    let embedded = env_flag("EMBEDDED_THUMBS", true);
+
     let state = AppState {
         lib: Arc::new(Library::new(media_root)?),
-        thumbs: Arc::new(Thumbs::new(cache_dir.join("thumbs"))?),
+        thumbs: Arc::new(Thumbs::new(cache_dir.join("thumbs"), embedded)?),
     };
 
     let app = Router::new()
@@ -59,6 +61,14 @@ async fn main() -> std::io::Result<()> {
 
 fn env_path(var: &str, default: &str) -> PathBuf {
     std::env::var_os(var).map_or_else(|| PathBuf::from(default), PathBuf::from)
+}
+
+/// Boolean env var: `0`, `false`, `no` or `off` (any case) disable, anything
+/// else enables; unset gives `default`.
+fn env_flag(var: &str, default: bool) -> bool {
+    std::env::var(var).map_or(default, |v| {
+        !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+    })
 }
 
 /// Directory walks are synchronous; keep them off the async workers.
