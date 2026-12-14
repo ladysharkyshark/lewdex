@@ -96,7 +96,7 @@ fn crumbs(rel: &str, tail: Option<&str>) -> Html {
             a href="/" { "Home" }
             @for (i, part) in parts.iter().enumerate() {
                 span.sep { "/" }
-                @let label: &str = if i == 0 { section_label(part) } else { *part };
+                @let label: &str = if i == 0 { section_label(part) } else { part };
                 @if i + 1 == parts.len() && tail.is_none() {
                     span.here { (label) }
                 } @else {

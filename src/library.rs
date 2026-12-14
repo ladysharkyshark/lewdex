@@ -200,11 +200,10 @@ fn find_cover(dir: &Path, rel: &str, depth: u8) -> Option<String> {
         }
     }
     for (name, meta) in &children {
-        if meta.is_dir() {
-            if let Some(found) = find_cover(&dir.join(name), &join_rel(rel, name), depth + 1) {
+        if meta.is_dir()
+            && let Some(found) = find_cover(&dir.join(name), &join_rel(rel, name), depth + 1) {
                 return Some(found);
             }
-        }
     }
     None
 }
