@@ -25,6 +25,13 @@ struct Node {
     cover: Option<String>,
 }
 
+impl Node {
+    fn sort_entries(&mut self) {
+        self.files.sort_by_cached_key(|f| f.name.to_lowercase());
+        self.children.sort_by_cached_key(|s| s.rsplit('/').next().unwrap_or(s).to_lowercase());
+    }
+}
+
 #[derive(Default)]
 struct Catalogue {
     nodes: HashMap<String, Node>,
@@ -49,6 +56,19 @@ impl Catalogue {
         Stats {
             items: self.nodes.get(section).map_or(0, |n| n.count),
             groups: self.list(section).map_or(0, |l| l.dirs.len()),
+        }
+    }
+
+    /// Replace a successfully scanned subtree and update all ancestor summaries.
+    /// Callers must not invoke this with a failed or incomplete scan.
+    fn replace_subtree(&mut self, rel: &str, replacement: Catalogue) {
+        self.nodes.retain(|key, _| !within(key, rel));
+        self.nodes.extend(replacement.nodes);
+        let mut ancestor = rel;
+        loop {
+            self.recompute(ancestor);
+            if ancestor.is_empty() { break; }
+            ancestor = ancestor.rsplit_once('/').map_or("", |(p, _)| p);
         }
     }
 
@@ -188,26 +208,40 @@ fn relative(path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
+fn publish(shared: &RwLock<Catalogue>, next: Catalogue) {
+    *shared.write().unwrap_or_else(|e| e.into_inner()) = next;
+}
+
 fn reconcile(root: &Path, shared: &RwLock<Catalogue>) {
     let mut next = Catalogue::default();
     match scan(root, "", 0, &mut next) {
         Ok(()) => {
-            *shared.write().unwrap_or_else(|e| e.into_inner()) = next;
+            publish(shared, next);
             tracing::debug!("library index reconciled");
         }
         Err(error) => tracing::warn!(%error, "reconciliation failed; retaining previous index"),
     }
 }
 
-fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) {
-    // Parent scans subsume child scans. Scan off-lock, then commit in one step.
+fn within(path: &str, parent: &str) -> bool {
+    parent.is_empty() || path == parent || path.strip_prefix(parent).is_some_and(|tail| tail.starts_with('/'))
+}
+
+fn coalesce(dirty: HashSet<String>) -> Vec<String> {
     let mut dirs: Vec<_> = dirty.into_iter().collect();
-    dirs.sort_by_key(|s| s.len());
+    dirs.sort(); // deterministic, including when paths have equal lengths
     let mut chosen: Vec<String> = Vec::new();
     for dir in dirs {
-        if chosen.iter().any(|p| p.is_empty() || dir == *p || dir.starts_with(&format!("{p}/"))) { continue; }
-        chosen.push(dir);
+        if !chosen.iter().any(|parent| within(&dir, parent)) {
+            chosen.push(dir);
+        }
     }
+    chosen
+}
+
+fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) {
+    // Parent scans subsume child scans. Scan off-lock, then commit in one step.
+    let chosen = coalesce(dirty);
     for rel in chosen {
         let depth = if rel.is_empty() { 0 } else { rel.split('/').count() };
         let mut replacement = Catalogue::default();
@@ -225,14 +259,7 @@ fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) {
             continue;
         }
         let mut index = shared.write().unwrap_or_else(|e| e.into_inner());
-        index.nodes.retain(|key, _| key != &rel && !key.starts_with(&format!("{rel}/")));
-        index.nodes.extend(replacement.nodes);
-        let mut ancestor = rel.as_str();
-        loop {
-            index.recompute(ancestor);
-            if ancestor.is_empty() { break; }
-            ancestor = ancestor.rsplit_once('/').map_or("", |(p, _)| p);
-        }
+        index.replace_subtree(&rel, replacement);
     }
 }
 
@@ -258,8 +285,7 @@ fn scan(path: &Path, rel: &str, depth: usize, out: &mut Catalogue) -> io::Result
             }
         }
     }
-    node.files.sort_by_cached_key(|f| f.name.to_lowercase());
-    node.children.sort_by_cached_key(|s| s.rsplit('/').next().unwrap_or(s).to_lowercase());
+    node.sort_entries();
     out.nodes.insert(rel.to_owned(), node);
     out.recompute(rel);
     Ok(())
@@ -316,3 +342,7 @@ mod tests {
         assert_eq!(shared.read().unwrap().stats("pro").items, 1);
     }
 }
+
+#[cfg(test)]
+#[path = "index/tests.rs"]
+mod pure_tests;
