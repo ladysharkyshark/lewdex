@@ -1,0 +1,211 @@
+mod library;
+mod thumbs;
+mod views;
+
+use std::{path::{Path as FsPath, PathBuf}, sync::Arc};
+
+use axum::{
+    Router,
+    body::Body,
+    extract::{Path, RawQuery, Request, State},
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use percent_encoding::utf8_percent_encode;
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
+
+use library::{AMATEUR, FileEntry, Kind, Library, PRO};
+use thumbs::Thumbs;
+
+#[derive(Clone)]
+struct AppState {
+    lib: Arc<Library>,
+    thumbs: Arc<Thumbs>,
+}
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    tracing_subscriber::fmt::init();
+
+    let media_root = env_path("MEDIA_ROOT", "media");
+    let cache_dir = env_path("CACHE_DIR", "cache");
+    let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
+
+    let state = AppState {
+        lib: Arc::new(Library::new(media_root)?),
+        thumbs: Arc::new(Thumbs::new(cache_dir.join("thumbs"))?),
+    };
+
+    let app = Router::new()
+        .route("/", get(home))
+        .route("/static/style.css", get(css))
+        .route("/pro", get(pro_root))
+        .route("/pro/{*path}", get(pro_sub))
+        .route("/amateur", get(amateur_root))
+        .route("/amateur/{*path}", get(amateur_sub))
+        .route("/view/{*path}", get(view))
+        .route("/file/{*path}", get(file))
+        .route("/download/{*path}", get(download))
+        .route("/thumb/{*path}", get(thumb))
+        .fallback(|| async { not_found() })
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    tracing::info!("listening on http://{bind}");
+    axum::serve(listener, app).await
+}
+
+fn env_path(var: &str, default: &str) -> PathBuf {
+    std::env::var_os(var).map_or_else(|| PathBuf::from(default), PathBuf::from)
+}
+
+/// Directory walks are synchronous; keep them off the async workers.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.expect("blocking task panicked")
+}
+
+fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, views::not_found()).into_response()
+}
+
+// ---------------------------------------------------------------- pages
+
+async fn home(State(app): State<AppState>) -> Response {
+    let lib = app.lib.clone();
+    let (pro, amateur) = blocking(move || (lib.stats(PRO), lib.stats(AMATEUR))).await;
+    views::home(&pro, &amateur).into_response()
+}
+
+async fn css() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../static/style.css"))
+}
+
+async fn pro_root(State(app): State<AppState>, RawQuery(q): RawQuery) -> Response {
+    browse(app, PRO.to_string(), q).await
+}
+async fn pro_sub(State(app): State<AppState>, Path(sub): Path<String>, RawQuery(q): RawQuery) -> Response {
+    browse(app, format!("{PRO}/{sub}"), q).await
+}
+async fn amateur_root(State(app): State<AppState>, RawQuery(q): RawQuery) -> Response {
+    browse(app, AMATEUR.to_string(), q).await
+}
+async fn amateur_sub(State(app): State<AppState>, Path(sub): Path<String>, RawQuery(q): RawQuery) -> Response {
+    browse(app, format!("{AMATEUR}/{sub}"), q).await
+}
+
+fn parse_kind(query: Option<&str>) -> Option<Kind> {
+    match query?.split('&').find_map(|kv| kv.strip_prefix("kind="))? {
+        "video" => Some(Kind::Video),
+        "photo" => Some(Kind::Photo),
+        _ => None,
+    }
+}
+
+async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
+    let filter = parse_kind(query.as_deref());
+    let lib = app.lib.clone();
+    let r = rel.clone();
+    let Some(listing) = blocking(move || lib.list(&r)).await else {
+        return not_found();
+    };
+
+    let n_videos = listing.files.iter().filter(|f| f.kind == Kind::Video).count();
+    let n_photos = listing.files.len() - n_videos;
+    let files: Vec<FileEntry> = listing
+        .files
+        .iter()
+        .filter(|f| filter.is_none_or(|k| f.kind == k))
+        .cloned()
+        .collect();
+
+    views::browse(&views::Browse {
+        rel: rel.trim_matches('/'),
+        dirs: &listing.dirs,
+        files: &files,
+        n_videos,
+        n_photos,
+        filter,
+    })
+    .into_response()
+}
+
+async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response {
+    let lib = app.lib.clone();
+    let r = rel.clone();
+    let found = blocking(move || {
+        let (path, kind) = lib.media_file(&r)?;
+        let size = std::fs::metadata(&path).ok()?.len();
+        let parent = r.rsplit_once('/').map_or("", |(p, _)| p);
+        let siblings = lib.list(parent)?.files;
+        Some((kind, size, siblings))
+    })
+    .await;
+    let Some((kind, size, siblings)) = found else {
+        return not_found();
+    };
+
+    let idx = siblings.iter().position(|f| f.rel == rel);
+    let prev = idx.and_then(|i| i.checked_sub(1)).map(|i| &siblings[i]);
+    let next = idx.and_then(|i| siblings.get(i + 1));
+    let name = rel.rsplit('/').next().unwrap_or(&rel);
+
+    views::item(&views::Item { rel: &rel, name, kind, size, prev, next }).into_response()
+}
+
+// ---------------------------------------------------------------- files
+
+/// Serves one file with Range / conditional-request support (seekable video).
+async fn serve_path(path: &FsPath, req: Request) -> Response {
+    match ServeFile::new(path).oneshot(req).await {
+        Ok(resp) => resp.map(Body::new),
+        Err(never) => match never {},
+    }
+}
+
+async fn file(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
+    let lib = app.lib.clone();
+    let Some((path, _)) = blocking(move || lib.media_file(&rel)).await else {
+        return not_found();
+    };
+    serve_path(&path, req).await
+}
+
+async fn download(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
+    let lib = app.lib.clone();
+    let Some((path, _)) = blocking(move || lib.media_file(&rel)).await else {
+        return not_found();
+    };
+    let mut resp = serve_path(&path, req).await;
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && let Some(value) = attachment(name)
+    {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, value);
+    }
+    resp
+}
+
+/// `attachment` header with an ASCII fallback plus the RFC 5987 UTF-8 name.
+fn attachment(name: &str) -> Option<HeaderValue> {
+    let ascii: String = name
+        .chars()
+        .map(|c| if (c.is_ascii_graphic() || c == ' ') && c != '"' && c != '\\' { c } else { '_' })
+        .collect();
+    let encoded = utf8_percent_encode(name, views::SEGMENT);
+    HeaderValue::from_str(&format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")).ok()
+}
+
+async fn thumb(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
+    let lib = app.lib.clone();
+    let Some((path, kind)) = blocking(move || lib.media_file(&rel)).await else {
+        return not_found();
+    };
+    let Some(cached) = app.thumbs.get(&path, kind).await else {
+        return not_found();
+    };
+    let mut resp = serve_path(&cached, req).await;
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
+    resp
+}
