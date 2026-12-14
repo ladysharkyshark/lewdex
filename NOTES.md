@@ -17,7 +17,7 @@ Requirements from the owner:
 - Good web UI with distinct sections.
 - MVP scope: photos and videos attributed to individuals/studios.
 
-Status: MVP complete and tested. Not yet under git, no remote, no auth.
+Status: MVP complete and tested. No auth.
 
 ## 2. How to work with me (collaboration rules)
 
