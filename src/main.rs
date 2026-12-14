@@ -2,7 +2,10 @@ mod library;
 mod thumbs;
 mod views;
 
-use std::{path::{Path as FsPath, PathBuf}, sync::Arc};
+use std::{
+    path::{Path as FsPath, PathBuf},
+    sync::Arc,
+};
 
 use axum::{
     Router,
@@ -32,8 +35,7 @@ async fn main() -> std::io::Result<()> {
     let media_root = env_path("MEDIA_ROOT", "media");
     let cache_dir = env_path("CACHE_DIR", "cache");
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
-
-    let embedded = env_flag("EMBEDDED_THUMBS", true);
+    let embedded = env_bool("EMBEDDED_THUMBS", true);
 
     let state = AppState {
         lib: Arc::new(Library::new(media_root)?),
@@ -63,17 +65,22 @@ fn env_path(var: &str, default: &str) -> PathBuf {
     std::env::var_os(var).map_or_else(|| PathBuf::from(default), PathBuf::from)
 }
 
-/// Boolean env var: `0`, `false`, `no` or `off` (any case) disable, anything
-/// else enables; unset gives `default`.
-fn env_flag(var: &str, default: bool) -> bool {
+/// Boolean env var: `0`, `false`, `no` or `off` disable, anything else enables;
+/// unset gives `default`.
+fn env_bool(var: &str, default: bool) -> bool {
     std::env::var(var).map_or(default, |v| {
-        !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
     })
 }
 
 /// Directory walks are synchronous; keep them off the async workers.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(f).await.expect("blocking task panicked")
+    tokio::task::spawn_blocking(f)
+        .await
+        .expect("blocking task panicked")
 }
 
 fn not_found() -> Response {
@@ -89,19 +96,30 @@ async fn home(State(app): State<AppState>) -> Response {
 }
 
 async fn css() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], include_str!("../static/style.css"))
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../static/style.css"),
+    )
 }
 
 async fn pro_root(State(app): State<AppState>, RawQuery(q): RawQuery) -> Response {
     browse(app, PRO.to_string(), q).await
 }
-async fn pro_sub(State(app): State<AppState>, Path(sub): Path<String>, RawQuery(q): RawQuery) -> Response {
+async fn pro_sub(
+    State(app): State<AppState>,
+    Path(sub): Path<String>,
+    RawQuery(q): RawQuery,
+) -> Response {
     browse(app, format!("{PRO}/{sub}"), q).await
 }
 async fn amateur_root(State(app): State<AppState>, RawQuery(q): RawQuery) -> Response {
     browse(app, AMATEUR.to_string(), q).await
 }
-async fn amateur_sub(State(app): State<AppState>, Path(sub): Path<String>, RawQuery(q): RawQuery) -> Response {
+async fn amateur_sub(
+    State(app): State<AppState>,
+    Path(sub): Path<String>,
+    RawQuery(q): RawQuery,
+) -> Response {
     browse(app, format!("{AMATEUR}/{sub}"), q).await
 }
 
@@ -121,7 +139,11 @@ async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
         return not_found();
     };
 
-    let n_videos = listing.files.iter().filter(|f| f.kind == Kind::Video).count();
+    let n_videos = listing
+        .files
+        .iter()
+        .filter(|f| f.kind == Kind::Video)
+        .count();
     let n_photos = listing.files.len() - n_videos;
     let files: Vec<FileEntry> = listing
         .files
@@ -161,7 +183,15 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
     let next = idx.and_then(|i| siblings.get(i + 1));
     let name = rel.rsplit('/').next().unwrap_or(&rel);
 
-    views::item(&views::Item { rel: &rel, name, kind, size, prev, next }).into_response()
+    views::item(&views::Item {
+        rel: &rel,
+        name,
+        kind,
+        size,
+        prev,
+        next,
+    })
+    .into_response()
 }
 
 // ---------------------------------------------------------------- files
@@ -191,7 +221,8 @@ async fn download(State(app): State<AppState>, Path(rel): Path<String>, req: Req
     if let Some(name) = path.file_name().and_then(|n| n.to_str())
         && let Some(value) = attachment(name)
     {
-        resp.headers_mut().insert(header::CONTENT_DISPOSITION, value);
+        resp.headers_mut()
+            .insert(header::CONTENT_DISPOSITION, value);
     }
     resp
 }
@@ -200,10 +231,19 @@ async fn download(State(app): State<AppState>, Path(rel): Path<String>, req: Req
 fn attachment(name: &str) -> Option<HeaderValue> {
     let ascii: String = name
         .chars()
-        .map(|c| if (c.is_ascii_graphic() || c == ' ') && c != '"' && c != '\\' { c } else { '_' })
+        .map(|c| {
+            if (c.is_ascii_graphic() || c == ' ') && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let encoded = utf8_percent_encode(name, views::SEGMENT);
-    HeaderValue::from_str(&format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")).ok()
+    HeaderValue::from_str(&format!(
+        "attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}"
+    ))
+    .ok()
 }
 
 async fn thumb(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
@@ -215,7 +255,9 @@ async fn thumb(State(app): State<AppState>, Path(rel): Path<String>, req: Reques
         return not_found();
     };
     let mut resp = serve_path(&cached, req).await;
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
     resp
 }

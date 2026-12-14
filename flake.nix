@@ -29,6 +29,7 @@
           eza
           mediainfo
           bacon
+          repomix
         ];
 
         # C/system libraries linked by crates (e.g., OpenSSL, SDL2, etc.)
