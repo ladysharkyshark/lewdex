@@ -191,11 +191,9 @@ fn collect(message: Message, root: &Path, dirty: &mut HashSet<String>, full: &mu
             for path in event.paths {
                 if path == root {
                     *full = true;
-                } else if let Some(parent) = path.parent() {
-                    if let Ok(rel) = parent.strip_prefix(root) {
-                        if let Some(rel) = relative(rel) { dirty.insert(rel); }
-                    }
-                }
+                } else if let Some(parent) = path.parent()
+                    && let Ok(rel) = parent.strip_prefix(root)
+                        && let Some(rel) = relative(rel) { dirty.insert(rel); }
             }
         }
     }
@@ -298,11 +296,10 @@ fn scan(path: &Path, rel: &str, depth: usize, out: &mut Catalogue) -> io::Result
                 scan(&path, &child, depth + 1, out)?;
                 node.children.push(child);
             }
-        } else if meta.is_file() {
-            if let Some(kind) = Kind::from_path(&path) {
+        } else if meta.is_file()
+            && let Some(kind) = Kind::from_path(&path) {
                 node.files.push(FileEntry { name, rel: child, kind, size: meta.len() });
             }
-        }
     }
     node.sort_entries();
     out.nodes.insert(rel.to_owned(), node);
