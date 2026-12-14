@@ -7,7 +7,11 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use crate::library::{AMATEUR, DirEntry, FileEntry, Kind, PRO, Stats};
 
 /// Characters left unescaped inside a URL path segment.
-pub const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+pub const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 /// `prefix/seg1/seg2` with every segment percent-encoded.
 pub fn url(prefix: &str, rel: &str) -> String {
@@ -27,7 +31,11 @@ pub fn human(bytes: u64) -> String {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[i]) }
+    if i == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
 }
 
 fn section_label(s: &str) -> &str {
@@ -65,27 +73,33 @@ pub fn page(title: &str, body: Html) -> Html {
 }
 
 pub fn not_found() -> Html {
-    page("Not found", html! {
-        h1 { "Not found" }
-        p.empty { "That page or file doesn't exist. " a href="/" { "Back to the start." } }
-    })
+    page(
+        "Not found",
+        html! {
+            h1 { "Not found" }
+            p.empty { "That page or file doesn't exist. " a href="/" { "Back to the start." } }
+        },
+    )
 }
 
 pub fn home(pro: &Stats, amateur: &Stats) -> Html {
-    page("Home", html! {
-        div.tiles {
-            a.tile href="/pro" {
-                h2 { "Pro" }
-                p { "Browse studio releases by studio and sub-studio." }
-                span.stat { (pro.items) " items · " (pro.groups) " studios" }
+    page(
+        "Home",
+        html! {
+            div.tiles {
+                a.tile href="/pro" {
+                    h2 { "Pro" }
+                    p { "Browse studio releases by studio and sub-studio." }
+                    span.stat { (pro.items) " items · " (pro.groups) " studios" }
+                }
+                a.tile href="/amateur" {
+                    h2 { "Amateur" }
+                    p { "Photos and videos grouped by the person featured." }
+                    span.stat { (amateur.items) " items · " (amateur.groups) " people" }
+                }
             }
-            a.tile href="/amateur" {
-                h2 { "Amateur" }
-                p { "Photos and videos grouped by the person featured." }
-                span.stat { (amateur.items) " items · " (amateur.groups) " people" }
-            }
-        }
-    })
+        },
+    )
 }
 
 /// `tail` is the current item (a file); without it the last folder is current.
@@ -156,49 +170,52 @@ pub fn browse(b: &Browse) -> Html {
     };
     let has_files = b.n_videos + b.n_photos > 0;
 
-    page(title, html! {
-        (crumbs(b.rel, None))
-        h1 { (title) }
+    page(
+        title,
+        html! {
+            (crumbs(b.rel, None))
+            h1 { (title) }
 
-        @if !b.dirs.is_empty() {
-            section.group {
-                h2 { (dirs_heading) }
-                div.grid {
-                    @for d in b.dirs {
-                        (card(&url("", &d.rel), d.cover.as_deref(), &d.name, &format!("{} items", d.count), false))
+            @if !b.dirs.is_empty() {
+                section.group {
+                    h2 { (dirs_heading) }
+                    div.grid {
+                        @for d in b.dirs {
+                            (card(&url("", &d.rel), d.cover.as_deref(), &d.name, &format!("{} items", d.count), false))
+                        }
                     }
                 }
             }
-        }
 
-        @if has_files {
-            section.group {
-                div.groupbar {
-                    h2 { "Content" }
-                    div.chips {
-                        a.chip.active[b.filter.is_none()] href="?" { "All (" (b.n_videos + b.n_photos) ")" }
-                        a.chip.active[b.filter == Some(Kind::Video)] href="?kind=video" { "Videos (" (b.n_videos) ")" }
-                        a.chip.active[b.filter == Some(Kind::Photo)] href="?kind=photo" { "Photos (" (b.n_photos) ")" }
+            @if has_files {
+                section.group {
+                    div.groupbar {
+                        h2 { "Content" }
+                        div.chips {
+                            a.chip.active[b.filter.is_none()] href="?" { "All (" (b.n_videos + b.n_photos) ")" }
+                            a.chip.active[b.filter == Some(Kind::Video)] href="?kind=video" { "Videos (" (b.n_videos) ")" }
+                            a.chip.active[b.filter == Some(Kind::Photo)] href="?kind=photo" { "Photos (" (b.n_photos) ")" }
+                        }
                     }
-                }
-                div.grid {
-                    @for f in b.files {
-                        (card(
-                            &url("/view", &f.rel),
-                            Some(&f.rel),
-                            &f.name,
-                            &format!("{} · {}", f.kind.label(), human(f.size)),
-                            f.kind == Kind::Video,
-                        ))
+                    div.grid {
+                        @for f in b.files {
+                            (card(
+                                &url("/view", &f.rel),
+                                Some(&f.rel),
+                                &f.name,
+                                &format!("{} · {}", f.kind.label(), human(f.size)),
+                                f.kind == Kind::Video,
+                            ))
+                        }
                     }
                 }
             }
-        }
 
-        @if b.dirs.is_empty() && !has_files {
-            p.empty { "Nothing here yet — add files to this folder on disk." }
-        }
-    })
+            @if b.dirs.is_empty() && !has_files {
+                p.empty { "Nothing here yet — add files to this folder on disk." }
+            }
+        },
+    )
 }
 
 pub struct Item<'a> {
@@ -213,31 +230,34 @@ pub struct Item<'a> {
 pub fn item(i: &Item) -> Html {
     let parent = i.rel.rsplit_once('/').map_or("", |(p, _)| p);
     let file_url = url("/file", i.rel);
-    page(i.name, html! {
-        (crumbs(parent, Some(i.name)))
-        div.viewer {
-            @match i.kind {
-                Kind::Video => {
-                    video controls preload="metadata" poster=(url("/thumb", i.rel)) src=(file_url) {
-                        "This browser can't play this format. Use the download button instead."
+    page(
+        i.name,
+        html! {
+            (crumbs(parent, Some(i.name)))
+            div.viewer {
+                @match i.kind {
+                    Kind::Video => {
+                        video controls preload="metadata" poster=(url("/thumb", i.rel)) src=(file_url) {
+                            "This browser can't play this format. Use the download button instead."
+                        }
+                    }
+                    Kind::Photo => {
+                        a href=(file_url) { img src=(file_url) alt=(i.name); }
                     }
                 }
-                Kind::Photo => {
-                    a href=(file_url) { img src=(file_url) alt=(i.name); }
+            }
+            div.actions {
+                a.btn href=(url("/download", i.rel)) { "Download" }
+                span.fileinfo { (i.kind.label()) " · " (human(i.size)) " · " (i.name) }
+            }
+            div.pager {
+                span {
+                    @if let Some(p) = i.prev { a href=(url("/view", &p.rel)) { "← " (p.name) } }
+                }
+                span {
+                    @if let Some(n) = i.next { a href=(url("/view", &n.rel)) { (n.name) " →" } }
                 }
             }
-        }
-        div.actions {
-            a.btn href=(url("/download", i.rel)) { "Download" }
-            span.fileinfo { (i.kind.label()) " · " (human(i.size)) " · " (i.name) }
-        }
-        div.pager {
-            span {
-                @if let Some(p) = i.prev { a href=(url("/view", &p.rel)) { "← " (p.name) } }
-            }
-            span {
-                @if let Some(n) = i.next { a href=(url("/view", &n.rel)) { (n.name) " →" } }
-            }
-        }
-    })
+        },
+    )
 }

@@ -82,7 +82,9 @@ impl Library {
     pub fn new(root: PathBuf) -> std::io::Result<Self> {
         std::fs::create_dir_all(root.join(PRO))?;
         std::fs::create_dir_all(root.join(AMATEUR))?;
-        Ok(Self { root: root.canonicalize()? })
+        let root = root.canonicalize()?;
+        tracing::debug!(path = %root.display(), "library initialized");
+        Ok(Self { root })
     }
 
     /// Maps a URL-derived relative path onto disk. Rejects empty segments,
@@ -97,6 +99,7 @@ impl Library {
         }
         for part in rel.split('/') {
             if part.is_empty() || part.starts_with('.') || part.contains(['\\', '\0']) {
+                tracing::debug!(path = %rel, "rejected unsafe path segment");
                 return None;
             }
             path.push(part);
@@ -119,14 +122,32 @@ impl Library {
     pub fn list(&self, rel: &str) -> Option<Listing> {
         let dir = self.safe_join(rel)?;
         let mut out = Listing::default();
-        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
-            let Ok(name) = entry.file_name().into_string() else { continue };
+        let rd = std::fs::read_dir(&dir)
+            .map_err(|e| {
+                tracing::debug!(path = %dir.display(), error = %e, "cannot list directory");
+            })
+            .ok()?;
+        for entry in rd {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    tracing::warn!(path = %dir.display(), error = %e, "directory entry unreadable");
+                    continue;
+                }
+            };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
             if name.starts_with('.') {
                 continue;
             }
             let path = entry.path();
             // `metadata` (unlike `DirEntry::metadata`) follows symlinks.
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            let Ok(meta) = std::fs::metadata(&path).map_err(|e| {
+                tracing::warn!(path = %path.display(), error = %e, "cannot read entry metadata");
+            }) else {
+                continue;
+            };
             let child = join_rel(rel, &name);
             if meta.is_dir() {
                 let count = count_media(&path, 0);
@@ -134,9 +155,19 @@ impl Library {
                     continue; // hide folders with nothing to show
                 }
                 let cover = find_cover(&path, &child, 0);
-                out.dirs.push(DirEntry { name, rel: child, count, cover });
+                out.dirs.push(DirEntry {
+                    name,
+                    rel: child,
+                    count,
+                    cover,
+                });
             } else if let Some(kind) = Kind::from_path(&path) {
-                out.files.push(FileEntry { name, rel: child, kind, size: meta.len() });
+                out.files.push(FileEntry {
+                    name,
+                    rel: child,
+                    kind,
+                    size: meta.len(),
+                });
             }
         }
         out.dirs.sort_by_cached_key(|d| d.name.to_lowercase());
@@ -153,43 +184,80 @@ impl Library {
 
 fn join_rel(parent: &str, name: &str) -> String {
     let parent = parent.trim_matches('/');
-    if parent.is_empty() { name.to_string() } else { format!("{parent}/{name}") }
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
 }
 
 fn count_media(dir: &Path, depth: u8) -> usize {
     if depth > MAX_DEPTH {
+        tracing::warn!(path = %dir.display(), depth, "media count depth limit reached");
         return 0;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
-    rd.flatten()
-        .map(|e| {
-            if e.file_name().to_string_lossy().starts_with('.') {
-                return 0;
+    let Ok(rd) = std::fs::read_dir(dir).map_err(|e| {
+        tracing::warn!(path = %dir.display(), error = %e, "cannot count media in directory");
+    }) else {
+        return 0;
+    };
+    rd.filter_map(|result| match result {
+        Ok(entry) => Some(entry),
+        Err(e) => {
+            tracing::warn!(path = %dir.display(), error = %e, "directory entry unreadable");
+            None
+        }
+    })
+    .map(|e| {
+        if e.file_name().to_string_lossy().starts_with('.') {
+            return 0;
+        }
+        let path = e.path();
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_dir() => count_media(&path, depth + 1),
+            Ok(m) if m.is_file() && Kind::from_path(&path).is_some() => 1,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "cannot read entry metadata");
+                0
             }
-            let path = e.path();
-            match std::fs::metadata(&path) {
-                Ok(m) if m.is_dir() => count_media(&path, depth + 1),
-                Ok(m) if m.is_file() && Kind::from_path(&path).is_some() => 1,
-                _ => 0,
-            }
-        })
-        .sum()
+            _ => 0,
+        }
+    })
+    .sum()
 }
 
 /// First media file in `dir` (by name), preferring files directly inside it,
 /// then searching sub-folders in name order.
 fn find_cover(dir: &Path, rel: &str, depth: u8) -> Option<String> {
     if depth > MAX_DEPTH {
+        tracing::warn!(path = %dir.display(), depth, "cover search depth limit reached");
         return None;
     }
     let mut children: Vec<(String, std::fs::Metadata)> = Vec::new();
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let Ok(name) = e.file_name().into_string() else { continue };
+    let rd = std::fs::read_dir(dir)
+        .map_err(|e| {
+            tracing::warn!(path = %dir.display(), error = %e, "cannot search directory for cover");
+        })
+        .ok()?;
+    for result in rd {
+        let e = match result {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::warn!(path = %dir.display(), error = %err, "directory entry unreadable");
+                continue;
+            }
+        };
+        let Ok(name) = e.file_name().into_string() else {
+            continue;
+        };
         if name.starts_with('.') {
             continue;
         }
-        if let Ok(meta) = std::fs::metadata(e.path()) {
-            children.push((name, meta));
+        match std::fs::metadata(e.path()) {
+            Ok(meta) => children.push((name, meta)),
+            Err(err) => {
+                tracing::warn!(path = %e.path().display(), error = %err, "cannot read cover candidate metadata")
+            }
         }
     }
     children.sort_by_cached_key(|(n, _)| n.to_lowercase());
@@ -201,9 +269,10 @@ fn find_cover(dir: &Path, rel: &str, depth: u8) -> Option<String> {
     }
     for (name, meta) in &children {
         if meta.is_dir()
-            && let Some(found) = find_cover(&dir.join(name), &join_rel(rel, name), depth + 1) {
-                return Some(found);
-            }
+            && let Some(found) = find_cover(&dir.join(name), &join_rel(rel, name), depth + 1)
+        {
+            return Some(found);
+        }
     }
     None
 }

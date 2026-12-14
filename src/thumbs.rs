@@ -43,12 +43,24 @@ pub struct Thumbs {
 impl Thumbs {
     pub fn new(dir: PathBuf, embedded: bool) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir, permits: Semaphore::new(4), embedded })
+        tracing::debug!(path = %dir.display(), embedded, "thumbnail cache initialized");
+        Ok(Self {
+            dir,
+            permits: Semaphore::new(4),
+            embedded,
+        })
     }
 
     fn cache_path(&self, src: &Path, kind: Kind) -> Option<PathBuf> {
-        let meta = std::fs::metadata(src).ok()?;
-        let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let meta = std::fs::metadata(src).map_err(|e| {
+            tracing::warn!(path = %src.display(), error = %e, "cannot read thumbnail source metadata");
+        }).ok()?;
+        let mtime = meta
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs();
         let mut h = DefaultHasher::new();
         src.hash(&mut h);
         mtime.hash(&mut h);
@@ -65,10 +77,13 @@ impl Thumbs {
     pub async fn get(&self, src: &Path, kind: Kind) -> Option<PathBuf> {
         let out = self.cache_path(src, kind)?;
         if out.is_file() {
+            tracing::trace!(path = %src.display(), "thumbnail cache hit");
             return Some(out);
         }
+        tracing::debug!(path = %src.display(), ?kind, "thumbnail cache miss");
         let _permit = self.permits.acquire().await.ok()?;
         if out.is_file() {
+            tracing::trace!(path = %src.display(), "thumbnail cache hit");
             return Some(out); // another request finished while we waited
         }
 
@@ -85,23 +100,39 @@ impl Thumbs {
                         tracing::warn!("thumbnail failed for {}: {e}", src.display());
                         false
                     }
-                    Err(_) => false,
+                    Err(e) => {
+                        tracing::error!(path = %src.display(), error = %e, "photo thumbnail worker failed");
+                        false
+                    }
                 }
             }
             Kind::Video => video_thumb(src, &tmp, self.embedded).await,
         };
 
-        if ok && std::fs::rename(&tmp, &out).is_ok() {
-            Some(out)
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-            None
+        if ok {
+            match std::fs::rename(&tmp, &out) {
+                Ok(()) => {
+                    tracing::info!(path = %src.display(), ?kind, "thumbnail generated");
+                    return Some(out);
+                }
+                Err(e) => {
+                    tracing::error!(path = %out.display(), error = %e, "cannot publish thumbnail")
+                }
+            }
         }
+        if let Err(e) = std::fs::remove_file(&tmp)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(path = %tmp.display(), error = %e, "cannot remove temporary thumbnail");
+        }
+        None
     }
 }
 
 fn photo_thumb(src: &Path, dst: &Path) -> image::ImageResult<()> {
-    let mut decoder = image::ImageReader::open(src)?.with_guessed_format()?.into_decoder()?;
+    let mut decoder = image::ImageReader::open(src)?
+        .with_guessed_format()?
+        .into_decoder()?;
     let orientation = decoder.orientation()?; // honour EXIF rotation
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
@@ -131,10 +162,15 @@ fn parse_probe(out: &str) -> Probe {
     let mut probe = Probe::default();
     let mut streams: BTreeMap<u32, Stream> = BTreeMap::new();
     for line in out.lines() {
-        let Some((key, val)) = line.split_once('=') else { continue };
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
         let val = val.trim().trim_matches('"');
         if key == "format_duration" {
-            probe.duration = val.parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0);
+            probe.duration = val
+                .parse::<f64>()
+                .ok()
+                .filter(|d| d.is_finite() && *d > 0.0);
         } else if let Some(rest) = key.strip_prefix("streams_stream_")
             && let Some((n, field)) = rest.split_once('_')
             && let Ok(n) = n.parse::<u32>()
@@ -173,7 +209,10 @@ async fn probe(src: &Path) -> Probe {
         .output();
     match tokio::time::timeout(FFPROBE_TIMEOUT, run).await {
         Ok(Ok(out)) if out.status.success() => parse_probe(&String::from_utf8_lossy(&out.stdout)),
-        Ok(Ok(_)) => Probe::default(),
+        Ok(Ok(out)) => {
+            tracing::debug!(path = %src.display(), status = %out.status, "ffprobe failed; using fallback seeks");
+            Probe::default()
+        }
         Ok(Err(e)) => {
             tracing::warn!("could not run ffprobe ({e}); falling back to fixed seek offsets");
             Probe::default()
@@ -209,7 +248,12 @@ async fn ffmpeg(src: &Path, dst: &Path, input_args: &[&str], output_args: &[&str
     match tokio::time::timeout(FFMPEG_TIMEOUT, run).await {
         Ok(Ok(status)) => {
             let produced = std::fs::metadata(dst).map(|m| m.len() > 0).unwrap_or(false);
-            if status.success() && produced { Run::Done } else { Run::Failed }
+            if status.success() && produced {
+                Run::Done
+            } else {
+                tracing::debug!(path = %src.display(), %status, produced, "ffmpeg did not produce a thumbnail");
+                Run::Failed
+            }
         }
         Ok(Err(e)) => {
             tracing::warn!("could not run ffmpeg ({e}); video thumbnails need ffmpeg on PATH");
@@ -234,11 +278,24 @@ async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool) -> bool {
             "scale=w='min({THUMB_PX},iw)':h='min({THUMB_PX},ih)':force_original_aspect_ratio=decrease"
         );
         let map = format!("0:{idx}");
-        match ffmpeg(src, dst, &[], &["-map", &map, "-frames:v", "1", "-vf", &filter, "-q:v", "4"]).await {
-            Run::Done => return true,
+        match ffmpeg(
+            src,
+            dst,
+            &[],
+            &["-map", &map, "-frames:v", "1", "-vf", &filter, "-q:v", "4"],
+        )
+        .await
+        {
+            Run::Done => {
+                tracing::debug!(path = %src.display(), "thumbnail strategy succeeded");
+                return true;
+            }
             Run::NoFfmpeg => return false,
             Run::Failed => {
-                tracing::warn!("embedded cover unusable in {}; generating a frame instead", src.display());
+                tracing::warn!(
+                    "embedded cover unusable in {}; generating a frame instead",
+                    src.display()
+                );
             }
         }
     }
@@ -254,12 +311,23 @@ async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool) -> bool {
     seeks.push("0".into());
 
     for seek in &seeks {
-        match ffmpeg(src, dst, &["-ss", seek], &["-frames:v", "1", "-vf", &scale, "-q:v", "4"]).await {
-            Run::Done => return true,
+        match ffmpeg(
+            src,
+            dst,
+            &["-ss", seek],
+            &["-frames:v", "1", "-vf", &scale, "-q:v", "4"],
+        )
+        .await
+        {
+            Run::Done => {
+                tracing::debug!(path = %src.display(), "thumbnail strategy succeeded");
+                return true;
+            }
             Run::NoFfmpeg => return false,
             Run::Failed => {}
         }
     }
+    tracing::warn!(path = %src.display(), "all video thumbnail strategies failed");
     false
 }
 
@@ -280,7 +348,13 @@ mod tests {
 
     #[test]
     fn parses_duration_and_cover() {
-        assert_eq!(parse_probe(MULTI), Probe { duration: Some(20.0), cover_stream: Some(2) });
+        assert_eq!(
+            parse_probe(MULTI),
+            Probe {
+                duration: Some(20.0),
+                cover_stream: Some(2)
+            }
+        );
     }
 
     #[test]
@@ -305,12 +379,16 @@ mod tests {
 
     fn have_ffmpeg() -> bool {
         ["ffmpeg", "ffprobe"].iter().all(|b| {
-            std::process::Command::new(b).arg("-version").output().is_ok_and(|o| o.status.success())
+            std::process::Command::new(b)
+                .arg("-version")
+                .output()
+                .is_ok_and(|o| o.status.success())
         })
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("mediavault-test-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("mediavault-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -331,11 +409,22 @@ mod tests {
         let out = dir.join("clip.mp4");
         let src = |c: &str, d: &str| format!("color=c={c}:s=160x90:r=10:d={d}");
         ff(&[
-            "-f", "lavfi", "-i", &src("0xff0000", "8"),
-            "-f", "lavfi", "-i", &src("0x00ff00", "4"),
-            "-f", "lavfi", "-i", &src("0x0000ff", "8"),
-            "-filter_complex", "concat=n=3:v=1:a=0",
-            "-pix_fmt", "yuv420p",
+            "-f",
+            "lavfi",
+            "-i",
+            &src("0xff0000", "8"),
+            "-f",
+            "lavfi",
+            "-i",
+            &src("0x00ff00", "4"),
+            "-f",
+            "lavfi",
+            "-i",
+            &src("0x0000ff", "8"),
+            "-filter_complex",
+            "concat=n=3:v=1:a=0",
+            "-pix_fmt",
+            "yuv420p",
             out.to_str().unwrap(),
         ]);
         out
@@ -346,18 +435,45 @@ mod tests {
         let cover = dir.join("cover.png");
         // The `color` source rounds to even sizes, so crop from 202x302 to get a real 201x301.
         ff(&[
-            "-f", "lavfi", "-i", "color=c=0xff00ff:s=202x302",
-            "-frames:v", "1", "-vf", "format=rgb24,crop=201:301",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xff00ff:s=202x302",
+            "-frames:v",
+            "1",
+            "-vf",
+            "format=rgb24,crop=201:301",
             cover.to_str().unwrap(),
         ]);
         let out = dir.join(format!("covered.{ext}"));
-        let mut args = vec!["-i", clip.to_str().unwrap(), "-i", cover.to_str().unwrap(), "-map", "0", "-map", "1", "-c", "copy"];
+        let mut args = vec![
+            "-i",
+            clip.to_str().unwrap(),
+            "-i",
+            cover.to_str().unwrap(),
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-c",
+            "copy",
+        ];
         if ext == "mp4" {
             args.extend(["-disposition:v:1", "attached_pic"]);
         } else {
             // MKV: ffmpeg's muxer handles image attachments itself.
-            args = vec!["-i", clip.to_str().unwrap(), "-map", "0", "-c", "copy",
-                "-attach", cover.to_str().unwrap(), "-metadata:s:t", "mimetype=image/png"];
+            args = vec![
+                "-i",
+                clip.to_str().unwrap(),
+                "-map",
+                "0",
+                "-c",
+                "copy",
+                "-attach",
+                cover.to_str().unwrap(),
+                "-metadata:s:t",
+                "mimetype=image/png",
+            ];
         }
         args.push(out.to_str().unwrap());
         ff(&args);
@@ -372,19 +488,26 @@ mod tests {
 
     #[tokio::test]
     async fn video_thumbnail_comes_from_the_middle() {
-        if !have_ffmpeg() { return; }
+        if !have_ffmpeg() {
+            return;
+        }
         let dir = scratch("mid");
         let clip = make_clip(&dir);
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         let out = thumbs.get(&clip, Kind::Video).await.expect("thumbnail");
         let (_, [r, g, b]) = centre_rgb(&out);
-        assert!(g > 200 && r < 60 && b < 60, "expected green middle frame, got {r},{g},{b}");
+        assert!(
+            g > 200 && r < 60 && b < 60,
+            "expected green middle frame, got {r},{g},{b}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn embedded_cover_overrides_generated_frame() {
-        if !have_ffmpeg() { return; }
+        if !have_ffmpeg() {
+            return;
+        }
         let dir = scratch("embedded");
         let clip = make_clip(&dir);
         for ext in ["mp4", "mkv"] {
@@ -393,14 +516,20 @@ mod tests {
             let on = Thumbs::new(dir.join(format!("cache-on-{ext}")), true).unwrap();
             let out = on.get(&covered, Kind::Video).await.expect("thumbnail");
             let (img, [r, g, b]) = centre_rgb(&out);
-            assert!(r > 200 && b > 200 && g < 60, "{ext}: expected magenta cover, got {r},{g},{b}");
+            assert!(
+                r > 200 && b > 200 && g < 60,
+                "{ext}: expected magenta cover, got {r},{g},{b}"
+            );
             // 201x301 already fits in 480x480: not upscaled, aspect kept.
             assert_eq!((img.width(), img.height()), (201, 301), "{ext}");
 
             let off = Thumbs::new(dir.join(format!("cache-off-{ext}")), false).unwrap();
             let out = off.get(&covered, Kind::Video).await.expect("thumbnail");
             let (_, [r, g, b]) = centre_rgb(&out);
-            assert!(g > 200 && r < 60 && b < 60, "{ext}: disabled -> expected green frame, got {r},{g},{b}");
+            assert!(
+                g > 200 && r < 60 && b < 60,
+                "{ext}: disabled -> expected green frame, got {r},{g},{b}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -410,11 +539,19 @@ mod tests {
         let dir = scratch("key");
         let f = dir.join("a.mp4");
         std::fs::write(&f, b"x").unwrap();
-        let a = Thumbs::new(dir.join("c1"), true).unwrap().cache_path(&f, Kind::Video);
-        let b = Thumbs::new(dir.join("c1"), false).unwrap().cache_path(&f, Kind::Video);
+        let a = Thumbs::new(dir.join("c1"), true)
+            .unwrap()
+            .cache_path(&f, Kind::Video);
+        let b = Thumbs::new(dir.join("c1"), false)
+            .unwrap()
+            .cache_path(&f, Kind::Video);
         assert_ne!(a, b);
-        let pa = Thumbs::new(dir.join("c1"), true).unwrap().cache_path(&f, Kind::Photo);
-        let pb = Thumbs::new(dir.join("c1"), false).unwrap().cache_path(&f, Kind::Photo);
+        let pa = Thumbs::new(dir.join("c1"), true)
+            .unwrap()
+            .cache_path(&f, Kind::Photo);
+        let pb = Thumbs::new(dir.join("c1"), false)
+            .unwrap()
+            .cache_path(&f, Kind::Photo);
         assert_eq!(pa, pb, "photo keys must not depend on the video setting");
         let _ = std::fs::remove_dir_all(&dir);
     }

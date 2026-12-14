@@ -18,6 +18,7 @@ use axum::{
 use percent_encoding::utf8_percent_encode;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
+use tracing_subscriber::EnvFilter;
 
 use library::{AMATEUR, FileEntry, Kind, Library, PRO};
 use thumbs::Thumbs;
@@ -30,13 +31,18 @@ struct AppState {
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("mediavault=info")),
+        )
+        .init();
 
     let media_root = env_path("MEDIA_ROOT", "media");
     let cache_dir = env_path("CACHE_DIR", "cache");
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
     let embedded = env_bool("EMBEDDED_THUMBS", true);
 
+    tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), embedded_thumbs = embedded, "starting MediaVault");
     let state = AppState {
         lib: Arc::new(Library::new(media_root)?),
         thumbs: Arc::new(Thumbs::new(cache_dir.join("thumbs"), embedded)?),
@@ -56,7 +62,10 @@ async fn main() -> std::io::Result<()> {
         .fallback(|| async { not_found() })
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
+        tracing::error!(address = %bind, error = %e, "failed to bind listener");
+        e
+    })?;
     tracing::info!("listening on http://{bind}");
     axum::serve(listener, app).await
 }
@@ -136,6 +145,7 @@ async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
     let lib = app.lib.clone();
     let r = rel.clone();
     let Some(listing) = blocking(move || lib.list(&r)).await else {
+        tracing::debug!(path = %rel, "browse directory unavailable");
         return not_found();
     };
 
@@ -152,6 +162,7 @@ async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
         .cloned()
         .collect();
 
+    tracing::debug!(path = %rel, ?filter, directories = listing.dirs.len(), photos = n_photos, videos = n_videos, shown = files.len(), "directory listed");
     views::browse(&views::Browse {
         rel: rel.trim_matches('/'),
         dirs: &listing.dirs,
@@ -175,9 +186,11 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
     })
     .await;
     let Some((kind, size, siblings)) = found else {
+        tracing::debug!(path = %rel, "media view unavailable");
         return not_found();
     };
 
+    tracing::debug!(path = %rel, ?kind, size, siblings = siblings.len(), "media view resolved");
     let idx = siblings.iter().position(|f| f.rel == rel);
     let prev = idx.and_then(|i| i.checked_sub(1)).map(|i| &siblings[i]);
     let next = idx.and_then(|i| siblings.get(i + 1));
@@ -199,14 +212,21 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
 /// Serves one file with Range / conditional-request support (seekable video).
 async fn serve_path(path: &FsPath, req: Request) -> Response {
     match ServeFile::new(path).oneshot(req).await {
-        Ok(resp) => resp.map(Body::new),
+        Ok(resp) => {
+            if resp.status().is_server_error() {
+                tracing::warn!(path = %path.display(), status = %resp.status(), "file serving failed");
+            }
+            resp.map(Body::new)
+        }
         Err(never) => match never {},
     }
 }
 
 async fn file(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
     let lib = app.lib.clone();
-    let Some((path, _)) = blocking(move || lib.media_file(&rel)).await else {
+    let r = rel.clone();
+    let Some((path, _)) = blocking(move || lib.media_file(&r)).await else {
+        tracing::debug!(path = %rel, "requested media file unavailable");
         return not_found();
     };
     serve_path(&path, req).await
@@ -214,7 +234,9 @@ async fn file(State(app): State<AppState>, Path(rel): Path<String>, req: Request
 
 async fn download(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
     let lib = app.lib.clone();
-    let Some((path, _)) = blocking(move || lib.media_file(&rel)).await else {
+    let r = rel.clone();
+    let Some((path, _)) = blocking(move || lib.media_file(&r)).await else {
+        tracing::debug!(path = %rel, "requested media file unavailable");
         return not_found();
     };
     let mut resp = serve_path(&path, req).await;
@@ -248,10 +270,13 @@ fn attachment(name: &str) -> Option<HeaderValue> {
 
 async fn thumb(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
     let lib = app.lib.clone();
-    let Some((path, kind)) = blocking(move || lib.media_file(&rel)).await else {
+    let r = rel.clone();
+    let Some((path, kind)) = blocking(move || lib.media_file(&r)).await else {
+        tracing::debug!(path = %rel, "thumbnail source unavailable");
         return not_found();
     };
     let Some(cached) = app.thumbs.get(&path, kind).await else {
+        tracing::debug!(path = %path.display(), "thumbnail unavailable");
         return not_found();
     };
     let mut resp = serve_path(&cached, req).await;
