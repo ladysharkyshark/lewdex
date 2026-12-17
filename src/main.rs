@@ -89,6 +89,7 @@ async fn main() -> std::io::Result<()> {
     };
 
     tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), embedded_thumbs = embedded, "starting PornVault");
+    thumbs::log_tools();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     // The metadata store loads before the library's first scan, so date
     // added is known as soon as there is anything to sort.
@@ -110,7 +111,15 @@ async fn main() -> std::io::Result<()> {
     lib.follow_metadata(&metadata)?;
     let state = AppState {
         lib,
-        thumbs: Arc::new(Thumbs::new(cache_dir.join("thumbs"), embedded)?),
+        thumbs: Arc::new({
+            let (stills, previews) = thumbs::default_jobs();
+            Thumbs::with_jobs(
+                cache_dir.join("thumbs"),
+                embedded,
+                env_count("THUMB_JOBS", stills),
+                env_count("PREVIEW_JOBS", previews),
+            )?
+        }),
         meta,
         metadata,
         policy: Policy::from_env(&bind),
@@ -201,6 +210,17 @@ async fn prune_caches(app: AppState) {
             Arc::clone(&app.meta),
         );
         blocking(move || janitor::run(&lib, &thumbs, &meta)).await;
+    }
+}
+
+/// A positive count from the environment; unset or unparsable gives `default`.
+fn env_count(var: &str, default: usize) -> usize {
+    match std::env::var(var) {
+        Ok(v) => v.trim().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| {
+            tracing::warn!(var, value = %v, default, "ignoring invalid count");
+            default
+        }),
+        Err(_) => default,
     }
 }
 
@@ -497,40 +517,77 @@ async fn preview(State(app): State<AppState>, Path(rel): Path<String>, req: Requ
 }
 
 async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) -> Response {
-    let lib = Arc::clone(&app.lib);
+    let (lib, thumbs, meta) = (
+        Arc::clone(&app.lib),
+        Arc::clone(&app.thumbs),
+        Arc::clone(&app.meta),
+    );
     let r = rel.clone();
-    let Some((path, kind)) = blocking(move || lib.media_file(&r)).await else {
+    // One trip off the async workers: resolve the file (its stamp comes from
+    // the catalogue), ask whether it has a stored cover, look in the cache.
+    let found = blocking(move || {
+        let (path, kind, stamp) = lib.media_entry(&r)?;
+        // A cover stored in the file (set through the editor) beats a
+        // generated frame. The metadata store says whether there is one
+        // (until the pass has read the file, a frame is used); its bytes
+        // are only read when a thumbnail has to be made.
+        let has_cover = kind == Kind::Video
+            && meta
+                .cache()
+                .get(r.trim_matches('/'))
+                .is_some_and(|r| matches!(&r.state, MetaState::Ready(s) if s.cover.is_some()));
+        let cached = thumbs.lookup(&path, stamp, kind, variant, has_cover);
+        Some((path, kind, stamp, has_cover, cached))
+    })
+    .await;
+    let Some((path, kind, stamp, has_cover, cached)) = found else {
         tracing::debug!(path = %rel, "thumbnail source unavailable");
         return not_found();
     };
-    // A cover stored in the file (set through the editor) beats a generated
-    // frame. The metadata store says whether there is one (until the pass
-    // has read the file, a frame is used); the bytes are only read from the
-    // file when a thumbnail has to be made.
-    let key = rel.trim_matches('/').to_owned();
-    let has_cover = kind == Kind::Video
-        && app
-            .meta
-            .cache()
-            .get(&key)
-            .is_some_and(|r| matches!(&r.state, MetaState::Ready(s) if s.cover.is_some()));
-    // Not made yet (the file was edited or replaced): show the last one while
-    // the new one is made, rather than an empty card.
-    if let Some(stale) = app.thumbs.stale(&path, kind, variant, has_cover).await {
-        if let Some(claim) = app.thumbs.refresh(&path, variant) {
-            let app = app.clone();
-            tokio::spawn(async move {
-                let _claim = claim;
-                make_thumbnail(&app, &key, &path, kind, variant, has_cover).await;
-            });
+    let source = Source {
+        key: rel.trim_matches('/').to_owned(),
+        path,
+        stamp,
+        kind,
+        variant,
+        has_cover,
+    };
+    let made = match cached {
+        thumbs::Lookup::Hit(out) => Some(out),
+        // Not made yet (the file was edited or replaced): show the last one
+        // while the new one is made, rather than an empty card.
+        thumbs::Lookup::Miss {
+            latest: Some(stale),
+        } => {
+            if let Some(claim) = app.thumbs.refresh(&source.path, variant) {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let _claim = claim;
+                    make_thumbnail(&app, source).await;
+                });
+            }
+            let mut resp = serve_path(&stale, req).await;
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return resp;
         }
-        let mut resp = serve_path(&stale, req).await;
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return resp;
-    }
-    let Some(cached) = make_thumbnail(app, &key, &path, kind, variant, has_cover).await else {
-        tracing::debug!(path = %path.display(), ?variant, "thumbnail unavailable");
+        thumbs::Lookup::Miss { latest: None } => make_thumbnail(app, source).await,
+        // A stored cover that can't be made into one shouldn't leave the
+        // card empty: the cover-less thumbnail may still work.
+        thumbs::Lookup::Failed if has_cover => {
+            make_thumbnail(
+                app,
+                Source {
+                    has_cover: false,
+                    ..source
+                },
+            )
+            .await
+        }
+        thumbs::Lookup::Failed => None,
+    };
+    let Some(cached) = made else {
+        tracing::debug!(path = %rel, ?variant, "thumbnail unavailable");
         return not_found();
     };
     // The URL stays the same when the file is edited or replaced, so the
@@ -544,30 +601,55 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
     resp
 }
 
-/// The thumbnail of `path`, made if need be from its stored cover (if
-/// `has_cover`), falling back to the video's own pictures.
-async fn make_thumbnail(
-    app: &AppState,
-    key: &str,
-    path: &FsPath,
+/// Which thumbnail of which file a request wants.
+struct Source {
+    /// Relative path, the metadata store's key.
+    key: String,
+    path: PathBuf,
+    stamp: meta::model::Stamp,
     kind: Kind,
     variant: Variant,
     has_cover: bool,
-) -> Option<PathBuf> {
-    let load_cover = async || match app.meta.cover(key, path).await {
-        Ok(Some((c, _))) => Some(c.bytes),
-        _ => None,
+}
+
+/// The thumbnail of `src`, made if need be from its stored cover (if
+/// `has_cover`), falling back to the video's own pictures.
+async fn make_thumbnail(app: &AppState, src: Source) -> Option<PathBuf> {
+    let loader: thumbs::CoverLoader = {
+        let (store, key, path) = (Arc::clone(&app.meta), src.key.clone(), src.path.clone());
+        Box::new(move || {
+            Box::pin(async move {
+                match store.cover(&key, &path).await {
+                    Ok(Some((c, _))) => Some(c.bytes),
+                    _ => None,
+                }
+            })
+        })
     };
-    let cached = app
+    let made = app
         .thumbs
-        .get_with(path, kind, variant, has_cover, load_cover)
+        .make(
+            &src.path,
+            src.stamp,
+            src.kind,
+            src.variant,
+            src.has_cover,
+            loader,
+        )
         .await;
-    if cached.is_some() || !has_cover {
-        return cached;
+    if made.is_some() || !src.has_cover {
+        return made;
     }
     // No stored cover after all, or an unreadable one: that shouldn't leave
     // the card empty.
     app.thumbs
-        .get_with(path, kind, variant, false, async || None)
+        .make(
+            &src.path,
+            src.stamp,
+            src.kind,
+            src.variant,
+            false,
+            thumbs::no_cover(),
+        )
         .await
 }
