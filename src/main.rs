@@ -6,6 +6,15 @@ mod janitor;
 mod library;
 mod meta;
 mod security;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        unused_imports,
+        reason = "used by the catalogue and search work that follows"
+    )
+)]
+mod text;
 mod thumbs;
 mod views;
 

@@ -1,0 +1,22 @@
+---
+source: src/text/tests.rs
+expression: rendered
+---
+Studio.Name.2024.01.02.Jane.Doe.XXX.2160p.MP4-GROUP.mp4
+  -> studio | name | 2024 | 01 | 02 | jane | doe | group
+amateur/Jane Doe/2023-12-31 New Year's Eve (part 2).mov
+  -> amateur | jane | doe | 2023 | 12 | 31 | new | year's | eve | part | 2
+IMG_20240102_134501.jpg
+  -> img | 20240102 | 134501
+Ölbad mit Zoë – Teil 3.webm
+  -> olbad | mit | zoe | teil | 3
+【4K】東京 night walk #12.mp4
+  -> 東京 | night | walk | 12
+jane+doe~behind_the_scenes!!.MKV
+  -> jane | doe | behind | the | scenes
+Ｒｅｍｉｘ　ＸＸＸ.avi
+  -> ｒｅｍｉｘ | ｘｘｘ
+x.y.z
+  -> x | y | z
+....
+  ->
