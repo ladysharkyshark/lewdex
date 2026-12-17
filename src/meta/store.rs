@@ -48,6 +48,9 @@ const STAGED_TTL: Duration = Duration::from_secs(60 * 60);
 
 pub struct MetaStore {
     cache: Arc<MetaCache>,
+    /// Decoding and re-encoding a cover can take several times its pixel
+    /// count in memory; bound how many run at once.
+    ingest_permits: Arc<tokio::sync::Semaphore>,
     stager: Stager,
     staged_dir: PathBuf,
 }
@@ -58,6 +61,7 @@ impl MetaStore {
         fs::create_dir_all(&staged_dir)?;
         Ok(Self {
             cache: Arc::new(MetaCache::new(cache_dir.join("meta"))?),
+            ingest_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             stager: Stager::new(),
             staged_dir,
         })
@@ -154,7 +158,12 @@ impl MetaStore {
     /// Validates and transcodes an uploaded cover and parks it until an edit uses it.
     pub async fn stage(&self, bytes: Vec<u8>) -> Result<(String, CoverInfo), MetaError> {
         let dir = self.staged_dir.clone();
+        let permit = Arc::clone(&self.ingest_permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| MetaError::Io(std::io::Error::other("cover ingestion is shut down")))?;
         blocking(move || {
+            let _permit = permit;
             sweep(&dir);
             let cover = cover::ingest(bytes)?;
             let info = cover::info_of(&cover.bytes)

@@ -4,7 +4,7 @@
 //! GET    /api/meta/{path}          -> { snapshot, etag, editable }
 //! PUT    /api/meta/{path}          <- { expected_etag?, metadata, cover? }   -> { snapshot, etag, editable }
 //!                                     cover: {"action":"keep"} | {"action":"remove"} | {"action":"set","token":"..."}
-//! POST   /api/cover-stage          <- raw image bytes (any size)  -> { token, cover, preview_url }
+//! POST   /api/cover-stage          <- raw image bytes (up to 128 MiB)  -> { token, cover, preview_url }
 //! GET    /api/cover-stage/{token}  -> the staged (already transcoded) image
 //! GET    /cover/{path}             -> the stored cover (ETag, 304 aware)
 //! ```
@@ -37,6 +37,9 @@ use super::{
     store::MetaStore,
 };
 
+/// Largest accepted cover upload.
+const MAX_COVER_BYTES: usize = 128 * 1024 * 1024;
+
 #[derive(Clone)]
 pub struct ApiState {
     pub lib: Arc<Library>,
@@ -49,8 +52,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/meta/{*path}", get(get_meta).put(put_meta))
         .route(
             "/api/cover-stage",
-            // Covers have no size cap, so lift axum's 2 MiB default for this route.
-            post(stage_cover).layer(DefaultBodyLimit::disable()),
+            // Animated WebP covers outgrow axum's 2 MiB default; the cap keeps
+            // a single upload from exhausting memory (it is buffered whole).
+            post(stage_cover).layer(DefaultBodyLimit::max(MAX_COVER_BYTES)),
         )
         .route("/api/cover-stage/{token}", get(get_staged))
         .route("/cover/{*path}", get(get_cover))
@@ -217,7 +221,7 @@ async fn stage_cover(
     if !who.can_edit(&state.policy, "") {
         return Err(forbidden());
     }
-    let (token, cover) = state.store.stage(body.to_vec()).await?;
+    let (token, cover) = state.store.stage(body.into()).await?;
     Ok(Json(Staged {
         preview_url: format!("/api/cover-stage/{token}"),
         token,
