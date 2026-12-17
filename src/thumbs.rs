@@ -109,11 +109,8 @@ impl Thumbs {
         cache_path(&self.dir, self.embedded, src, kind, variant, cover)
     }
 
-    /// Returns the cached thumbnail path, generating it if necessary. `cover`
-    /// (PNG, JPEG or WebP, static or animated: the first frame is used)
-    /// replaces the video's own image as the still, or as the first frame of
-    /// the animation. `None` if it cannot be made, including
-    /// [`Variant::Animated`] for a photo.
+    /// [`Thumbs::get_with`] for callers that already hold the cover bytes.
+    #[cfg(test)]
     pub async fn get(
         &self,
         src: &Path,
@@ -121,15 +118,33 @@ impl Thumbs {
         variant: Variant,
         cover: Option<&[u8]>,
     ) -> Option<PathBuf> {
+        self.get_with(src, kind, variant, cover.is_some(), async || {
+            cover.map(<[u8]>::to_vec)
+        })
+        .await
+    }
+
+    /// Returns the cached thumbnail path, generating it if necessary.
+    ///
+    /// `has_cover` says whether a stored cover (PNG, JPEG or WebP, static or
+    /// animated: the first frame is used) replaces the video's own image as
+    /// the still, or as the first frame of the animation. Its bytes are only
+    /// fetched, with `load_cover`, when the thumbnail has to be made: reading
+    /// a cover means parsing the container, which a cache hit should not pay
+    /// for. `None` if it cannot be made, if `load_cover` comes back empty, or
+    /// for [`Variant::Animated`] of a photo.
+    pub async fn get_with(
+        &self,
+        src: &Path,
+        kind: Kind,
+        variant: Variant,
+        has_cover: bool,
+        load_cover: impl AsyncFnOnce() -> Option<Vec<u8>>,
+    ) -> Option<PathBuf> {
         if variant == Variant::Animated && kind != Kind::Video {
             return None;
         }
-        let (dir, embedded, source, has_cover) = (
-            self.dir.clone(),
-            self.embedded,
-            src.to_owned(),
-            cover.is_some(),
-        );
+        let (dir, embedded, source) = (self.dir.clone(), self.embedded, src.to_owned());
         let (out, exists) = blocking(move || {
             let out = cache_path(&dir, embedded, &source, kind, variant, has_cover)?;
             let exists = out.is_file();
@@ -155,10 +170,21 @@ impl Thumbs {
             .replacen('.', &format!(".{n}.tmp."), 1);
         let tmp = self.dir.join(name);
 
+        let cover = if has_cover {
+            let Some(bytes) = load_cover().await else {
+                tracing::debug!(path = %src.display(), "stored cover could not be read");
+                return None;
+            };
+            Some(bytes)
+        } else {
+            None
+        };
         let ok = match (variant, kind, cover) {
-            (Variant::Animated, _, cover) => animated(src, &tmp, self.embedded, cover).await,
+            (Variant::Animated, _, cover) => {
+                animated(src, &tmp, self.embedded, cover.as_deref()).await
+            }
             (Variant::Still, _, Some(bytes)) => {
-                let (bytes, t) = (bytes.to_vec(), tmp.clone());
+                let t = tmp.clone();
                 image_job(src, "cover thumbnail", move || cover_thumb(&bytes, &t)).await
             }
             (Variant::Still, Kind::Photo, None) if is_avif(src) => avif_thumb(src, &tmp).await,

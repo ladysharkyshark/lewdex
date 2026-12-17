@@ -346,19 +346,30 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
         tracing::debug!(path = %rel, "thumbnail source unavailable");
         return not_found();
     };
-    // A cover stored in the file (set through the editor) beats a generated frame.
-    let mut cover = None;
-    if kind == Kind::Video
-        && let Ok((snapshot, _)) = app.meta.snapshot(rel.trim_matches('/'), &path).await
-        && snapshot.cover.is_some()
-        && let Ok(Some((c, _))) = app.meta.cover(rel.trim_matches('/'), &path).await
-    {
-        cover = Some(c.bytes);
-    }
-    let mut cached = app.thumbs.get(&path, kind, variant, cover.as_deref()).await;
-    if cached.is_none() && cover.is_some() {
-        // An undecodable stored cover shouldn't leave the card empty.
-        cached = app.thumbs.get(&path, kind, variant, None).await;
+    // A cover stored in the file (set through the editor) beats a generated
+    // frame. The snapshot (a cache lookup) says whether there is one; the
+    // bytes are only read from the file when a thumbnail has to be made.
+    let key = rel.trim_matches('/');
+    let has_cover = kind == Kind::Video
+        && app
+            .meta
+            .snapshot(key, &path)
+            .await
+            .is_ok_and(|(s, _)| s.cover.is_some());
+    let load_cover = async || match app.meta.cover(key, &path).await {
+        Ok(Some((c, _))) => Some(c.bytes),
+        _ => None,
+    };
+    let mut cached = app
+        .thumbs
+        .get_with(&path, kind, variant, has_cover, load_cover)
+        .await;
+    if cached.is_none() && has_cover {
+        // An unreadable or undecodable stored cover shouldn't leave the card empty.
+        cached = app
+            .thumbs
+            .get_with(&path, kind, variant, false, async || None)
+            .await;
     }
     let Some(cached) = cached else {
         tracing::debug!(path = %path.display(), ?variant, "thumbnail unavailable");
