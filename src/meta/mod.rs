@@ -16,6 +16,7 @@ pub mod api;
 pub mod auth;
 pub mod cache;
 pub mod cover;
+pub mod derived;
 pub mod model;
 pub mod normalize;
 pub mod photo;
