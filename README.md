@@ -58,7 +58,7 @@ also carries `X-Content-Type-Options: nosniff` and
 | Path                       | What it does                                              |
 |----------------------------|-----------------------------------------------------------|
 | `/`                        | Section picker                                            |
-| `/pro`, `/pro/<studio>/…`  | Studio / sub-studio browser + content grid                |
+| `/pro`, `/pro/<studio>/…`  | Studio / sub-studio browser + content grid, sorted by name, date added, release date or size (`?sort=…&dir=asc\|desc&folders=first\|last\|mixed`), 60 cards at a time with infinite scroll |
 | `/amateur`, `/amateur/<person>` | People grid, then a person's photos and videos (`?kind=video\|photo` filters) |
 | `/view/<path>`             | Player / image viewer, download button, prev/next         |
 | `/file/<path>`             | Inline file (HTTP Range, so video seeks)                  |
@@ -160,5 +160,5 @@ mtime) when the library first sees it, and edits keep it.
 
 ## Not in the MVP
 
-Pagination for very large folders, search, auth/age gate, caching of directory
+Search, auth/age gate, caching of directory
 scans, and a retry-limit for thumbnails that fail to generate.

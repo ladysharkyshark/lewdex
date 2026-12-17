@@ -121,6 +121,18 @@ h2 {
 .chip.active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 1rem; }
+.browsebar { display: flex; gap: .75rem; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: .85rem; }
+.browsebar label { display: flex; align-items: center; gap: .35rem; }
+.browsebar select, .browsebar button {
+  font: inherit; color: var(--text); background: var(--panel);
+  border: 1px solid var(--border); border-radius: 6px; padding: .2rem .4rem;
+}
+.more {
+  display: block; width: max-content; margin: 1.5rem auto 0; padding: .45rem 1.2rem;
+  border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: .9rem;
+}
+.more:hover { color: var(--text); border-color: var(--accent); }
+.grid[aria-busy="true"] + .more { opacity: .5; }
 .card {
   display: block; overflow: hidden;
   background: var(--panel); border: 1px solid var(--border); border-radius: 10px;

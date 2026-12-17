@@ -4,7 +4,8 @@
 use maud::{DOCTYPE, Html, html};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
-use crate::library::{AMATEUR, DirEntry, FileEntry, Kind, PRO, Stats};
+use crate::index::{self, Direction, FolderPlacement, Order, Page, SortBy};
+use crate::library::{AMATEUR, FileEntry, Kind, PRO, Stats};
 use crate::meta::{
     derived::PathAttrs,
     model::{CoverInfo, Field, FileInfo, Metadata, Snapshot, StreamInfo, StreamKind},
@@ -215,15 +216,89 @@ pub fn card_marked(
     }
 }
 
+/// Cards per page (and per infinite-scroll batch).
+pub const PAGE_SIZE: usize = 60;
+
+/// The listing settings a browse URL carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BrowseQuery {
+    pub order: Order,
+    pub kind: Option<Kind>,
+}
+
+impl BrowseQuery {
+    /// Query string for these settings with `kind` replaced, optionally
+    /// resuming after a cursor. Every value is a fixed ASCII token or
+    /// base64url, so nothing needs escaping.
+    pub fn href(&self, kind: Option<Kind>, after: Option<&str>) -> String {
+        let mut q = String::from("?");
+        if let Some(kind) = kind {
+            q.push_str("kind=");
+            q.push_str(kind_param(kind));
+            q.push('&');
+        }
+        q.push_str("sort=");
+        q.push_str(self.order.sort.as_str());
+        q.push_str("&dir=");
+        q.push_str(self.order.dir.as_str());
+        q.push_str("&folders=");
+        q.push_str(self.order.folders.as_str());
+        if let Some(after) = after {
+            q.push_str("&after=");
+            q.push_str(after);
+        }
+        q
+    }
+}
+
+pub fn kind_param(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Video => "video",
+        Kind::Photo => "photo",
+    }
+}
+
 pub struct Browse<'a> {
     /// Folder being shown, relative to the media root (e.g. `pro/Studio/Sub`).
     pub rel: &'a str,
-    pub dirs: &'a [DirEntry],
-    /// Files after the kind filter has been applied.
-    pub files: &'a [FileEntry],
-    pub n_videos: usize,
-    pub n_photos: usize,
-    pub filter: Option<Kind>,
+    pub page: &'a Page,
+    pub query: BrowseQuery,
+}
+
+fn item_card(item: &index::Item) -> Html {
+    match item {
+        index::Item::Dir(d) => card(
+            &url("", &d.rel),
+            d.cover.as_deref(),
+            &d.name,
+            &format!("{} items · {}", d.count, human(d.total)),
+            false,
+        ),
+        index::Item::File(f) => card(
+            &url("/view", &f.rel),
+            Some(&f.rel),
+            &f.name,
+            &format!("{} · {}", f.kind.label(), human(f.size)),
+            f.kind == Kind::Video,
+        ),
+    }
+}
+
+/// The cards of a page followed by the link to the next one, if any. Also
+/// the whole response to a `partial=1` request (static/scroll.js).
+pub fn browse_items(b: &Browse<'_>) -> Html {
+    html! {
+        @for item in &b.page.items { (item_card(item)) }
+        (more_link(b))
+    }
+}
+
+fn more_link(b: &Browse<'_>) -> Html {
+    html! {
+        @if let Some(next) = &b.page.next {
+            a.more data-next href=(b.query.href(b.query.kind, Some(&next.encode()))) { "Load more" }
+        }
+    }
 }
 
 pub fn browse(b: &Browse<'_>) -> Html {
@@ -240,51 +315,73 @@ pub fn browse(b: &Browse<'_>) -> Html {
         (false, true) => "People",
         (false, false) => "Collections",
     };
-    let has_files = b.n_videos + b.n_photos > 0;
+    let p = b.page;
+    let q = b.query;
+    let n_files = p.videos + p.photos;
+    let order = q.order;
 
-    page(
+    page_with(
         title,
+        html! { script type="module" src="/static/browse.js" {} },
         html! {
             (crumbs(b.rel, None))
             h1 { (title) }
 
-            @if !b.dirs.is_empty() {
-                section.group {
-                    h2 { (dirs_heading) }
-                    div.grid {
-                        @for d in b.dirs {
-                            (card(&url("", &d.rel), d.cover.as_deref(), &d.name, &format!("{} items", d.count), false))
-                        }
-                    }
-                }
-            }
-
-            @if has_files {
-                section.group {
-                    div.groupbar {
-                        h2 { "Content" }
-                        div.chips {
-                            a.chip.active[b.filter.is_none()] href="?" { "All (" (b.n_videos + b.n_photos) ")" }
-                            a.chip.active[b.filter == Some(Kind::Video)] href="?kind=video" { "Videos (" (b.n_videos) ")" }
-                            a.chip.active[b.filter == Some(Kind::Photo)] href="?kind=photo" { "Photos (" (b.n_photos) ")" }
-                        }
-                    }
-                    div.grid {
-                        @for f in b.files {
-                            (card(
-                                &url("/view", &f.rel),
-                                Some(&f.rel),
-                                &f.name,
-                                &format!("{} · {}", f.kind.label(), human(f.size)),
-                                f.kind == Kind::Video,
-                            ))
-                        }
-                    }
-                }
-            }
-
-            @if b.dirs.is_empty() && !has_files {
+            @if p.dirs + n_files == 0 {
                 p.empty { "Nothing here yet — add files to this folder on disk." }
+            } @else {
+                div.groupbar {
+                    form.browsebar method="get" data-browse {
+                        @if let Some(kind) = q.kind {
+                            input type="hidden" name="kind" value=(kind_param(kind));
+                        }
+                        label {
+                            "Sort by "
+                            select name="sort" {
+                                @for sort in SortBy::BROWSE {
+                                    option value=(sort.as_str()) selected[order.sort == sort] { (sort.label()) }
+                                }
+                            }
+                        }
+                        label {
+                            span.sr-only { "Direction" }
+                            select name="dir" {
+                                option value="asc" selected[order.dir == Direction::Asc] { "Ascending" }
+                                option value="desc" selected[order.dir == Direction::Desc] { "Descending" }
+                            }
+                        }
+                        @if p.dirs > 0 && n_files > 0 {
+                            label {
+                                (dirs_heading) " "
+                                select name="folders" {
+                                    @for f in FolderPlacement::ALL {
+                                        option value=(f.as_str()) selected[order.folders == f] {
+                                            @match f {
+                                                FolderPlacement::First => "first",
+                                                FolderPlacement::Last => "last",
+                                                FolderPlacement::Mixed => "mixed with files",
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } @else {
+                            input type="hidden" name="folders" value=(order.folders.as_str());
+                        }
+                        noscript { button type="submit" { "Apply" } }
+                    }
+                    @if n_files > 0 {
+                        div.chips {
+                            a.chip.active[q.kind.is_none()] data-kind="" href=(q.href(None, None)) { "All (" (n_files) ")" }
+                            a.chip.active[q.kind == Some(Kind::Video)] data-kind="video" href=(q.href(Some(Kind::Video), None)) { "Videos (" (p.videos) ")" }
+                            a.chip.active[q.kind == Some(Kind::Photo)] data-kind="photo" href=(q.href(Some(Kind::Photo), None)) { "Photos (" (p.photos) ")" }
+                        }
+                    }
+                }
+                div.grid id="items" {
+                    @for item in &p.items { (item_card(item)) }
+                }
+                (more_link(b))
             }
         },
     )

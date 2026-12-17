@@ -34,9 +34,16 @@ mod table;
 )]
 pub use feed::{Batch, Subscription};
 pub use feed::{Change, ChangeFeed};
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "API for the metadata and search tracks, which land separately"
+    )
+)]
+pub use page::Tie;
 pub use page::{
-    BadCursor, Cursor, Direction, FolderPlacement, Item, Order, Page, PageRequest, Position,
-    SortBy, Tie,
+    BadCursor, Cursor, Direction, FolderPlacement, Item, Order, Page, PageRequest, Position, SortBy,
 };
 pub use table::{FileId, FileRecord, FileTable, MetaState};
 
@@ -163,7 +170,6 @@ impl Catalogue {
                 .cover
                 .and_then(|id| self.files.get(id))
                 .map(|r| r.rel.to_string()),
-            newest: node.newest,
             total: node.total,
         })
     }
@@ -349,9 +355,12 @@ impl Catalogue {
     }
 
     /// Sets a file's date added, keeping orders and aggregates in step.
-    #[expect(
-        dead_code,
-        reason = "API for the metadata and search tracks, which land separately"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "API for the metadata and search tracks, which land separately"
+        )
     )]
     fn set_added(&mut self, id: FileId, added: i64) -> bool {
         let Some(record) = self.files.get_mut(id) else {
@@ -400,9 +409,12 @@ impl Shared {
     }
 
     /// Edits one record under the write lock; publishes `Changed` if `edit` says so.
-    #[expect(
-        dead_code,
-        reason = "API for the metadata and search tracks, which land separately"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "API for the metadata and search tracks, which land separately"
+        )
     )]
     fn update(&self, id: FileId, edit: impl FnOnce(&mut Catalogue) -> bool) -> bool {
         let mut cat = self.catalogue.write().unwrap_or_else(|e| e.into_inner());
@@ -517,26 +529,35 @@ impl LibraryIndex {
 
     /// Runs `f` with read access to the file table. Keep it short: the
     /// index can't change while `f` runs.
-    #[expect(
-        dead_code,
-        reason = "API for the metadata and search tracks, which land separately"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "API for the metadata and search tracks, which land separately"
+        )
     )]
     pub fn with_files<R>(&self, f: impl FnOnce(&FileTable) -> R) -> R {
         f(&self.shared.read().files)
     }
 
-    #[expect(
-        dead_code,
-        reason = "API for the metadata and search tracks, which land separately"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "API for the metadata and search tracks, which land separately"
+        )
     )]
     pub fn feed(&self) -> &ChangeFeed {
         &self.shared.feed
     }
 
     /// Stores a file's metadata and announces it as `Changed`.
-    #[expect(
-        dead_code,
-        reason = "API for the metadata and search tracks, which land separately"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "API for the metadata and search tracks, which land separately"
+        )
     )]
     pub fn set_meta(&self, id: FileId, meta: MetaState) -> bool {
         self.shared.update(id, |cat| {
@@ -546,9 +567,12 @@ impl LibraryIndex {
 
     /// Replaces a file's date added (nanoseconds since the Unix epoch) and
     /// announces it as `Changed` if it differs.
-    #[expect(
-        dead_code,
-        reason = "API for the metadata and search tracks, which land separately"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "API for the metadata and search tracks, which land separately"
+        )
     )]
     pub fn set_added(&self, id: FileId, added: i64) -> bool {
         self.shared.update(id, |cat| cat.set_added(id, added))

@@ -34,9 +34,12 @@ pub enum MetaState {
     /// Not read yet (or not readable): shown as "pending".
     #[default]
     Pending,
-    #[expect(
-        dead_code,
-        reason = "API for the metadata and search tracks, which land separately"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "API for the metadata and search tracks, which land separately"
+        )
     )]
     Ready(Arc<Snapshot>),
 }

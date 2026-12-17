@@ -982,3 +982,327 @@ mod model {
         }
     }
 }
+
+// ---------------------------------------------------------------- paging
+
+mod paging {
+    use super::*;
+    use crate::meta::model::Snapshot;
+    use proptest::prelude::*;
+    use std::cmp::Ordering;
+
+    fn order(sort: SortBy, dir: Direction, folders: FolderPlacement) -> Order {
+        Order { sort, dir, folders }
+    }
+
+    fn label(item: &Item) -> String {
+        match item {
+            Item::Dir(d) => format!("{}/", d.rel),
+            Item::File(f) => f.rel.clone(),
+        }
+    }
+
+    /// Every page of `rel` from the start, concatenated.
+    fn walk(
+        cat: &Catalogue,
+        rel: &str,
+        order: Order,
+        kind: Option<Kind>,
+        limit: usize,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let page = cat
+                .page(
+                    rel,
+                    &PageRequest {
+                        order,
+                        kind,
+                        after,
+                        limit,
+                    },
+                )
+                .unwrap();
+            assert!(page.items.len() <= limit);
+            out.extend(page.items.iter().map(label));
+            let Some(next) = page.next else { return out };
+            // Through the wire format, as a browser would send it.
+            after = Some(Cursor::decode(&next.encode(), order).unwrap().position);
+        }
+    }
+
+    fn release(cat: &mut Catalogue, rel: &str, date: &str) {
+        let id = cat.files.id_of(rel).unwrap();
+        let mut snapshot = Snapshot::default();
+        snapshot.metadata.date = Some(date.to_owned());
+        cat.files.get_mut(id).unwrap().meta = MetaState::Ready(Arc::new(snapshot));
+    }
+
+    #[test]
+    fn release_date_puts_undated_last_in_both_directions() {
+        // Date added = size (SizeAsAdded).
+        let mut cat = catalogue(&[(
+            "pro",
+            &[
+                ("pro/old.mp4", 1),
+                ("pro/new.mp4", 2),
+                ("pro/y2020.mp4", 3),
+                ("pro/m2021.mp4", 4),
+                ("pro/d2021.mp4", 5),
+            ],
+            &[],
+        )]);
+        release(&mut cat, "pro/y2020.mp4", "2020");
+        release(&mut cat, "pro/m2021.mp4", "2021-03");
+        release(&mut cat, "pro/d2021.mp4", "2021-03-04");
+        let f = FolderPlacement::First;
+        assert_eq!(
+            walk(
+                &cat,
+                "pro",
+                order(SortBy::Released, Direction::Desc, f),
+                None,
+                2
+            ),
+            [
+                "pro/d2021.mp4",
+                "pro/m2021.mp4",
+                "pro/y2020.mp4",
+                "pro/new.mp4",
+                "pro/old.mp4"
+            ]
+        );
+        assert_eq!(
+            walk(
+                &cat,
+                "pro",
+                order(SortBy::Released, Direction::Asc, f),
+                None,
+                2
+            ),
+            [
+                "pro/y2020.mp4",
+                "pro/m2021.mp4",
+                "pro/d2021.mp4",
+                "pro/new.mp4",
+                "pro/old.mp4"
+            ]
+        );
+    }
+
+    #[test]
+    fn folders_use_newest_and_total_and_placement() {
+        let cat = sample();
+        let names = |o| walk(&cat, "pro/Studio", o, None, 1);
+        // Set holds third.mkv (40, added 40), the newest and largest thing here.
+        assert_eq!(
+            names(order(
+                SortBy::Added,
+                Direction::Desc,
+                FolderPlacement::Mixed
+            )),
+            [
+                "pro/Studio/Set/",
+                "pro/Studio/second.png",
+                "pro/Studio/first.mp4"
+            ]
+        );
+        assert_eq!(
+            names(order(SortBy::Size, Direction::Asc, FolderPlacement::Mixed)),
+            [
+                "pro/Studio/first.mp4",
+                "pro/Studio/second.png",
+                "pro/Studio/Set/"
+            ]
+        );
+        assert_eq!(
+            names(order(SortBy::Name, Direction::Asc, FolderPlacement::Last)),
+            [
+                "pro/Studio/first.mp4",
+                "pro/Studio/second.png",
+                "pro/Studio/Set/"
+            ]
+        );
+        assert_eq!(
+            names(order(SortBy::Name, Direction::Desc, FolderPlacement::First)),
+            [
+                "pro/Studio/Set/",
+                "pro/Studio/second.png",
+                "pro/Studio/first.mp4"
+            ]
+        );
+        // Empty folders are never listed; counts describe the whole folder.
+        let page = cat
+            .page(
+                "pro",
+                &PageRequest {
+                    order: Order::default(),
+                    kind: Some(Kind::Photo),
+                    after: None,
+                    limit: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!((page.dirs, page.videos, page.photos), (2, 0, 0));
+        assert_eq!(
+            page.items.iter().map(label).collect::<Vec<_>>(),
+            ["pro/Studio/", "pro/Zed/"]
+        );
+        assert!(
+            cat.page(
+                "pro/missing",
+                &PageRequest {
+                    order: Order::default(),
+                    kind: None,
+                    after: None,
+                    limit: 1
+                }
+            )
+            .is_none()
+        );
+    }
+
+    fn any_order() -> impl Strategy<Value = Order> {
+        (
+            prop::sample::select(vec![
+                SortBy::Name,
+                SortBy::Added,
+                SortBy::Released,
+                SortBy::Size,
+                SortBy::Relevance,
+            ]),
+            prop::sample::select(vec![Direction::Asc, Direction::Desc]),
+            prop::sample::select(FolderPlacement::ALL.to_vec()),
+        )
+            .prop_map(|(sort, dir, folders)| Order { sort, dir, folders })
+    }
+
+    fn any_position() -> impl Strategy<Value = Position> {
+        (
+            0..2u8,
+            prop::collection::vec(any::<u8>(), 0..40),
+            prop_oneof![
+                any::<u32>().prop_map(|i| Tie::File(FileId(i))),
+                "[^/]{0,20}".prop_map(|s| Tie::Dir(s.into())),
+            ],
+        )
+            .prop_map(|(group, key, tie)| Position { group, key, tie })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn cursors_round_trip_and_bind_to_their_order(o in any_order(), other in any_order(), p in any_position()) {
+            let encoded = Cursor { order: o, position: p.clone() }.encode();
+            prop_assert!(encoded.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+            let decoded = Cursor::decode(&encoded, o).unwrap();
+            prop_assert_eq!(decoded.position, p);
+            prop_assert_eq!(Cursor::decode(&encoded, other).is_ok(), o == other);
+        }
+
+        #[test]
+        fn garbage_cursors_never_panic(s in "\\PC{0,64}", o in any_order()) {
+            let _ = Cursor::decode(&s, o);
+        }
+
+        /// Paging in any order equals sorting everything at once, and pages
+        /// taken while files come and go never repeat an item or skip one
+        /// that was there throughout.
+        #[test]
+        fn pages_match_a_full_sort_and_survive_changes(
+            sizes in prop::collection::vec(0..6u64, 0..30),
+            dated in prop::collection::vec(prop::option::of(0..4u8), 30),
+            o in any_order(),
+            kind in prop::option::of(prop::sample::select(vec![Kind::Video, Kind::Photo])),
+            limit in 1..7usize,
+            churn in prop::collection::vec((any::<bool>(), 0..40usize, 0..6u64), 0..10),
+        ) {
+            let ext = ["mp4", "jpg"];
+            let files: Vec<(String, u64)> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (format!("pro/f {i}.{}", ext[i % 2]), *s))
+                .collect();
+            let file_refs: Vec<(&str, u64)> = files.iter().map(|(r, s)| (r.as_str(), *s)).collect();
+            let entries: Vec<Entry<'_>> = vec![
+                ("pro", &file_refs, &["pro/D1", "pro/d2", "pro/e"]),
+                ("pro/D1", &[("pro/D1/x.mp4", 3)], &[]),
+                ("pro/d2", &[("pro/d2/y.mp4", 3), ("pro/d2/z.jpg", 1)], &[]),
+                ("pro/e", &[], &[]),
+            ];
+            let mut cat = catalogue(&entries);
+            for (i, (rel, _)) in files.iter().enumerate() {
+                if let Some(Some(y)) = dated.get(i) {
+                    release(&mut cat, rel, &format!("20{y}0"));
+                }
+            }
+
+            // Reference: every item's position, sorted with the order itself.
+            let node = &cat.nodes["pro"];
+            let mut reference: Vec<(Position, String)> = node
+                .by_name
+                .iter()
+                .map(|id| (page::file_position(o.sort, *id, cat.files.get(*id).unwrap()), *id))
+                .filter(|(_, id)| kind.is_none_or(|k| cat.files.get(*id).unwrap().kind == k))
+                .map(|(p, id)| (p, cat.files.get(id).unwrap().rel.to_string()))
+                .collect();
+            for c in ["pro/D1", "pro/d2"] {
+                reference.push((page::dir_position(o.sort, last_segment(c), &cat.nodes[c]), format!("{c}/")));
+            }
+            reference.sort_by(|a, b| o.cmp(&a.0, &b.0));
+            for w in reference.windows(2) {
+                prop_assert_eq!(o.cmp(&w[0].0, &w[1].0), Ordering::Less, "order is total");
+            }
+            let expected: Vec<String> = reference.into_iter().map(|(_, l)| l).collect();
+            prop_assert_eq!(walk(&cat, "pro", o, kind, limit), expected.clone());
+
+            // Now page with churn between pages.
+            let mut live: BTreeMap<String, u64> = files.iter().cloned().collect();
+            let survivors: HashSet<String> = files
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !churn.iter().any(|(add, j, _)| !add && j % 40 == *i))
+                .map(|(_, (r, _))| r.clone())
+                .collect();
+            let mut seen = Vec::new();
+            let mut after = None;
+            // Added names are unique, so no item changes its key mid-walk
+            // (an item that does may move past the cursor and show twice).
+            let mut churn = churn.into_iter().enumerate();
+            loop {
+                let page = cat.page("pro", &PageRequest { order: o, kind, after, limit }).unwrap();
+                seen.extend(page.items.iter().map(label));
+                let Some(next) = page.next else { break };
+                after = Some(next.position);
+                if let Some((step, (add, j, size))) = churn.next() {
+                    if add {
+                        live.insert(format!("pro/new {step}.mp4"), size);
+                    } else if let Some((rel, _)) = files.get(j % 40) {
+                        live.remove(rel);
+                    }
+                    let refs: Vec<(&str, u64)> = live.iter().map(|(r, s)| (r.as_str(), *s)).collect();
+                    let entries = [("pro", &refs[..], &["pro/D1", "pro/d2", "pro/e"][..])];
+                    // Only the folder itself is rescanned; subfolders keep their nodes.
+                    let mut t = tree(&entries);
+                    for sub in ["pro/D1", "pro/d2", "pro/e"] {
+                        t.nodes.insert(sub.into(), ScanNode {
+                            files: cat.files_in(sub).unwrap().iter().map(|f| scanned(&f.rel, f.size)).collect(),
+                            children: Vec::new(),
+                        });
+                    }
+                    cat.replace("pro", t);
+                }
+            }
+            let unique: HashSet<&String> = seen.iter().collect();
+            prop_assert_eq!(unique.len(), seen.len(), "repeated item");
+            for rel in &survivors {
+                let wanted = kind.is_none_or(|k| Kind::from_path(Path::new(rel)) == Some(k));
+                prop_assert_eq!(seen.contains(rel), wanted, "{} skipped", rel);
+            }
+        }
+    }
+
+    use std::collections::BTreeMap;
+}

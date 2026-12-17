@@ -198,7 +198,7 @@ fn newest_first(v: i64) -> [u8; 8] {
     (!(v.cast_unsigned() ^ (1 << 63))).to_be_bytes()
 }
 
-fn file_position(sort: SortBy, id: FileId, r: &FileRecord) -> Position {
+pub(super) fn file_position(sort: SortBy, id: FileId, r: &FileRecord) -> Position {
     let (group, key) = match sort {
         SortBy::Name | SortBy::Relevance => (0, r.name_key.as_bytes().to_vec()),
         SortBy::Added => (0, ordered_i64(r.added).to_vec()),
@@ -224,7 +224,7 @@ fn undated_key(added: i64, name_key: &[u8]) -> Vec<u8> {
 
 /// Folders sort by their name, newest date added and total size. They have
 /// no release date, so for that sort they sit with the undated files.
-fn dir_position(sort: SortBy, name: &str, n: &Node) -> Position {
+pub(super) fn dir_position(sort: SortBy, name: &str, n: &Node) -> Position {
     let newest = n.newest.unwrap_or(i64::MIN);
     let (group, key) = match sort {
         SortBy::Name | SortBy::Relevance => (0, n.name_key.as_bytes().to_vec()),

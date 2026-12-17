@@ -66,8 +66,6 @@ pub struct DirEntry {
     pub count: usize,
     /// Relative path of a media file to use as the card thumbnail.
     pub cover: Option<String>,
-    /// Newest date added inside, in nanoseconds since the Unix epoch.
-    pub newest: Option<i64>,
     /// Total size of the media inside, recursively.
     pub total: u64,
 }
