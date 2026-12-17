@@ -19,7 +19,7 @@
 
 use axum::{
     extract::{Request, State},
-    http::{StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -95,6 +95,27 @@ pub async fn host_guard(State(allowed): State<AllowedHosts>, req: Request, next:
                 .into_response()
         }
     }
+}
+
+/// Headers every response gets:
+///
+/// * `X-Content-Type-Options: nosniff`: the browser must believe the
+///   `Content-Type` we send and never guess a script or stylesheet out of
+///   something else;
+/// * `Content-Security-Policy: frame-ancestors 'none'`: no other site may show
+///   these pages in a frame, which rules out clickjacking the editor.
+pub async fn response_headers(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    resp
 }
 
 #[cfg(test)]

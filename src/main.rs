@@ -90,7 +90,8 @@ async fn main() -> std::io::Result<()> {
         .layer(middleware::from_fn_with_state(
             security::AllowedHosts::from_env(),
             security::host_guard,
-        ));
+        ))
+        .layer(middleware::from_fn(security::response_headers));
 
     let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
         tracing::error!(address = %bind, error = %e, "failed to bind listener");
