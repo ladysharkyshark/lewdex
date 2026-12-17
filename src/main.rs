@@ -112,10 +112,11 @@ async fn main() -> std::io::Result<()> {
         policy: Policy::from_env(&bind),
     };
     let search = Arc::new(search::live::SearchService::new(Arc::clone(&clock)));
-    tokio::spawn(search::live::keep_synced(
+    search::live::keep_synced(
         Arc::clone(&state.lib),
+        Arc::clone(state.meta.cache()),
         Arc::clone(&search),
-    ));
+    );
     let registry = Arc::new(task_registry(&state, &search));
     tokio::spawn(Arc::clone(&registry).publish_while_watched(STATUS_POLL));
     tracing::info!(editing = state.policy.editing, "metadata editing");

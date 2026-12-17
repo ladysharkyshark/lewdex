@@ -1,11 +1,11 @@
 //! The running app's record source and search service.
 //!
-//! STAND-IN: until the file table (plan step 2) and metadata store (step 3)
-//! land, documents are built from the catalogue's file list alone: file
-//! name, path-derived studios, collections and folder performer, size, and
-//! mtime as "date added". Titles, performers, tags, descriptions and release
-//! dates from metadata arrive when this adapter switches to `FileTable` and
-//! the metadata store's change feed. The index itself doesn't change.
+//! Files come from the catalogue's file list (diffed every 30 s until the
+//! catalogue has a change feed); what they say comes from the metadata
+//! store. Its change notifications reindex a file at once, so an edit or a
+//! finished background read shows up in search without waiting. Studios,
+//! collections and the folder performer come from the path
+//! ([`PathAttrs`]), never from metadata.
 
 use std::{
     borrow::Cow,
@@ -17,8 +17,12 @@ use std::{
 
 use crate::{
     clock::{Clock, SystemClock},
-    library::{AMATEUR, FileEntry, Kind, Library, PRO},
-    meta::model::Stamp,
+    library::{FileEntry, Kind, Library},
+    meta::{
+        cache::{MetaCache, MetaState, to_ns},
+        derived::PathAttrs,
+        model::{Snapshot, Stamp},
+    },
     tasks::{BackgroundTask, Outcome, StatusCell, TaskId, TaskStatus},
     text::SortKey,
 };
@@ -38,6 +42,27 @@ struct LiveDoc {
     size: u64,
     stamp: Option<Stamp>,
     name_key: SortKey,
+    /// First seen, Unix ns; 0 until the metadata store knows the file.
+    added: i64,
+    /// `None` while metadata is pending, unreadable or unsupported.
+    snapshot: Option<Arc<Snapshot>>,
+}
+
+/// What search needs from the metadata store for one file.
+pub trait MetaLookup {
+    /// Date added (Unix ns) and the snapshot when it is ready.
+    fn lookup(&self, rel: &str) -> Option<(i64, Option<Arc<Snapshot>>)>;
+}
+
+impl MetaLookup for MetaCache {
+    fn lookup(&self, rel: &str) -> Option<(i64, Option<Arc<Snapshot>>)> {
+        let r = self.get(rel)?;
+        let snapshot = match r.state {
+            MetaState::Ready(s) => Some(s),
+            MetaState::Pending | MetaState::Unreadable(_) | MetaState::Unsupported => None,
+        };
+        Some((to_ns(r.added), snapshot))
+    }
 }
 
 /// Files by a dense `u32` id. Ids go back on the free list only after the
@@ -49,41 +74,27 @@ pub struct LiveSource {
     free: Vec<u32>,
 }
 
-/// Path-derived attributes: `pro/<Studio>/<Sub>/…/file` gives the studio
-/// chain; `amateur/<Person>/<Collection>/…/file` gives the folder performer
-/// and the collection chain.
-pub fn path_parts(rel: &str) -> (Vec<&str>, Vec<&str>, Vec<&str>) {
-    let segs: Vec<&str> = rel.split('/').collect();
-    let dirs = segs
-        .get(1..segs.len().saturating_sub(1))
-        .unwrap_or_default();
-    match segs.first().copied() {
-        Some(PRO) => (dirs.to_vec(), Vec::new(), Vec::new()),
-        Some(AMATEUR) => match dirs.split_first() {
-            Some((person, rest)) => (Vec::new(), vec![*person], rest.to_vec()),
-            None => Default::default(),
-        },
-        _ => Default::default(),
-    }
-}
-
 impl RecordSource for LiveSource {
     type Id = u32;
 
     fn doc(&self, id: u32) -> Option<SearchDoc<'_>> {
         let d = self.docs.get(id as usize)?.as_ref()?;
-        let (studios, performers, collections) = path_parts(&d.rel);
+        let attrs = PathAttrs::of(&d.rel);
+        let meta = d.snapshot.as_deref().map(|s| &s.metadata);
         Some(SearchDoc {
             kind: d.kind,
             filename: d.rel.rsplit('/').next().unwrap_or(&d.rel),
-            title: None,
-            performers,
-            studios,
-            collections,
-            tags: Vec::new(),
-            description: None,
-            date: None,
-            added: d.stamp.map_or(0, |s| s.mtime_ns),
+            title: meta.and_then(|m| m.title.as_deref()),
+            performers: match meta {
+                Some(m) => attrs.performers(m),
+                None => attrs.performer.into_iter().collect(),
+            },
+            studios: attrs.studios,
+            collections: attrs.collections,
+            tags: meta.map_or_else(Vec::new, |m| m.tags.iter().map(String::as_str).collect()),
+            description: meta.and_then(|m| m.description.as_deref()),
+            date: meta.and_then(|m| m.date.as_deref()),
+            added: d.added,
             size: d.size,
             name_key: d.name_key.as_bytes(),
         })
@@ -139,7 +150,7 @@ impl SearchService {
 
     /// Brings the index in line with `files`: new and changed files are
     /// (re)indexed, vanished ones removed. Returns how many changed.
-    pub fn sync(&self, files: Vec<(PathBuf, FileEntry)>) -> usize {
+    pub fn sync(&self, files: Vec<(PathBuf, FileEntry)>, meta: &impl MetaLookup) -> usize {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let Searchable { source, index } = &mut *guard;
         let present: HashSet<&str> = files.iter().map(|(_, f)| f.rel.as_str()).collect();
@@ -186,12 +197,15 @@ impl SearchService {
                     id
                 }
             };
+            let (added, snapshot) = meta.lookup(&f.rel).unwrap_or_default();
             source.docs[id as usize] = Some(LiveDoc {
                 name_key: SortKey::new(&f.name),
                 rel: f.rel,
                 kind: f.kind,
                 size: f.size,
                 stamp: f.stamp,
+                added,
+                snapshot,
             });
             if let Some(doc) = source.doc(id) {
                 index.upsert(id, &doc);
@@ -214,6 +228,28 @@ impl SearchService {
         );
         run.finish(Outcome::Ok);
         changed
+    }
+}
+
+impl SearchService {
+    /// Reindexes files whose metadata changed. Files the catalogue hasn't
+    /// listed yet are left to the next [`SearchService::sync`].
+    pub fn refresh(&self, rels: &HashSet<String>, meta: &impl MetaLookup) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Searchable { source, index } = &mut *guard;
+        for rel in rels {
+            let Some(&id) = source.by_rel.get(rel) else {
+                continue;
+            };
+            let (added, snapshot) = meta.lookup(rel).unwrap_or_default();
+            if let Some(d) = source.docs[id as usize].as_mut() {
+                d.added = added;
+                d.snapshot = snapshot;
+            }
+            if let Some(doc) = source.doc(id) {
+                index.upsert(id, &doc);
+            }
+        }
     }
 }
 
@@ -241,17 +277,35 @@ impl BackgroundTask for SearchService {
     }
 }
 
-/// Keeps the index in step with the catalogue (stand-in for the change feed).
-pub async fn keep_synced(lib: Arc<Library>, search: Arc<SearchService>) {
-    let mut every = tokio::time::interval(SYNC_EVERY);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        every.tick().await;
-        let (lib, search) = (Arc::clone(&lib), Arc::clone(&search));
-        let synced = tokio::task::spawn_blocking(move || search.sync(lib.files())).await;
-        match synced {
-            Ok(_) => {}
-            Err(error) => tracing::warn!(%error, "search index sync failed"),
-        }
+/// Keeps the index in step with the catalogue (polled) and the metadata
+/// store (pushed).
+pub fn keep_synced(lib: Arc<Library>, meta: Arc<MetaCache>, search: Arc<SearchService>) {
+    // Subscribe before the first sync so no change falls between the two.
+    let changes = meta.subscribe();
+    let (m, s) = (Arc::clone(&meta), Arc::clone(&search));
+    let spawned = std::thread::Builder::new()
+        .name("search-meta".into())
+        .spawn(move || {
+            while let Ok(first) = changes.recv() {
+                let mut rels = HashSet::from([first]);
+                rels.extend(changes.try_iter());
+                s.refresh(&rels, &*m);
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "search will only pick up metadata changes every sync");
     }
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(SYNC_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            let (lib, meta, search) = (Arc::clone(&lib), Arc::clone(&meta), Arc::clone(&search));
+            let synced =
+                tokio::task::spawn_blocking(move || search.sync(lib.files(), &*meta)).await;
+            if let Err(error) = synced {
+                tracing::warn!(%error, "search index sync failed");
+            }
+        }
+    });
 }

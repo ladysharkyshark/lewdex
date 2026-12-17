@@ -1,7 +1,11 @@
 //! Route tests: `Router::oneshot` against a service synced from plain file
 //! entries. No real media and no filesystem.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use axum::{
     Router,
@@ -11,11 +15,14 @@ use axum::{
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-use crate::library::{FileEntry, Kind};
+use crate::{
+    library::{FileEntry, Kind},
+    meta::model::{Metadata, Snapshot},
+};
 
 use super::{MAX_FACET_VALUES, PAGE_SIZE, Params, marked, router};
 use crate::search::{
-    live::{SearchService, path_parts},
+    live::{MetaLookup, SearchService},
     query::MAX_QUERY_CHARS,
     sort::{Dir, SortBy},
 };
@@ -49,9 +56,48 @@ fn library() -> Vec<(PathBuf, FileEntry)> {
     files
 }
 
+/// A stand-in for the metadata store: rel to (date added, metadata).
+#[derive(Default)]
+struct Meta(HashMap<String, (i64, Option<Arc<Snapshot>>)>);
+
+impl MetaLookup for Meta {
+    fn lookup(&self, rel: &str) -> Option<(i64, Option<Arc<Snapshot>>)> {
+        self.0.get(rel).cloned()
+    }
+}
+
+impl Meta {
+    fn set(&mut self, rel: &str, added: i64, metadata: Metadata) {
+        let snapshot = Snapshot {
+            metadata,
+            ..Snapshot::default()
+        };
+        self.0.insert(rel.into(), (added, Some(Arc::new(snapshot))));
+    }
+}
+
+const BEACH: &str = "pro/Sunset Studio/Jane_Doe-Beach.Day.mp4";
+
+fn meta() -> Meta {
+    let mut m = Meta::default();
+    m.set(
+        BEACH,
+        5,
+        Metadata {
+            title: Some("A Day at the Beach".into()),
+            performers: vec!["Jane Doe".into(), "Kim Lee".into()],
+            date: Some("2024-06".into()),
+            tags: vec!["outdoor".into()],
+            description: Some("Waves and sand.".into()),
+            ..Metadata::default()
+        },
+    );
+    m
+}
+
 fn app() -> (Router, Arc<SearchService>) {
     let search = Arc::new(SearchService::default());
-    search.sync(library());
+    search.sync(library(), &meta());
     (router(Arc::clone(&search)), search)
 }
 
@@ -137,7 +183,7 @@ async fn pages_with_cursors_and_fragments() {
         // A file arriving between pages must not cause gaps or duplicates.
         let mut files = library();
         files.push(entry(&format!("pro/Bulk/clip 0{pages}a.mp4"), 1));
-        search.sync(files);
+        search.sync(files, &meta());
         let (status, _, frag) = get(&app, &format!("{href}&partial=1")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!frag.contains("<html"), "fragment only");
@@ -176,9 +222,10 @@ async fn filters_work_without_a_query() {
     // The panel opens with the picked value and a hidden input for it.
     assert!(body.contains("<details class=\"filters\" id=\"filters\" open"));
     assert!(body.contains("type=\"hidden\" name=\"performer\" value=\"Ana\""));
-    // Release dates come with the metadata store; until then a date filter
-    // matches nothing, because undated files are excluded.
-    let (_, _, body) = get(&app, "/search?from=2020").await;
+    // Release dates come from metadata; undated files are left out.
+    let (_, _, body) = get(&app, "/search?from=2024-06-15&to=2025").await;
+    assert_eq!(cards(&body).len(), 1);
+    let (_, _, body) = get(&app, "/search?to=2024-05").await;
     assert!(cards(&body).is_empty());
 }
 
@@ -256,18 +303,51 @@ fn marks_only_valid_spans() {
     assert_eq!(render("é", &[Range { start: 0, end: 1 }]), "é");
 }
 
-#[test]
-fn path_attributes() {
-    assert_eq!(
-        path_parts("pro/A/B/f.mp4"),
-        (vec!["A", "B"], vec![], vec![])
+#[tokio::test]
+async fn metadata_is_searched_and_edits_show_at_once() {
+    let (app, search) = app();
+    // Title (highlighted on the card), tags, metadata performers, description.
+    let (_, _, body) = get(&app, "/search?q=beach+at").await;
+    assert!(
+        body.contains("A Day <mark>at</mark> the <mark>Beach</mark>"),
+        "{body}"
     );
-    assert_eq!(
-        path_parts("amateur/P/C1/C2/f.jpg"),
-        (vec![], vec!["P"], vec!["C1", "C2"])
+    for q in ["kim+lee", "waves", "tag=outdoor"] {
+        let uri = if q.contains('=') {
+            format!("/search?{q}")
+        } else {
+            format!("/search?q={q}")
+        };
+        let (_, _, body) = get(&app, &uri).await;
+        assert_eq!(cards(&body).len(), 1, "{q}");
+    }
+    // Metadata performers are facet values; a prefix matches any word.
+    let (_, _, body) = get(&app, "/search/facets?field=performer&prefix=lee").await;
+    assert_eq!(body, r#"{"values":[{"count":1,"value":"Kim Lee"}]}"#);
+
+    // An edit: the store notifies, refresh reindexes that one file.
+    let mut m = meta();
+    m.set(
+        BEACH,
+        5,
+        Metadata {
+            title: Some("Sunrise Swim".into()),
+            ..Metadata::default()
+        },
     );
-    assert_eq!(path_parts("amateur/f.jpg"), (vec![], vec![], vec![]));
-    assert_eq!(path_parts("f.jpg"), (vec![], vec![], vec![]));
+    search.refresh(&HashSet::from([BEACH.to_owned()]), &m);
+    let (_, _, body) = get(&app, "/search?q=swim").await;
+    assert_eq!(cards(&body).len(), 1);
+    let (_, _, body) = get(&app, "/search?q=waves").await;
+    assert!(cards(&body).is_empty());
+}
+
+#[tokio::test]
+async fn date_added_comes_from_the_store() {
+    let (app, _) = app();
+    // Only BEACH has a date added (5); everything else is 0.
+    let (_, _, body) = get(&app, "/search?q=sunset&sort=added&dir=desc").await;
+    assert!(cards(&body)[0].ends_with("Jane_Doe-Beach.Day.mp4"));
 }
 
 #[tokio::test]
@@ -285,7 +365,7 @@ fn reports_sync_status() {
     };
     let search = SearchService::new(Arc::new(ManualClock::at_secs(100)));
     assert_eq!(search.status(), TaskStatus::Idle);
-    assert_eq!(search.sync(library()), 136);
+    assert_eq!(search.sync(library(), &meta()), 136);
     assert!(matches!(
         search.status(),
         TaskStatus::Finished {
@@ -294,6 +374,6 @@ fn reports_sync_status() {
         }
     ));
     // Nothing changed: no run is recorded.
-    assert_eq!(search.sync(library()), 0);
+    assert_eq!(search.sync(library(), &meta()), 0);
     assert!(search.detail().unwrap().starts_with("136 files"));
 }
