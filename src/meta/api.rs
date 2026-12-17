@@ -213,7 +213,7 @@ async fn put_meta(
     if !who.can_edit(&state.policy, &rel) {
         return Err(forbidden());
     }
-    let path = resolve(&state, &rel).await?;
+    let (path, kind) = resolve_kind(&state, &rel).await?;
     let metadata = req
         .metadata
         .sanitize()
@@ -227,7 +227,8 @@ async fn put_meta(
             })?)
         }
     };
-    let (snapshot, etag) = state
+    let same_cover = matches!(cover, CoverEdit::Keep);
+    let edited = state
         .store
         .edit(
             rel.trim_matches('/'),
@@ -237,9 +238,21 @@ async fn put_meta(
             cover,
         )
         .await?;
+    if kind == Kind::Video {
+        // Only metadata changed, not the pictures: the thumbnails made before
+        // still apply. (A photo's could not: its orientation is metadata.)
+        let (thumbs, before, after) = (Arc::clone(&state.thumbs), edited.before, edited.after);
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            thumbs.carry_over(&path, before, after, same_cover);
+        })
+        .await
+        {
+            tracing::error!(error = %e, "carrying thumbnails over an edit failed");
+        }
+    }
     Ok(Json(MetaResponse {
-        snapshot,
-        etag,
+        snapshot: edited.snapshot,
+        etag: edited.etag,
         editable: true,
     }))
 }

@@ -523,16 +523,17 @@ async fn send(
     (status, serde_json::from_slice(&body).unwrap_or_default())
 }
 
-#[tokio::test]
-async fn generated_thumbnails_are_embedded_as_webp_covers() {
-    let ffmpeg_ok = std::process::Command::new("ffmpeg")
+fn have_ffmpeg() -> bool {
+    std::process::Command::new("ffmpeg")
         .arg("-version")
         .output()
-        .is_ok_and(|o| o.status.success());
-    if !ffmpeg_ok {
-        return;
-    }
-    let mut app = app(&[("amateur/x/photo.jpg".to_owned(), 10)]);
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A library with a photo and a 3 s video, `pro/S/a.mkv`, whose metadata has
+/// been read. Editing is off.
+async fn app_with_video() -> (TestApp, PathBuf) {
+    let app = app(&[("amateur/x/photo.jpg".to_owned(), 10)]);
     let video = app.media.join("pro/S/a.mkv");
     std::fs::create_dir_all(video.parent().unwrap()).unwrap();
     let made = std::process::Command::new("ffmpeg")
@@ -551,6 +552,59 @@ async fn generated_thumbnails_are_embedded_as_webp_covers() {
             .is_some_and(|r| matches!(&r.state, crate::meta::cache::MetaState::Ready(_)))
     })
     .await;
+    (app, video)
+}
+
+/// Sends a GET and returns the raw response.
+async fn get_bytes(app: &TestApp, uri: &str) -> (StatusCode, header::HeaderMap, Vec<u8>) {
+    let req = Request::get(uri)
+        .header(header::HOST, "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router(
+        app.state.clone(),
+        Arc::clone(&app.registry),
+        Arc::clone(&app.search),
+    )
+    .oneshot(req)
+    .await
+    .unwrap();
+    let (parts, body) = resp.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    (parts.status, parts.headers, body.to_vec())
+}
+
+/// Saves `metadata` (and `cover`, an editor cover action) for `pro/S/a.mkv`.
+async fn save_video(
+    app: &TestApp,
+    edit: impl FnOnce(&mut serde_json::Value),
+    cover: serde_json::Value,
+) -> serde_json::Value {
+    let (status, current) = send(app, "GET", "/api/meta/pro/S/a.mkv", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut metadata = current["snapshot"]["metadata"].clone();
+    edit(&mut metadata);
+    let (status, saved) = send(
+        app,
+        "PUT",
+        "/api/meta/pro/S/a.mkv",
+        Some(serde_json::json!({
+            "expected_etag": current["etag"],
+            "metadata": metadata,
+            "cover": cover,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    saved
+}
+
+#[tokio::test]
+async fn generated_thumbnails_are_embedded_as_webp_covers() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let (mut app, _) = app_with_video().await;
 
     let generate = "/api/cover-generate/animated/pro/S/a.mkv";
     let (status, _) = send(&app, "POST", generate, None).await;
@@ -583,22 +637,70 @@ async fn generated_thumbnails_are_embedded_as_webp_covers() {
         assert_eq!(staged["cover"]["mime"], "image/webp");
         assert_eq!(staged["cover"]["animated"], animated);
 
-        let (status, current) = send(&app, "GET", "/api/meta/pro/S/a.mkv", None).await;
-        assert_eq!(status, StatusCode::OK);
-        let (status, saved) = send(
-            &app,
-            "PUT",
-            "/api/meta/pro/S/a.mkv",
-            Some(serde_json::json!({
-                "expected_etag": current["etag"],
-                "metadata": current["snapshot"]["metadata"],
-                "cover": { "action": "set", "token": staged["token"] },
-            })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{variant}: {saved}");
+        let cover = serde_json::json!({ "action": "set", "token": staged["token"] });
+        let saved = save_video(&app, |_| {}, cover).await;
         assert_eq!(saved["snapshot"]["cover"], staged["cover"], "{variant}");
     }
+}
+
+#[tokio::test]
+async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let (mut app, _) = app_with_video().await;
+    app.state.policy = Policy { editing: true };
+    let preview = "/preview/pro/S/a.mkv";
+
+    // A preview made from the video itself, then cached by a grid visit.
+    let (status, headers, made) = get_bytes(&app, preview).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=86400");
+
+    // Embedding a preview as the cover: the grid serves those very bytes.
+    let (_, staged) = send(
+        &app,
+        "POST",
+        "/api/cover-generate/animated/pro/S/a.mkv",
+        None,
+    )
+    .await;
+    let (status, _, embedded) = get_bytes(&app, staged["preview_url"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let cover = serde_json::json!({ "action": "set", "token": staged["token"] });
+    save_video(&app, |_| {}, cover).await;
+    // Until it is copied out, the one made before stands in for it.
+    let (status, headers, body) = get_bytes(&app, preview).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(body, made);
+    let mut body = Vec::new();
+    for _ in 0..100 {
+        let (status, headers, b) = get_bytes(&app, preview).await;
+        assert_eq!(status, StatusCode::OK);
+        if headers[header::CACHE_CONTROL] != "no-store" {
+            body = b;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(body, embedded, "extracted, not made again");
+
+    // A metadata edit keeps the cover and the pictures: the preview is
+    // carried over to the new stamp, not stale while a new one is made.
+    save_video(
+        &app,
+        |m| m["title"] = serde_json::json!("Renamed"),
+        serde_json::json!({ "action": "keep" }),
+    )
+    .await;
+    let (status, headers, body) = get_bytes(&app, preview).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=86400");
+    assert_eq!(body, embedded);
+    let (status, headers, _) = get_bytes(&app, "/thumb/pro/S/a.mkv").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=86400");
 }
 
 #[tokio::test]
