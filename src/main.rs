@@ -317,31 +317,32 @@ async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
     let filter = parse_kind(query.as_deref());
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
-    let Some(listing) = blocking(move || lib.list(&r)).await else {
+    let request = index::PageRequest {
+        order: index::Order::default(),
+        kind: filter,
+        after: None,
+        limit: usize::MAX,
+    };
+    let Some(page) = blocking(move || lib.page(&r, &request)).await else {
         tracing::debug!(path = %rel, "browse directory unavailable");
         return not_found();
     };
+    let mut dirs = Vec::new();
+    let mut files: Vec<FileEntry> = Vec::new();
+    for item in page.items {
+        match item {
+            index::Item::Dir(d) => dirs.push(d),
+            index::Item::File(f) => files.push(f),
+        }
+    }
 
-    let n_videos = listing
-        .files
-        .iter()
-        .filter(|f| f.kind == Kind::Video)
-        .count();
-    let n_photos = listing.files.len() - n_videos;
-    let files: Vec<FileEntry> = listing
-        .files
-        .iter()
-        .filter(|f| filter.is_none_or(|k| f.kind == k))
-        .cloned()
-        .collect();
-
-    tracing::debug!(path = %rel, ?filter, directories = listing.dirs.len(), photos = n_photos, videos = n_videos, shown = files.len(), "directory listed");
+    tracing::debug!(path = %rel, ?filter, directories = dirs.len(), photos = page.photos, videos = page.videos, shown = files.len(), "directory listed");
     views::browse(&views::Browse {
         rel: rel.trim_matches('/'),
-        dirs: &listing.dirs,
+        dirs: &dirs,
         files: &files,
-        n_videos,
-        n_photos,
+        n_videos: page.videos,
+        n_photos: page.photos,
         filter,
     })
     .into_response()

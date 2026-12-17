@@ -1,0 +1,231 @@
+//! The file table: the only copy of per-file data. Everything else (folder
+//! nodes, the search index) refers to files by [`FileId`].
+//!
+//! Ids are stable for as long as a file keeps its path: a rescan that finds
+//! the same `rel` again updates the record in place. A removed id is retired
+//! and only handed out again once every id-holding subscriber of the
+//! [`ChangeFeed`](super::feed::ChangeFeed) has acknowledged the `Removed`
+//! event, so a stale posting can never point at a different file.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
+
+use crate::{
+    library::{FileEntry, Kind},
+    meta::model::{Snapshot, Stamp},
+    text::SortKey,
+};
+
+/// Index of a record in the [`FileTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileId(pub u32);
+
+impl FileId {
+    fn slot(self) -> usize {
+        usize::try_from(self.0).expect("u32 fits in usize")
+    }
+}
+
+/// Embedded metadata of a file, filled in by the background metadata pass.
+#[derive(Clone, Debug, Default)]
+pub enum MetaState {
+    /// Not read yet (or not readable): shown as "pending".
+    #[default]
+    Pending,
+    #[expect(
+        dead_code,
+        reason = "API for the metadata and search tracks, which land separately"
+    )]
+    Ready(Arc<Snapshot>),
+}
+
+impl MetaState {
+    pub fn snapshot(&self) -> Option<&Arc<Snapshot>> {
+        match self {
+            MetaState::Pending => None,
+            MetaState::Ready(s) => Some(s),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FileRecord {
+    /// Path relative to the media root, `/`-separated.
+    pub rel: Arc<str>,
+    pub kind: Kind,
+    pub size: u64,
+    /// mtime and size when the index last saw the file; `None` if the
+    /// filesystem gives no usable mtime.
+    pub stamp: Option<Stamp>,
+    /// When the app first saw the file, in nanoseconds since the Unix epoch.
+    /// Seeded by the index's [`AddedSource`](super::AddedSource); the metadata
+    /// store may replace it with the value it persisted.
+    pub added: i64,
+    /// Collation key of the file name.
+    pub name_key: SortKey,
+    pub meta: MetaState,
+}
+
+impl FileRecord {
+    pub fn name(&self) -> &str {
+        self.rel.rsplit('/').next().unwrap_or(&self.rel)
+    }
+
+    /// The folder holding the file (`""` for the media root).
+    pub fn parent(&self) -> &str {
+        self.rel.rsplit_once('/').map_or("", |(p, _)| p)
+    }
+
+    /// Release date from the embedded metadata (`YYYY`, `YYYY-MM` or
+    /// `YYYY-MM-DD`), if it is known and not empty.
+    pub fn released(&self) -> Option<&str> {
+        self.meta
+            .snapshot()?
+            .metadata
+            .date
+            .as_deref()
+            .filter(|d| !d.is_empty())
+    }
+
+    /// An owned summary, for callers outside the index lock.
+    pub fn entry(&self) -> FileEntry {
+        FileEntry {
+            name: self.name().to_owned(),
+            rel: self.rel.to_string(),
+            kind: self.kind,
+            size: self.size,
+            stamp: self.stamp,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FileTable {
+    slots: Vec<Option<FileRecord>>,
+    by_rel: HashMap<Arc<str>, FileId>,
+    /// Ids that can be reused right away.
+    free: Vec<FileId>,
+    /// Removed ids with the feed generation that announced their removal.
+    retired: VecDeque<(u64, FileId)>,
+}
+
+impl FileTable {
+    pub fn get(&self, id: FileId) -> Option<&FileRecord> {
+        self.slots.get(id.slot())?.as_ref()
+    }
+
+    pub fn id_of(&self, rel: &str) -> Option<FileId> {
+        self.by_rel.get(rel).copied()
+    }
+
+    /// Number of live records.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "API for the metadata and search tracks, which land separately"
+        )
+    )]
+    pub fn len(&self) -> usize {
+        self.by_rel.len()
+    }
+
+    /// Every live record, in id order.
+    pub fn iter(&self) -> impl Iterator<Item = (FileId, &FileRecord)> {
+        self.slots.iter().enumerate().filter_map(|(i, r)| {
+            Some((
+                FileId(u32::try_from(i).expect("ids fit in u32")),
+                r.as_ref()?,
+            ))
+        })
+    }
+
+    pub(super) fn get_mut(&mut self, id: FileId) -> Option<&mut FileRecord> {
+        self.slots.get_mut(id.slot())?.as_mut()
+    }
+
+    /// Stores a record for a path the table doesn't hold yet.
+    pub(super) fn insert(&mut self, record: FileRecord) -> FileId {
+        debug_assert!(!self.by_rel.contains_key(&record.rel));
+        let rel = Arc::clone(&record.rel);
+        let id = if let Some(id) = self.free.pop() {
+            self.slots[id.slot()] = Some(record);
+            id
+        } else {
+            let id = FileId(u32::try_from(self.slots.len()).expect("fewer than 2^32 files"));
+            self.slots.push(Some(record));
+            id
+        };
+        self.by_rel.insert(rel, id);
+        id
+    }
+
+    /// Removes a record. Its id is retired until `generation` is acknowledged
+    /// (see [`FileTable::reclaim`]).
+    pub(super) fn remove(&mut self, id: FileId, generation: u64) -> Option<FileRecord> {
+        let record = self.slots.get_mut(id.slot())?.take()?;
+        self.by_rel.remove(&record.rel);
+        self.retired.push_back((generation, id));
+        Some(record)
+    }
+
+    /// Makes ids retired at or before `acked` reusable.
+    pub(super) fn reclaim(&mut self, acked: u64) {
+        while let Some(&(generation, id)) = self.retired.front() {
+            if generation > acked {
+                break;
+            }
+            self.retired.pop_front();
+            self.free.push(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(rel: &str) -> FileRecord {
+        FileRecord {
+            rel: rel.into(),
+            kind: Kind::Video,
+            size: 1,
+            stamp: None,
+            added: 0,
+            name_key: SortKey::new(rel),
+            meta: MetaState::Pending,
+        }
+    }
+
+    #[test]
+    fn ids_are_reused_only_after_acknowledgement() {
+        let mut t = FileTable::default();
+        let a = t.insert(record("a.mp4"));
+        assert_eq!(t.remove(a, 5).unwrap().rel.as_ref(), "a.mp4");
+        assert!(t.get(a).is_none());
+        assert!(t.id_of("a.mp4").is_none());
+        t.reclaim(4);
+        let b = t.insert(record("b.mp4"));
+        assert_ne!(a, b, "retired id handed out before its removal was seen");
+        t.reclaim(5);
+        let c = t.insert(record("c.mp4"));
+        assert_eq!(a, c);
+        assert_eq!(t.len(), 2);
+        assert_eq!(
+            t.iter().map(|(_, r)| r.name()).collect::<Vec<_>>(),
+            ["c.mp4", "b.mp4"]
+        );
+    }
+
+    #[test]
+    fn record_paths() {
+        let r = record("pro/Studio/clip.mp4");
+        assert_eq!(r.name(), "clip.mp4");
+        assert_eq!(r.parent(), "pro/Studio");
+        let r = record("top.mp4");
+        assert_eq!(r.parent(), "");
+        assert!(r.released().is_none());
+    }
+}

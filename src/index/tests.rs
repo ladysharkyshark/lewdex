@@ -3,83 +3,163 @@ use super::*;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use std::sync::Barrier;
 
-fn file(rel: &str, size: u64) -> FileEntry {
-    FileEntry {
-        name: rel.rsplit('/').next().unwrap().to_string(),
+fn scanned(rel: &str, size: u64) -> ScannedFile {
+    ScannedFile {
         rel: rel.to_string(),
         kind: Kind::from_path(Path::new(rel)).expect("test media extension"),
         size,
         stamp: None,
+        btime_ns: None,
     }
 }
 
-fn node(files: &[(&str, u64)], children: &[&str]) -> Node {
-    let mut node = Node {
-        files: files.iter().map(|(rel, size)| file(rel, *size)).collect(),
-        children: children.iter().map(|s| s.to_string()).collect(),
-        ..Node::default()
-    };
-    node.sort_entries();
-    node
-}
-
-/// A node's path, its files as `(name, size)`, and its child directory names.
+/// A node's path, its files as `(rel, size)`, and its child directory paths.
 type Entry<'a> = (&'a str, &'a [(&'a str, u64)], &'a [&'a str]);
 
-/// The same bottom-up recomputation the scanner uses, without any I/O.
+fn tree(entries: &[Entry<'_>]) -> ScanTree {
+    let mut tree = ScanTree::default();
+    for (path, files, children) in entries {
+        tree.nodes.insert(
+            (*path).to_string(),
+            ScanNode {
+                files: files
+                    .iter()
+                    .map(|(rel, size)| scanned(rel, *size))
+                    .collect(),
+                children: children.iter().map(|s| s.to_string()).collect(),
+            },
+        );
+    }
+    tree
+}
+
+/// Date added in tests: the file size, so orders are easy to predict.
+struct SizeAsAdded;
+
+impl AddedSource for SizeAsAdded {
+    fn added(&self, file: &ScannedFile) -> i64 {
+        i64::try_from(file.size).unwrap()
+    }
+}
+
+/// The same merge the scanner uses, without any I/O.
 fn catalogue(entries: &[Entry<'_>]) -> Catalogue {
     let mut cat = Catalogue::default();
-    for (path, files, children) in entries {
-        cat.nodes.insert((*path).to_string(), node(files, children));
-    }
-    let mut paths: Vec<_> = cat.nodes.keys().cloned().collect();
-    // The root has depth zero; non-root paths have one more component than slashes.
-    // Recompute descendants before ancestors, regardless of HashMap iteration order.
-    paths.sort_by_key(|p| {
-        std::cmp::Reverse(if p.is_empty() {
-            0
-        } else {
-            p.matches('/').count() + 1
-        })
-    });
-    for path in paths {
-        cat.recompute(&path);
-    }
+    cat.replace("", tree(entries));
     cat
 }
 
+fn shared(entries: &[Entry<'_>]) -> Shared {
+    let shared = Shared::new(Box::new(SizeAsAdded));
+    shared.apply(vec![(String::new(), tree(entries))]);
+    shared
+}
+
+struct Listing {
+    dirs: Vec<DirEntry>,
+    files: Vec<FileEntry>,
+}
+
+trait TestExt {
+    fn list(&self, rel: &str) -> Option<Listing>;
+    fn replace(&mut self, rel: &str, tree: ScanTree) -> Vec<Change>;
+}
+
+impl TestExt for Catalogue {
+    fn list(&self, rel: &str) -> Option<Listing> {
+        let node = self.nodes.get(rel)?;
+        Some(Listing {
+            dirs: node
+                .children
+                .iter()
+                .filter_map(|c| self.dir_entry(c))
+                .collect(),
+            files: self.files_in(rel)?,
+        })
+    }
+
+    fn replace(&mut self, rel: &str, tree: ScanTree) -> Vec<Change> {
+        self.replace_subtree(rel, tree, &SizeAsAdded, 1)
+    }
+}
+
+fn cover(cat: &Catalogue, rel: &str) -> Option<String> {
+    let id = cat.nodes.get(rel)?.cover?;
+    Some(cat.files.get(id)?.rel.to_string())
+}
+
+const SAMPLE: &[Entry<'static>] = &[
+    ("", &[], &["amateur", "pro"]),
+    ("amateur", &[], &["amateur/Ada"]),
+    ("amateur/Ada", &[("amateur/Ada/pic.JPG", 12)], &[]),
+    ("pro", &[], &["pro/Empty", "pro/Studio", "pro/Zed"]),
+    ("pro/Empty", &[], &[]),
+    (
+        "pro/Studio",
+        &[("pro/Studio/first.mp4", 20), ("pro/Studio/second.png", 30)],
+        &["pro/Studio/Set"],
+    ),
+    ("pro/Studio/Set", &[("pro/Studio/Set/third.mkv", 40)], &[]),
+    ("pro/Zed", &[("pro/Zed/last.webm", 50)], &[]),
+];
+
+const ONLY: &[Entry<'static>] = &[("", &[], &["pro"]), ("pro", &[("pro/only.mp4", 1)], &[])];
+
 fn sample() -> Catalogue {
-    catalogue(&[
-        ("", &[], &["amateur", "pro"]),
-        ("amateur", &[], &["amateur/Ada"]),
-        ("amateur/Ada", &[("amateur/Ada/pic.JPG", 12)], &[]),
-        ("pro", &[], &["pro/Empty", "pro/Studio", "pro/Zed"]),
-        ("pro/Empty", &[], &[]),
-        (
-            "pro/Studio",
-            &[("pro/Studio/first.mp4", 20), ("pro/Studio/second.png", 30)],
-            &["pro/Studio/Set"],
-        ),
-        ("pro/Studio/Set", &[("pro/Studio/Set/third.mkv", 40)], &[]),
-        ("pro/Zed", &[("pro/Zed/last.webm", 50)], &[]),
-    ])
+    catalogue(SAMPLE)
 }
 
 fn assert_invariants(cat: &Catalogue) {
+    let mut seen = HashSet::new();
     for (path, n) in &cat.nodes {
-        let mut expected = n.files.len();
-        let mut cover = n.files.first().map(|f| f.rel.clone());
+        let record = |id: &FileId| cat.files.get(*id).expect("node ids are live");
+        for id in &n.by_name {
+            assert!(seen.insert(*id), "{id:?} listed twice");
+            assert_eq!(record(id).parent(), path);
+        }
+        let by = |list: &[FileId], key: &dyn Fn(&FileId) -> Vec<u8>| {
+            let mut sorted = n.by_name.clone();
+            sorted.sort_by_key(|id| (key(id), *id));
+            assert_eq!(list, sorted, "order of {path}");
+        };
+        by(&n.by_name, &|id| record(id).name_key.as_bytes().to_vec());
+        by(&n.by_added, &|id| {
+            (record(id).added.cast_unsigned() ^ (1 << 63))
+                .to_be_bytes()
+                .to_vec()
+        });
+        by(&n.by_size, &|id| record(id).size.to_be_bytes().to_vec());
+        let mut expected = n.by_name.len();
+        let mut cover = n.by_name.first().copied();
+        let mut newest = n.by_name.iter().map(|id| record(id).added).max();
+        let mut total: u64 = n.by_name.iter().map(|id| record(id).size).sum();
         for child in &n.children {
             let sub = cat.nodes.get(child).expect("referenced child exists");
             expected += sub.count;
             if cover.is_none() {
-                cover = sub.cover.clone();
+                cover = sub.cover;
             }
-            assert_eq!(child.rsplit_once('/').map_or("", |(p, _)| p), path);
+            newest = newest.max(sub.newest);
+            total += sub.total;
+            assert_eq!(parent_of(child), path);
         }
         assert_eq!(n.count, expected, "count for {path}");
         assert_eq!(n.cover, cover, "cover for {path}");
+        assert_eq!(n.newest, newest, "newest for {path}");
+        assert_eq!(n.total, total, "total for {path}");
+        assert_eq!(
+            n.videos,
+            n.by_name
+                .iter()
+                .filter(|id| record(id).kind == Kind::Video)
+                .count()
+        );
     }
+    assert_eq!(
+        seen.len(),
+        cat.files.len(),
+        "every live file sits in a node"
+    );
 }
 
 #[test]
@@ -99,7 +179,7 @@ fn sorting_is_case_insensitive_for_files_and_directories() {
     assert_eq!(names, ["a.mp4", "B.mp4", "z.mp4"]);
     let names: Vec<_> = listing.dirs.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, ["alpha", "Beta", "zeta"]);
-    assert_eq!(cat.nodes["pro"].cover.as_deref(), Some("pro/a.mp4"));
+    assert_eq!(cover(&cat, "pro").as_deref(), Some("pro/a.mp4"));
     assert_invariants(&cat);
 }
 
@@ -111,7 +191,7 @@ fn cover_uses_first_sorted_nonempty_descendant() {
         ("pro/Alpha", &[("pro/Alpha/a.mp4", 1)], &[]),
         ("pro/empty", &[], &[]),
     ]);
-    assert_eq!(cat.nodes["pro"].cover.as_deref(), Some("pro/Alpha/a.mp4"));
+    assert_eq!(cover(&cat, "pro").as_deref(), Some("pro/Alpha/a.mp4"));
     assert_invariants(&cat);
 }
 
@@ -149,7 +229,7 @@ fn recursive_counts_and_groups_are_distinct() {
 fn direct_file_wins_over_descendant_cover() {
     let cat = sample();
     assert_eq!(
-        cat.nodes["pro/Studio"].cover.as_deref(),
+        cover(&cat, "pro/Studio").as_deref(),
         Some("pro/Studio/first.mp4")
     );
 }
@@ -157,10 +237,7 @@ fn direct_file_wins_over_descendant_cover() {
 #[test]
 fn first_nonempty_child_supplies_cover_when_no_direct_file() {
     let cat = sample();
-    assert_eq!(
-        cat.nodes["pro"].cover.as_deref(),
-        Some("pro/Studio/first.mp4")
-    );
+    assert_eq!(cover(&cat, "pro").as_deref(), Some("pro/Studio/first.mp4"));
 }
 
 #[test]
@@ -224,14 +301,11 @@ fn missing_child_is_not_exposed_by_listing() {
 #[test]
 fn recompute_is_idempotent() {
     let mut cat = sample();
-    let before = (cat.nodes["pro"].count, cat.nodes["pro"].cover.clone());
+    let before = (cat.nodes["pro"].count, cat.nodes["pro"].cover);
     for _ in 0..10 {
         cat.recompute("pro");
     }
-    assert_eq!(
-        (cat.nodes["pro"].count, cat.nodes["pro"].cover.clone()),
-        before
-    );
+    assert_eq!((cat.nodes["pro"].count, cat.nodes["pro"].cover), before);
     assert_invariants(&cat);
 }
 
@@ -275,7 +349,7 @@ fn unicode_and_case_distinct_filenames_remain_distinct() {
 #[test]
 fn replacing_leaf_updates_ancestors_and_cover() {
     let mut cat = sample();
-    let replacement = catalogue(&[(
+    let replacement = tree(&[(
         "pro/Studio/Set",
         &[
             ("pro/Studio/Set/new.mp4", 2),
@@ -283,12 +357,12 @@ fn replacing_leaf_updates_ancestors_and_cover() {
         ],
         &[],
     )]);
-    cat.replace_subtree("pro/Studio/Set", replacement);
+    cat.replace("pro/Studio/Set", replacement);
     assert_eq!(cat.nodes["pro/Studio"].count, 4);
     assert_eq!(cat.nodes["pro"].count, 5);
     assert_eq!(cat.nodes[""].count, 6);
     assert_eq!(
-        cat.nodes["pro/Studio"].cover.as_deref(),
+        cover(&cat, "pro/Studio").as_deref(),
         Some("pro/Studio/first.mp4")
     );
     assert!(
@@ -304,9 +378,9 @@ fn replacing_leaf_updates_ancestors_and_cover() {
 #[test]
 fn replacing_parent_removes_old_descendants() {
     let mut cat = sample();
-    cat.replace_subtree(
+    cat.replace(
         "pro/Studio",
-        catalogue(&[("pro/Studio", &[("pro/Studio/replacement.mp4", 8)], &[])]),
+        tree(&[("pro/Studio", &[("pro/Studio/replacement.mp4", 8)], &[])]),
     );
     assert!(!cat.nodes.contains_key("pro/Studio/Set"));
     assert_eq!(cat.nodes["pro/Studio"].count, 1);
@@ -323,7 +397,7 @@ fn replacing_subtree_does_not_remove_prefix_sibling() {
         ("pro/a", &[("pro/a/one.mp4", 1)], &[]),
         ("pro/ab", &[("pro/ab/two.mp4", 2)], &[]),
     ]);
-    cat.replace_subtree("pro/a", catalogue(&[("pro/a", &[], &[])]));
+    cat.replace("pro/a", tree(&[("pro/a", &[], &[])]));
     assert!(cat.nodes.contains_key("pro/ab"));
     assert_eq!(cat.nodes["pro"].count, 1);
     assert_invariants(&cat);
@@ -332,7 +406,7 @@ fn replacing_subtree_does_not_remove_prefix_sibling() {
 #[test]
 fn replacing_subtree_with_empty_directory_hides_group() {
     let mut cat = sample();
-    cat.replace_subtree("pro/Zed", catalogue(&[("pro/Zed", &[], &[])]));
+    cat.replace("pro/Zed", tree(&[("pro/Zed", &[], &[])]));
     assert_eq!(cat.stats("pro").groups, 1);
     assert_eq!(cat.stats("pro").items, 3);
     assert_invariants(&cat);
@@ -341,9 +415,9 @@ fn replacing_subtree_with_empty_directory_hides_group() {
 #[test]
 fn replacing_direct_file_updates_cover_and_size() {
     let mut cat = sample();
-    cat.replace_subtree(
+    cat.replace(
         "pro/Studio",
-        catalogue(&[
+        tree(&[
             (
                 "pro/Studio",
                 &[("pro/Studio/second.png", 999)],
@@ -353,7 +427,7 @@ fn replacing_direct_file_updates_cover_and_size() {
         ]),
     );
     assert_eq!(
-        cat.nodes["pro/Studio"].cover.as_deref(),
+        cover(&cat, "pro/Studio").as_deref(),
         Some("pro/Studio/second.png")
     );
     assert_eq!(cat.list("pro/Studio").unwrap().files[0].size, 999);
@@ -363,9 +437,9 @@ fn replacing_direct_file_updates_cover_and_size() {
 #[test]
 fn replacing_root_replaces_entire_snapshot() {
     let mut cat = sample();
-    cat.replace_subtree(
+    cat.replace(
         "",
-        catalogue(&[("", &[], &["pro"]), ("pro", &[("pro/only.mp4", 1)], &[])]),
+        tree(&[("", &[], &["pro"]), ("pro", &[("pro/only.mp4", 1)], &[])]),
     );
     assert_eq!(cat.nodes.len(), 2);
     assert_eq!(cat.stats("pro").items, 1);
@@ -377,7 +451,7 @@ fn replacing_root_replaces_entire_snapshot() {
 fn replacing_subtree_does_not_change_unrelated_branch() {
     let mut cat = sample();
     let original = cat.list("amateur/Ada").unwrap().files;
-    cat.replace_subtree("pro/Studio", catalogue(&[("pro/Studio", &[], &[])]));
+    cat.replace("pro/Studio", tree(&[("pro/Studio", &[], &[])]));
     let after = cat.list("amateur/Ada").unwrap().files;
     assert_eq!(original.len(), after.len());
     assert_eq!(original[0].rel, after[0].rel);
@@ -388,19 +462,19 @@ fn replacing_subtree_does_not_change_unrelated_branch() {
 #[test]
 fn replacing_nested_cover_updates_parent_cover() {
     let mut cat = sample();
-    cat.replace_subtree(
+    cat.replace(
         "pro/Studio",
-        catalogue(&[
+        tree(&[
             ("pro/Studio", &[], &["pro/Studio/Set"]),
             ("pro/Studio/Set", &[("pro/Studio/Set/new.webm", 1)], &[]),
         ]),
     );
     assert_eq!(
-        cat.nodes["pro/Studio"].cover.as_deref(),
+        cover(&cat, "pro/Studio").as_deref(),
         Some("pro/Studio/Set/new.webm")
     );
     assert_eq!(
-        cat.nodes["pro"].cover.as_deref(),
+        cover(&cat, "pro").as_deref(),
         Some("pro/Studio/Set/new.webm")
     );
     assert_invariants(&cat);
@@ -573,25 +647,26 @@ fn removal_event_marks_parent_even_if_target_is_gone() {
 
 #[test]
 fn publication_replaces_entire_snapshot() {
-    let shared = RwLock::new(sample());
-    publish(
-        &shared,
-        catalogue(&[("", &[], &["pro"]), ("pro", &[], &[])]),
-    );
-    let cat = shared.read().unwrap();
+    let shared = shared(SAMPLE);
+    shared.apply(vec![(
+        String::new(),
+        tree(&[("", &[], &["pro"]), ("pro", &[], &[])]),
+    )]);
+    let cat = shared.read();
     assert_eq!(cat.stats("pro").items, 0);
     assert!(cat.list("amateur").is_none());
+    assert_eq!(cat.files.len(), 0);
     assert_invariants(&cat);
 }
 
 #[test]
 fn indexed_siblings_are_sorted_and_do_not_include_nested_files() {
-    let (tx, _rx) = mpsc::channel();
+    let (sender, _rx) = mpsc::channel();
     let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::SystemClock);
     let index = LibraryIndex {
-        catalogue: Arc::new(RwLock::new(sample())),
+        shared: Arc::new(shared(SAMPLE)),
         tasks: IndexTasks::new(&clock, || false),
-        _sender: tx,
+        _sender: sender,
     };
     let siblings = index.siblings("pro/Studio").unwrap();
     assert_eq!(
@@ -601,12 +676,53 @@ fn indexed_siblings_are_sorted_and_do_not_include_nested_files() {
     assert!(index.siblings("pro/absent").is_none());
     assert!(index.siblings("pro/Empty").unwrap().is_empty());
     assert_eq!(index.stats("pro").items, 4);
-    assert_eq!(index.list("pro").unwrap().dirs.len(), 2);
+    assert_eq!(index.stats("pro").groups, 2);
+    assert_eq!(index.files().len(), 5);
+}
+
+#[test]
+fn metadata_and_date_added_updates_are_announced() {
+    let (sender, _rx) = mpsc::channel();
+    let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::SystemClock);
+    let index = LibraryIndex {
+        shared: Arc::new(shared(SAMPLE)),
+        tasks: IndexTasks::new(&clock, || false),
+        _sender: sender,
+    };
+    let mut sub = index.feed().subscribe();
+    let first = index
+        .with_files(|t| t.id_of("pro/Studio/first.mp4"))
+        .unwrap();
+    // first.mp4 (added 20) is older than second.png (30); make it the newest.
+    assert!(index.set_added(first, 100));
+    assert!(
+        !index.set_added(first, 100),
+        "unchanged value is not announced"
+    );
+    {
+        let cat = index.shared.read();
+        assert_eq!(cat.nodes["pro/Studio"].newest, Some(100));
+        assert_eq!(cat.nodes["pro"].newest, Some(100));
+        assert_eq!(cat.nodes["pro/Studio"].by_added.last(), Some(&first));
+        assert_invariants(&cat);
+    }
+    assert!(index.set_meta(first, MetaState::Pending));
+    assert!(!index.set_meta(FileId(999), MetaState::Pending));
+    let generations: Vec<_> = std::iter::from_fn(|| sub.try_recv())
+        .map(|b| (b.generation, b.changes.to_vec()))
+        .collect();
+    assert_eq!(
+        generations,
+        [
+            (2, vec![Change::Changed(first)]),
+            (3, vec![Change::Changed(first)])
+        ]
+    );
 }
 
 #[test]
 fn readers_see_only_complete_snapshots() {
-    let shared = Arc::new(RwLock::new(sample()));
+    let shared = Arc::new(shared(SAMPLE));
     let ready = Arc::new(Barrier::new(5));
     let mut handles = Vec::new();
     for _ in 0..4 {
@@ -615,7 +731,7 @@ fn readers_see_only_complete_snapshots() {
         handles.push(thread::spawn(move || {
             ready.wait();
             for _ in 0..500 {
-                let cat = shared.read().unwrap();
+                let cat = shared.read();
                 let count = cat.stats("pro").items;
                 assert!(count == 4 || count == 1);
                 assert_invariants(&cat);
@@ -624,12 +740,8 @@ fn readers_see_only_complete_snapshots() {
     }
     ready.wait();
     for i in 0..100 {
-        let next = if i % 2 == 0 {
-            catalogue(&[("", &[], &["pro"]), ("pro", &[("pro/only.mp4", 1)], &[])])
-        } else {
-            sample()
-        };
-        publish(&shared, next);
+        let next = if i % 2 == 0 { ONLY } else { SAMPLE };
+        shared.apply(vec![(String::new(), tree(next))]);
     }
     for handle in handles {
         handle.join().unwrap();
@@ -681,4 +793,192 @@ fn media_access_events_do_not_trigger_rescans() {
     );
     assert!(dirty.is_empty());
     assert!(!full);
+}
+
+// ---------------------------------------------------------------- model tests
+
+mod model {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::BTreeMap;
+
+    const DIRS: [&str; 7] = [
+        "",
+        "pro",
+        "pro/A",
+        "pro/A/x",
+        "pro/B",
+        "amateur",
+        "amateur/C",
+    ];
+    const NAMES: [&str; 6] = [
+        "a 1.mp4",
+        "a 10.mp4",
+        "A 2.jpg",
+        "b.mkv",
+        "Été.png",
+        "z.webm",
+    ];
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        Add(usize, usize, u64),
+        Remove(usize),
+        Rename(usize, usize, usize),
+        Edit(usize, u64),
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            (0..DIRS.len(), 0..NAMES.len(), 0..4u64).prop_map(|(d, n, s)| Op::Add(d, n, s)),
+            any::<usize>().prop_map(Op::Remove),
+            (any::<usize>(), 0..DIRS.len(), 0..NAMES.len())
+                .prop_map(|(i, d, n)| Op::Rename(i, d, n)),
+            (any::<usize>(), 0..4u64).prop_map(|(i, s)| Op::Edit(i, s)),
+        ]
+    }
+
+    /// Date added from the path (first seen never changes on edits), with ties.
+    struct ByPath;
+
+    impl AddedSource for ByPath {
+        fn added(&self, file: &ScannedFile) -> i64 {
+            i64::try_from(file.rel.len() % 5).unwrap()
+        }
+    }
+
+    fn replace(cat: &mut Catalogue, rel: &str, tree: ScanTree) -> Vec<Change> {
+        cat.replace_subtree(rel, tree, &ByPath, 1)
+    }
+
+    fn join(dir: &str, name: &str) -> String {
+        if dir.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{dir}/{name}")
+        }
+    }
+
+    /// The scan of `rel`'s subtree for a library holding `files`.
+    fn scan_model(files: &BTreeMap<String, u64>, rel: &str) -> ScanTree {
+        let mut tree = ScanTree::default();
+        for dir in DIRS.iter().filter(|d| within(d, rel)) {
+            let children = DIRS
+                .iter()
+                .filter(|c| !c.is_empty() && parent_of(c) == *dir && **c != *dir)
+                .map(|c| (*c).to_owned())
+                .collect();
+            let files = files
+                .iter()
+                .filter(|(f, _)| parent_of(f) == *dir)
+                .map(|(f, size)| scanned(f, *size))
+                .collect();
+            tree.nodes
+                .insert((*dir).to_owned(), ScanNode { files, children });
+        }
+        tree
+    }
+
+    type View = BTreeMap<
+        String,
+        (
+            Vec<String>,
+            Vec<i64>,
+            Vec<u64>,
+            usize,
+            Option<String>,
+            Option<i64>,
+            u64,
+        ),
+    >;
+
+    /// Everything observable about a catalogue, without ids.
+    fn view(cat: &Catalogue) -> View {
+        let rel = |id: &FileId| cat.files.get(*id).unwrap().rel.to_string();
+        let rec = |id: &FileId| cat.files.get(*id).unwrap();
+        cat.nodes
+            .iter()
+            .map(|(path, n)| {
+                (
+                    path.clone(),
+                    (
+                        n.by_name.iter().map(rel).collect(),
+                        n.by_added.iter().map(|id| rec(id).added).collect(),
+                        n.by_size.iter().map(|id| rec(id).size).collect(),
+                        n.count,
+                        n.cover.as_ref().map(rel),
+                        n.newest,
+                        n.total,
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn incremental_updates_match_a_rebuild(ops in prop::collection::vec(op(), 1..40)) {
+            let mut files: BTreeMap<String, u64> = BTreeMap::new();
+            let mut cat = Catalogue::default();
+            replace(&mut cat, "", scan_model(&files, ""));
+            for op in ops {
+                let before: BTreeMap<String, FileId> = files
+                    .keys()
+                    .map(|f| (f.clone(), cat.files.id_of(f).unwrap()))
+                    .collect();
+                let nth = |files: &BTreeMap<String, u64>, i: usize| {
+                    (!files.is_empty()).then(|| files.keys().nth(i % files.len()).unwrap().clone())
+                };
+                let mut dirty = Vec::new();
+                match op {
+                    Op::Add(d, n, size) => {
+                        let rel = join(DIRS[d], NAMES[n]);
+                        dirty.push(DIRS[d].to_owned());
+                        files.insert(rel, size);
+                    }
+                    Op::Remove(i) => if let Some(rel) = nth(&files, i) {
+                        dirty.push(parent_of(&rel).to_owned());
+                        files.remove(&rel);
+                    },
+                    Op::Rename(i, d, n) => if let Some(rel) = nth(&files, i) {
+                        let size = files.remove(&rel).unwrap();
+                        dirty.push(parent_of(&rel).to_owned());
+                        dirty.push(DIRS[d].to_owned());
+                        files.insert(join(DIRS[d], NAMES[n]), size);
+                    },
+                    Op::Edit(i, size) => if let Some(rel) = nth(&files, i) {
+                        dirty.push(parent_of(&rel).to_owned());
+                        files.insert(rel, size);
+                    },
+                }
+                let mut changes = Vec::new();
+                for dir in coalesce(dirty.into_iter().collect()) {
+                    changes.extend(replace(&mut cat, &dir, scan_model(&files, &dir)));
+                }
+                assert_invariants(&cat);
+
+                let mut rebuilt = Catalogue::default();
+                replace(&mut rebuilt, "", scan_model(&files, ""));
+                prop_assert_eq!(view(&cat), view(&rebuilt));
+
+                // Surviving paths keep their ids; the feed names exactly the difference.
+                for (rel, id) in &before {
+                    if files.contains_key(rel) {
+                        prop_assert_eq!(cat.files.id_of(rel), Some(*id));
+                    } else {
+                        prop_assert!(changes.contains(&Change::Removed(*id)));
+                    }
+                }
+                for rel in files.keys().filter(|f| !before.contains_key(*f)) {
+                    prop_assert!(changes.contains(&Change::Added(cat.files.id_of(rel).unwrap())));
+                }
+                let announced = changes.iter().filter(|c| !matches!(c, Change::Changed(_))).count();
+                let expected = before.keys().filter(|f| !files.contains_key(*f)).count()
+                    + files.keys().filter(|f| !before.contains_key(*f)).count();
+                prop_assert_eq!(announced, expected);
+            }
+        }
+    }
 }

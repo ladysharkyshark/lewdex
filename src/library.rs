@@ -8,7 +8,12 @@
 //!
 //! A shared in-memory index serves listings, counts and covers.
 
-use crate::{clock::Clock, index::LibraryIndex, meta::model::Stamp, tasks::library::IndexTasks};
+use crate::{
+    clock::Clock,
+    index::{LibraryIndex, Page, PageRequest},
+    meta::model::Stamp,
+    tasks::library::IndexTasks,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -61,12 +66,10 @@ pub struct DirEntry {
     pub count: usize,
     /// Relative path of a media file to use as the card thumbnail.
     pub cover: Option<String>,
-}
-
-#[derive(Default)]
-pub struct Listing {
-    pub dirs: Vec<DirEntry>,
-    pub files: Vec<FileEntry>,
+    /// Newest date added inside, in nanoseconds since the Unix epoch.
+    pub newest: Option<i64>,
+    /// Total size of the media inside, recursively.
+    pub total: u64,
 }
 
 pub struct Stats {
@@ -122,9 +125,19 @@ impl Library {
         path.is_file().then_some((path, kind))
     }
 
-    pub fn list(&self, rel: &str) -> Option<Listing> {
+    /// One page of a folder's contents; `None` if the folder isn't indexed.
+    pub fn page(&self, rel: &str, request: &PageRequest) -> Option<Page> {
         self.safe_join(rel)?;
-        self.index.list(rel.trim_matches('/'))
+        self.index.page(rel.trim_matches('/'), request)
+    }
+
+    #[expect(
+        dead_code,
+        reason = "API for the metadata and search tracks, which land separately"
+    )]
+    /// The live index: file table, change feed and the hooks that update records.
+    pub fn index(&self) -> &LibraryIndex {
+        &self.index
     }
 
     pub fn siblings(&self, rel: &str) -> Option<Vec<FileEntry>> {

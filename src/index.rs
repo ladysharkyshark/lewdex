@@ -1,115 +1,421 @@
 //! Shared, process-lifetime media catalogue. Only the worker performs directory walks.
 //! HTTP readers take a short read lock and never trigger a scan.
+//!
+//! Per-file data lives once, in the [`FileTable`]; folder [`Node`]s hold
+//! [`FileId`]s in three pre-sorted orders (name, date added, size) plus cached
+//! aggregates (count, cover, newest date added, total size). Every change to
+//! the table is announced on the [`ChangeFeed`].
 use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock, mpsc},
+    sync::{Arc, RwLock, RwLockReadGuard, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::{
     clock::Clock,
-    library::{DirEntry, FileEntry, Kind, Listing, Stats},
+    library::{DirEntry, FileEntry, Kind, Stats},
     meta::model::Stamp,
     tasks::{Outcome, library::IndexTasks},
+    text::SortKey,
 };
+
+mod feed;
+mod page;
+mod table;
+
+#[expect(
+    unused_imports,
+    reason = "API for the metadata and search tracks, which land separately"
+)]
+pub use feed::{Batch, Subscription};
+pub use feed::{Change, ChangeFeed};
+pub use page::{
+    BadCursor, Cursor, Direction, FolderPlacement, Item, Order, Page, PageRequest, Position,
+    SortBy, Tie,
+};
+pub use table::{FileId, FileRecord, FileTable, MetaState};
 
 const MAX_DEPTH: usize = 16;
 const RECONCILE_EVERY: Duration = Duration::from_secs(60 * 60);
 const DEBOUNCE: Duration = Duration::from_millis(500);
 
-#[derive(Clone, Default)]
-struct Node {
-    files: Vec<FileEntry>,
-    children: Vec<String>,
-    count: usize,
-    cover: Option<String>,
+/// A media file as a directory walk found it.
+#[derive(Clone, Debug)]
+pub struct ScannedFile {
+    pub rel: String,
+    pub kind: Kind,
+    pub size: u64,
+    pub stamp: Option<Stamp>,
+    /// Birth time in nanoseconds since the Unix epoch, where the filesystem has one.
+    pub btime_ns: Option<i64>,
 }
 
-impl Node {
-    fn sort_entries(&mut self) {
-        self.files.sort_by_cached_key(|f| f.name.to_lowercase());
-        self.children
-            .sort_by_cached_key(|s| s.rsplit('/').next().unwrap_or(s).to_lowercase());
+/// Decides the date added of a file the index hasn't seen before.
+pub trait AddedSource: Send + Sync {
+    fn added(&self, file: &ScannedFile) -> i64;
+}
+
+/// Birth time, else modification time, else now.
+pub struct FirstSeen(pub Arc<dyn Clock>);
+
+impl AddedSource for FirstSeen {
+    fn added(&self, file: &ScannedFile) -> i64 {
+        file.btime_ns
+            .or_else(|| file.stamp.map(|s| s.mtime_ns))
+            .unwrap_or_else(|| epoch_ns(self.0.now()).unwrap_or(0))
     }
+}
+
+/// Signed nanoseconds since the Unix epoch, as [`Stamp`] counts them.
+pub fn epoch_ns(t: SystemTime) -> Option<i64> {
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos()).ok(),
+        Err(e) => i64::try_from(e.duration().as_nanos()).ok().map(|n| -n),
+    }
+}
+
+/// The result of a directory walk, before it is merged into the catalogue.
+#[derive(Default)]
+struct ScanTree {
+    nodes: HashMap<String, ScanNode>,
+}
+
+#[derive(Default)]
+struct ScanNode {
+    files: Vec<ScannedFile>,
+    children: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct Node {
+    /// Collation key of the folder's own name.
+    name_key: SortKey,
+    /// Direct files, ascending by (name key, id), (added, id) and (size, id).
+    by_name: Vec<FileId>,
+    by_added: Vec<FileId>,
+    by_size: Vec<FileId>,
+    /// Child folder paths, ascending by name key.
+    children: Vec<String>,
+    /// Direct files that are videos.
+    videos: usize,
+    /// Media files in this folder, recursively.
+    count: usize,
+    /// First file by name, else the cover of the first non-empty child.
+    cover: Option<FileId>,
+    /// Newest date added inside, recursively.
+    newest: Option<i64>,
+    /// Total size inside, recursively.
+    total: u64,
 }
 
 #[derive(Default)]
 struct Catalogue {
     nodes: HashMap<String, Node>,
+    files: FileTable,
+}
+
+fn last_segment(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
+fn parent_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(p, _)| p)
+}
+
+fn depth(rel: &str) -> usize {
+    if rel.is_empty() {
+        0
+    } else {
+        rel.matches('/').count() + 1
+    }
+}
+
+impl Node {
+    fn new(name: &str, children: Vec<String>) -> Node {
+        Node {
+            name_key: SortKey::new(name),
+            by_name: Vec::new(),
+            by_added: Vec::new(),
+            by_size: Vec::new(),
+            children,
+            videos: 0,
+            count: 0,
+            cover: None,
+            newest: None,
+            total: 0,
+        }
+    }
 }
 
 impl Catalogue {
-    fn list(&self, rel: &str) -> Option<Listing> {
+    fn dir_entry(&self, rel: &str) -> Option<DirEntry> {
         let node = self.nodes.get(rel)?;
-        let dirs = node
-            .children
-            .iter()
-            .filter_map(|child| {
-                let summary = self.nodes.get(child)?;
-                (summary.count > 0).then(|| DirEntry {
-                    name: child.rsplit('/').next().unwrap_or(child).to_owned(),
-                    rel: child.clone(),
-                    count: summary.count,
-                    cover: summary.cover.clone(),
-                })
-            })
-            .collect();
-        Some(Listing {
-            dirs,
-            files: node.files.clone(),
+        (node.count > 0).then(|| DirEntry {
+            name: last_segment(rel).to_owned(),
+            rel: rel.to_owned(),
+            count: node.count,
+            cover: node
+                .cover
+                .and_then(|id| self.files.get(id))
+                .map(|r| r.rel.to_string()),
+            newest: node.newest,
+            total: node.total,
         })
     }
 
     fn stats(&self, section: &str) -> Stats {
+        let Some(node) = self.nodes.get(section) else {
+            return Stats {
+                items: 0,
+                groups: 0,
+            };
+        };
         Stats {
-            items: self.nodes.get(section).map_or(0, |n| n.count),
-            groups: self.list(section).map_or(0, |l| l.dirs.len()),
+            items: node.count,
+            groups: node
+                .children
+                .iter()
+                .filter(|c| self.nodes.get(*c).is_some_and(|n| n.count > 0))
+                .count(),
         }
     }
 
-    /// Replace a successfully scanned subtree and update all ancestor summaries.
-    /// Callers must not invoke this with a failed or incomplete scan.
-    fn replace_subtree(&mut self, rel: &str, replacement: Catalogue) {
-        self.nodes.retain(|key, _| !within(key, rel));
-        self.nodes.extend(replacement.nodes);
+    /// Direct files of a folder, by name.
+    fn files_in(&self, rel: &str) -> Option<Vec<FileEntry>> {
+        let node = self.nodes.get(rel)?;
+        Some(
+            node.by_name
+                .iter()
+                .filter_map(|id| Some(self.files.get(*id)?.entry()))
+                .collect(),
+        )
+    }
+
+    /// Replaces a successfully scanned subtree, keeping the ids of files whose
+    /// path is unchanged, and updates all ancestor aggregates. Ids of removed
+    /// files are retired at `generation`, which must be the generation the
+    /// returned changes are published as. Callers must not invoke this with a
+    /// failed or incomplete scan.
+    fn replace_subtree(
+        &mut self,
+        rel: &str,
+        tree: ScanTree,
+        source: &dyn AddedSource,
+        generation: u64,
+    ) -> Vec<Change> {
+        let mut old = HashSet::new();
+        self.nodes.retain(|key, node| {
+            let inside = within(key, rel);
+            if inside {
+                old.extend(node.by_name.iter().copied());
+            }
+            !inside
+        });
+
+        let mut changes = Vec::new();
+        let mut paths = Vec::with_capacity(tree.nodes.len());
+        for (path, scanned) in tree.nodes {
+            debug_assert!(within(&path, rel), "{path} is outside {rel}");
+            let mut node = Node::new(last_segment(&path), scanned.children);
+            for file in scanned.files {
+                let id = match self.files.id_of(&file.rel) {
+                    Some(id) if old.remove(&id) => {
+                        let record = self.files.get_mut(id).expect("indexed id is live");
+                        if (record.size, record.stamp, record.kind)
+                            != (file.size, file.stamp, file.kind)
+                        {
+                            record.size = file.size;
+                            record.stamp = file.stamp;
+                            record.kind = file.kind;
+                            changes.push(Change::Changed(id));
+                        }
+                        id
+                    }
+                    // Listed twice by the walk (cannot happen for a real directory).
+                    Some(_) => continue,
+                    None => {
+                        let record = FileRecord {
+                            added: source.added(&file),
+                            name_key: SortKey::new(last_segment(&file.rel)),
+                            rel: file.rel.into(),
+                            kind: file.kind,
+                            size: file.size,
+                            stamp: file.stamp,
+                            meta: MetaState::Pending,
+                        };
+                        let id = self.files.insert(record);
+                        changes.push(Change::Added(id));
+                        id
+                    }
+                };
+                node.by_name.push(id);
+            }
+            self.nodes.insert(path.clone(), node);
+            paths.push(path);
+        }
+
+        let mut removed: Vec<_> = old.into_iter().collect();
+        removed.sort_unstable();
+        for id in removed {
+            if self.files.remove(id, generation).is_some() {
+                changes.push(Change::Removed(id));
+            }
+        }
+
+        // Descendants before ancestors.
+        paths.sort_by_key(|p| std::cmp::Reverse(depth(p)));
+        for path in &paths {
+            self.sort_node(path);
+            self.recompute(path);
+        }
+        self.recompute_ancestors(rel);
+        changes
+    }
+
+    /// Re-sorts a node's file lists and child folders.
+    fn sort_node(&mut self, rel: &str) {
+        let Some(mut node) = self.nodes.remove(rel) else {
+            return;
+        };
+        let files = &self.files;
+        let record = |id: &FileId| files.get(*id).expect("indexed id is live");
+        node.by_name
+            .sort_by(|a, b| (&record(a).name_key, a).cmp(&(&record(b).name_key, b)));
+        node.by_added.clone_from(&node.by_name);
+        node.by_added.sort_by_key(|id| (record(id).added, *id));
+        node.by_size.clone_from(&node.by_name);
+        node.by_size.sort_by_key(|id| (record(id).size, *id));
+        node.videos = node
+            .by_name
+            .iter()
+            .filter(|id| record(id).kind == Kind::Video)
+            .count();
+        node.children
+            .sort_by_cached_key(|c| SortKey::new(last_segment(c)));
+        self.nodes.insert(rel.to_owned(), node);
+    }
+
+    /// Recomputes a node's aggregates from its files and (already current) children.
+    fn recompute(&mut self, rel: &str) {
+        let Some(node) = self.nodes.get(rel) else {
+            return;
+        };
+        let mut count = node.by_name.len();
+        let mut cover = node.by_name.first().copied();
+        let mut newest = node
+            .by_added
+            .last()
+            .and_then(|id| self.files.get(*id))
+            .map(|r| r.added);
+        let mut total: u64 = node
+            .by_name
+            .iter()
+            .filter_map(|id| self.files.get(*id))
+            .map(|r| r.size)
+            .sum();
+        for child in &node.children {
+            if let Some(sub) = self.nodes.get(child) {
+                count += sub.count;
+                if cover.is_none() {
+                    cover = sub.cover;
+                }
+                newest = newest.max(sub.newest);
+                total = total.saturating_add(sub.total);
+            }
+        }
+        if let Some(node) = self.nodes.get_mut(rel) {
+            node.count = count;
+            node.cover = cover;
+            node.newest = newest;
+            node.total = total;
+        }
+    }
+
+    /// Recomputes `rel` and every folder above it.
+    fn recompute_ancestors(&mut self, rel: &str) {
         let mut ancestor = rel;
         loop {
             self.recompute(ancestor);
             if ancestor.is_empty() {
                 break;
             }
-            ancestor = ancestor.rsplit_once('/').map_or("", |(p, _)| p);
+            ancestor = parent_of(ancestor);
         }
     }
 
-    fn recompute(&mut self, rel: &str) {
-        let Some(node) = self.nodes.get(rel) else {
-            return;
+    /// Sets a file's date added, keeping orders and aggregates in step.
+    #[expect(
+        dead_code,
+        reason = "API for the metadata and search tracks, which land separately"
+    )]
+    fn set_added(&mut self, id: FileId, added: i64) -> bool {
+        let Some(record) = self.files.get_mut(id) else {
+            return false;
         };
-        let mut count = node.files.len();
-        let mut cover = node.files.first().map(|f| f.rel.clone());
-        for child in &node.children {
-            if let Some(sub) = self.nodes.get(child) {
-                count += sub.count;
-                if cover.is_none() {
-                    cover = sub.cover.clone();
-                }
-            }
+        if record.added == added {
+            return false;
         }
-        if let Some(node) = self.nodes.get_mut(rel) {
-            node.count = count;
-            node.cover = cover;
+        record.added = added;
+        let parent = record.parent().to_owned();
+        self.sort_node(&parent);
+        self.recompute_ancestors(&parent);
+        true
+    }
+}
+
+/// The catalogue and the feed announcing its changes, shared with the worker.
+struct Shared {
+    catalogue: RwLock<Catalogue>,
+    feed: ChangeFeed,
+    source: Box<dyn AddedSource>,
+}
+
+impl Shared {
+    fn new(source: Box<dyn AddedSource>) -> Self {
+        Self {
+            catalogue: RwLock::new(Catalogue::default()),
+            feed: ChangeFeed::default(),
+            source,
         }
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, Catalogue> {
+        self.catalogue.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Merges finished scans under one lock and announces the changes.
+    fn apply(&self, replacements: Vec<(String, ScanTree)>) {
+        let mut cat = self.catalogue.write().unwrap_or_else(|e| e.into_inner());
+        for (rel, tree) in replacements {
+            cat.files.reclaim(self.feed.acked());
+            let generation = self.feed.generation() + 1;
+            let changes = cat.replace_subtree(&rel, tree, &*self.source, generation);
+            self.feed.publish(changes);
+        }
+    }
+
+    /// Edits one record under the write lock; publishes `Changed` if `edit` says so.
+    #[expect(
+        dead_code,
+        reason = "API for the metadata and search tracks, which land separately"
+    )]
+    fn update(&self, id: FileId, edit: impl FnOnce(&mut Catalogue) -> bool) -> bool {
+        let mut cat = self.catalogue.write().unwrap_or_else(|e| e.into_inner());
+        let changed = edit(&mut cat);
+        if changed {
+            self.feed.publish(vec![Change::Changed(id)]);
+        }
+        changed
     }
 }
 
 pub struct LibraryIndex {
-    catalogue: Arc<RwLock<Catalogue>>,
+    shared: Arc<Shared>,
     tasks: IndexTasks,
     // Retain the sender so the worker stays alive for the lifetime of the index.
     _sender: mpsc::Sender<Message>,
@@ -124,6 +430,16 @@ enum Message {
 
 impl LibraryIndex {
     pub fn start(root: PathBuf, clock: &Arc<dyn Clock>) -> io::Result<Self> {
+        Self::start_with(root, clock, Box::new(FirstSeen(Arc::clone(clock))))
+    }
+
+    /// Like [`LibraryIndex::start`], with dates added for new files coming
+    /// from `source` (for example a store that remembers when it first saw them).
+    pub fn start_with(
+        root: PathBuf,
+        clock: &Arc<dyn Clock>,
+        source: Box<dyn AddedSource>,
+    ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let callback_tx = tx.clone();
         let rescan_tx = tx.clone();
@@ -151,20 +467,21 @@ impl LibraryIndex {
             }
         };
         // Do not publish a partial index if a directory is unreadable.
-        let mut initial = Catalogue::default();
+        let mut initial = ScanTree::default();
         let pass = tasks.scan.start("Initial scan");
         scan(&root, "", 0, &mut initial)?;
+        let shared = Arc::new(Shared::new(source));
+        shared.apply(vec![(String::new(), initial)]);
         pass.finish(Outcome::Ok);
-        let catalogue = Arc::new(RwLock::new(initial));
-        let shared = Arc::clone(&catalogue);
+        let worker = Arc::clone(&shared);
         let worker_tasks = tasks.clone();
         thread::Builder::new()
             .name("media-index".into())
             .spawn(move || {
-                run(root, shared, rx, watcher, worker_tasks);
+                run(root, &worker, rx, watcher, &worker_tasks);
             })?;
         Ok(Self {
-            catalogue,
+            shared,
             tasks,
             _sender: tx,
         })
@@ -174,47 +491,76 @@ impl LibraryIndex {
         &self.tasks
     }
 
-    pub fn list(&self, rel: &str) -> Option<Listing> {
-        self.catalogue
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .list(rel)
-    }
-
     pub fn stats(&self, section: &str) -> Stats {
-        self.catalogue
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .stats(section)
+        self.shared.read().stats(section)
     }
 
     /// Every indexed file, in no particular order.
     pub fn files(&self) -> Vec<FileEntry> {
-        self.catalogue
+        self.shared
             .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .nodes
-            .values()
-            .flat_map(|n| n.files.iter().cloned())
+            .files
+            .iter()
+            .map(|(_, r)| r.entry())
             .collect()
     }
 
+    /// Direct files of a folder, by name.
     pub fn siblings(&self, parent: &str) -> Option<Vec<FileEntry>> {
-        self.catalogue
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .nodes
-            .get(parent)
-            .map(|n| n.files.clone())
+        self.shared.read().files_in(parent)
+    }
+
+    /// One page of a folder's contents.
+    pub fn page(&self, rel: &str, request: &PageRequest) -> Option<Page> {
+        self.shared.read().page(rel, request)
+    }
+
+    /// Runs `f` with read access to the file table. Keep it short: the
+    /// index can't change while `f` runs.
+    #[expect(
+        dead_code,
+        reason = "API for the metadata and search tracks, which land separately"
+    )]
+    pub fn with_files<R>(&self, f: impl FnOnce(&FileTable) -> R) -> R {
+        f(&self.shared.read().files)
+    }
+
+    #[expect(
+        dead_code,
+        reason = "API for the metadata and search tracks, which land separately"
+    )]
+    pub fn feed(&self) -> &ChangeFeed {
+        &self.shared.feed
+    }
+
+    /// Stores a file's metadata and announces it as `Changed`.
+    #[expect(
+        dead_code,
+        reason = "API for the metadata and search tracks, which land separately"
+    )]
+    pub fn set_meta(&self, id: FileId, meta: MetaState) -> bool {
+        self.shared.update(id, |cat| {
+            cat.files.get_mut(id).map(|r| r.meta = meta).is_some()
+        })
+    }
+
+    /// Replaces a file's date added (nanoseconds since the Unix epoch) and
+    /// announces it as `Changed` if it differs.
+    #[expect(
+        dead_code,
+        reason = "API for the metadata and search tracks, which land separately"
+    )]
+    pub fn set_added(&self, id: FileId, added: i64) -> bool {
+        self.shared.update(id, |cat| cat.set_added(id, added))
     }
 }
 
 fn run(
     root: PathBuf,
-    shared: Arc<RwLock<Catalogue>>,
+    shared: &Shared,
     rx: mpsc::Receiver<Message>,
     _watcher: Option<RecommendedWatcher>,
-    tasks: IndexTasks,
+    tasks: &IndexTasks,
 ) {
     let mut next_full = Instant::now() + RECONCILE_EVERY;
     loop {
@@ -224,37 +570,37 @@ fn run(
                 let mut dirty = HashSet::new();
                 let mut full = false;
                 let mut rescan = false;
-                report(&first, &tasks, &mut rescan);
+                report(&first, tasks, &mut rescan);
                 collect(first, &root, &mut dirty, &mut full);
                 // Collect bursts before scanning. No concurrent scans can run.
                 let deadline = Instant::now() + DEBOUNCE;
                 while let Ok(message) =
                     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 {
-                    report(&message, &tasks, &mut rescan);
+                    report(&message, tasks, &mut rescan);
                     collect(message, &root, &mut dirty, &mut full);
                 }
                 if rescan {
                     let run = tasks.rescan.start();
-                    run.finish(reconcile(&root, &shared));
+                    run.finish(reconcile(&root, shared));
                     next_full = Instant::now() + RECONCILE_EVERY;
                 } else if full {
                     let run = tasks
                         .scan
                         .start("Full reconciliation after a watcher error");
-                    run.finish(reconcile(&root, &shared));
+                    run.finish(reconcile(&root, shared));
                     next_full = Instant::now() + RECONCILE_EVERY;
                 } else if !dirty.is_empty() {
                     let run = tasks.scan.start(match dirty.len() {
                         1 => "Update of 1 folder".to_owned(),
                         n => format!("Update of {n} folders"),
                     });
-                    run.finish(refresh(&root, &shared, dirty));
+                    run.finish(refresh(&root, shared, dirty));
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let run = tasks.scan.start("Hourly reconciliation");
-                run.finish(reconcile(&root, &shared));
+                run.finish(reconcile(&root, shared));
                 next_full = Instant::now() + RECONCILE_EVERY;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -276,12 +622,12 @@ fn report(message: &Message, tasks: &IndexTasks, rescan: &mut bool) {
 
 fn collect(message: Message, root: &Path, dirty: &mut HashSet<String>, full: &mut bool) {
     match message {
-        // Handled by `report`.
-        Message::Rescan => {}
         Message::WatchError(error) => {
             tracing::warn!(%error, "filesystem watcher error; scheduling full reconciliation");
             *full = true;
         }
+        // Handled by `report`.
+        Message::Rescan => {}
         Message::Event(event) => {
             // Reading/streaming media must never invalidate the catalogue.
             if matches!(event.kind, notify::EventKind::Access(_)) {
@@ -321,15 +667,11 @@ fn relative(path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn publish(shared: &RwLock<Catalogue>, next: Catalogue) {
-    *shared.write().unwrap_or_else(|e| e.into_inner()) = next;
-}
-
-fn reconcile(root: &Path, shared: &RwLock<Catalogue>) -> Outcome {
-    let mut next = Catalogue::default();
+fn reconcile(root: &Path, shared: &Shared) -> Outcome {
+    let mut next = ScanTree::default();
     match scan(root, "", 0, &mut next) {
         Ok(()) => {
-            publish(shared, next);
+            shared.apply(vec![(String::new(), next)]);
             tracing::debug!("library index reconciled");
             Outcome::Ok
         }
@@ -360,37 +702,28 @@ fn coalesce(dirty: HashSet<String>) -> Vec<String> {
     chosen
 }
 
-fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) -> Outcome {
+fn refresh(root: &Path, shared: &Shared, dirty: HashSet<String>) -> Outcome {
     // A missing directory means its parent must be rescanned to remove the
     // stale child reference. Do not mistake other I/O errors for deletions.
     let mut pending = dirty;
-    let mut replacements = Vec::new();
+    let mut replacements: Vec<(String, ScanTree)> = Vec::new();
     let mut failed = 0_usize;
     while !pending.is_empty() {
         let chosen = coalesce(std::mem::take(&mut pending));
         for rel in chosen {
-            if replacements
-                .iter()
-                .any(|(path, _): &(String, Catalogue)| within(&rel, path))
-            {
+            if replacements.iter().any(|(path, _)| within(&rel, path)) {
                 continue;
             }
-            let depth = if rel.is_empty() {
-                0
-            } else {
-                rel.split('/').count()
-            };
             let path = root.join(&rel);
-            let mut replacement = Catalogue::default();
-            match scan(&path, &rel, depth, &mut replacement) {
+            let mut replacement = ScanTree::default();
+            match scan(&path, &rel, depth(&rel), &mut replacement) {
                 Ok(()) => {
                     // Only a successful ancestor scan can supersede prepared children.
-                    replacements.retain(|(path, _): &(String, Catalogue)| !within(path, &rel));
+                    replacements.retain(|(path, _)| !within(path, &rel));
                     replacements.push((rel, replacement));
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound && !rel.is_empty() => {
-                    let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
-                    pending.insert(parent.to_owned());
+                    pending.insert(parent_of(&rel).to_owned());
                 }
                 Err(error) => {
                     tracing::warn!(path = %path.display(), %error, "index update failed; retaining previous data");
@@ -401,10 +734,7 @@ fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) -> O
     }
     // A whole burst is published under one lock, after all successful scans.
     if !replacements.is_empty() {
-        let mut index = shared.write().unwrap_or_else(|e| e.into_inner());
-        for (rel, replacement) in replacements {
-            index.replace_subtree(&rel, replacement);
-        }
+        shared.apply(replacements);
     }
     match failed {
         0 => Outcome::Ok,
@@ -415,11 +745,11 @@ fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) -> O
     }
 }
 
-fn scan(path: &Path, rel: &str, depth: usize, out: &mut Catalogue) -> io::Result<()> {
+fn scan(path: &Path, rel: &str, depth: usize, out: &mut ScanTree) -> io::Result<()> {
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    let mut node = Node::default();
+    let mut node = ScanNode::default();
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else {
@@ -444,114 +774,153 @@ fn scan(path: &Path, rel: &str, depth: usize, out: &mut Catalogue) -> io::Result
         } else if meta.is_file()
             && let Some(kind) = Kind::from_path(&path)
         {
-            node.files.push(FileEntry {
-                name,
+            node.files.push(ScannedFile {
                 rel: child,
                 kind,
                 size: meta.len(),
                 stamp: Stamp::of(&meta),
+                btime_ns: meta.created().ok().and_then(epoch_ns),
             });
         }
     }
-    node.sort_entries();
     out.nodes.insert(rel.to_owned(), node);
-    out.recompute(rel);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shared_from(base: &Path) -> Shared {
+        let mut tree = ScanTree::default();
+        scan(base, "", 0, &mut tree).unwrap();
+        let shared = Shared::new(Box::new(FirstSeen(Arc::new(crate::clock::SystemClock))));
+        shared.apply(vec![(String::new(), tree)]);
+        shared
+    }
+
     #[test]
     fn aggregates_and_navigates() {
-        let base = std::env::temp_dir().join(format!(
-            "pornvault-index-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
         std::fs::create_dir_all(base.join("pro/studio")).unwrap();
         std::fs::write(base.join("pro/studio/a.mp4"), b"a").unwrap();
         std::fs::create_dir_all(base.join(crate::library::AMATEUR)).unwrap();
-        let mut cat = Catalogue::default();
-        scan(&base, "", 0, &mut cat).unwrap();
+        let shared = shared_from(base);
+        let cat = shared.read();
         assert_eq!(cat.stats(crate::library::PRO).items, 1);
         assert_eq!(
-            cat.list(crate::library::PRO).unwrap().dirs[0]
-                .cover
-                .as_deref(),
+            cat.dir_entry("pro/studio").unwrap().cover.as_deref(),
             Some("pro/studio/a.mp4")
         );
-        assert_eq!(cat.list("pro/studio").unwrap().files.len(), 1);
-        std::fs::remove_dir_all(base).unwrap();
+        assert_eq!(cat.files_in("pro/studio").unwrap().len(), 1);
+        let a = cat.files.id_of("pro/studio/a.mp4").unwrap();
+        assert!(cat.files.get(a).unwrap().added != 0);
     }
 
     #[test]
     fn refresh_updates_ancestor_counts_and_covers() {
-        let base = std::env::temp_dir().join(format!("pornvault-refresh-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
         std::fs::create_dir_all(base.join("pro/studio")).unwrap();
-        let mut initial = Catalogue::default();
-        scan(&base, "", 0, &mut initial).unwrap();
-        let shared = RwLock::new(initial);
-        assert_eq!(shared.read().unwrap().stats("pro").items, 0);
+        let shared = shared_from(base);
+        assert_eq!(shared.read().stats("pro").items, 0);
         std::fs::write(base.join("pro/studio/new.mp4"), b"video").unwrap();
-        refresh(&base, &shared, HashSet::from(["pro/studio".to_owned()]));
-        assert_eq!(shared.read().unwrap().stats("pro").items, 1);
+        refresh(base, &shared, HashSet::from(["pro/studio".to_owned()]));
+        assert_eq!(shared.read().stats("pro").items, 1);
         assert_eq!(
-            shared.read().unwrap().list("pro").unwrap().dirs[0]
+            shared
+                .read()
+                .dir_entry("pro/studio")
+                .unwrap()
                 .cover
                 .as_deref(),
             Some("pro/studio/new.mp4")
         );
         std::fs::remove_file(base.join("pro/studio/new.mp4")).unwrap();
-        refresh(&base, &shared, HashSet::from(["pro/studio".to_owned()]));
-        assert_eq!(shared.read().unwrap().stats("pro").items, 0);
-        std::fs::remove_dir_all(base).unwrap();
+        refresh(base, &shared, HashSet::from(["pro/studio".to_owned()]));
+        assert_eq!(shared.read().stats("pro").items, 0);
+    }
+
+    #[test]
+    fn rescans_keep_ids_and_report_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        std::fs::create_dir_all(base.join("pro")).unwrap();
+        std::fs::write(base.join("pro/keep.mp4"), b"1").unwrap();
+        std::fs::write(base.join("pro/grow.mp4"), b"1").unwrap();
+        std::fs::write(base.join("pro/gone.mp4"), b"1").unwrap();
+        let shared = shared_from(base);
+        let mut sub = shared.feed.subscribe();
+        let id = |rel: &str| shared.read().files.id_of(rel);
+        let (keep, grow, gone) = (
+            id("pro/keep.mp4").unwrap(),
+            id("pro/grow.mp4").unwrap(),
+            id("pro/gone.mp4").unwrap(),
+        );
+        std::fs::write(base.join("pro/grow.mp4"), b"1234").unwrap();
+        std::fs::remove_file(base.join("pro/gone.mp4")).unwrap();
+        std::fs::write(base.join("pro/new.mp4"), b"1").unwrap();
+        reconcile(base, &shared);
+        assert_eq!(id("pro/keep.mp4"), Some(keep));
+        assert_eq!(id("pro/grow.mp4"), Some(grow));
+        let new = id("pro/new.mp4").unwrap();
+        let batch = sub.try_recv().unwrap();
+        let mut changes = batch.changes.to_vec();
+        changes.sort_by_key(|c| format!("{c:?}"));
+        assert_eq!(
+            changes,
+            [
+                Change::Added(new),
+                Change::Changed(grow),
+                Change::Removed(gone)
+            ]
+        );
+        // An unchanged rescan announces nothing.
+        reconcile(base, &shared);
+        assert!(sub.try_recv().is_none());
     }
 
     #[test]
     fn removing_directory_refreshes_parent_without_leaving_orphans() {
-        let base = std::env::temp_dir().join(format!("pornvault-remove-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
         std::fs::create_dir_all(base.join("pro/studio/collection")).unwrap();
         std::fs::write(base.join("pro/studio/collection/a.mp4"), b"a").unwrap();
-        let mut initial = Catalogue::default();
-        scan(&base, "", 0, &mut initial).unwrap();
-        let shared = RwLock::new(initial);
+        let shared = shared_from(base);
         std::fs::remove_dir_all(base.join("pro/studio")).unwrap();
-        refresh(&base, &shared, HashSet::from(["pro/studio".to_owned()]));
-        let snapshot = shared.read().unwrap();
+        refresh(base, &shared, HashSet::from(["pro/studio".to_owned()]));
+        let snapshot = shared.read();
         assert_eq!(snapshot.stats("pro").items, 0);
         assert!(!snapshot.nodes.contains_key("pro/studio"));
         assert!(!snapshot.nodes.contains_key("pro/studio/collection"));
-        drop(snapshot);
-        std::fs::remove_dir_all(base).unwrap();
+        assert_eq!(snapshot.files.len(), 0);
     }
 
     #[test]
     fn failed_reconciliation_keeps_last_good_snapshot() {
-        let base = std::env::temp_dir().join(format!("pornvault-failure-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("media");
         std::fs::create_dir_all(base.join("pro")).unwrap();
         std::fs::write(base.join("pro/a.mp4"), b"video").unwrap();
-        let mut initial = Catalogue::default();
-        scan(&base, "", 0, &mut initial).unwrap();
-        let shared = RwLock::new(initial);
+        let shared = shared_from(&base);
         std::fs::remove_dir_all(&base).unwrap();
         reconcile(&base, &shared);
-        assert_eq!(shared.read().unwrap().stats("pro").items, 1);
+        assert_eq!(shared.read().stats("pro").items, 1);
     }
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+    use crate::tasks::{BackgroundTask, TaskStatus, Triggerable};
 
     #[test]
     fn triggered_rescan_runs_on_the_worker_and_reports_back() {
-        use crate::tasks::{BackgroundTask, TaskStatus, Triggerable};
-
-        let base = std::env::temp_dir().join(format!("pornvault-rescan-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("pro")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("pro")).unwrap();
         let clock: Arc<dyn Clock> = Arc::new(crate::clock::SystemClock);
-        let index = LibraryIndex::start(base.clone(), &clock).unwrap();
+        let index = LibraryIndex::start(tmp.path().to_owned(), &clock).unwrap();
         let tasks = index.tasks();
         assert!(matches!(
             tasks.scan.status(),
@@ -576,8 +945,6 @@ mod tests {
             }
         ));
         tasks.rescan.trigger().unwrap();
-        drop(index);
-        std::fs::remove_dir_all(base).unwrap();
     }
 }
 
