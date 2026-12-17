@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
+mod cachekey;
 mod index;
+mod janitor;
 mod library;
 mod meta;
+mod security;
 mod thumbs;
 mod views;
 
@@ -16,6 +19,7 @@ use axum::{
     body::Body,
     extract::{Path, RawQuery, Request, State},
     http::{HeaderValue, StatusCode, header},
+    middleware,
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -62,6 +66,7 @@ async fn main() -> std::io::Result<()> {
         policy: Policy::from_env(&bind),
     };
     tracing::info!(editing = state.policy.editing, "metadata editing");
+    tokio::spawn(prune_caches(state.clone()));
     let api = meta::api::router(ApiState {
         lib: Arc::clone(&state.lib),
         store: Arc::clone(&state.meta),
@@ -84,7 +89,12 @@ async fn main() -> std::io::Result<()> {
         .route("/static/preview.js", get(preview_js))
         .fallback(|| async { not_found() })
         .with_state(state)
-        .merge(api);
+        .merge(api)
+        .layer(middleware::from_fn_with_state(
+            security::AllowedHosts::from_env(),
+            security::host_guard,
+        ))
+        .layer(middleware::from_fn(security::response_headers));
 
     let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
         tracing::error!(address = %bind, error = %e, "failed to bind listener");
@@ -92,6 +102,21 @@ async fn main() -> std::io::Result<()> {
     })?;
     tracing::info!("listening on http://{bind}");
     axum::serve(listener, app).await
+}
+
+/// Runs the cache janitor now (the index is already scanned) and then hourly.
+async fn prune_caches(app: AppState) {
+    let mut every = tokio::time::interval(janitor::EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let (lib, thumbs, meta) = (
+            Arc::clone(&app.lib),
+            Arc::clone(&app.thumbs),
+            Arc::clone(&app.meta),
+        );
+        blocking(move || janitor::run(&lib, &thumbs, &meta)).await;
+    }
 }
 
 fn env_path(var: &str, default: &str) -> PathBuf {
@@ -339,19 +364,30 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
         tracing::debug!(path = %rel, "thumbnail source unavailable");
         return not_found();
     };
-    // A cover stored in the file (set through the editor) beats a generated frame.
-    let mut cover = None;
-    if kind == Kind::Video
-        && let Ok((snapshot, _)) = app.meta.snapshot(rel.trim_matches('/'), &path).await
-        && snapshot.cover.is_some()
-        && let Ok(Some((c, _))) = app.meta.cover(rel.trim_matches('/'), &path).await
-    {
-        cover = Some(c.bytes);
-    }
-    let mut cached = app.thumbs.get(&path, kind, variant, cover.as_deref()).await;
-    if cached.is_none() && cover.is_some() {
-        // An undecodable stored cover shouldn't leave the card empty.
-        cached = app.thumbs.get(&path, kind, variant, None).await;
+    // A cover stored in the file (set through the editor) beats a generated
+    // frame. The snapshot (a cache lookup) says whether there is one; the
+    // bytes are only read from the file when a thumbnail has to be made.
+    let key = rel.trim_matches('/');
+    let has_cover = kind == Kind::Video
+        && app
+            .meta
+            .snapshot(key, &path)
+            .await
+            .is_ok_and(|(s, _)| s.cover.is_some());
+    let load_cover = async || match app.meta.cover(key, &path).await {
+        Ok(Some((c, _))) => Some(c.bytes),
+        _ => None,
+    };
+    let mut cached = app
+        .thumbs
+        .get_with(&path, kind, variant, has_cover, load_cover)
+        .await;
+    if cached.is_none() && has_cover {
+        // An unreadable or undecodable stored cover shouldn't leave the card empty.
+        cached = app
+            .thumbs
+            .get_with(&path, kind, variant, false, async || None)
+            .await;
     }
     let Some(cached) = cached else {
         tracing::debug!(path = %path.display(), ?variant, "thumbnail unavailable");

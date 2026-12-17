@@ -17,19 +17,23 @@
 //!   spaced clips follow, which the client plays on hover.
 
 use std::{
-    collections::{BTreeMap, hash_map::DefaultHasher},
+    collections::{BTreeMap, HashSet},
     ffi::OsString,
-    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use image::ImageDecoder;
 use tokio::{process::Command, sync::Semaphore};
 
-use crate::library::Kind;
+use crate::{
+    cachekey::Key,
+    janitor::{self, Swept},
+    library::{FileEntry, Kind},
+    meta::model::Stamp,
+};
 
 const THUMB_PX: u32 = 480;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
@@ -103,17 +107,50 @@ impl Thumbs {
     }
 
     #[cfg(test)]
-    /// Cache file for `src`. The still keys are unchanged from before the
-    /// animated variant existed, so upgrading keeps the existing cache.
+    /// Cache file for `src`.
     fn cache_path(&self, src: &Path, kind: Kind, variant: Variant, cover: bool) -> Option<PathBuf> {
         cache_path(&self.dir, self.embedded, src, kind, variant, cover)
     }
 
-    /// Returns the cached thumbnail path, generating it if necessary. `cover`
-    /// (PNG, JPEG or WebP, static or animated: the first frame is used)
-    /// replaces the video's own image as the still, or as the first frame of
-    /// the animation. `None` if it cannot be made, including
-    /// [`Variant::Animated`] for a photo.
+    /// Deletes every cache file that none of `files` maps to (see
+    /// [`crate::janitor`]), expired failure markers, and abandoned temp files.
+    pub fn prune(&self, files: &[(PathBuf, FileEntry)]) -> Swept {
+        let mut current = HashSet::new();
+        for (path, f) in files {
+            let Some(stamp) = f.stamp else { continue };
+            let mut add = |variant, cover| {
+                current.insert(file_name(
+                    path,
+                    stamp,
+                    f.kind,
+                    variant,
+                    cover,
+                    self.embedded,
+                ));
+            };
+            add(Variant::Still, false);
+            if f.kind == Kind::Video {
+                // A stored cover may or may not exist; keeping both costs nothing.
+                add(Variant::Still, true);
+                add(Variant::Animated, false);
+                add(Variant::Animated, true);
+            }
+        }
+        janitor::sweep_dir(&self.dir, |name, age| {
+            if name.contains(".tmp.") {
+                return age > janitor::TEMP_GRACE;
+            }
+            match name.strip_suffix(".failed") {
+                Some(base) if current.contains(base) => age > FAILURE_TTL,
+                Some(_) => age > janitor::ORPHAN_GRACE.min(FAILURE_TTL),
+                None if current.contains(name) => false,
+                None => age > janitor::ORPHAN_GRACE,
+            }
+        })
+    }
+
+    /// [`Thumbs::get_with`] for callers that already hold the cover bytes.
+    #[cfg(test)]
     pub async fn get(
         &self,
         src: &Path,
@@ -121,31 +158,58 @@ impl Thumbs {
         variant: Variant,
         cover: Option<&[u8]>,
     ) -> Option<PathBuf> {
+        self.get_with(src, kind, variant, cover.is_some(), async || {
+            cover.map(<[u8]>::to_vec)
+        })
+        .await
+    }
+
+    /// Returns the cached thumbnail path, generating it if necessary.
+    ///
+    /// `has_cover` says whether a stored cover (PNG, JPEG or WebP, static or
+    /// animated: the first frame is used) replaces the video's own image as
+    /// the still, or as the first frame of the animation. Its bytes are only
+    /// fetched, with `load_cover`, when the thumbnail has to be made: reading
+    /// a cover means parsing the container, which a cache hit should not pay
+    /// for. `None` if it cannot be made, if `load_cover` comes back empty, or
+    /// for [`Variant::Animated`] of a photo.
+    pub async fn get_with(
+        &self,
+        src: &Path,
+        kind: Kind,
+        variant: Variant,
+        has_cover: bool,
+        load_cover: impl AsyncFnOnce() -> Option<Vec<u8>>,
+    ) -> Option<PathBuf> {
         if variant == Variant::Animated && kind != Kind::Video {
             return None;
         }
-        let (dir, embedded, source, has_cover) = (
-            self.dir.clone(),
-            self.embedded,
-            src.to_owned(),
-            cover.is_some(),
-        );
-        let (out, exists) = blocking(move || {
+        let (dir, embedded, source) = (self.dir.clone(), self.embedded, src.to_owned());
+        let (out, state) = blocking(move || {
             let out = cache_path(&dir, embedded, &source, kind, variant, has_cover)?;
-            let exists = out.is_file();
-            Some((out, exists))
+            let state = Cached::of(&out);
+            Some((out, state))
         })
         .await??;
-        if exists {
-            tracing::trace!(path = %src.display(), ?variant, "thumbnail cache hit");
-            return Some(out);
+        match state {
+            Cached::Hit => {
+                tracing::trace!(path = %src.display(), ?variant, "thumbnail cache hit");
+                return Some(out);
+            }
+            Cached::Failed => {
+                tracing::trace!(path = %src.display(), ?variant, "thumbnail failed recently");
+                return None;
+            }
+            Cached::Miss => {}
         }
         tracing::debug!(path = %src.display(), ?kind, ?variant, "thumbnail cache miss");
         let _permit = self.permits.acquire().await.ok()?;
+        // Another request may have finished (or failed) while we waited.
         let probe = out.clone();
-        if blocking(move || probe.is_file()).await? {
-            tracing::trace!(path = %src.display(), ?variant, "thumbnail cache hit");
-            return Some(out); // another request finished while we waited
+        match blocking(move || Cached::of(&probe)).await? {
+            Cached::Hit => return Some(out),
+            Cached::Failed => return None,
+            Cached::Miss => {}
         }
 
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -155,10 +219,21 @@ impl Thumbs {
             .replacen('.', &format!(".{n}.tmp."), 1);
         let tmp = self.dir.join(name);
 
-        let ok = match (variant, kind, cover) {
-            (Variant::Animated, _, cover) => animated(src, &tmp, self.embedded, cover).await,
+        let cover = if has_cover {
+            let Some(bytes) = load_cover().await else {
+                tracing::debug!(path = %src.display(), "stored cover could not be read");
+                return None;
+            };
+            Some(bytes)
+        } else {
+            None
+        };
+        let outcome = match (variant, kind, cover) {
+            (Variant::Animated, _, cover) => {
+                animated(src, &tmp, self.embedded, cover.as_deref()).await
+            }
             (Variant::Still, _, Some(bytes)) => {
-                let (bytes, t) = (bytes.to_vec(), tmp.clone());
+                let t = tmp.clone();
                 image_job(src, "cover thumbnail", move || cover_thumb(&bytes, &t)).await
             }
             (Variant::Still, Kind::Photo, None) if is_avif(src) => avif_thumb(src, &tmp).await,
@@ -169,8 +244,8 @@ impl Thumbs {
             (Variant::Still, Kind::Video, None) => video_thumb(src, &tmp, self.embedded).await,
         };
 
-        if ok {
-            match std::fs::rename(&tmp, &out) {
+        match outcome {
+            Outcome::Done => match std::fs::rename(&tmp, &out) {
                 Ok(()) => {
                     tracing::info!(path = %src.display(), ?kind, ?variant, "thumbnail generated");
                     return Some(out);
@@ -178,11 +253,65 @@ impl Thumbs {
                 Err(e) => {
                     tracing::error!(path = %out.display(), error = %e, "cannot publish thumbnail")
                 }
+            },
+            // Remember it, so a broken file doesn't cost an ffmpeg run (up to
+            // minutes, holding a permit) on every page load.
+            Outcome::Failed => {
+                if let Err(e) = std::fs::write(failure_marker(&out), b"") {
+                    tracing::debug!(path = %out.display(), error = %e, "cannot record thumbnail failure");
+                }
             }
+            // Not the file's fault (no ffmpeg): try again next time.
+            Outcome::Unavailable => {}
         }
         remove_temp(&tmp);
         None
     }
+}
+
+/// How long a failed thumbnail is not retried. Editing or replacing the
+/// source changes its cache key, so it is retried at once regardless.
+const FAILURE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What the cache holds for one key.
+enum Cached {
+    Hit,
+    /// Generating it failed less than [`FAILURE_TTL`] ago.
+    Failed,
+    Miss,
+}
+
+impl Cached {
+    fn of(out: &Path) -> Cached {
+        if out.is_file() {
+            return Cached::Hit;
+        }
+        let recent = std::fs::metadata(failure_marker(out))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < FAILURE_TTL);
+        if recent { Cached::Failed } else { Cached::Miss }
+    }
+}
+
+/// `<key>.jpg` -> `<key>.jpg.failed`: an empty file whose mtime is when
+/// making `<key>.jpg` last failed.
+fn failure_marker(out: &Path) -> PathBuf {
+    let mut name = out.as_os_str().to_owned();
+    name.push(".failed");
+    PathBuf::from(name)
+}
+
+/// How making a thumbnail went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Done,
+    /// The source can't be made into a thumbnail (undecodable, bad seek,
+    /// timeout). Recorded, so it is not retried for a while.
+    Failed,
+    /// A tool is missing; nothing to remember about the file.
+    Unavailable,
 }
 
 /// Runs blocking work (file I/O, image decoding) off the async workers.
@@ -199,14 +328,14 @@ async fn image_job(
     src: &Path,
     what: &str,
     f: impl FnOnce() -> image::ImageResult<()> + Send + 'static,
-) -> bool {
+) -> Outcome {
     match blocking(f).await {
-        Some(Ok(())) => true,
+        Some(Ok(())) => Outcome::Done,
         Some(Err(e)) => {
             tracing::warn!(path = %src.display(), error = %e, "{what} failed");
-            false
+            Outcome::Failed
         }
-        None => false,
+        None => Outcome::Failed,
     }
 }
 
@@ -230,37 +359,44 @@ fn cache_path(
     let meta = std::fs::metadata(src).map_err(|e| {
         tracing::warn!(path = %src.display(), error = %e, "cannot read thumbnail source metadata");
     }).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    let mut h = DefaultHasher::new();
-    src.hash(&mut h);
-    mtime.hash(&mut h);
-    meta.len().hash(&mut h);
-    // Changing the strategy (or toggling embedded covers) must not keep
-    // serving thumbnails made the old way. A stored cover lives in the
-    // file, so editing it changes mtime/size and with them the key.
-    let ext = match (variant, cover) {
-        (Variant::Still, true) => {
-            COVER_KEY_TAG.hash(&mut h);
-            "jpg"
-        }
-        (Variant::Still, false) => {
-            if kind == Kind::Video {
-                (VIDEO_CACHE_VERSION, embedded).hash(&mut h);
-            }
-            "jpg"
-        }
-        (Variant::Animated, cover) => {
-            (ANIM_KEY_TAG, cover, embedded).hash(&mut h);
-            "webp"
-        }
-    };
-    Some(dir.join(format!("{:016x}.{ext}", h.finish())))
+    let stamp = Stamp::of(&meta)?;
+    Some(dir.join(file_name(src, stamp, kind, variant, cover, embedded)))
 }
+
+/// The cache file name for one thumbnail of `src` as it is at `stamp`
+/// (mtime and size: replacing or editing the file changes the name).
+/// Changing the strategy (or toggling embedded covers) must not keep serving
+/// thumbnails made the old way, so those are part of it too. A stored cover
+/// lives in the file, so editing it changes the stamp as well.
+pub fn file_name(
+    src: &Path,
+    stamp: Stamp,
+    kind: Kind,
+    variant: Variant,
+    cover: bool,
+    embedded: bool,
+) -> String {
+    let key = Key::new("thumb")
+        .os_str(src.as_os_str())
+        .i64(stamp.mtime_ns)
+        .u64(stamp.size);
+    let (key, ext) = match (variant, cover) {
+        (Variant::Still, true) => (key.str(COVER_KEY_TAG), "jpg"),
+        (Variant::Still, false) if kind == Kind::Video => (
+            key.str("video")
+                .u64(VIDEO_CACHE_VERSION.into())
+                .u64(embedded.into()),
+            "jpg",
+        ),
+        (Variant::Still, false) => (key.str("photo"), "jpg"),
+        (Variant::Animated, cover) => (
+            key.str(ANIM_KEY_TAG).u64(cover.into()).u64(embedded.into()),
+            "webp",
+        ),
+    };
+    format!("{}.{ext}", key.finish())
+}
+
 fn photo_thumb(src: &Path, dst: &Path) -> image::ImageResult<()> {
     let mut decoder = image::ImageReader::open(src)?
         .with_guessed_format()?
@@ -291,7 +427,7 @@ fn fit_filter() -> String {
 
 /// AVIF photo thumbnail: the first frame (animated AVIFs have several), fitted
 /// like a cover. ffmpeg applies the image's rotation itself.
-async fn avif_thumb(src: &Path, dst: &Path) -> bool {
+async fn avif_thumb(src: &Path, dst: &Path) -> Outcome {
     let filter = fit_filter();
     match ffmpeg(
         src,
@@ -301,11 +437,11 @@ async fn avif_thumb(src: &Path, dst: &Path) -> bool {
     )
     .await
     {
-        Run::Done => true,
-        Run::NoFfmpeg => false,
+        Run::Done => Outcome::Done,
+        Run::NoFfmpeg => Outcome::Unavailable,
         Run::Failed => {
             tracing::warn!(path = %src.display(), "AVIF thumbnail failed");
-            false
+            Outcome::Failed
         }
     }
 }
@@ -459,7 +595,7 @@ async fn run_ffmpeg(args: &[OsString], src: &Path, dst: &Path, timeout: Duration
 /// Video thumbnail: embedded cover if allowed and present, else a frame from
 /// the middle of the video, else (unknown duration, or the seek produced no
 /// frame) a frame from the start.
-async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool) -> bool {
+async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool) -> Outcome {
     let probe = probe(src).await;
 
     if use_embedded && let Some(idx) = probe.cover_stream {
@@ -476,9 +612,9 @@ async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool) -> bool {
         {
             Run::Done => {
                 tracing::debug!(path = %src.display(), "thumbnail strategy succeeded");
-                return true;
+                return Outcome::Done;
             }
-            Run::NoFfmpeg => return false,
+            Run::NoFfmpeg => return Outcome::Unavailable,
             Run::Failed => {
                 tracing::warn!(
                     "embedded cover unusable in {}; generating a frame instead",
@@ -509,14 +645,14 @@ async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool) -> bool {
         {
             Run::Done => {
                 tracing::debug!(path = %src.display(), "thumbnail strategy succeeded");
-                return true;
+                return Outcome::Done;
             }
-            Run::NoFfmpeg => return false,
+            Run::NoFfmpeg => return Outcome::Unavailable,
             Run::Failed => {}
         }
     }
     tracing::warn!(path = %src.display(), "all video thumbnail strategies failed");
-    false
+    Outcome::Failed
 }
 
 /// Where the first frame of an animated preview (its static image) comes from.
@@ -646,7 +782,7 @@ fn cover_frame(cover: &[u8], dst: &Path, p: Preview) -> image::ImageResult<()> {
 /// Animated preview of `src` at `dst`; see the module docs. If the planned
 /// clips fail (e.g. a broken index), falls back to one clip from the start
 /// with no separate poster.
-async fn animated(src: &Path, dst: &Path, use_embedded: bool, cover: Option<&[u8]>) -> bool {
+async fn animated(src: &Path, dst: &Path, use_embedded: bool, cover: Option<&[u8]>) -> Outcome {
     let probe = probe(src).await;
     let cover_png = dst.with_extension("cover.png");
     let poster = match cover {
@@ -656,6 +792,7 @@ async fn animated(src: &Path, dst: &Path, use_embedded: bool, cover: Option<&[u8
                 cover_frame(&bytes, &png, PREVIEW)
             })
             .await
+            .eq(&Outcome::Done)
             .then(|| Poster::Image(cover_png.clone()))
         }
         None => None,
@@ -678,25 +815,28 @@ async fn animated(src: &Path, dst: &Path, use_embedded: bool, cover: Option<&[u8
             clips: plan_clips(None, PREVIEW),
         },
     ];
-    let mut ok = false;
+    let mut outcome = Outcome::Failed;
     for plan in &plans {
         let args = preview_args(src, probe.video_stream, plan, PREVIEW);
         match run_ffmpeg(&args, src, dst, ANIM_TIMEOUT).await {
             Run::Done => {
-                ok = true;
+                outcome = Outcome::Done;
                 break;
             }
-            Run::NoFfmpeg => break,
+            Run::NoFfmpeg => {
+                outcome = Outcome::Unavailable;
+                break;
+            }
             Run::Failed => tracing::debug!(path = %src.display(), ?plan, "preview plan failed"),
         }
     }
     if cover.is_some() {
         remove_temp(&cover_png);
     }
-    if !ok {
+    if outcome == Outcome::Failed {
         tracing::warn!(path = %src.display(), "animated preview failed");
     }
-    ok
+    outcome
 }
 
 #[cfg(test)]
@@ -1061,6 +1201,136 @@ mod tests {
             g > 200 && r < 60 && b < 60,
             "expected green middle frame, got {r},{g},{b}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Creates `dir/name`, last modified `age` ago.
+    fn aged(dir: &Path, name: &str, age: Duration) {
+        let p = dir.join(name);
+        std::fs::write(&p, b"x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    #[test]
+    fn prune_keeps_current_entries_and_drops_the_rest() {
+        let dir = scratch("prune");
+        let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
+        let cache = dir.join("cache");
+        let stamp = Stamp {
+            mtime_ns: 1_700_000_000_000_000_000,
+            size: 1234,
+        };
+        let src = PathBuf::from("/media/pro/S/clip.mp4");
+        let entry = FileEntry {
+            name: "clip.mp4".into(),
+            rel: "pro/S/clip.mp4".into(),
+            kind: Kind::Video,
+            size: stamp.size,
+            stamp: Some(stamp),
+        };
+        let name = |variant, cover, embedded| {
+            file_name(&src, stamp, Kind::Video, variant, cover, embedded)
+        };
+        let old = Duration::from_secs(3 * 24 * 60 * 60);
+        let fresh = Duration::from_secs(60);
+
+        let keep = [
+            name(Variant::Still, false, true),
+            name(Variant::Still, true, true),
+            name(Variant::Animated, false, true),
+            name(Variant::Animated, true, true),
+            // Recent failure of a current key.
+            format!("{}.failed", name(Variant::Animated, true, true)),
+            // Too young to judge: the index may not have caught up yet.
+            "0123456789abcdef0123456789abcdef.jpg".to_owned(),
+            "0123456789abcdef.7.tmp.jpg".to_owned(),
+        ];
+        for (i, n) in keep.iter().enumerate() {
+            aged(&cache, n, if i < 4 { old } else { fresh });
+        }
+        let doomed = [
+            // Made with embedded covers off, which no longer applies.
+            name(Variant::Still, false, false),
+            // A file that is gone, or an older version of this one.
+            "ffffffffffffffffffffffffffffffff.webp".to_owned(),
+            "ffffffffffffffffffffffffffffffff.webp.failed".to_owned(),
+            // Old-style 64-bit key.
+            "0123456789abcdef.jpg".to_owned(),
+            // Abandoned temp file.
+            "0123456789abcdef.3.tmp.cover.png".to_owned(),
+        ];
+        for n in &doomed {
+            aged(&cache, n, old);
+        }
+        // An expired failure marker of a current key goes, its key stays.
+        aged(
+            &cache,
+            &format!("{}.failed", name(Variant::Still, false, true)),
+            FAILURE_TTL + fresh,
+        );
+
+        let swept = thumbs.prune(&[(src.clone(), entry)]);
+        assert_eq!(swept.files, doomed.len() + 1);
+        let mut left: Vec<String> = std::fs::read_dir(&cache)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut want = keep.to_vec();
+        want.sort();
+        assert_eq!(left, want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failures_are_remembered_for_a_while() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = scratch("fail");
+        let broken = dir.join("broken.mp4");
+        std::fs::write(&broken, b"not a video at all").unwrap();
+        let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
+        assert!(
+            thumbs
+                .get(&broken, Kind::Video, Variant::Still, None)
+                .await
+                .is_none()
+        );
+
+        let out = thumbs
+            .cache_path(&broken, Kind::Video, Variant::Still, false)
+            .unwrap();
+        let marker = failure_marker(&out);
+        assert!(marker.is_file(), "failure recorded");
+        assert!(matches!(Cached::of(&out), Cached::Failed));
+        // A second request is answered from the marker: ffmpeg would rewrite it.
+        let stamp = std::fs::metadata(&marker).unwrap().modified().unwrap();
+        assert!(
+            thumbs
+                .get(&broken, Kind::Video, Variant::Still, None)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap().modified().unwrap(),
+            stamp
+        );
+
+        // Once the marker is old enough, it is tried again.
+        let old = std::time::SystemTime::now() - FAILURE_TTL - Duration::from_secs(1);
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(matches!(Cached::of(&out), Cached::Miss));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

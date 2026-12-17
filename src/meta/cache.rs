@@ -5,13 +5,18 @@
 //! unreadable disk entry is simply re-parsed and overwritten.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    cachekey::Key,
+    janitor::{self, Swept},
+};
 
 use super::{
     MetaError,
@@ -41,14 +46,6 @@ pub struct MetaCache {
     mem: RwLock<HashMap<String, Entry>>,
 }
 
-/// FNV-1a: unlike `DefaultHasher` its output is stable across Rust versions, so
-/// the on-disk cache survives a toolchain upgrade.
-fn fnv1a(s: &str) -> u64 {
-    s.bytes().fold(0xcbf29ce484222325, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-    })
-}
-
 impl MetaCache {
     pub fn new(dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
@@ -58,8 +55,28 @@ impl MetaCache {
         })
     }
 
-    fn disk_path(&self, rel: &str) -> PathBuf {
-        self.dir.join(format!("{:016x}.json", fnv1a(rel)))
+    fn disk_path(&self, rel: &str, stamp: Stamp) -> PathBuf {
+        self.dir.join(disk_name(rel, stamp))
+    }
+
+    /// Drops every entry, in memory and on disk, that isn't for one of
+    /// `current` (relative path and stamp) as it is now; see [`crate::janitor`].
+    pub fn prune(&self, current: &HashMap<String, Stamp>) -> Swept {
+        self.mem
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|rel, e| current.get(rel) == Some(&e.stamp));
+        let names: HashSet<String> = current
+            .iter()
+            .map(|(rel, stamp)| disk_name(rel, *stamp))
+            .collect();
+        janitor::sweep_dir(&self.dir, |name, age| {
+            if name.ends_with(".tmp") {
+                age > janitor::TEMP_GRACE
+            } else {
+                !names.contains(name) && age > janitor::ORPHAN_GRACE
+            }
+        })
     }
 
     /// Returns the snapshot for `path` (blocking: stat, maybe a disk read, maybe a parse).
@@ -95,7 +112,7 @@ impl MetaCache {
     }
 
     fn load_disk(&self, rel: &str, stamp: Stamp) -> Option<Snapshot> {
-        let bytes = fs::read(self.disk_path(rel)).ok()?;
+        let bytes = fs::read(self.disk_path(rel, stamp)).ok()?;
         let e: DiskEntry = serde_json::from_slice(&bytes).ok()?;
         (e.version == VERSION && e.rel == rel && e.stamp == stamp).then_some(e.snapshot)
     }
@@ -108,7 +125,7 @@ impl MetaCache {
             snapshot: snapshot.clone(),
         })
         .map_err(io::Error::other)?;
-        let dst = self.disk_path(rel);
+        let dst = self.disk_path(rel, stamp);
         let tmp = dst.with_extension(format!("json.{}.tmp", std::process::id()));
         fs::write(&tmp, json)?;
         fs::rename(&tmp, &dst).inspect_err(|_| {
@@ -117,7 +134,61 @@ impl MetaCache {
     }
 }
 
+/// A snapshot is only valid for one version of a file, so the stamp is part
+/// of the name: an edited file's old entry is an orphan the janitor removes.
+fn disk_name(rel: &str, stamp: Stamp) -> String {
+    let key = Key::new("meta")
+        .str(rel)
+        .i64(stamp.mtime_ns)
+        .u64(stamp.size);
+    format!("{}.json", key.finish())
+}
+
 pub fn stamp_of(path: &Path) -> Result<Stamp, MetaError> {
     let meta = fs::metadata(path)?;
     Stamp::of(&meta).ok_or_else(|| MetaError::Io(io::Error::other("file has no usable mtime")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn prune_drops_entries_of_gone_or_changed_files() {
+        let dir = std::env::temp_dir().join(format!("pornvault-metacache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = MetaCache::new(dir.clone()).unwrap();
+        let s = |n| Stamp {
+            mtime_ns: n,
+            size: 10,
+        };
+        let snap = Arc::new(Snapshot::default());
+        cache.put("pro/a.mp4", s(1), Arc::clone(&snap));
+        cache.put("pro/b.mp4", s(1), Arc::clone(&snap)); // edited since: now s(2)
+        cache.put("pro/gone.mp4", s(1), Arc::clone(&snap));
+        // Disk entries are only removed once they are old enough.
+        let long_ago = SystemTime::now() - Duration::from_secs(3 * 60 * 60);
+        for e in fs::read_dir(&dir).unwrap() {
+            fs::File::options()
+                .write(true)
+                .open(e.unwrap().path())
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+
+        let current = HashMap::from([
+            ("pro/a.mp4".to_owned(), s(1)),
+            ("pro/b.mp4".to_owned(), s(2)),
+        ]);
+        let swept = cache.prune(&current);
+        assert_eq!(swept.files, 2);
+        assert!(cache.load_disk("pro/a.mp4", s(1)).is_some());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let mem = cache.mem.read().unwrap();
+        assert_eq!(mem.keys().collect::<Vec<_>>(), ["pro/a.mp4"]);
+        drop(mem);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

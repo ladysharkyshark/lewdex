@@ -269,7 +269,7 @@ pub struct FileInfo {
 // ------------------------------------------------------------------ snapshot
 
 /// `(mtime, size)` of the file a snapshot was made from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Stamp {
     /// Nanoseconds since the Unix epoch (an `i64` is good until the year 2262).
     pub mtime_ns: i64,

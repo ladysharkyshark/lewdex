@@ -11,7 +11,10 @@ use std::{
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::library::{DirEntry, FileEntry, Kind, Listing, Stats};
+use crate::{
+    library::{DirEntry, FileEntry, Kind, Listing, Stats},
+    meta::model::Stamp,
+};
 
 const MAX_DEPTH: usize = 16;
 const RECONCILE_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -166,6 +169,17 @@ impl LibraryIndex {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .stats(section)
+    }
+
+    /// Every indexed file, in no particular order.
+    pub fn files(&self) -> Vec<FileEntry> {
+        self.catalogue
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .nodes
+            .values()
+            .flat_map(|n| n.files.iter().cloned())
+            .collect()
     }
 
     pub fn siblings(&self, parent: &str) -> Option<Vec<FileEntry>> {
@@ -375,6 +389,7 @@ fn scan(path: &Path, rel: &str, depth: usize, out: &mut Catalogue) -> io::Result
                 rel: child,
                 kind,
                 size: meta.len(),
+                stamp: Stamp::of(&meta),
             });
         }
     }

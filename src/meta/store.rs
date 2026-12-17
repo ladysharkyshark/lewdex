@@ -34,6 +34,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use crate::{
+    janitor::{self, Swept},
+    library::FileEntry,
+};
+
 use super::{
     MetaError,
     cache::{MetaCache, stamp_of},
@@ -48,6 +53,9 @@ const STAGED_TTL: Duration = Duration::from_secs(60 * 60);
 
 pub struct MetaStore {
     cache: Arc<MetaCache>,
+    /// Decoding and re-encoding a cover can take several times its pixel
+    /// count in memory; bound how many run at once.
+    ingest_permits: Arc<tokio::sync::Semaphore>,
     stager: Stager,
     staged_dir: PathBuf,
 }
@@ -58,6 +66,7 @@ impl MetaStore {
         fs::create_dir_all(&staged_dir)?;
         Ok(Self {
             cache: Arc::new(MetaCache::new(cache_dir.join("meta"))?),
+            ingest_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             stager: Stager::new(),
             staged_dir,
         })
@@ -154,8 +163,13 @@ impl MetaStore {
     /// Validates and transcodes an uploaded cover and parks it until an edit uses it.
     pub async fn stage(&self, bytes: Vec<u8>) -> Result<(String, CoverInfo), MetaError> {
         let dir = self.staged_dir.clone();
+        let permit = Arc::clone(&self.ingest_permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| MetaError::Io(std::io::Error::other("cover ingestion is shut down")))?;
         blocking(move || {
-            sweep(&dir);
+            let _permit = permit;
+            let _ = sweep(&dir);
             let cover = cover::ingest(bytes)?;
             let info = cover::info_of(&cover.bytes)
                 .ok_or_else(|| MetaError::Invalid("unrecognised image".into()))?;
@@ -168,6 +182,18 @@ impl MetaStore {
             Ok((token, info))
         })
         .await
+    }
+
+    /// Prunes the snapshot cache down to `files` and drops expired staged
+    /// covers; see [`crate::janitor`]. Blocking.
+    pub fn prune(&self, files: &[(PathBuf, FileEntry)]) -> Swept {
+        let current = files
+            .iter()
+            .filter_map(|(_, f)| Some((f.rel.clone(), f.stamp?)))
+            .collect();
+        let mut swept = self.cache.prune(&current);
+        swept += sweep(&self.staged_dir);
+        swept
     }
 
     pub async fn staged(&self, token: &str) -> Option<Cover> {
@@ -218,21 +244,10 @@ fn new_token() -> String {
     format!("{:016x}{:016x}", part(1), part(2))
 }
 
-fn sweep(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > STAGED_TTL);
-        if old {
-            let _ = fs::remove_file(e.path());
-        }
-    }
+/// Staged covers (and the temp files of interrupted uploads) older than
+/// [`STAGED_TTL`].
+fn sweep(dir: &Path) -> Swept {
+    janitor::sweep_dir(dir, |_, age| age > STAGED_TTL)
 }
 
 #[cfg(test)]

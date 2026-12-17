@@ -777,6 +777,7 @@ mod tests {
             rel: "pro/S/p".into(),
             kind,
             size: 1,
+            stamp: None,
         };
         item(&Item {
             rel: &rel,

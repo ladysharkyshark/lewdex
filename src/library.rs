@@ -8,7 +8,7 @@
 //!
 //! A shared in-memory index serves listings, counts and covers.
 
-use crate::index::LibraryIndex;
+use crate::{index::LibraryIndex, meta::model::Stamp};
 use std::path::{Path, PathBuf};
 
 pub const PRO: &str = "pro";
@@ -47,6 +47,9 @@ pub struct FileEntry {
     pub rel: String,
     pub kind: Kind,
     pub size: u64,
+    /// mtime and size when the index last saw it; `None` if the filesystem
+    /// gives no usable mtime.
+    pub stamp: Option<Stamp>,
 }
 
 #[derive(Clone, Debug)]
@@ -130,5 +133,15 @@ impl Library {
 
     pub fn stats(&self, section: &str) -> Stats {
         self.index.stats(section)
+    }
+
+    /// Every indexed media file with its path on disk (the same path
+    /// [`Library::media_file`] resolves it to).
+    pub fn files(&self) -> Vec<(PathBuf, FileEntry)> {
+        self.index
+            .files()
+            .into_iter()
+            .filter_map(|f| Some((self.safe_join(&f.rel)?, f)))
+            .collect()
     }
 }
