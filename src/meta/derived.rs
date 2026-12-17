@@ -57,11 +57,6 @@ impl<'a> PathAttrs<'a> {
         Some(chain_rel(AMATEUR, &chain))
     }
 
-    /// The folder of [`Self::performer`].
-    pub fn performer_rel(&self) -> Option<String> {
-        self.performer.map(|p| chain_rel(AMATEUR, &[p]))
-    }
-
     /// Performers to show and index: the folder's person first, then those
     /// the file names, without repeating the folder's person.
     pub fn performers<'m>(&self, metadata: &'m Metadata) -> Vec<&'m str>
@@ -111,7 +106,6 @@ mod tests {
         assert_eq!(a.performer, Some("Jane Doe"));
         assert_eq!(a.collections, ["Beach", "Day 2"]);
         assert!(a.studios.is_empty());
-        assert_eq!(a.performer_rel().as_deref(), Some("amateur/Jane Doe"));
         assert_eq!(
             a.collection_rel(1).as_deref(),
             Some("amateur/Jane Doe/Beach/Day 2")

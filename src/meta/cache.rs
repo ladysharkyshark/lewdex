@@ -68,16 +68,6 @@ pub struct Record {
     pub state: MetaState,
 }
 
-impl Record {
-    /// The snapshot, if it describes the file as it is at `current`.
-    pub fn ready_at(&self, current: Stamp) -> Option<&Arc<Snapshot>> {
-        match &self.state {
-            MetaState::Ready(s) if self.stamp == Some(current) => Some(s),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 struct Document {
     version: u32,
@@ -230,6 +220,7 @@ impl MetaCache {
         self.generation.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub fn is_dirty(&self) -> bool {
         self.dirty.load(Ordering::Acquire)
     }
@@ -240,6 +231,13 @@ impl MetaCache {
     }
 
     /// Date added, if known.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "for the catalogue and search index, once they land"
+        )
+    )]
     pub fn added(&self, rel: &str) -> Option<SystemTime> {
         self.read().get(rel).map(|r| r.added)
     }
@@ -320,6 +318,13 @@ impl MetaCache {
     /// A receiver told the path of every record that changes or goes away
     /// from now on (edits included), for derived structures such as the
     /// search index.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "for the catalogue and search index, once they land"
+        )
+    )]
     pub fn subscribe(&self) -> mpsc::Receiver<String> {
         let (tx, rx) = mpsc::channel();
         self.subscribers
@@ -488,11 +493,9 @@ mod tests {
         let r = cache.get("pro/a.mp4").unwrap();
         assert_eq!(r.added, at(5));
         assert_eq!(r.stamp, Some(stamp(2)));
-        assert_eq!(
-            r.ready_at(stamp(2)).unwrap().metadata.title.as_deref(),
-            Some("new")
+        assert!(
+            matches!(&r.state, MetaState::Ready(s) if s.metadata.title.as_deref() == Some("new"))
         );
-        assert!(r.ready_at(stamp(1)).is_none(), "stale stamps are not ready");
 
         cache.put("pro/new.mp4", stamp(1), snap("x"));
         assert_eq!(cache.added("pro/new.mp4"), Some(at(1000)));

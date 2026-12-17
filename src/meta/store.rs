@@ -44,12 +44,24 @@ use crate::{
 
 use super::{
     MetaError,
-    cache::{self, MetaCache, stamp_of},
+    cache::{self, MetaCache, MetaState, stamp_of},
     cover,
-    model::{Cover, CoverEdit, CoverInfo, Metadata, Snapshot},
+    model::{Cover, CoverEdit, CoverInfo, Metadata, Snapshot, Stamp},
     stage::Stager,
     write_edited,
 };
+
+/// The answer to [`MetaStore::lookup`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lookup {
+    /// The snapshot and its etag.
+    Ready(Arc<Snapshot>, String),
+    /// Not read yet, or the file changed since.
+    Pending,
+    Unreadable(Arc<str>),
+    /// No metadata support for this file type.
+    Unsupported,
+}
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const STAGED_TTL: Duration = Duration::from_secs(60 * 60);
@@ -99,23 +111,35 @@ impl MetaStore {
         &self.cache
     }
 
-    /// Snapshot + etag for a file.
-    pub async fn snapshot(
-        &self,
-        rel: &str,
-        path: &Path,
-    ) -> Result<(Arc<Snapshot>, String), MetaError> {
-        let (cache, rel, path) = (Arc::clone(&self.cache), rel.to_owned(), path.to_owned());
-        blocking(move || {
-            let stamp = stamp_of(&path)?;
-            if let Some(s) = cache.get(&rel).as_ref().and_then(|r| r.ready_at(stamp)) {
-                return Ok((Arc::clone(s), stamp.etag()));
+    /// What the metadata pass knows about `rel`, for the file as it is at
+    /// `current` (its stamp right now, if the caller has it). Memory only:
+    /// nothing is read, and a file the pass hasn't caught up with is pending.
+    pub fn lookup(&self, rel: &str, current: Option<Stamp>) -> Lookup {
+        let unsupported = || !super::is_implemented(Path::new(rel));
+        let Some(r) = self.cache.get(rel) else {
+            return if unsupported() {
+                Lookup::Unsupported
+            } else {
+                Lookup::Pending
+            };
+        };
+        let current = current.or(r.stamp);
+        if r.stamp.is_none() || r.stamp != current {
+            return if unsupported() {
+                Lookup::Unsupported
+            } else {
+                Lookup::Pending
+            };
+        }
+        match r.state {
+            MetaState::Ready(s) => {
+                let etag = r.stamp.map(|s| s.etag()).unwrap_or_default();
+                Lookup::Ready(s, etag)
             }
-            let snapshot = Arc::new(super::read_snapshot(&path)?);
-            cache.put(&rel, stamp, Arc::clone(&snapshot));
-            Ok((snapshot, stamp.etag()))
-        })
-        .await
+            MetaState::Unreadable(e) => Lookup::Unreadable(e),
+            MetaState::Unsupported => Lookup::Unsupported,
+            MetaState::Pending => Lookup::Pending,
+        }
     }
 
     /// The stored cover, with an etag.
@@ -388,6 +412,14 @@ mod tests {
         }
     }
 
+    fn read(p: &Path) -> Arc<Snapshot> {
+        Arc::new(crate::meta::read_snapshot(p).unwrap())
+    }
+
+    fn etag_of(p: &Path) -> String {
+        stamp_of(p).unwrap().etag()
+    }
+
     fn decodes(p: &Path) -> bool {
         Command::new("ffmpeg")
             .args(["-v", "error", "-i"])
@@ -416,7 +448,7 @@ mod tests {
         let sb = Sandbox::new("keep");
         let path = sb.clip();
         let store = sb.store();
-        let (snap, etag) = store.snapshot("clip.mp4", &path).await.unwrap();
+        let (snap, etag) = (read(&path), etag_of(&path));
         assert_eq!(
             snap.metadata.description.as_deref(),
             Some("old comment"),
@@ -447,7 +479,7 @@ mod tests {
         let sb = Sandbox::new("clear");
         let path = sb.clip();
         let store = sb.store();
-        let (_, etag) = store.snapshot("clip.mp4", &path).await.unwrap();
+        let etag = etag_of(&path);
         let mut m = md("T");
         m.description = None; // "old comment" is the current effective description
         let (snap, _) = store
@@ -542,7 +574,7 @@ mod tests {
         let sb = Sandbox::new("concurrent");
         let path = sb.clip();
         let store = Arc::new(sb.store());
-        let (_, etag) = store.snapshot("clip.mp4", &path).await.unwrap();
+        let etag = etag_of(&path);
         let mut writers = Vec::new();
         let mut readers = Vec::new();
         for i in 0..8 {
@@ -560,9 +592,11 @@ mod tests {
                     .await
                     .map(|_| ())
             }));
-            let (reader, rpath) = (Arc::clone(&store), path.clone());
+            let rpath = path.clone();
             readers.push(tokio::spawn(async move {
-                reader.snapshot("clip.mp4", &rpath).await.map(|_| ())
+                tokio::task::spawn_blocking(move || crate::meta::read_snapshot(&rpath).map(|_| ()))
+                    .await
+                    .unwrap()
             }));
         }
         let mut won = 0;
@@ -584,7 +618,7 @@ mod tests {
             "an edit based on the current etag must be able to win"
         );
         assert!(decodes(&path));
-        let (snap, _) = store.snapshot("clip.mp4", &path).await.unwrap();
+        let snap = read(&path);
         assert!(
             snap.metadata
                 .title
@@ -634,37 +668,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_is_invalidated_by_mtime_and_size_and_persists_on_disk() {
+    async fn edits_record_their_snapshot_and_keep_date_added() {
         if !have_ffmpeg() {
             return;
         }
-        let sb = Sandbox::new("cache");
+        let sb = Sandbox::new("record");
         let path = sb.clip();
         let store = sb.store();
-        let (a, _) = store.snapshot("clip.mp4", &path).await.unwrap();
-        store.cache().flush().unwrap();
-        assert!(sb.dir.join("cache/meta.json").is_file(), "store written");
-
-        // A fresh store (new process) answers from the JSON file without parsing.
-        // Prove it by making the file unparsable while keeping (mtime, size).
-        let meta = fs::metadata(&path).unwrap();
-        let (mtime, len) = (meta.modified().unwrap(), meta.len());
-        let original = fs::read(&path).unwrap();
-        fs::write(&path, vec![0u8; len as usize]).unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(mtime)
+        assert_eq!(
+            store.lookup("clip.mp4", None),
+            Lookup::Pending,
+            "never read on demand"
+        );
+        let added = SystemTime::UNIX_EPOCH + Duration::from_secs(42);
+        store.cache().update("clip.mp4", |_| cache::Record {
+            stamp: None,
+            added,
+            state: MetaState::Pending,
+        });
+        let (snap, etag) = store
+            .edit(
+                "clip.mp4",
+                &path,
+                Some(&etag_of(&path)),
+                md("New"),
+                CoverEdit::Keep,
+            )
+            .await
             .unwrap();
-        let store2 = sb.store();
-        let (b, _) = store2.snapshot("clip.mp4", &path).await.unwrap();
-        assert_eq!(a, b);
-
-        // Any change of mtime or size invalidates it, so the corrupt file is parsed (and rejected).
-        fs::write(&path, &original[..20]).unwrap();
-        let store3 = sb.store();
-        assert!(store3.snapshot("clip.mp4", &path).await.is_err());
+        assert_eq!(etag, etag_of(&path));
+        assert_eq!(store.cache().added("clip.mp4"), Some(added));
+        let now = stamp_of(&path).unwrap();
+        assert_eq!(
+            store.lookup("clip.mp4", Some(now)),
+            Lookup::Ready(snap, etag)
+        );
+        // Once the file changes behind the store's back, it is pending again.
+        let later = Stamp {
+            mtime_ns: now.mtime_ns + 1,
+            ..now
+        };
+        assert_eq!(store.lookup("clip.mp4", Some(later)), Lookup::Pending);
+        assert_eq!(store.lookup("photo.webm", None), Lookup::Unsupported);
     }
 
     #[tokio::test]

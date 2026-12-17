@@ -22,6 +22,7 @@
 //! runs dry.
 
 use std::{
+    borrow::Cow,
     collections::{HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
@@ -167,6 +168,7 @@ impl MetadataWorker {
             done: 0,
             busy: false,
             unreadable: 0,
+            failure: None,
             last_flush: Instant::now(),
             #[cfg(test)]
             idle_waiters: Vec::new(),
@@ -179,6 +181,10 @@ impl MetadataWorker {
         Ok(worker)
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for the catalogue's change feed, once it lands")
+    )]
     pub fn cache(&self) -> &Arc<MetaCache> {
         &self.cache
     }
@@ -246,6 +252,10 @@ impl BackgroundTask for MetadataWorker {
         TASK_ID
     }
 
+    fn label(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Metadata scan")
+    }
+
     fn status(&self) -> TaskStatus {
         self.shared
             .status
@@ -287,6 +297,8 @@ struct Run {
     done: u64,
     busy: bool,
     unreadable: u64,
+    /// Why the current scan could not run, if it couldn't.
+    failure: Option<String>,
     last_flush: Instant,
     #[cfg(test)]
     idle_waiters: Vec<mpsc::Sender<()>>,
@@ -344,6 +356,7 @@ impl Run {
         let files = (self.files)();
         if files.is_empty() {
             tracing::info!("library is empty (media drive not mounted?); metadata scan skipped");
+            self.failure = Some("the library is empty; is the media drive mounted?".into());
             return;
         }
         let listed: HashSet<&str> = files.iter().map(|(rel, _)| rel.as_str()).collect();
@@ -422,7 +435,7 @@ impl Run {
             }
             self.shared.set(TaskStatus::Finished {
                 at: self.cache.clock().now(),
-                outcome: Outcome::Ok,
+                outcome: self.failure.take().map_or(Outcome::Ok, Outcome::Failed),
             });
             self.done = 0;
             self.unreadable = 0;
@@ -504,7 +517,11 @@ impl Run {
             Err(error) => {
                 tracing::debug!(path = rel, %error, "metadata unreadable");
                 self.unreadable += 1;
-                MetaState::Unreadable(error.to_string().into())
+                let why = match error {
+                    MetaError::Parse(why) => why,
+                    other => other.to_string(),
+                };
+                MetaState::Unreadable(why.into())
             }
         };
         let reader = &self.reader;
@@ -651,10 +668,10 @@ mod tests {
             let reader = Arc::new(FakeReader::default());
             setup(&reader);
             let cache = Arc::new(
-                MetaCache::open(
-                    dir.path().join("meta.json"),
-                    Arc::clone(&clock) as Arc<dyn Clock>,
-                )
+                MetaCache::open(dir.path().join("meta.json"), {
+                    let c: Arc<dyn Clock> = Arc::<FakeClock>::clone(&clock);
+                    c
+                })
                 .unwrap(),
             );
             let listing = Arc::clone(&reader);
@@ -669,9 +686,15 @@ mod tests {
                 v.sort();
                 v
             });
-            let worker =
-                MetadataWorker::start(cache, Arc::clone(&reader) as Arc<dyn MetadataReader>, files)
-                    .unwrap();
+            let worker = MetadataWorker::start(
+                cache,
+                {
+                    let r: Arc<dyn MetadataReader> = Arc::<FakeReader>::clone(&reader);
+                    r
+                },
+                files,
+            )
+            .unwrap();
             Rig {
                 _dir: dir,
                 clock,

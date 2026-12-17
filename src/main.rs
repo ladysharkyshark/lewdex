@@ -41,7 +41,13 @@ use tracing_subscriber::EnvFilter;
 
 use clock::{Clock, SystemClock};
 use library::{AMATEUR, FileEntry, Kind, Library, PRO};
-use meta::{api::ApiState, auth::Policy, store::MetaStore};
+use meta::{
+    api::ApiState,
+    auth::Policy,
+    cache::MetaState,
+    store::{Lookup, MetaStore},
+    worker::{FileList, FsReader, MetaChange, MetadataWorker},
+};
 use tasks::{
     TaskRegistry,
     library::{RescanTask, ScanTask, WatcherTask},
@@ -56,6 +62,8 @@ struct AppState {
     lib: Arc<Library>,
     thumbs: Arc<Thumbs>,
     meta: Arc<MetaStore>,
+    /// The background metadata pass (the status panel's "metadata" task).
+    metadata: Arc<MetadataWorker>,
     policy: Policy,
 }
 
@@ -79,12 +87,28 @@ async fn main() -> std::io::Result<()> {
 
     tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), embedded_thumbs = embedded, "starting PornVault");
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    // The metadata store loads before the library's first scan, so date
+    // added is known as soon as there is anything to sort.
+    let meta = Arc::new(MetaStore::new(&cache_dir, Arc::clone(&clock))?.with_stager(stager));
+    let lib = Arc::new(Library::new(media_root, &clock)?);
+    let listing = Arc::clone(&lib);
+    let files: FileList = Arc::new(move || {
+        listing
+            .files()
+            .into_iter()
+            .map(|(path, f)| (f.rel, path))
+            .collect()
+    });
+    let metadata = Arc::new(MetadataWorker::start(
+        Arc::clone(meta.cache()),
+        Arc::new(FsReader),
+        files,
+    )?);
     let state = AppState {
-        lib: Arc::new(Library::new(media_root, &clock)?),
+        lib,
         thumbs: Arc::new(Thumbs::new(cache_dir.join("thumbs"), embedded)?),
-        meta: Arc::new(
-            MetaStore::new(&cache_dir, Arc::new(clock::SystemClock))?.with_stager(stager),
-        ),
+        meta,
+        metadata,
         policy: Policy::from_env(&bind),
     };
     let registry = Arc::new(task_registry(&state));
@@ -92,6 +116,7 @@ async fn main() -> std::io::Result<()> {
     tracing::info!(editing = state.policy.editing, "metadata editing");
     views::enable_status_panel(meta::auth::Principal::Anonymous.can_manage_tasks(&state.policy));
     tokio::spawn(prune_caches(state.clone()));
+    tokio::spawn(follow_library(state.clone()));
     let api = meta::api::router(ApiState {
         lib: Arc::clone(&state.lib),
         store: Arc::clone(&state.meta),
@@ -143,6 +168,7 @@ fn task_registry(app: &AppState) -> TaskRegistry {
     registry.register(Arc::<WatcherTask>::clone(&index.watcher));
     registry.register(app.thumbs.queue());
     registry.register_triggerable(Arc::<RescanTask>::clone(&index.rescan));
+    registry.register_triggerable(Arc::<MetadataWorker>::clone(&app.metadata));
     registry
 }
 
@@ -158,6 +184,33 @@ async fn prune_caches(app: AppState) {
             Arc::clone(&app.meta),
         );
         blocking(move || janitor::run(&lib, &thumbs, &meta)).await;
+    }
+}
+
+/// How often [`follow_library`] compares the library with the metadata store.
+const FOLLOW_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Feeds the metadata pass the library's changes: every few seconds, the
+/// files whose stamp the store doesn't describe yet, and the records of files
+/// that went away. A memory-only comparison; nothing is read here.
+///
+/// Stands in for the catalogue's change feed, which replaces it.
+async fn follow_library(app: AppState) {
+    let mut every = tokio::time::interval(FOLLOW_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    every.tick().await; // the worker's startup scan covers the first round
+    loop {
+        every.tick().await;
+        let (lib, worker) = (Arc::clone(&app.lib), Arc::clone(&app.metadata));
+        blocking(move || {
+            let files: Vec<_> = lib
+                .files()
+                .into_iter()
+                .map(|(path, f)| (f.rel, path, f.stamp))
+                .collect();
+            worker.sync_with(&files);
+        })
+        .await;
     }
 }
 
@@ -291,29 +344,41 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
     let r = rel.clone();
     let found = blocking(move || {
         let (path, kind) = lib.media_file(&r)?;
-        let size = std::fs::metadata(&path).ok()?.len();
+        let stat = std::fs::metadata(&path).ok()?;
         let parent = r.rsplit_once('/').map_or("", |(p, _)| p);
         let siblings = lib.siblings(parent)?;
-        Some((path, kind, size, siblings))
+        Some((
+            path,
+            kind,
+            stat.len(),
+            meta::model::Stamp::of(&stat),
+            siblings,
+        ))
     })
     .await;
-    let Some((path, kind, size, siblings)) = found else {
+    let Some((path, kind, size, stamp, siblings)) = found else {
         tracing::debug!(path = %rel, "media view unavailable");
         return not_found();
     };
 
-    // File info + metadata come from the cache; an unsupported or unreadable file
-    // just gets the plain viewer.
-    let (snapshot, etag) = if meta::is_implemented(&path) {
-        match app.meta.snapshot(rel.trim_matches('/'), &path).await {
-            Ok((s, e)) => (Some(s), Some(e)),
-            Err(error) => {
-                tracing::debug!(path = %rel, %error, "no metadata for this file");
-                (None, None)
-            }
-        }
-    } else {
-        (None, None)
+    // Metadata comes only from the background pass. A file it hasn't caught
+    // up with is shown as pending, and moved to the front of its queue.
+    let key = rel.trim_matches('/');
+    let looked_up = app.meta.lookup(key, stamp);
+    if looked_up == Lookup::Pending {
+        app.metadata.notify(MetaChange::Seen {
+            rel: key.to_owned(),
+            path,
+        });
+    }
+    let item_meta = match &looked_up {
+        Lookup::Ready(s, e) => views::ItemMeta::Ready {
+            snapshot: s,
+            etag: e,
+        },
+        Lookup::Pending => views::ItemMeta::Pending,
+        Lookup::Unreadable(e) => views::ItemMeta::Unreadable(e),
+        Lookup::Unsupported => views::ItemMeta::Unsupported,
     };
 
     tracing::debug!(path = %rel, ?kind, size, siblings = siblings.len(), "media view resolved");
@@ -329,9 +394,8 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
         size,
         prev,
         next,
-        snapshot: snapshot.as_deref(),
-        etag: etag.as_deref(),
-        editable: app.policy.editing && snapshot.is_some(),
+        editable: app.policy.editing && matches!(looked_up, Lookup::Ready(..)),
+        meta: item_meta,
     })
     .into_response()
 }
@@ -414,15 +478,16 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
         return not_found();
     };
     // A cover stored in the file (set through the editor) beats a generated
-    // frame. The snapshot (a cache lookup) says whether there is one; the
-    // bytes are only read from the file when a thumbnail has to be made.
+    // frame. The metadata store says whether there is one (until the pass
+    // has read the file, a frame is used); the bytes are only read from the
+    // file when a thumbnail has to be made.
     let key = rel.trim_matches('/');
     let has_cover = kind == Kind::Video
         && app
             .meta
-            .snapshot(key, &path)
-            .await
-            .is_ok_and(|(s, _)| s.cover.is_some());
+            .cache()
+            .get(key)
+            .is_some_and(|r| matches!(&r.state, MetaState::Ready(s) if s.cover.is_some()));
     let load_cover = async || match app.meta.cover(key, &path).await {
         Ok(Some((c, _))) => Some(c.bytes),
         _ => None,

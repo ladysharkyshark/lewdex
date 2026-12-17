@@ -11,7 +11,8 @@
 //!
 //! Errors are `{ "error": "message", "field": "date" | null }` with a matching status:
 //! 400 invalid input, 403 not allowed, 404, 409 file changed, 415 unsupported type,
-//! 422 unreadable file, 500.
+//! 422 unreadable file, 500, 503 metadata not read yet (the background pass
+//! hasn't reached the file; nothing is read on demand).
 //!
 //! Mutating requests need the `X-PornVault-Request: 1` header (see `auth`).
 
@@ -33,8 +34,9 @@ use crate::library::Library;
 use super::{
     MetaError,
     auth::{self, Policy, Principal},
+    cache::stamp_of,
     model::{CoverEdit, CoverInfo, Field, Metadata, Snapshot},
-    store::MetaStore,
+    store::{Lookup, MetaStore},
 };
 
 /// Largest accepted cover upload.
@@ -92,6 +94,7 @@ impl IntoResponse for ApiError {
             MetaError::Parse(_) => StatusCode::UNPROCESSABLE_ENTITY,
             MetaError::NoSpace(_) => StatusCode::INSUFFICIENT_STORAGE,
             MetaError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            MetaError::Pending => StatusCode::SERVICE_UNAVAILABLE,
         };
         if status.is_server_error() || status == StatusCode::UNPROCESSABLE_ENTITY {
             tracing::warn!(error = %self.0, "metadata request failed");
@@ -138,7 +141,19 @@ async fn get_meta(
         return Err(MetaError::NotFound.into());
     }
     let path = resolve(&state, &rel).await?;
-    let (snapshot, etag) = state.store.snapshot(rel.trim_matches('/'), &path).await?;
+    let current = tokio::task::spawn_blocking(move || stamp_of(&path))
+        .await
+        .expect("blocking task panicked")?;
+    let (snapshot, etag) = match state.store.lookup(rel.trim_matches('/'), Some(current)) {
+        Lookup::Ready(s, e) => (s, e),
+        Lookup::Pending => return Err(MetaError::Pending.into()),
+        Lookup::Unreadable(e) => return Err(MetaError::Parse(e.to_string()).into()),
+        Lookup::Unsupported => {
+            return Err(
+                MetaError::Unsupported("no metadata support for this file type".into()).into(),
+            );
+        }
+    };
     Ok(Json(MetaResponse {
         snapshot,
         etag,

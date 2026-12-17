@@ -6,7 +6,9 @@
 //! * `video`      MP4 and Matroska backends
 //! * `photo`      JPEG / PNG backends (WebP / AVIF are stubs)
 //! * `cover`      cover ingestion (transcode to WebP, animated detection)
-//! * `cache`      in-memory + on-disk JSON snapshot cache, validated by (mtime, size)
+//! * `cache`      the metadata store: one JSON document, a record per file
+//! * `worker`     the background pass that fills it (the only reader of files)
+//! * `derived`    studios, collections and folder performer, from paths
 //! * `stage`      reflink-first staging of the working copy, block-level patching
 //! * `store`      temp-file + atomic rename writes, optimistic concurrency (etag)
 //! * `auth`       the seam where real authentication plugs in later
@@ -46,6 +48,8 @@ pub enum MetaError {
     /// Not enough free space to stage the edit; nothing was written.
     NoSpace(String),
     Io(io::Error),
+    /// The background pass hasn't read this file (or this version of it) yet.
+    Pending,
 }
 
 impl fmt::Display for MetaError {
@@ -59,6 +63,7 @@ impl fmt::Display for MetaError {
             MetaError::NotFound => write!(f, "not found"),
             MetaError::NoSpace(s) => write!(f, "not enough free disk space ({s})"),
             MetaError::Io(e) => write!(f, "i/o error: {e}"),
+            MetaError::Pending => write!(f, "metadata pending; try again shortly"),
         }
     }
 }
@@ -156,7 +161,7 @@ pub fn is_implemented(path: &Path) -> bool {
     )
 }
 
-/// Reads and normalises a file. This is the slow path; callers go through the cache.
+/// Reads and normalises a file. Only the background pass (`worker`) calls this.
 pub fn read_snapshot(path: &Path) -> Result<Snapshot, MetaError> {
     let fmt = format_for(path)
         .filter(|_| is_implemented(path))
