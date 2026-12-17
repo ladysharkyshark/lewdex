@@ -2,6 +2,7 @@
 
 mod cachekey;
 mod index;
+mod janitor;
 mod library;
 mod meta;
 mod security;
@@ -65,6 +66,7 @@ async fn main() -> std::io::Result<()> {
         policy: Policy::from_env(&bind),
     };
     tracing::info!(editing = state.policy.editing, "metadata editing");
+    tokio::spawn(prune_caches(state.clone()));
     let api = meta::api::router(ApiState {
         lib: Arc::clone(&state.lib),
         store: Arc::clone(&state.meta),
@@ -100,6 +102,21 @@ async fn main() -> std::io::Result<()> {
     })?;
     tracing::info!("listening on http://{bind}");
     axum::serve(listener, app).await
+}
+
+/// Runs the cache janitor now (the index is already scanned) and then hourly.
+async fn prune_caches(app: AppState) {
+    let mut every = tokio::time::interval(janitor::EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let (lib, thumbs, meta) = (
+            Arc::clone(&app.lib),
+            Arc::clone(&app.thumbs),
+            Arc::clone(&app.meta),
+        );
+        blocking(move || janitor::run(&lib, &thumbs, &meta)).await;
+    }
 }
 
 fn env_path(var: &str, default: &str) -> PathBuf {

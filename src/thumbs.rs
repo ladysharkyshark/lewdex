@@ -17,7 +17,7 @@
 //!   spaced clips follow, which the client plays on hover.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
@@ -28,7 +28,12 @@ use std::{
 use image::ImageDecoder;
 use tokio::{process::Command, sync::Semaphore};
 
-use crate::{cachekey::Key, library::Kind, meta::model::Stamp};
+use crate::{
+    cachekey::Key,
+    janitor::{self, Swept},
+    library::{FileEntry, Kind},
+    meta::model::Stamp,
+};
 
 const THUMB_PX: u32 = 480;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
@@ -105,6 +110,43 @@ impl Thumbs {
     /// Cache file for `src`.
     fn cache_path(&self, src: &Path, kind: Kind, variant: Variant, cover: bool) -> Option<PathBuf> {
         cache_path(&self.dir, self.embedded, src, kind, variant, cover)
+    }
+
+    /// Deletes every cache file that none of `files` maps to (see
+    /// [`crate::janitor`]), expired failure markers, and abandoned temp files.
+    pub fn prune(&self, files: &[(PathBuf, FileEntry)]) -> Swept {
+        let mut current = HashSet::new();
+        for (path, f) in files {
+            let Some(stamp) = f.stamp else { continue };
+            let mut add = |variant, cover| {
+                current.insert(file_name(
+                    path,
+                    stamp,
+                    f.kind,
+                    variant,
+                    cover,
+                    self.embedded,
+                ));
+            };
+            add(Variant::Still, false);
+            if f.kind == Kind::Video {
+                // A stored cover may or may not exist; keeping both costs nothing.
+                add(Variant::Still, true);
+                add(Variant::Animated, false);
+                add(Variant::Animated, true);
+            }
+        }
+        janitor::sweep_dir(&self.dir, |name, age| {
+            if name.contains(".tmp.") {
+                return age > janitor::TEMP_GRACE;
+            }
+            match name.strip_suffix(".failed") {
+                Some(base) if current.contains(base) => age > FAILURE_TTL,
+                Some(_) => age > janitor::ORPHAN_GRACE.min(FAILURE_TTL),
+                None if current.contains(name) => false,
+                None => age > janitor::ORPHAN_GRACE,
+            }
+        })
     }
 
     /// [`Thumbs::get_with`] for callers that already hold the cover bytes.
@@ -1159,6 +1201,89 @@ mod tests {
             g > 200 && r < 60 && b < 60,
             "expected green middle frame, got {r},{g},{b}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Creates `dir/name`, last modified `age` ago.
+    fn aged(dir: &Path, name: &str, age: Duration) {
+        let p = dir.join(name);
+        std::fs::write(&p, b"x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    #[test]
+    fn prune_keeps_current_entries_and_drops_the_rest() {
+        let dir = scratch("prune");
+        let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
+        let cache = dir.join("cache");
+        let stamp = Stamp {
+            mtime_ns: 1_700_000_000_000_000_000,
+            size: 1234,
+        };
+        let src = PathBuf::from("/media/pro/S/clip.mp4");
+        let entry = FileEntry {
+            name: "clip.mp4".into(),
+            rel: "pro/S/clip.mp4".into(),
+            kind: Kind::Video,
+            size: stamp.size,
+            stamp: Some(stamp),
+        };
+        let name = |variant, cover, embedded| {
+            file_name(&src, stamp, Kind::Video, variant, cover, embedded)
+        };
+        let old = Duration::from_secs(3 * 24 * 60 * 60);
+        let fresh = Duration::from_secs(60);
+
+        let keep = [
+            name(Variant::Still, false, true),
+            name(Variant::Still, true, true),
+            name(Variant::Animated, false, true),
+            name(Variant::Animated, true, true),
+            // Recent failure of a current key.
+            format!("{}.failed", name(Variant::Animated, true, true)),
+            // Too young to judge: the index may not have caught up yet.
+            "0123456789abcdef0123456789abcdef.jpg".to_owned(),
+            "0123456789abcdef.7.tmp.jpg".to_owned(),
+        ];
+        for (i, n) in keep.iter().enumerate() {
+            aged(&cache, n, if i < 4 { old } else { fresh });
+        }
+        let doomed = [
+            // Made with embedded covers off, which no longer applies.
+            name(Variant::Still, false, false),
+            // A file that is gone, or an older version of this one.
+            "ffffffffffffffffffffffffffffffff.webp".to_owned(),
+            "ffffffffffffffffffffffffffffffff.webp.failed".to_owned(),
+            // Old-style 64-bit key.
+            "0123456789abcdef.jpg".to_owned(),
+            // Abandoned temp file.
+            "0123456789abcdef.3.tmp.cover.png".to_owned(),
+        ];
+        for n in &doomed {
+            aged(&cache, n, old);
+        }
+        // An expired failure marker of a current key goes, its key stays.
+        aged(
+            &cache,
+            &format!("{}.failed", name(Variant::Still, false, true)),
+            FAILURE_TTL + fresh,
+        );
+
+        let swept = thumbs.prune(&[(src.clone(), entry)]);
+        assert_eq!(swept.files, doomed.len() + 1);
+        let mut left: Vec<String> = std::fs::read_dir(&cache)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut want = keep.to_vec();
+        want.sort();
+        assert_eq!(left, want);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

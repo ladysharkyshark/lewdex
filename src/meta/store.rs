@@ -34,6 +34,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use crate::{
+    janitor::{self, Swept},
+    library::FileEntry,
+};
+
 use super::{
     MetaError,
     cache::{MetaCache, stamp_of},
@@ -164,7 +169,7 @@ impl MetaStore {
             .map_err(|_| MetaError::Io(std::io::Error::other("cover ingestion is shut down")))?;
         blocking(move || {
             let _permit = permit;
-            sweep(&dir);
+            let _ = sweep(&dir);
             let cover = cover::ingest(bytes)?;
             let info = cover::info_of(&cover.bytes)
                 .ok_or_else(|| MetaError::Invalid("unrecognised image".into()))?;
@@ -177,6 +182,18 @@ impl MetaStore {
             Ok((token, info))
         })
         .await
+    }
+
+    /// Prunes the snapshot cache down to `files` and drops expired staged
+    /// covers; see [`crate::janitor`]. Blocking.
+    pub fn prune(&self, files: &[(PathBuf, FileEntry)]) -> Swept {
+        let current = files
+            .iter()
+            .filter_map(|(_, f)| Some((f.rel.clone(), f.stamp?)))
+            .collect();
+        let mut swept = self.cache.prune(&current);
+        swept += sweep(&self.staged_dir);
+        swept
     }
 
     pub async fn staged(&self, token: &str) -> Option<Cover> {
@@ -227,21 +244,10 @@ fn new_token() -> String {
     format!("{:016x}{:016x}", part(1), part(2))
 }
 
-fn sweep(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > STAGED_TTL);
-        if old {
-            let _ = fs::remove_file(e.path());
-        }
-    }
+/// Staged covers (and the temp files of interrupted uploads) older than
+/// [`STAGED_TTL`].
+fn sweep(dir: &Path) -> Swept {
+    janitor::sweep_dir(dir, |_, age| age > STAGED_TTL)
 }
 
 #[cfg(test)]

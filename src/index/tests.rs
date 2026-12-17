@@ -9,6 +9,7 @@ fn file(rel: &str, size: u64) -> FileEntry {
         rel: rel.to_string(),
         kind: Kind::from_path(Path::new(rel)).expect("test media extension"),
         size,
+        stamp: None,
     }
 }
 
