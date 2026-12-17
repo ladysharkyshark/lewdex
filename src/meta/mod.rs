@@ -75,6 +75,17 @@ impl From<io::Error> for MetaError {
     }
 }
 
+impl From<tagpatch::Error> for MetaError {
+    fn from(e: tagpatch::Error) -> Self {
+        match e {
+            tagpatch::Error::Io(e) => e.into(),
+            tagpatch::Error::Malformed(s) => MetaError::Parse(s),
+            tagpatch::Error::Unsupported(s) => MetaError::Unsupported(s),
+            tagpatch::Error::InvalidEdit(s) => MetaError::Invalid(s),
+        }
+    }
+}
+
 /// What a backend extracts from a file in one pass.
 pub struct Loaded {
     pub raw: Raw,
@@ -100,10 +111,11 @@ pub trait Format: Send + Sync {
     /// exist yet. Must preserve every tag and stream it does not explicitly
     /// change, and must not modify `src`.
     ///
-    /// Backends that can patch in place should get their working copy from
-    /// `stage.stage_copy(src, dst)` (a reflink where the filesystem has them) and
-    /// change only the bytes that differ with `stage::patch`. Backends that have
-    /// to write the whole file call `stage.ensure_space` first.
+    /// Backends that plan their output (the video backends, through `tagpatch`)
+    /// hand the plan to `stage.execute`, which patches a staged copy (a reflink
+    /// where the filesystem has them) when nothing moves and writes the whole
+    /// file otherwise. Backends that write the whole file themselves call
+    /// `stage.ensure_space` first.
     fn save(
         &self,
         src: &Path,

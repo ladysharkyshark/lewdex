@@ -12,13 +12,16 @@
 //!   full disk is reported as such instead of failing half way through.
 //!
 //! `patch` is the other half: it writes only the blocks that differ, so a patch
-//! that rewrites bytes with identical contents costs nothing.
+//! that rewrites bytes with identical contents costs nothing. `execute` puts the
+//! two together for a `tagpatch::Plan`.
 
 use std::{
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
+
+use tagpatch::Plan;
 
 use super::MetaError;
 
@@ -97,6 +100,33 @@ impl Stager {
                 want >> 20
             )));
         }
+        Ok(())
+    }
+
+    /// Writes the output of `plan` (made from `src`) to `dst`, which must not
+    /// exist yet. A plan that keeps every source byte at its offset is applied
+    /// as a patch of a staged copy; any other plan is streamed into a new file.
+    pub fn execute(&self, plan: &Plan, src: &Path, dst: &Path) -> Result<(), MetaError> {
+        if plan.is_in_place() {
+            self.stage_copy(src, dst)?;
+            let mut w = fs::OpenOptions::new().read(true).write(true).open(dst)?;
+            // The copy must be the file the plan was made from.
+            if w.metadata()?.len() != plan.source_len() {
+                return Err(MetaError::Conflict);
+            }
+            for (offset, bytes) in plan.patches() {
+                patch(&mut w, offset, bytes)?;
+            }
+            if plan.len() != plan.source_len() {
+                w.set_len(plan.len())?;
+            }
+            return Ok(());
+        }
+        self.ensure_space(dst, plan.len())?;
+        let mut r = fs::File::open(src)?;
+        let mut w = io::BufWriter::with_capacity(1 << 20, fs::File::create_new(dst)?);
+        plan.write_to(&mut r, &mut w)?;
+        w.flush()?;
         Ok(())
     }
 

@@ -1,19 +1,16 @@
-//! Low-level EBML plumbing for the Matroska backend: element headers, a header-only
-//! scanner (media data is never read, only skipped), CRC-32 and the `Piece` model
-//! the writer assembles output from.
+//! Low-level EBML plumbing: element headers, a header-only scanner (media data is
+//! never read, only skipped), CRC-32 and helpers to encode elements.
 //!
 //! Positions are always absolute file offsets (`u64`) unless a name says `rel`
 //! (relative to the first byte after the Segment header, as Matroska stores them).
 
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 
-use crate::meta::MetaError;
+use crate::plan::{Piece, for_each_chunk, pieces_len};
+use crate::{Error, Result as Res};
 
-pub type Res<T> = Result<T, MetaError>;
-
-pub fn bad(msg: impl Into<String>) -> MetaError {
-    MetaError::Parse(msg.into())
+pub(crate) fn bad(msg: impl Into<String>) -> Error {
+    Error::Malformed(msg.into())
 }
 
 /// Element IDs, in their on-disk form (length marker included).
@@ -83,7 +80,7 @@ pub mod id {
 // ------------------------------------------------------------------ headers
 
 /// One element located in a file or buffer.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Elem {
     pub id: u32,
     /// Offset of the first header byte.
@@ -465,7 +462,14 @@ const fn crc_table() -> [u32; 256] {
 static CRC_TABLE: [u32; 256] = crc_table();
 
 /// IEEE CRC-32 as used by Matroska's CRC-32 element.
+#[derive(Debug, Clone)]
 pub struct Crc(u32);
+
+impl Default for Crc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Crc {
     pub fn new() -> Self {
@@ -512,65 +516,19 @@ pub fn master_bytes(id: u32, children: &[u8], with_crc: bool) -> Vec<u8> {
 
 // ------------------------------------------------------------------ pieces
 
-/// A run of output bytes: either literal or copied verbatim from the source file.
-#[derive(Debug)]
-pub enum Piece {
-    Bytes(Vec<u8>),
-    Src { start: u64, len: u64 },
-}
-
-impl Piece {
-    pub fn len(&self) -> u64 {
-        match self {
-            Piece::Bytes(b) => b.len() as u64,
-            Piece::Src { len, .. } => *len,
-        }
-    }
-    pub fn whole(e: &Elem) -> Piece {
-        Piece::Src {
-            start: e.start,
-            len: e.total(),
-        }
+/// The whole of a scanned element, as a source range.
+pub(crate) fn whole(e: &Elem) -> Piece {
+    Piece::Src {
+        start: e.start,
+        len: e.total(),
     }
 }
 
-pub fn pieces_len(p: &[Piece]) -> u64 {
-    p.iter().map(Piece::len).sum()
-}
-
-const COPY_BUF: usize = 1 << 20;
-
-fn for_each_chunk(
-    src: &mut File,
-    start: u64,
-    len: u64,
-    f: &mut dyn FnMut(&[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    src.seek(SeekFrom::Start(start))?;
-    let mut buf = vec![0u8; COPY_BUF.min(len.max(1) as usize)];
-    let mut left = len;
-    while left > 0 {
-        let n = buf.len().min(left as usize);
-        src.read_exact(&mut buf[..n])?;
-        f(&buf[..n])?;
-        left -= n as u64;
-    }
-    Ok(())
-}
-
-pub fn write_pieces<W: Write>(src: &mut File, pieces: &[Piece], w: &mut W) -> io::Result<()> {
-    for p in pieces {
-        match p {
-            Piece::Bytes(b) => w.write_all(b)?,
-            Piece::Src { start, len } => {
-                for_each_chunk(src, *start, *len, &mut |c| w.write_all(c))?
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn crc_pieces(src: &mut File, pieces: &[Piece]) -> io::Result<u32> {
+/// CRC-32 of the bytes `pieces` stand for.
+pub(crate) fn crc_pieces<R: Read + Seek + ?Sized>(
+    src: &mut R,
+    pieces: &[Piece],
+) -> io::Result<u32> {
     let mut crc = Crc::new();
     for p in pieces {
         match p {
@@ -585,8 +543,8 @@ pub fn crc_pieces(src: &mut File, pieces: &[Piece]) -> io::Result<u32> {
 }
 
 /// A master element whose children are `children`; the header (and CRC) are new.
-pub fn assemble_master(
-    src: &mut File,
+pub(crate) fn assemble_master<R: Read + Seek + ?Sized>(
+    src: &mut R,
     id: u32,
     children: Vec<Piece>,
     with_crc: bool,

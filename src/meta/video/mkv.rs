@@ -2,9 +2,10 @@
 //!
 //! Reading walks the element headers only (Cluster bodies are skipped, so a
 //! multi-GB file costs a handful of small reads); tags and attachments are parsed
-//! with `mkv-element`/raw EBML. Writing never touches the source: `save` produces
-//! a complete new file in which every Cluster is streamed across byte-for-byte
-//! and only SeekHead, Tags, Attachments and Cues are rebuilt (see `mkv_write`).
+//! with the `tagpatch` crate's EBML layer and `mkv-element`. Writing never
+//! touches the source: `save` asks `tagpatch::mkv::plan` for the edited file, in
+//! which every Cluster is copied byte-for-byte and only SeekHead, Tags,
+//! Attachments and Cues are rebuilt, and the stager executes that plan.
 //!
 //! Keys are Matroska tag names, upper-cased. Read priority / canonical write key
 //! (the first key is the one written):
@@ -34,17 +35,19 @@ use std::path::Path;
 
 use mkv_element::prelude::{Element, TrackEntry};
 
-use super::mkv_attach as attach;
-use super::mkv_ebml::{self as ebml, Elem, Res, id};
-use super::mkv_tags::{TagEdit, TagsRead};
-use super::mkv_write;
 use crate::meta::{
     Format, Loaded, MetaError,
-    cover::info_of,
+    cover::{info_of, sniff_mime},
     model::{Cover, CoverEdit, Field, FileInfo, StreamInfo, StreamKind},
     normalize::{Codec, Raw, RawWrite, Rule, Schema},
     stage::Stager,
 };
+use tagpatch::mkv::{
+    self as tp, AttFile, Attachments, Elem, NewAttachment, TagsRead,
+    ebml::{self, id},
+};
+
+type Res<T> = Result<T, MetaError>;
 
 pub struct Mkv;
 
@@ -96,7 +99,7 @@ fn open(path: &Path) -> Res<Opened> {
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     let mut rd = BufReader::new(file);
-    let lay = ebml::scan_file(&mut rd, len)?;
+    let lay = tp::scan_file(&mut rd, len)?;
     Ok(Opened { rd, lay })
 }
 
@@ -107,9 +110,9 @@ fn first(lay: &ebml::Layout, want: u32) -> Option<Elem> {
 /// Cover attachment of the file, if any: `(attachment, bytes)`.
 fn find_cover(o: &mut Opened) -> Option<Cover> {
     let e = first(&o.lay, id::ATTACHMENTS)?;
-    let atts = attach::read_attachments(&mut o.rd, e).ok()?;
-    let chosen = attach::pick_cover(&atts)?;
-    attach::read_cover(&mut o.rd, chosen).ok().flatten()
+    let atts = tp::read_attachments(&mut o.rd, e).ok()?;
+    let chosen = pick_cover(&atts)?;
+    read_cover(&mut o.rd, chosen).ok().flatten()
 }
 
 impl Format for Mkv {
@@ -131,7 +134,7 @@ impl Format for Mkv {
             tags.add_tags_body(&body);
         }
         let track_bps = tags.track_bps.clone();
-        let mut raw: Raw = tags.into_raw();
+        let mut raw: Raw = tags.into_values();
 
         let info_body = match first(&o.lay, id::INFO) {
             Some(e) => Some(ebml::read_body(&mut o.rd, &e, MEM_LIMIT)?),
@@ -183,8 +186,103 @@ impl Format for Mkv {
         cover: &CoverEdit,
         stage: &Stager,
     ) -> Result<(), MetaError> {
-        mkv_write::rewrite(src, dst, &TagEdit { writes }, cover, stage)
+        let edit = edit_for(writes, cover)?;
+        let plan = tp::plan(&mut File::open(src)?, &edit, &tp::Options::default())?;
+        stage.execute(&plan, src, dst)
     }
+}
+
+/// The `tagpatch` edit for planned writes and a cover change.
+fn edit_for(writes: &[RawWrite], cover: &CoverEdit) -> Res<tp::Edit> {
+    let mut edit = tp::Edit::new();
+    let clear = |edit: &mut tp::Edit, key: &str| {
+        // `SEGMENT_TITLE` is the Segment Info title, not a SimpleTag; removing a
+        // SimpleTag of that name too is harmless and keeps the field clearable.
+        if key == "SEGMENT_TITLE" {
+            edit.clear_segment_title();
+        }
+        edit.tags.clear(key);
+    };
+    for w in writes {
+        match &w.values {
+            Some(values) if !values.is_empty() => {
+                edit.tags.set(w.key, values.iter().cloned());
+            }
+            _ => {
+                clear(&mut edit, w.key);
+                for k in w.also_remove {
+                    clear(&mut edit, k);
+                }
+            }
+        }
+    }
+    match cover {
+        CoverEdit::Keep => {}
+        CoverEdit::Remove => {
+            edit.remove_attachments(|f| is_cover_name(&f.name));
+        }
+        CoverEdit::Set(c) => {
+            edit.remove_attachments(|f| is_cover_name(&f.name));
+            edit.add_attachment(cover_attachment(c)?);
+        }
+    }
+    Ok(edit)
+}
+
+// ------------------------------------------------------------------ cover
+
+/// Any attachment named `cover.<something>` is "the cover" for editing purposes.
+fn is_cover_name(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("cover.")
+}
+
+/// The attachment shown as the cover: `cover.webp`, then `cover.jpg/.jpeg/.png`,
+/// then any other `cover.*` image. First match in file order within a tier.
+fn pick_cover(a: &Attachments) -> Option<&AttFile> {
+    let files: Vec<&AttFile> = a.files.iter().flatten().collect();
+    let lower = |f: &AttFile| f.name.to_ascii_lowercase();
+    let tiers: [&dyn Fn(&AttFile) -> bool; 3] = [
+        &|f| lower(f) == "cover.webp",
+        &|f| matches!(lower(f).as_str(), "cover.jpg" | "cover.jpeg" | "cover.png"),
+        &|f| is_cover_name(&f.name) && f.mime.to_ascii_lowercase().starts_with("image/"),
+    ];
+    tiers
+        .iter()
+        .find_map(|t| files.iter().copied().find(|f| t(f)))
+}
+
+/// Largest cover read from a file.
+const MAX_COVER: u64 = 1 << 31;
+
+/// The cover bytes (`FileData` of the chosen attachment).
+fn read_cover<R: std::io::Read + std::io::Seek>(r: &mut R, f: &AttFile) -> Res<Option<Cover>> {
+    let Some(bytes) = tp::read_file_data(r, f, MAX_COVER)? else {
+        return Ok(None);
+    };
+    let mime = sniff_mime(&bytes).map(str::to_owned).or_else(|| {
+        f.mime
+            .to_ascii_lowercase()
+            .starts_with("image/")
+            .then(|| f.mime.clone())
+    });
+    Ok(mime.map(|mime| Cover { mime, bytes }))
+}
+
+/// The cover as an attachment, first-class per the Matroska attachment
+/// guidelines (`cover.<ext>`), described as "Cover".
+fn cover_attachment(cover: &Cover) -> Res<NewAttachment> {
+    let ext = match cover.mime.as_str() {
+        "image/webp" => "webp",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        other => return Err(MetaError::Invalid(format!("cannot store a {other} cover"))),
+    };
+    Ok(NewAttachment {
+        name: format!("cover.{ext}"),
+        media_type: cover.mime.clone(),
+        description: Some("Cover".to_owned()),
+        data: cover.bytes.clone(),
+    })
 }
 
 // ------------------------------------------------------------------ info

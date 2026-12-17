@@ -1,0 +1,13 @@
+[package]
+name = "tagpatch"
+version = "0.1.0"
+description = "Edit MP4 (ilst) and Matroska tags and attachments without re-muxing, as byte-level patch plans"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mkv-element = "0.4.0"
+
+[lints]
+workspace = true

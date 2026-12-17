@@ -1,0 +1,206 @@
+//! The output of an edit, described before a single byte is written.
+
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+/// A run of output bytes: either literal, or copied verbatim from the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Piece {
+    Bytes(Vec<u8>),
+    Src { start: u64, len: u64 },
+}
+
+impl Piece {
+    pub fn len(&self) -> u64 {
+        match self {
+            Piece::Bytes(b) => b.len() as u64,
+            Piece::Src { len, .. } => *len,
+        }
+    }
+}
+
+pub(crate) fn pieces_len(p: &[Piece]) -> u64 {
+    p.iter().map(Piece::len).sum()
+}
+
+/// Buffer size for streaming source ranges.
+const COPY_BUF: u64 = 1 << 20;
+
+/// Calls `f` on `len` bytes of `src` starting at `start`, in chunks of at most
+/// [`COPY_BUF`] bytes.
+pub(crate) fn for_each_chunk<R: Read + Seek + ?Sized>(
+    src: &mut R,
+    start: u64,
+    len: u64,
+    f: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    src.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; usize::try_from(COPY_BUF.min(len)).unwrap_or(1 << 20)];
+    let mut left = len;
+    while left > 0 {
+        let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        src.read_exact(&mut buf[..n])?;
+        f(&buf[..n])?;
+        left -= n as u64;
+    }
+    Ok(())
+}
+
+/// The complete output of an edit, as literal bytes and ranges of the source.
+///
+/// Built by [`mp4::plan`](crate::mp4::plan) and [`mkv::plan`](crate::mkv::plan).
+/// Empty pieces are dropped on construction, so every piece has a length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pieces: Vec<Piece>,
+    src_len: u64,
+}
+
+impl Plan {
+    /// `src_len` is the length of the source the `Src` pieces refer to.
+    pub(crate) fn new(pieces: Vec<Piece>, src_len: u64) -> Plan {
+        let pieces = pieces.into_iter().filter(|p| p.len() > 0).collect();
+        Plan { pieces, src_len }
+    }
+
+    pub fn pieces(&self) -> &[Piece] {
+        &self.pieces
+    }
+
+    /// Length of the output.
+    pub fn len(&self) -> u64 {
+        pieces_len(&self.pieces)
+    }
+
+    /// Length of the source the plan was made from.
+    pub fn source_len(&self) -> u64 {
+        self.src_len
+    }
+
+    /// Whether every source range lands at its own offset, so the output is the
+    /// source with [`patches`](Self::patches) written over it, then truncated or
+    /// extended to [`len`](Self::len).
+    pub fn is_in_place(&self) -> bool {
+        let mut at = 0u64;
+        for p in &self.pieces {
+            if let Piece::Src { start, .. } = p
+                && *start != at
+            {
+                return false;
+            }
+            at += p.len();
+        }
+        true
+    }
+
+    /// Every literal piece with its offset in the output.
+    pub fn patches(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        self.pieces
+            .iter()
+            .scan(0u64, |at, p| {
+                let off = *at;
+                *at += p.len();
+                Some((off, p))
+            })
+            .filter_map(|(off, p)| match p {
+                Piece::Bytes(b) => Some((off, b.as_slice())),
+                Piece::Src { .. } => None,
+            })
+    }
+
+    /// Streams the whole output to `w`, reading source ranges from `src`.
+    ///
+    /// `src` must be the file the plan was made from; its length is checked so a
+    /// source that changed size since planning is refused instead of producing a
+    /// short or garbled output.
+    pub fn write_to<R: Read + Seek + ?Sized, W: Write + ?Sized>(
+        &self,
+        src: &mut R,
+        w: &mut W,
+    ) -> io::Result<()> {
+        let len = src.seek(SeekFrom::End(0))?;
+        if len != self.src_len {
+            return Err(io::Error::other(format!(
+                "source changed since planning ({} bytes, planned for {})",
+                len, self.src_len
+            )));
+        }
+        for p in &self.pieces {
+            match p {
+                Piece::Bytes(b) => w.write_all(b)?,
+                Piece::Src { start, len } => {
+                    for_each_chunk(src, *start, *len, &mut |c| w.write_all(c))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn src() -> Cursor<Vec<u8>> {
+        Cursor::new((0u8..100).collect())
+    }
+
+    #[test]
+    fn in_place_when_every_source_range_keeps_its_offset() {
+        let p = Plan::new(
+            vec![
+                Piece::Src { start: 0, len: 10 },
+                Piece::Bytes(vec![0xAA; 5]),
+                Piece::Src { start: 15, len: 85 },
+            ],
+            100,
+        );
+        assert!(p.is_in_place());
+        assert_eq!(p.len(), 100);
+        let patches: Vec<_> = p.patches().collect();
+        assert_eq!(patches, vec![(10, &[0xAA; 5][..])]);
+    }
+
+    #[test]
+    fn a_shifted_range_is_not_in_place() {
+        let p = Plan::new(
+            vec![
+                Piece::Src { start: 0, len: 10 },
+                Piece::Bytes(vec![1; 6]),
+                Piece::Src { start: 15, len: 85 },
+            ],
+            100,
+        );
+        assert!(!p.is_in_place());
+        let mut out = Vec::new();
+        p.write_to(&mut src(), &mut out).unwrap();
+        assert_eq!(out.len(), 101);
+        assert_eq!(&out[..10], &(0u8..10).collect::<Vec<_>>()[..]);
+        assert_eq!(&out[10..16], &[1; 6]);
+        assert_eq!(&out[16..], &(15u8..100).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn empty_pieces_are_dropped() {
+        let p = Plan::new(
+            vec![
+                Piece::Bytes(Vec::new()),
+                Piece::Src { start: 0, len: 4 },
+                Piece::Src { start: 50, len: 0 },
+            ],
+            100,
+        );
+        assert_eq!(p.pieces().len(), 1);
+        assert!(p.is_in_place());
+    }
+
+    #[test]
+    fn write_to_refuses_a_source_of_another_length() {
+        let p = Plan::new(vec![Piece::Src { start: 0, len: 4 }], 99);
+        let err = p.write_to(&mut src(), &mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("source changed"));
+    }
+}

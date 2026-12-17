@@ -1,5 +1,4 @@
-//! Matroska rewrite: produces an edited copy of a file without touching the
-//! original and without re-muxing anything.
+//! Matroska rewrite: plans an edited copy of a file without re-muxing anything.
 //!
 //! Layout of the output Segment (original order is kept, only these change):
 //!
@@ -23,30 +22,23 @@
 //! Attachments) is followed by a Void element that absorbs the difference in size
 //! (the old element plus any Voids right behind it make up its "footprint"). When
 //! the new element fits the footprint nothing after it moves, so every unchanged
-//! piece keeps its offset and the edit is a patch: stage a copy of the file (a
-//! reflink where the filesystem has them) and write only the blocks that differ.
-//! When it does not fit, the element grows by [`SLACK`] bytes of fresh Void, which
-//! shifts the Clusters: the file is written out whole once, and the next edits fit.
+//! piece keeps its offset and the plan is in place: the caller only has to
+//! overwrite the rebuilt elements in a copy of the file.
+//! When it does not fit, the element grows by [`Options::padding`] bytes of fresh
+//! Void, which shifts the Clusters: the file is written out whole once, and the
+//! next edits fit.
 
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Write};
-use std::path::Path;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 
-use super::mkv_attach::{self as attach, is_cover_name};
-use super::mkv_ebml::{
-    self as ebml, Elem, Piece, Res, bad, body_of, id, pieces_len, read_body, scan_slice,
-    void_bytes, write_pieces,
+use super::attach::{self, encode_attached_file};
+use super::ebml::{
+    self, Elem, assemble_master, bad, body_of, id, read_body, scan_slice, void_bytes, whole,
 };
-use super::mkv_tags::{self as tags, TagEdit};
-use crate::meta::model::CoverEdit;
-use crate::meta::stage::{self, Stager};
-
-/// Padding added behind a rebuilt element that does not fit its old footprint.
-const SLACK: u64 = 16 * 1024;
-
-/// Largest Tags / Cues / SeekHead / Info element we are willing to hold in memory.
-const MEM_LIMIT: u64 = 512 << 20;
+use super::tags;
+use super::{Edit, Options};
+use crate::plan::{Piece, Plan, pieces_len};
+use crate::{Error, Result as Res};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -92,9 +84,9 @@ fn is_void(it: &Item) -> bool {
 /// Gives item `idx` its new `pieces`, padded with a Void so that it ends where
 /// its old footprint ended whenever it can: the old element plus the unchanged
 /// Voids directly behind it. Those Voids are folded in (their pieces cleared;
-/// the caller drops empty items). If the new content does not fit, [`SLACK`]
+/// the caller drops empty items). If the new content does not fit, `slack`
 /// bytes of padding are added instead, which moves what follows.
-fn fit(items: &mut [Item], idx: usize, mut pieces: Vec<Piece>) {
+fn fit(items: &mut [Item], idx: usize, mut pieces: Vec<Piece>, slack: u64) {
     let mut foot = items[idx].src.map_or(0, |e| e.total());
     let mut n = idx + 1;
     while n < items.len()
@@ -108,7 +100,7 @@ fn fit(items: &mut [Item], idx: usize, mut pieces: Vec<Piece>) {
     let pad = match foot.checked_sub(pieces_len(&pieces)) {
         Some(0) => 0,
         Some(r) if r >= 2 => r,
-        _ => SLACK,
+        _ => slack,
     };
     if pad > 0 {
         pieces.push(Piece::Bytes(void_bytes(pad)));
@@ -210,26 +202,23 @@ fn parse_seek_positions(body: &[u8]) -> Vec<u64> {
         .collect()
 }
 
-/// Writes an edited copy of `src` to `dst`: patched in place on a staged copy when
-/// the layout does not move, otherwise written out whole.
-pub fn rewrite(
-    src: &Path,
-    dst: &Path,
-    tag_edit: &TagEdit<'_>,
-    cover: &CoverEdit,
-    stage: &Stager,
-) -> Res<()> {
-    let file_len = std::fs::metadata(src)?.len();
-    let mut rd = BufReader::new(File::open(src)?);
+/// Plans the edited copy of `src`. See the module documentation.
+pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> Res<Plan> {
+    if opts.padding < 2 {
+        return Err(Error::InvalidEdit(
+            "padding must be at least 2 bytes".into(),
+        ));
+    }
+    let slack = opts.padding;
+    let mem_limit = opts.mem_limit;
+    let mut rd = BufReader::new(src);
+    let file_len = rd.seek(SeekFrom::End(0))?;
     let lay = ebml::scan_file(&mut rd, file_len)?;
     if let Some(why) = &lay.damaged {
         return Err(bad(format!("refusing to rewrite a damaged file ({why})")));
     }
-    let mut cp = File::open(src)?;
     let first_cluster = lay.children.iter().position(|e| e.id == id::CLUSTER);
-    let clear_title = tag_edit.writes.iter().any(|w| {
-        w.values.is_none() && (w.key == "SEGMENT_TITLE" || w.also_remove.contains(&"SEGMENT_TITLE"))
-    });
+    let clear_title = edit.clear_segment_title;
 
     // ---- 1. classify every Segment child
     let mut items: Vec<Item> = Vec::new();
@@ -248,11 +237,11 @@ pub fn rewrite(
         let mut item = Item {
             kind: Kind::Other(e.id),
             src: Some(*e),
-            pieces: vec![Piece::whole(e)],
+            pieces: vec![whole(e)],
         };
         match e.id {
             id::SEEKHEAD => {
-                old_refs.extend(parse_seek_positions(&read_body(&mut rd, e, MEM_LIMIT)?));
+                old_refs.extend(parse_seek_positions(&read_body(&mut rd, e, mem_limit)?));
                 if have_seekhead {
                     continue;
                 }
@@ -267,7 +256,7 @@ pub fn rewrite(
             id::INFO => {
                 item.kind = Kind::Info;
                 if clear_title {
-                    let body = read_body(&mut rd, e, MEM_LIMIT)?;
+                    let body = read_body(&mut rd, e, mem_limit)?;
                     let (crc, inner) = ebml::strip_crc(&body);
                     let kids = scan_slice(inner)?;
                     if kids.iter().any(|k| k.id == id::TITLE) {
@@ -313,18 +302,18 @@ pub fn rewrite(
 
     // ---- 2. Tags
     let mut new_elements: Vec<Item> = Vec::new(); // inserted before the first Cluster
-    if tag_edit.wants_any() {
+    if !edit.tags.is_empty() {
         let mut bodies = Vec::new();
         for (_, e, _) in &tags_items {
-            bodies.push(read_body(&mut rd, e, MEM_LIMIT)?);
+            bodies.push(read_body(&mut rd, e, mem_limit)?);
         }
         let target = bodies
             .iter()
             .enumerate()
             .find_map(|(i, b)| tags::find_target_tag(b).map(|j| (i, j)));
         let mut append_to: Option<(usize, Vec<u8>)> = None;
-        if target.is_none() && tag_edit.needs_target_tag() {
-            let new_tag = tag_edit.new_target_tag()?;
+        if target.is_none() && edit.tags.needs_target_tag() {
+            let new_tag = edit.tags.new_target_tag()?;
             match tags_items.iter().position(|t| t.2) {
                 Some(home) => append_to = Some((home, new_tag)),
                 None => new_elements.push(Item::bytes(
@@ -336,14 +325,14 @@ pub fn rewrite(
         for (i, body) in bodies.iter().enumerate() {
             let tgt = target.filter(|t| t.0 == i).map(|t| t.1);
             let app = append_to.as_ref().filter(|a| a.0 == i).map(|a| a.1.clone());
-            if let Some(new) = tags::edit_tags_body(body, tag_edit, tgt, app)? {
-                fit(&mut items, tags_items[i].0, vec![Piece::Bytes(new)]);
+            if let Some(new) = tags::edit_tags_body(body, &edit.tags, tgt, app)? {
+                fit(&mut items, tags_items[i].0, vec![Piece::Bytes(new)], slack);
             }
         }
     }
 
-    // ---- 3. Cover
-    if !matches!(cover, CoverEdit::Keep) {
+    // ---- 3. Attachments
+    if edit.touches_attachments() {
         let atts = match att_item {
             Some((_, e)) => Some(attach::read_attachments(&mut rd, e)?),
             None => None,
@@ -353,25 +342,30 @@ pub fn rewrite(
             .flat_map(|a| a.files.iter().flatten())
             .filter_map(|f| f.uid)
             .collect();
-        let had_cover = atts
+        let removed = |f: &attach::AttFile| edit.removes_attachment(f);
+        let removes_any = atts
             .iter()
             .flat_map(|a| a.files.iter().flatten())
-            .any(|f| is_cover_name(&f.name));
-        let new_file = match cover {
-            CoverEdit::Set(c) => Some(attach::new_cover_element(c, &taken)?),
-            _ => None,
-        };
-        if new_file.is_some() || had_cover {
-            let mut children: Vec<Piece> = Vec::new();
-            if let Some(nf) = new_file {
-                children.push(Piece::Bytes(nf));
+            .any(removed);
+        let mut new_files = Vec::with_capacity(edit.add_attachments.len());
+        let mut taken = taken;
+        for a in &edit.add_attachments {
+            let bytes = encode_attached_file(a, &taken)?;
+            // The new UID is the last FileUID in the element; keep it out of
+            // later picks so two new attachments never share one.
+            if let Some(uid) = new_uid(&bytes) {
+                taken.insert(uid);
             }
+            new_files.push(bytes);
+        }
+        if !new_files.is_empty() || removes_any {
+            let mut children: Vec<Piece> = new_files.into_iter().map(Piece::Bytes).collect();
             let mut has_crc = false;
             if let Some(a) = &atts {
                 has_crc = a.has_crc;
                 for (c, f) in a.children.iter().zip(&a.files) {
-                    if !f.as_ref().is_some_and(|f| is_cover_name(&f.name)) {
-                        children.push(Piece::whole(c));
+                    if !f.as_ref().is_some_and(removed) {
+                        children.push(whole(c));
                     }
                 }
             }
@@ -382,14 +376,12 @@ pub fn rewrite(
                     items[idx].pieces = vec![Piece::Bytes(void_bytes(e.total()))];
                 }
                 Some((idx, _)) => {
-                    let pieces =
-                        ebml::assemble_master(&mut cp, id::ATTACHMENTS, children, has_crc)?;
-                    fit(&mut items, idx, pieces);
+                    let pieces = assemble_master(&mut rd, id::ATTACHMENTS, children, has_crc)?;
+                    fit(&mut items, idx, pieces, slack);
                 }
                 None => {
-                    let mut pieces =
-                        ebml::assemble_master(&mut cp, id::ATTACHMENTS, children, false)?;
-                    pieces.push(Piece::Bytes(void_bytes(SLACK)));
+                    let mut pieces = assemble_master(&mut rd, id::ATTACHMENTS, children, false)?;
+                    pieces.push(Piece::Bytes(void_bytes(slack)));
                     new_elements.insert(
                         0,
                         Item {
@@ -405,7 +397,7 @@ pub fn rewrite(
     items.retain(|i| !i.pieces.is_empty() || i.kind == Kind::SeekHead);
     for it in &mut new_elements {
         if it.kind == Kind::Tags {
-            it.pieces.push(Piece::Bytes(void_bytes(SLACK)));
+            it.pieces.push(Piece::Bytes(void_bytes(slack)));
         }
     }
     if !new_elements.is_empty() {
@@ -427,7 +419,7 @@ pub fn rewrite(
         let e = it
             .src
             .ok_or_else(|| bad("internal: Cues without a source"))?;
-        let body = read_body(&mut rd, &e, MEM_LIMIT)?;
+        let body = read_body(&mut rd, &e, mem_limit)?;
         it.pieces = vec![Piece::Bytes(remap_cues(&body, &|v| v)?)];
         cue_bodies.push((i, body));
     }
@@ -456,7 +448,12 @@ pub fn rewrite(
         .iter()
         .map(|&i| (seek_id(&items[i]), 0))
         .collect();
-    fit(&mut items, slot, vec![Piece::Bytes(seekhead_bytes(&shape))]);
+    fit(
+        &mut items,
+        slot,
+        vec![Piece::Bytes(seekhead_bytes(&shape))],
+        slack,
+    );
     items.retain(|i| !i.pieces.is_empty());
     let slot = items
         .iter()
@@ -524,39 +521,13 @@ pub fn rewrite(
             len: lay.file_len - lay.data_end,
         });
     }
-    let mut offsets = Vec::with_capacity(flat.len());
-    let mut at = 0u64;
-    let mut in_place = true;
-    for p in &flat {
-        if let Piece::Src { start, .. } = p {
-            in_place &= *start == at;
-        }
-        offsets.push(at);
-        at += p.len();
-    }
-    let out_len = at;
+    Ok(Plan::new(flat, lay.file_len))
+}
 
-    if in_place {
-        // Nothing moved: patch a staged copy, writing only blocks whose bytes change.
-        stage.stage_copy(src, dst)?;
-        let mut w = OpenOptions::new().read(true).write(true).open(dst)?;
-        for (p, off) in flat.iter().zip(&offsets) {
-            if let Piece::Bytes(b) = p {
-                stage::patch(&mut w, *off, b)?;
-            }
-        }
-        if out_len != lay.file_len {
-            w.set_len(out_len)?;
-        }
-        return Ok(());
-    }
-
-    stage.ensure_space(dst, out_len)?;
-    let mut w = BufWriter::with_capacity(1 << 20, File::create(dst)?);
-    write_pieces(&mut cp, &flat, &mut w)?;
-    w.flush()?;
-    w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    Ok(())
+/// The `FileUID` of an encoded `AttachedFile` element.
+fn new_uid(element: &[u8]) -> Option<u64> {
+    let e = scan_slice(element).ok()?.into_iter().next()?;
+    ebml::find_child(body_of(element, &e), id::FILE_UID).map(ebml::read_uint)
 }
 
 fn shape_len(shape: &[(u32, u64)]) -> u64 {
