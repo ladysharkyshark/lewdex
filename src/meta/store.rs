@@ -171,7 +171,7 @@ impl MetaStore {
         expected_etag: Option<&str>,
         metadata: Metadata,
         cover_edit: CoverEdit,
-    ) -> Result<(Arc<Snapshot>, String), MetaError> {
+    ) -> Result<Edited, MetaError> {
         let (cache, rel, path) = (Arc::clone(&self.cache), rel.to_owned(), path.to_owned());
         let stager = self.stager;
         let expected = expected_etag.map(str::to_owned);
@@ -205,9 +205,14 @@ impl MetaStore {
             // The verifying read of the new file is its snapshot: the rename
             // does not change its contents.
             let snapshot = Arc::new(result?);
-            let stamp = stamp_of(&path)?;
-            cache.put(&rel, stamp, Arc::clone(&snapshot));
-            Ok((snapshot, stamp.etag()))
+            let after = stamp_of(&path)?;
+            cache.put(&rel, after, Arc::clone(&snapshot));
+            Ok(Edited {
+                snapshot,
+                etag: after.etag(),
+                before,
+                after,
+            })
         })
         .await
     }
@@ -261,6 +266,18 @@ impl MetaStore {
         let mime = cover::sniff_mime(&bytes)?.to_owned();
         Some(Cover { mime, bytes })
     }
+}
+
+/// What [`MetaStore::edit`] did.
+#[derive(Debug)]
+pub struct Edited {
+    /// The file as it is now.
+    pub snapshot: Arc<Snapshot>,
+    pub etag: String,
+    /// The file's stamp before and after: only its metadata (and cover, if
+    /// the edit set or removed one) differs between them.
+    pub before: Stamp,
+    pub after: Stamp,
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -455,7 +472,7 @@ mod tests {
             "falls back to the comment atom"
         );
 
-        let (snap, _) = store
+        let Edited { snapshot: snap, .. } = store
             .edit("clip.mp4", &path, Some(&etag), md("New"), CoverEdit::Keep)
             .await
             .unwrap();
@@ -482,7 +499,7 @@ mod tests {
         let etag = etag_of(&path);
         let mut m = md("T");
         m.description = None; // "old comment" is the current effective description
-        let (snap, _) = store
+        let Edited { snapshot: snap, .. } = store
             .edit("clip.mp4", &path, Some(&etag), m, CoverEdit::Keep)
             .await
             .unwrap();
@@ -513,7 +530,7 @@ mod tests {
             bytes: crate::meta::cover::encode_webp(&img).unwrap(),
         };
 
-        let (s, _) = store
+        let Edited { snapshot: s, .. } = store
             .edit(
                 "clip.mp4",
                 &path,
@@ -531,7 +548,7 @@ mod tests {
         let (got, _) = store.cover("clip.mp4", &path).await.unwrap().unwrap();
         assert_eq!(got.bytes, cover.bytes);
 
-        let (s, _) = store
+        let Edited { snapshot: s, .. } = store
             .edit("clip.mp4", &path, None, md("T2"), CoverEdit::Keep)
             .await
             .unwrap();
@@ -539,7 +556,7 @@ mod tests {
         assert!(decodes(&path));
         assert_eq!(*s, crate::meta::read_snapshot(&path).unwrap());
 
-        let (s, _) = store
+        let Edited { snapshot: s, .. } = store
             .edit("clip.mp4", &path, None, md("T2"), CoverEdit::Remove)
             .await
             .unwrap();
@@ -686,7 +703,11 @@ mod tests {
             added,
             state: MetaState::Pending,
         });
-        let (snap, etag) = store
+        let Edited {
+            snapshot: snap,
+            etag,
+            ..
+        } = store
             .edit(
                 "clip.mp4",
                 &path,

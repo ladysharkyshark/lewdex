@@ -507,29 +507,29 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
     // frame. The metadata store says whether there is one (until the pass
     // has read the file, a frame is used); the bytes are only read from the
     // file when a thumbnail has to be made.
-    let key = rel.trim_matches('/');
+    let key = rel.trim_matches('/').to_owned();
     let has_cover = kind == Kind::Video
         && app
             .meta
             .cache()
-            .get(key)
+            .get(&key)
             .is_some_and(|r| matches!(&r.state, MetaState::Ready(s) if s.cover.is_some()));
-    let load_cover = async || match app.meta.cover(key, &path).await {
-        Ok(Some((c, _))) => Some(c.bytes),
-        _ => None,
-    };
-    let mut cached = app
-        .thumbs
-        .get_with(&path, kind, variant, has_cover, load_cover)
-        .await;
-    if cached.is_none() && has_cover {
-        // An unreadable or undecodable stored cover shouldn't leave the card empty.
-        cached = app
-            .thumbs
-            .get_with(&path, kind, variant, false, async || None)
-            .await;
+    // Not made yet (the file was edited or replaced): show the last one while
+    // the new one is made, rather than an empty card.
+    if let Some(stale) = app.thumbs.stale(&path, kind, variant, has_cover).await {
+        if let Some(claim) = app.thumbs.refresh(&path, variant) {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let _claim = claim;
+                make_thumbnail(&app, &key, &path, kind, variant, has_cover).await;
+            });
+        }
+        let mut resp = serve_path(&stale, req).await;
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
     }
-    let Some(cached) = cached else {
+    let Some(cached) = make_thumbnail(app, &key, &path, kind, variant, has_cover).await else {
         tracing::debug!(path = %path.display(), ?variant, "thumbnail unavailable");
         return not_found();
     };
@@ -539,4 +539,32 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
         HeaderValue::from_static("public, max-age=86400"),
     );
     resp
+}
+
+/// The thumbnail of `path`, made if need be from its stored cover (if
+/// `has_cover`), falling back to the video's own pictures.
+async fn make_thumbnail(
+    app: &AppState,
+    key: &str,
+    path: &FsPath,
+    kind: Kind,
+    variant: Variant,
+    has_cover: bool,
+) -> Option<PathBuf> {
+    let load_cover = async || match app.meta.cover(key, path).await {
+        Ok(Some((c, _))) => Some(c.bytes),
+        _ => None,
+    };
+    let cached = app
+        .thumbs
+        .get_with(path, kind, variant, has_cover, load_cover)
+        .await;
+    if cached.is_some() || !has_cover {
+        return cached;
+    }
+    // No stored cover after all, or an unreadable one: that shouldn't leave
+    // the card empty.
+    app.thumbs
+        .get_with(path, kind, variant, false, async || None)
+        .await
 }

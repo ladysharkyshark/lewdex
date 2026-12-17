@@ -14,7 +14,19 @@
 //! - [`Variant::Animated`], videos only: the grid thumbnail, an animated WebP
 //!   cropped to the grid's 16:10 cards. Its first frame is the static image,
 //!   chosen like the still's (cover, embedded cover, middle frame); evenly
-//!   spaced clips follow, which the client plays on hover.
+//!   spaced clips follow, which the client plays on hover. A stored cover
+//!   that is itself an animated WebP (such as a preview embedded through
+//!   the editor) is the preview: it is copied out of the file as it is.
+//!
+//! Editing a file changes its stamp, so its thumbnails get new keys. Two
+//! things keep that from costing a regeneration or a blank card:
+//!
+//! - [`Thumbs::carry_over`]: an edit made here rewrites metadata only, never
+//!   the video's pictures, so its thumbnails are moved to the new keys. If the
+//!   cover changed, only those made without any cover are.
+//! - [`Thumbs::stale`]: every thumbnail made is also linked under a key
+//!   without the stamp, the file's latest thumbnail of that variant. When the
+//!   current one is missing, that is served while the new one is made.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -22,7 +34,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -36,7 +48,10 @@ use crate::{
     clock::SystemClock,
     janitor::{self, Swept},
     library::{FileEntry, Kind},
-    meta::model::Stamp,
+    meta::{
+        cover::{sniff_mime, webp_is_animated},
+        model::Stamp,
+    },
     tasks::thumbs::ThumbQueue,
 };
 
@@ -91,7 +106,7 @@ const WEBP_STILL_ARGS: [&str; 6] = ["-c:v", "libwebp", "-quality", "88", "-f", "
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Variant {
     /// JPEG fitted within 480x480.
     Still,
@@ -107,6 +122,20 @@ pub struct Thumbs {
     embedded: bool,
     /// What the status panel shows about generation.
     queue: Arc<ThumbQueue>,
+    /// Thumbnails being made in the background while a stale one is served.
+    refreshing: Mutex<HashSet<(PathBuf, Variant)>>,
+}
+
+/// Held by a background refresh; see [`Thumbs::refresh`].
+pub struct Refresh {
+    thumbs: Arc<Thumbs>,
+    key: (PathBuf, Variant),
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        self.thumbs.refreshing_set().remove(&self.key);
+    }
 }
 
 impl Thumbs {
@@ -118,7 +147,83 @@ impl Thumbs {
             permits: Semaphore::new(4),
             embedded,
             queue: Arc::new(ThumbQueue::new(Arc::new(SystemClock))),
+            refreshing: Mutex::new(HashSet::new()),
         })
+    }
+
+    fn refreshing_set(&self) -> std::sync::MutexGuard<'_, HashSet<(PathBuf, Variant)>> {
+        self.refreshing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Claims the background refresh of `src`'s `variant`; `None` if one is
+    /// already running. Dropping the claim releases it.
+    pub fn refresh(self: &Arc<Self>, src: &Path, variant: Variant) -> Option<Refresh> {
+        let key = (src.to_owned(), variant);
+        self.refreshing_set().insert(key.clone()).then(|| Refresh {
+            thumbs: Arc::clone(self),
+            key,
+        })
+    }
+
+    /// The last thumbnail made for `src`'s `variant`, if the current one (for
+    /// `has_cover`, see [`Thumbs::get_with`]) has not been made yet and has
+    /// not failed recently: what to show while it is made.
+    pub async fn stale(
+        &self,
+        src: &Path,
+        kind: Kind,
+        variant: Variant,
+        has_cover: bool,
+    ) -> Option<PathBuf> {
+        if variant == Variant::Animated && kind != Kind::Video {
+            return None;
+        }
+        let (dir, embedded, source) = (self.dir.clone(), self.embedded, src.to_owned());
+        blocking(move || {
+            let out = cache_path(&dir, embedded, &source, kind, variant, has_cover)?;
+            if !matches!(Cached::of(&out), Cached::Miss) {
+                return None;
+            }
+            let latest = dir.join(latest_name(&source, variant, embedded));
+            latest.is_file().then_some(latest)
+        })
+        .await?
+    }
+
+    /// Moves `video`'s thumbnails from `before` to `after`, after an edit
+    /// that rewrote its metadata but not its pictures. With `same_cover`
+    /// false (the cover was set or removed) only those that use no cover,
+    /// stored or embedded, still apply. Blocking.
+    pub fn carry_over(&self, video: &Path, before: Stamp, after: Stamp, same_cover: bool) {
+        if before == after {
+            return;
+        }
+        let mut names = vec![(Variant::Animated, false, false)];
+        if same_cover {
+            names.extend([
+                (Variant::Still, false, self.embedded),
+                (Variant::Still, true, self.embedded),
+                (Variant::Animated, false, self.embedded),
+                (Variant::Animated, true, self.embedded),
+            ]);
+        } else if !self.embedded {
+            names.push((Variant::Still, false, false));
+        }
+        let mut moved = 0;
+        for (variant, cover, embedded) in names {
+            let name = |stamp| file_name(video, stamp, Kind::Video, variant, cover, embedded);
+            let (from, to) = (self.dir.join(name(before)), self.dir.join(name(after)));
+            if from == to || !from.is_file() || to.exists() {
+                continue;
+            }
+            match std::fs::rename(&from, &to) {
+                Ok(()) => moved += 1,
+                Err(e) => {
+                    tracing::debug!(path = %from.display(), error = %e, "cannot carry a thumbnail over")
+                }
+            }
+        }
+        tracing::debug!(path = %video.display(), moved, same_cover, "thumbnails carried over an edit");
     }
 
     /// The generation queue, for the status panel.
@@ -154,6 +259,12 @@ impl Thumbs {
                 add(Variant::Still, true);
                 add(Variant::Animated, false);
                 add(Variant::Animated, true);
+            }
+            // What is shown while the current ones are made.
+            current.insert(latest_name(path, Variant::Still, self.embedded));
+            if f.kind == Kind::Video {
+                current.insert(latest_name(path, Variant::Animated, self.embedded));
+                current.insert(latest_name(path, Variant::Animated, false));
             }
         }
         janitor::sweep_dir(&self.dir, |name, age| {
@@ -339,6 +450,11 @@ impl Thumbs {
             Outcome::Done => match std::fs::rename(&tmp, &out) {
                 Ok(()) => {
                     tracing::info!(path = %src.display(), ?kind, ?variant, "thumbnail generated");
+                    remember(
+                        &self.dir,
+                        &out,
+                        &self.dir.join(latest_name(src, variant, embedded)),
+                    );
                     return Some(out);
                 }
                 Err(e) => {
@@ -437,6 +553,34 @@ fn remove_temp(tmp: &Path) {
     {
         tracing::debug!(path = %tmp.display(), error = %e, "cannot remove temporary file");
     }
+}
+
+/// Links `latest` to the thumbnail just published at `out` (copying it where
+/// the cache's filesystem has no hard links), replacing the previous one.
+fn remember(dir: &Path, out: &Path, latest: &Path) {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("latest.{n}.tmp"));
+    let linked = std::fs::hard_link(out, &tmp)
+        .or_else(|_| std::fs::copy(out, &tmp).map(drop))
+        .and_then(|()| std::fs::rename(&tmp, latest));
+    if let Err(e) = linked {
+        tracing::debug!(path = %latest.display(), error = %e, "cannot record the latest thumbnail");
+        remove_temp(&tmp);
+    }
+}
+
+/// The name of the latest thumbnail of `src`'s `variant` made with
+/// `embedded`, whatever the file's stamp or cover then; see [`remember`].
+fn latest_name(src: &Path, variant: Variant, embedded: bool) -> String {
+    let (tag, ext) = match variant {
+        Variant::Still => ("still", "jpg"),
+        Variant::Animated => ("animated", "webp"),
+    };
+    let key = Key::new("thumb-latest")
+        .os_str(src.as_os_str())
+        .str(tag)
+        .u64(embedded.into());
+    format!("{}.{ext}", key.finish())
 }
 
 /// See [`Thumbs::cache_path`].
@@ -865,6 +1009,10 @@ fn preview_args(src: &Path, stream: Option<u32>, plan: &Plan, p: Preview) -> Vec
     args
 }
 
+fn is_animated_webp(bytes: &[u8]) -> bool {
+    sniff_mime(bytes) == Some("image/webp") && webp_is_animated(bytes)
+}
+
 /// Writes the first frame of `cover` filled and centre-cropped to the
 /// preview size as a PNG, for ffmpeg (which cannot decode animated WebP).
 fn cover_frame(cover: &[u8], dst: &Path, p: Preview) -> image::ImageResult<()> {
@@ -878,6 +1026,18 @@ fn cover_frame(cover: &[u8], dst: &Path, p: Preview) -> image::ImageResult<()> {
 /// clips fail (e.g. a broken index), falls back to one clip from the start
 /// with no separate poster.
 async fn animated(src: &Path, dst: &Path, use_embedded: bool, cover: Option<&[u8]>) -> Outcome {
+    if let Some(bytes) = cover.filter(|b| is_animated_webp(b)) {
+        // Already a preview (the editor embeds them): nothing to make.
+        let (bytes, out) = (bytes.to_vec(), dst.to_owned());
+        return match blocking(move || std::fs::write(&out, &bytes)).await {
+            Some(Ok(())) => Outcome::Done,
+            Some(Err(e)) => {
+                tracing::warn!(path = %dst.display(), error = %e, "cannot write the embedded preview");
+                Outcome::Unavailable
+            }
+            None => Outcome::Unavailable,
+        };
+    }
     let probe = probe(src).await;
     let cover_png = dst.with_extension("cover.png");
     let poster = match cover {
@@ -1433,6 +1593,119 @@ mod tests {
         let mut want = keep.to_vec();
         want.sort();
         assert_eq!(left, want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn stamp(path: &Path) -> Stamp {
+        Stamp::of(&std::fs::metadata(path).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_last_thumbnail_stands_in_until_the_new_one_is_made() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = scratch("stale");
+        let clip = make_clip(&dir);
+        let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
+        let get = async |variant| thumbs.get(&clip, Kind::Video, variant, None).await;
+        let made = std::fs::read(get(Variant::Still).await.unwrap()).unwrap();
+        assert!(
+            thumbs
+                .stale(&clip, Kind::Video, Variant::Still, false)
+                .await
+                .is_none(),
+            "current"
+        );
+        assert!(
+            thumbs
+                .stale(&clip, Kind::Video, Variant::Animated, false)
+                .await
+                .is_none(),
+            "never made"
+        );
+
+        // Replaced by something ffmpeg can't read: the old one stands in...
+        std::fs::write(&clip, b"not a video").unwrap();
+        let stale = thumbs
+            .stale(&clip, Kind::Video, Variant::Still, false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(stale).unwrap(), made);
+        // ...until making the new one has been tried.
+        assert!(get(Variant::Still).await.is_none());
+        assert!(
+            thumbs
+                .stale(&clip, Kind::Video, Variant::Still, false)
+                .await
+                .is_none()
+        );
+
+        // A refresh is claimed once at a time.
+        let thumbs = Arc::new(thumbs);
+        let claim = thumbs.refresh(&clip, Variant::Still).unwrap();
+        assert!(thumbs.refresh(&clip, Variant::Still).is_none());
+        assert!(thumbs.refresh(&clip, Variant::Animated).is_some());
+        drop(claim);
+        assert!(thumbs.refresh(&clip, Variant::Still).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn edits_carry_thumbnails_over_unless_they_depend_on_the_cover() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = scratch("carry");
+        let clip = make_clip(&dir);
+        let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
+        let get = async |variant| thumbs.get(&clip, Kind::Video, variant, None).await;
+        let still = std::fs::read(get(Variant::Still).await.unwrap()).unwrap();
+        let anim = std::fs::read(get(Variant::Animated).await.unwrap()).unwrap();
+        let unembedded = thumbs.generated(&clip, Variant::Animated).await.unwrap();
+
+        // An "edit" that ffmpeg can't read back proves nothing is made again.
+        let before = stamp(&clip);
+        std::fs::write(&clip, b"edited").unwrap();
+        let after = stamp(&clip);
+        thumbs.carry_over(&clip, before, after, true);
+        assert_eq!(
+            std::fs::read(get(Variant::Still).await.unwrap()).unwrap(),
+            still
+        );
+        assert_eq!(
+            std::fs::read(get(Variant::Animated).await.unwrap()).unwrap(),
+            anim
+        );
+
+        // A new cover: what may show the embedded one is not carried over,
+        // what is made from the video alone is.
+        std::fs::write(&clip, b"edited again").unwrap();
+        thumbs.carry_over(&clip, after, stamp(&clip), false);
+        assert!(get(Variant::Still).await.is_none());
+        assert!(get(Variant::Animated).await.is_none());
+        assert_eq!(
+            thumbs.generated(&clip, Variant::Animated).await.unwrap(),
+            unembedded
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_animated_cover_is_the_preview() {
+        let dir = scratch("animcover");
+        let video = dir.join("v.mkv");
+        std::fs::write(&video, b"never decoded").unwrap();
+        // The smallest animated WebP header: RIFF, WEBP, VP8X with the
+        // animation flag. Only sniffed, never decoded.
+        let mut cover = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x02".to_vec();
+        cover.resize(30, 0);
+        let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
+        let out = thumbs
+            .get(&video, Kind::Video, Variant::Animated, Some(&cover))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(out).unwrap(), cover);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
