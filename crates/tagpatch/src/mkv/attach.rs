@@ -126,7 +126,7 @@ pub(crate) fn encode_attached_file(a: &NewAttachment, taken: &HashSet<u64>) -> R
         file_uid: FileUid(fresh_uid(taken)),
         ..AttachedFile::default()
     };
-    let mut out = Vec::with_capacity(a.data.len() + 128);
+    let mut out = Vec::with_capacity(a.data.len().saturating_add(128));
     el.write_to(&mut out)
         .map_err(|e| bad(format!("encoding an attachment: {e}")))?;
     Ok(out)

@@ -7,7 +7,7 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::plan::{Piece, for_each_chunk, pieces_len};
-use crate::{Error, MAX_CHILDREN, Result as Res};
+use crate::{Error, MAX_CHILDREN, Result as Res, add, range, unsupported, zeroed};
 
 pub(crate) fn bad(msg: impl Into<String>) -> Error {
     Error::Malformed(msg.into())
@@ -94,15 +94,17 @@ pub struct Elem {
     pub unknown_size: bool,
 }
 
+// Saturating: an element that would end past u64::MAX ends at u64::MAX, which
+// lies outside every file and buffer and so fails the bounds checks that follow.
 impl Elem {
     pub fn body(&self) -> u64 {
-        self.start + self.hdr
+        self.start.saturating_add(self.hdr)
     }
     pub fn end(&self) -> u64 {
-        self.start + self.hdr + self.size
+        self.body().saturating_add(self.size)
     }
     pub fn total(&self) -> u64 {
-        self.hdr + self.size
+        self.hdr.saturating_add(self.size)
     }
 }
 
@@ -118,11 +120,20 @@ fn read_byte<R: Read + ?Sized>(r: &mut R) -> io::Result<Option<u8>> {
     loop {
         match r.read(&mut b) {
             Ok(0) => return Ok(None),
-            Ok(_) => return Ok(Some(b[0])),
+            Ok(_) => return Ok(Some(u8::from_be_bytes(b))),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }
+}
+
+/// The largest value of a `len`-byte size field (1..=8 bytes, 7 value bits
+/// each); the all-ones pattern means "unknown size".
+fn all_ones(len: usize) -> u64 {
+    let bits = u32::try_from(len).unwrap_or(8).min(8).saturating_mul(7);
+    u64::MAX
+        .checked_shr(64u32.saturating_sub(bits))
+        .unwrap_or(0)
 }
 
 /// Reads an element header. `Ok(None)` is a clean end of input.
@@ -130,12 +141,13 @@ pub fn read_header<R: Read + ?Sized>(r: &mut R) -> Res<Option<RawHeader>> {
     let Some(first) = read_byte(r)? else {
         return Ok(None);
     };
-    let id_len = first.leading_zeros() as usize + 1;
-    if id_len > 4 {
+    // The number of leading zero bits is the number of bytes that follow.
+    let id_extra = first.leading_zeros();
+    if id_extra > 3 {
         return Err(bad("invalid element ID"));
     }
     let mut id = u32::from(first);
-    for _ in 1..id_len {
+    for _ in 0..id_extra {
         let b = read_byte(r)?.ok_or_else(|| bad("truncated element header"))?;
         id = (id << 8) | u32::from(b);
     }
@@ -143,17 +155,18 @@ pub fn read_header<R: Read + ?Sized>(r: &mut R) -> Res<Option<RawHeader>> {
     if first == 0 {
         return Err(bad("invalid element size"));
     }
-    let size_len = first.leading_zeros() as usize + 1;
-    let mut v = u64::from(first) & ((1u64 << (8 - size_len)) - 1);
-    for _ in 1..size_len {
+    let size_extra = first.leading_zeros(); // 0..=7
+    let mut v = u64::from(first & 0x7Fu8.checked_shr(size_extra).unwrap_or(0));
+    for _ in 0..size_extra {
         let b = read_byte(r)?.ok_or_else(|| bad("truncated element header"))?;
         v = (v << 8) | u64::from(b);
     }
-    let unknown = v == (1u64 << (7 * size_len)) - 1;
+    let size_len = usize::try_from(size_extra).unwrap_or(7).saturating_add(1);
+    let id_len = u64::from(id_extra).saturating_add(1);
     Ok(Some(RawHeader {
         id,
-        hdr_len: (id_len + size_len) as u64,
-        size: (!unknown).then_some(v),
+        hdr_len: id_len.saturating_add(size_len as u64),
+        size: (v != all_ones(size_len)).then_some(v),
     }))
 }
 
@@ -161,48 +174,72 @@ pub fn read_header<R: Read + ?Sized>(r: &mut R) -> Res<Option<RawHeader>> {
 pub fn id_bytes(id: u32) -> Vec<u8> {
     let b = id.to_be_bytes();
     let skip = b.iter().take_while(|x| **x == 0).count().min(3);
-    b[skip..].to_vec()
+    b.iter().skip(skip).copied().collect()
 }
 
 /// Number of bytes of the shortest size field that can hold `v` (the all-ones
 /// pattern is "unknown", so it is not usable as a value).
 pub fn size_len(v: u64) -> usize {
-    (1..=8).find(|n| v < (1u64 << (7 * n)) - 1).unwrap_or(8)
+    (1..=8).find(|n| v < all_ones(*n)).unwrap_or(8)
 }
 
-pub fn put_size(out: &mut Vec<u8>, v: u64, len: usize) {
-    debug_assert!(v < (1u64 << (7 * len)) - 1);
-    let mut bytes = v.to_be_bytes();
-    let marker = 1u8 << (8 - len);
-    let first = 8 - len;
-    bytes[first] |= marker;
-    out.extend_from_slice(&bytes[first..]);
+/// Appends `v` as a size field of exactly `len` bytes. Fails if `len` is not
+/// 1..=8 or `v` does not fit in it.
+pub fn put_size(out: &mut Vec<u8>, v: u64, len: usize) -> Res<()> {
+    if !(1..=8).contains(&len) || v >= all_ones(len) {
+        return Err(unsupported(format!(
+            "{v} does not fit a {len}-byte size field"
+        )));
+    }
+    let mut field: Vec<u8> = v
+        .to_be_bytes()
+        .into_iter()
+        .skip(8usize.saturating_sub(len))
+        .collect();
+    if let Some(b) = field.first_mut() {
+        // the length marker: bit `8 - len` of the first byte
+        *b |= 0x80u8
+            .checked_shr(u32::try_from(len.saturating_sub(1)).unwrap_or(0))
+            .unwrap_or(0);
+    }
+    out.extend_from_slice(&field);
+    Ok(())
 }
 
 /// A Void element that is exactly `total` bytes long (`total >= 2`).
-pub fn void_bytes(total: u64) -> Vec<u8> {
-    assert!(total >= 2, "a Void element needs at least 2 bytes");
-    let sl = (1..=8u64)
-        .find(|sl| total > *sl && total - 1 - sl < (1u64 << (7 * sl)) - 1)
-        .expect("size fits in 8 bytes");
-    let mut out = id_bytes(id::VOID);
-    put_size(&mut out, total - 1 - sl, sl as usize);
-    out.resize(total as usize, 0);
-    out
+pub fn void_bytes(total: u64) -> Res<Vec<u8>> {
+    let fits = |sl: usize| {
+        total
+            .checked_sub(1)
+            .and_then(|t| t.checked_sub(sl as u64))
+            .filter(|body| *body < all_ones(sl))
+            .map(|body| (sl, body))
+    };
+    let (sl, body) = (1..=8)
+        .find_map(fits)
+        .ok_or_else(|| unsupported(format!("cannot make a {total}-byte Void element")))?;
+    let total = usize::try_from(total).map_err(|_| unsupported("Void element too large"))?;
+    let mut out = zeroed(total)?;
+    let mut head = id_bytes(id::VOID);
+    put_size(&mut head, body, sl)?;
+    out.get_mut(..head.len())
+        .ok_or_else(|| unsupported("Void element too small"))?
+        .copy_from_slice(&head);
+    Ok(out)
 }
 
 /// Element header with the shortest size field.
-pub fn header_bytes(id: u32, size: u64) -> Vec<u8> {
+pub fn header_bytes(id: u32, size: u64) -> Res<Vec<u8>> {
     let mut out = id_bytes(id);
-    put_size(&mut out, size, size_len(size));
-    out
+    put_size(&mut out, size, size_len(size))?;
+    Ok(out)
 }
 
 /// A complete element from an ID and an already encoded body.
-pub fn element_bytes(id: u32, body: &[u8]) -> Vec<u8> {
-    let mut out = header_bytes(id, body.len() as u64);
+pub fn element_bytes(id: u32, body: &[u8]) -> Res<Vec<u8>> {
+    let mut out = header_bytes(id, body.len() as u64)?;
     out.extend_from_slice(body);
-    out
+    Ok(out)
 }
 
 /// Unsigned integer element with a fixed 8-byte payload (keeps sizes independent
@@ -228,8 +265,8 @@ pub fn read_float(b: &[u8]) -> Option<f64> {
 
 /// UTF-8 element text: up to the first NUL.
 pub fn read_text(b: &[u8]) -> String {
-    let end = b.iter().position(|x| *x == 0).unwrap_or(b.len());
-    String::from_utf8_lossy(&b[..end]).into_owned()
+    let text = b.split(|x| *x == 0).next().unwrap_or(b);
+    String::from_utf8_lossy(text).into_owned()
 }
 
 // ------------------------------------------------------------------ scanning
@@ -269,15 +306,22 @@ pub fn scan_slice(body: &[u8]) -> Res<Vec<Elem>> {
     scan_known(&mut io::Cursor::new(body), 0, body.len() as u64)
 }
 
-/// The slice holding one scanned element's body.
-pub fn body_of<'a>(buf: &'a [u8], e: &Elem) -> &'a [u8] {
-    &buf[e.body() as usize..e.end() as usize]
+/// The slice holding one scanned element's body (an error if `e` does not
+/// lie inside `buf`).
+pub fn body_of<'a>(buf: &'a [u8], e: &Elem) -> Res<&'a [u8]> {
+    range(buf, e.body(), e.end())
+}
+
+/// The slice holding one scanned element, header included.
+pub fn whole_of<'a>(buf: &'a [u8], e: &Elem) -> Res<&'a [u8]> {
+    range(buf, e.start, e.end())
 }
 
 /// First child with this ID in an in-memory body.
 pub fn find_child(body: &[u8], want: u32) -> Option<&[u8]> {
     let kids = scan_slice(body).ok()?;
-    kids.iter().find(|e| e.id == want).map(|e| body_of(body, e))
+    let e = kids.iter().find(|e| e.id == want)?;
+    body_of(body, e).ok()
 }
 
 /// Reads one element body from a file (refusing absurd sizes).
@@ -290,7 +334,7 @@ pub fn read_body<R: Read + Seek>(r: &mut R, e: &Elem, limit: u64) -> Res<Vec<u8>
     }
     let n = usize::try_from(e.size).map_err(|_| bad("element too large for memory"))?;
     r.seek(SeekFrom::Start(e.body()))?;
-    let mut buf = vec![0u8; n];
+    let mut buf = zeroed(n)?;
     r.read_exact(&mut buf)?;
     Ok(buf)
 }
@@ -325,7 +369,7 @@ fn unknown_cluster_end<R: Read + Seek>(r: &mut R, body_start: u64, limit: u64) -
         let size = h
             .size
             .ok_or_else(|| bad("nested element of unknown size"))?;
-        pos += h.hdr_len + size;
+        pos = pos.saturating_add(h.hdr_len).saturating_add(size);
         if pos > limit {
             return Ok(limit);
         }
@@ -361,12 +405,12 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
         }
         first = false;
         if h.id == id::SEGMENT {
-            break (pos, pos + h.hdr_len, h.size);
+            break (pos, add(pos, h.hdr_len)?, h.size);
         }
         let size = h
             .size
             .ok_or_else(|| bad("element of unknown size before the Segment"))?;
-        pos += h.hdr_len + size;
+        pos = pos.saturating_add(h.hdr_len).saturating_add(size);
         if pos > file_len {
             return Err(bad("file is truncated before the Segment"));
         }
@@ -374,7 +418,7 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
     };
 
     let mut damaged = None;
-    let declared_end = seg_size.map(|s| data_start + s);
+    let declared_end = seg_size.map(|s| data_start.saturating_add(s));
     let data_end = match declared_end {
         Some(e) if e > file_len => {
             damaged = Some("the Segment is longer than the file (truncated file)".to_owned());
@@ -399,8 +443,15 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
         let (size, unknown) = match h.size {
             Some(s) => (s, false),
             None if h.id == id::CLUSTER => {
-                let body = p + h.hdr_len;
-                (unknown_cluster_end(r, body, data_end)? - body, true)
+                let body = p.saturating_add(h.hdr_len);
+                match unknown_cluster_end(r, body, data_end)?.checked_sub(body) {
+                    Some(size) => (size, true),
+                    None => {
+                        // the header itself runs past the end of the Segment
+                        damaged.get_or_insert_with(|| "a Cluster header is cut off".to_owned());
+                        break;
+                    }
+                }
             }
             None => {
                 return Err(bad(
@@ -447,7 +498,7 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
                 return Err(bad("unsupported: file contains more than one Segment"));
             }
             let Some(size) = h.size else { break };
-            q += h.hdr_len + size;
+            q = q.saturating_add(h.hdr_len).saturating_add(size);
             if q >= file_len || r.seek(SeekFrom::Start(q)).is_err() {
                 break;
             }
@@ -492,15 +543,14 @@ pub fn crc_element(crc: u32) -> Vec<u8> {
 
 /// Splits a leading CRC-32 child off a master body: `(had_crc, rest)`.
 pub fn strip_crc(body: &[u8]) -> (bool, &[u8]) {
-    if body.len() >= 6 && body[0] == id::CRC32 as u8 && body[1] == 0x84 {
-        (true, &body[6..])
-    } else {
-        (false, body)
+    match body {
+        [0xBF, 0x84, _, _, _, _, rest @ ..] => (true, rest),
+        _ => (false, body),
     }
 }
 
 /// A master element from encoded children, with a fresh CRC-32 when asked.
-pub fn master_bytes(id: u32, children: &[u8], with_crc: bool) -> Vec<u8> {
+pub fn master_bytes(id: u32, children: &[u8], with_crc: bool) -> Res<Vec<u8>> {
     if with_crc {
         let mut c = Crc::new();
         c.update(children);
@@ -523,10 +573,7 @@ pub(crate) fn whole(e: &Elem) -> Piece {
 }
 
 /// CRC-32 of the bytes `pieces` stand for.
-pub(crate) fn crc_pieces<R: Read + Seek + ?Sized>(
-    src: &mut R,
-    pieces: &[Piece],
-) -> io::Result<u32> {
+pub(crate) fn crc_pieces<R: Read + Seek + ?Sized>(src: &mut R, pieces: &[Piece]) -> Res<u32> {
     let mut crc = Crc::new();
     for p in pieces {
         match p {
@@ -546,14 +593,13 @@ pub(crate) fn assemble_master<R: Read + Seek + ?Sized>(
     id: u32,
     children: Vec<Piece>,
     with_crc: bool,
-) -> io::Result<Vec<Piece>> {
-    let mut head;
-    let body_len = pieces_len(&children) + if with_crc { 6 } else { 0 };
-    head = header_bytes(id, body_len);
+) -> Res<Vec<Piece>> {
+    let body_len = add(pieces_len(&children)?, if with_crc { 6 } else { 0 })?;
+    let mut head = header_bytes(id, body_len)?;
     if with_crc {
         head.extend_from_slice(&crc_element(crc_pieces(src, &children)?));
     }
-    let mut out = Vec::with_capacity(children.len() + 1);
+    let mut out = Vec::with_capacity(children.len().saturating_add(1));
     out.push(Piece::Bytes(head));
     out.extend(children);
     Ok(out)
@@ -567,7 +613,7 @@ mod tests {
     fn vint_roundtrip() {
         for v in [0u64, 1, 126, 127, 128, 16382, 16383, 1 << 20, (1 << 56) - 2] {
             let mut out = Vec::new();
-            put_size(&mut out, v, size_len(v));
+            put_size(&mut out, v, size_len(v)).unwrap();
             let mut hdr = vec![0xEC];
             hdr.extend_from_slice(&out);
             let h = read_header(&mut io::Cursor::new(hdr)).unwrap().unwrap();

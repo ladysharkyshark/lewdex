@@ -7,7 +7,7 @@ mod common;
 use std::io::Cursor;
 
 use common::*;
-use tagpatch::{Error, MAX_CHILDREN, MAX_PADDING, mkv, mp4};
+use tagpatch::{Error, MAX_CHILDREN, MAX_PADDING, mkv, mkv::TagsRead, mp4};
 
 fn mp4_title(s: &str) -> mp4::Edit {
     let mut e = mp4::Edit::new();
@@ -227,4 +227,135 @@ fn mkv_millions_of_tiny_elements_are_refused() {
         mkv_plan(&src, &mkv_title("t")),
         Err(Error::Unsupported(_))
     ));
+}
+
+// ------------------------------------------------------------------ panics
+
+/// A Segment whose last bytes start a Cluster header of unknown size that
+/// only ends after the Segment: the header itself straddles the end.
+fn straddling_cluster() -> Vec<u8> {
+    let src = build_mkv(&MkvSpec {
+        cues: false,
+        ..MkvSpec::default()
+    });
+    // Segment ends after the first two bytes of the Cluster ID...
+    let mut f = append_to_segment(&src, &[0x1F, 0x43]);
+    // ...and the file goes on with the rest of the header (unknown size).
+    f.extend_from_slice(&[0xB6, 0x75, 0xFF, 0x00, 0x00]);
+    f
+}
+
+#[test]
+fn mkv_cluster_header_straddling_the_segment_end_is_damage_not_a_panic() {
+    let f = straddling_cluster();
+    let lay = mkv::scan_file(&mut Cursor::new(&f), f.len() as u64).unwrap();
+    assert!(lay.damaged.is_some());
+    assert!(matches!(
+        mkv_plan(&f, &mkv_title("t")),
+        Err(Error::Malformed(_))
+    ));
+}
+
+#[test]
+fn public_ebml_helpers_reject_bad_arguments() {
+    use tagpatch::mkv::ebml::{self, Elem};
+    let mut out = Vec::new();
+    assert!(ebml::put_size(&mut out, 1, 0).is_err());
+    assert!(ebml::put_size(&mut out, 1, 9).is_err());
+    assert!(
+        ebml::put_size(&mut out, 127, 1).is_err(),
+        "all ones means unknown"
+    );
+    assert!(ebml::put_size(&mut out, u64::MAX, 8).is_err());
+    assert!(out.is_empty());
+    for total in [0, 1] {
+        assert!(ebml::void_bytes(total).is_err());
+    }
+    for total in [2u64, 3, 128, 129, 130, 16_385, 1 << 20] {
+        let v = ebml::void_bytes(total).unwrap();
+        assert_eq!(v.len() as u64, total);
+        let h = ebml::read_header(&mut Cursor::new(&v)).unwrap().unwrap();
+        assert_eq!(h.hdr_len + h.size.unwrap(), total);
+    }
+    assert!(ebml::header_bytes(0xEC, 1 << 60).is_err());
+
+    let far = Elem {
+        id: 0xEC,
+        start: u64::MAX - 1,
+        hdr: 2,
+        size: u64::MAX,
+        unknown_size: false,
+    };
+    assert_eq!(far.end(), u64::MAX);
+    assert!(ebml::body_of(&[0; 8], &far).is_err());
+    assert!(ebml::whole_of(&[0; 8], &far).is_err());
+    let data = [0u8; 64];
+    assert!(ebml::read_body(&mut Cursor::new(&data), &far, u64::MAX).is_err());
+    let past = Elem {
+        start: 1000,
+        hdr: 2,
+        size: 10,
+        ..far
+    };
+    assert!(mkv::read_attachments(&mut Cursor::new(&data), past).is_err());
+    let inside = Elem {
+        start: 0,
+        hdr: 2,
+        size: 100, // past the end of the buffer
+        ..far
+    };
+    assert!(ebml::body_of(&data, &inside).is_err());
+}
+
+#[test]
+fn public_mp4_helpers_do_not_overflow() {
+    let b = mp4::BoxInfo {
+        start: u64::MAX,
+        header_len: 8,
+        size: u64::MAX,
+        typ: *b"free",
+    };
+    assert_eq!(b.end(), u64::MAX);
+    // walkers over arbitrary bytes, including a 64-bit size beyond usize
+    let mut huge = vec![0, 0, 0, 1, b'a', b'b', b'c', b'd'];
+    huge.extend_from_slice(&u64::MAX.to_be_bytes());
+    assert_eq!(mp4::read::children(&huge).count(), 0);
+    assert_eq!(
+        mp4::read::children(&[0, 0, 0, 3, b'a', b'b', b'c', b'd']).count(),
+        0
+    );
+}
+
+#[test]
+fn random_bytes_never_panic_the_readers() {
+    let mut rng = Rng(0xDEAD_BEEF_0BAD_F00D);
+    let mkv_src = build_mkv(&MkvSpec {
+        attachments: Some(vec![attached_file("a", "x/y", 1, &[3; 30])]),
+        ..MkvSpec::default()
+    });
+    let (mp4_src, _) = build_mp4(&Mp4Spec::default());
+    for i in 0..2000 {
+        // short random buffers, and random splices of real headers
+        let len = rng.below(64);
+        let mut junk: Vec<u8> = (0..len)
+            .map(|_| u8::try_from(rng.below(256)).unwrap())
+            .collect();
+        if i % 2 == 0 {
+            let base = if i % 4 == 0 { &mkv_src } else { &mp4_src };
+            let cut = rng.below(base.len());
+            junk.extend_from_slice(&base[..cut]);
+            junk = mutate(&junk, &mut rng);
+        }
+        let _ = mkv::scan_file(&mut Cursor::new(&junk), junk.len() as u64);
+        let _ = mkv::ebml::scan_slice(&junk);
+        let _ = mkv::ebml::read_header(&mut Cursor::new(&junk));
+        let mut t = TagsRead::default();
+        t.add_tags_body(&junk);
+        let _ = t.into_values();
+        let _ = mkv_plan(&junk, &mkv_title("x"));
+        let _ = mp4_plan(&junk, &mp4_title("x"));
+        let _ = mp4::top_level_boxes(&mut Cursor::new(&junk));
+        let _ = mp4::read::header_boxes(&mut Cursor::new(&junk), 1 << 10, 1 << 20);
+        let _ = mp4::read::children(&junk).count();
+    }
 }
