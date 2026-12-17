@@ -1918,8 +1918,9 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let dir = scratch("detached");
-        let clip = make_clip(&dir);
+        let tmp = scratch();
+        let dir = tmp.path();
+        let clip = make_clip(dir);
         let thumbs = Arc::new(Thumbs::new(dir.join("cache"), true).unwrap());
         let request = || {
             let (thumbs, clip) = (Arc::clone(&thumbs), clip.clone());
@@ -1953,12 +1954,12 @@ mod tests {
             assert!(Instant::now() < deadline, "job never forgotten");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn a_job_nobody_waits_for_any_more_is_not_started() {
-        let dir = scratch("unwanted");
+        let tmp = scratch();
+        let dir = tmp.path();
         let photo = dir.join("p.png");
         image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]))
             .save(&photo)
@@ -1991,7 +1992,6 @@ mod tests {
             thumbs.get(&photo, Kind::Photo, Variant::Still, None).await,
             Some(out)
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
