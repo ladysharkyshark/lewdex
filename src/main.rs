@@ -88,6 +88,7 @@ async fn main() -> std::io::Result<()> {
     let registry = Arc::new(task_registry(&state));
     tokio::spawn(Arc::clone(&registry).publish_while_watched(STATUS_POLL));
     tracing::info!(editing = state.policy.editing, "metadata editing");
+    views::enable_status_panel(meta::auth::Principal::Anonymous.can_manage_tasks(&state.policy));
     tokio::spawn(prune_caches(state.clone()));
     let api = meta::api::router(ApiState {
         lib: Arc::clone(&state.lib),
@@ -113,6 +114,7 @@ async fn main() -> std::io::Result<()> {
         .route("/preview/{*path}", get(preview))
         .route("/static/editor.js", get(editor_js))
         .route("/static/preview.js", get(preview_js))
+        .route("/static/status.js", get(status_js))
         .fallback(|| async { not_found() })
         .with_state(state)
         .merge(api)
@@ -202,6 +204,13 @@ async fn editor_js() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         include_str!("../static/editor.js"),
+    )
+}
+
+async fn status_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../static/status.js"),
     )
 }
 

@@ -47,6 +47,39 @@ fn section_label(s: &str) -> &str {
     }
 }
 
+/// Whether pages carry the background task icon; set once at startup from
+/// the policy (the same rule that hides `/api/status`).
+static STATUS_PANEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub fn enable_status_panel(enabled: bool) {
+    // Only startup calls this; a second call would change nothing.
+    let _ = STATUS_PANEL.set(enabled);
+}
+
+fn status_panel_enabled() -> bool {
+    STATUS_PANEL.get().copied().unwrap_or(false)
+}
+
+/// The header icon and its popover. `static/status.js` fills the list from
+/// `/api/status/events`; without it the popover says so.
+fn status_panel() -> Html {
+    html! {
+        button #status-button .status-button type="button" popovertarget="status-panel"
+            aria-label="Background tasks" title="Background tasks" {
+            svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" {
+                circle.ring cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2" {}
+                path.pulse d="M6 12h2.5l1.5-3.5 3 7 1.5-3.5H18" fill="none" stroke="currentColor"
+                    stroke-width="2" stroke-linecap="round" stroke-linejoin="round" {}
+            }
+        }
+        div #status-panel .status-panel popover {
+            h2 { "Background tasks" }
+            ul #status-list { li.status-empty { "Loading…" } }
+        }
+        script type="module" src="/static/status.js" {}
+    }
+}
+
 pub fn page(title: &str, body: Html) -> Html {
     html! {
         (DOCTYPE)
@@ -67,6 +100,7 @@ pub fn page(title: &str, body: Html) -> Html {
                         a href="/pro" { "Pro" }
                         a href="/amateur" { "Amateur" }
                     }
+                    @if status_panel_enabled() { (status_panel()) }
                 }
                 main { (body) }
             }
@@ -800,6 +834,22 @@ mod tests {
             "raw closing script in output"
         );
         assert!(!out.contains("\"q\""), "unescaped quote in output");
+    }
+
+    #[test]
+    fn status_panel_is_off_unless_enabled() {
+        // Tests never call enable_status_panel, so pages leave it out.
+        let html = page("t", html! {}).into_string();
+        assert!(!html.contains("status-button"));
+        assert!(!html.contains("status.js"));
+    }
+
+    #[test]
+    fn status_panel_renders_an_icon_with_a_popover() {
+        let html = status_panel().into_string();
+        assert!(html.contains(r#"popovertarget="status-panel""#));
+        assert!(html.contains(r#"id="status-panel""#));
+        assert!(html.contains(r#"src="/static/status.js""#));
     }
 
     #[test]
