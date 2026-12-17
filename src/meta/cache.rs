@@ -277,11 +277,11 @@ impl MetaCache {
     pub fn update_if(
         &self,
         rel: &str,
-        still_valid: impl FnOnce() -> bool,
+        still_valid: impl FnOnce(Option<&Record>) -> bool,
         f: impl FnOnce(Option<&Record>) -> Record,
     ) -> bool {
         let mut records = self.write();
-        if !still_valid() {
+        if !still_valid(records.get(rel)) {
             return false;
         }
         let new = f(records.get(rel));
@@ -336,12 +336,13 @@ impl MetaCache {
             .retain(|tx| tx.send(rel.to_owned()).is_ok());
     }
 
-    /// Writes the document if anything changed since the last flush.
+    /// Writes the document if anything changed since the last flush, and
+    /// says how many bytes it wrote (`None`: nothing to write).
     /// Blocking: a full serialisation and an `fsync`.
-    pub fn flush(&self) -> io::Result<()> {
+    pub fn flush(&self) -> io::Result<Option<usize>> {
         let _one_at_a_time = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
         if !self.dirty.swap(false, Ordering::AcqRel) {
-            return Ok(());
+            return Ok(None);
         }
         // Copy out under the lock (cheap: snapshots are shared), serialise
         // outside it so the worker and edits are never held up.
@@ -355,7 +356,7 @@ impl MetaCache {
             entries,
         })
         .map_err(io::Error::other)
-        .and_then(|json| write_atomic(&self.path, &json));
+        .and_then(|json| write_atomic(&self.path, &json).map(|()| Some(json.len())));
         if result.is_err() {
             // Try again next time.
             self.dirty.store(true, Ordering::Release);
@@ -540,7 +541,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = open(dir.path());
         cache.put("pro/a.mp4", stamp(2), snap("edited"));
-        let applied = cache.update_if("pro/a.mp4", || false, |_| unreachable!());
+        let applied = cache.update_if("pro/a.mp4", |_| false, |_| unreachable!());
         assert!(!applied);
         assert_eq!(cache.get("pro/a.mp4").unwrap().stamp, Some(stamp(2)));
     }
