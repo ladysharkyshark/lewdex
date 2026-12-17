@@ -61,8 +61,8 @@ async fn main() -> std::io::Result<()> {
     };
     tracing::info!(editing = state.policy.editing, "metadata editing");
     let api = meta::api::router(ApiState {
-        lib: state.lib.clone(),
-        store: state.meta.clone(),
+        lib: Arc::clone(&state.lib),
+        store: Arc::clone(&state.meta),
         policy: state.policy.clone(),
     });
 
@@ -119,7 +119,7 @@ fn not_found() -> Response {
 // ---------------------------------------------------------------- pages
 
 async fn home(State(app): State<AppState>) -> Response {
-    let lib = app.lib.clone();
+    let lib = Arc::clone(&app.lib);
     let (pro, amateur) = blocking(move || (lib.stats(PRO), lib.stats(AMATEUR))).await;
     views::home(&pro, &amateur).into_response()
 }
@@ -169,7 +169,7 @@ fn parse_kind(query: Option<&str>) -> Option<Kind> {
 
 async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
     let filter = parse_kind(query.as_deref());
-    let lib = app.lib.clone();
+    let lib = Arc::clone(&app.lib);
     let r = rel.clone();
     let Some(listing) = blocking(move || lib.list(&r)).await else {
         tracing::debug!(path = %rel, "browse directory unavailable");
@@ -202,7 +202,7 @@ async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
 }
 
 async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response {
-    let lib = app.lib.clone();
+    let lib = Arc::clone(&app.lib);
     let r = rel.clone();
     let found = blocking(move || {
         let (path, kind) = lib.media_file(&r)?;
@@ -267,7 +267,7 @@ async fn serve_path(path: &FsPath, req: Request) -> Response {
 }
 
 async fn file(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
-    let lib = app.lib.clone();
+    let lib = Arc::clone(&app.lib);
     let r = rel.clone();
     let Some((path, _)) = blocking(move || lib.media_file(&r)).await else {
         tracing::debug!(path = %rel, "requested media file unavailable");
@@ -277,7 +277,7 @@ async fn file(State(app): State<AppState>, Path(rel): Path<String>, req: Request
 }
 
 async fn download(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
-    let lib = app.lib.clone();
+    let lib = Arc::clone(&app.lib);
     let r = rel.clone();
     let Some((path, _)) = blocking(move || lib.media_file(&r)).await else {
         tracing::debug!(path = %rel, "requested media file unavailable");
@@ -313,7 +313,7 @@ fn attachment(name: &str) -> Option<HeaderValue> {
 }
 
 async fn thumb(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
-    let lib = app.lib.clone();
+    let lib = Arc::clone(&app.lib);
     let r = rel.clone();
     let Some((path, kind)) = blocking(move || lib.media_file(&r)).await else {
         tracing::debug!(path = %rel, "thumbnail source unavailable");

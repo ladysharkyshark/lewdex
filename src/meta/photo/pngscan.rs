@@ -142,7 +142,7 @@ fn inflate(data: &[u8]) -> Option<Vec<u8>> {
     (out.len() as u64 <= MAX_TEXT).then_some(out)
 }
 
-/// keyword NUL flag method lang NUL translated-keyword NUL text (UTF-8)
+/// keyword NUL flag method lang NUL translated-keyword NUL text (UTF-8).
 fn itxt(data: &[u8]) -> Option<(String, String)> {
     let (k, rest) = split_nul(data)?;
     let (&flag, rest) = rest.split_first()?;

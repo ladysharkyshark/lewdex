@@ -405,8 +405,8 @@ fn stream_info(w: &Walked<'_>, p: Option<&Track>) -> Stream {
             {
                 let ch = u32::from(u16::from_be_bytes(payload[16..18].try_into().unwrap()));
                 let sr = u32::from(u16::from_be_bytes(payload[24..26].try_into().unwrap()));
-                s.channels = s.channels.or(Some(ch).filter(|c| *c > 0));
-                s.sample_rate = s.sample_rate.or(Some(sr).filter(|r| *r > 0));
+                s.channels = s.channels.or_else(|| Some(ch).filter(|c| *c > 0));
+                s.sample_rate = s.sample_rate.or_else(|| Some(sr).filter(|r| *r > 0));
             }
             _ => {}
         }
@@ -444,7 +444,7 @@ fn stream_info(w: &Walked<'_>, p: Option<&Track>) -> Stream {
             .timescale
             .map(|ts| ts.0)
             .filter(|ts| *ts > 0)
-            .or(Some(w.timescale).filter(|ts| *ts > 0));
+            .or_else(|| Some(w.timescale).filter(|ts| *ts > 0));
         let count: u64 = stts.samples.iter().map(|x| u64::from(x.sample_count)).sum();
         let ticks: u64 = stts
             .samples

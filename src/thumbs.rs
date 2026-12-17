@@ -53,6 +53,7 @@ impl Thumbs {
         })
     }
 
+    #[cfg(test)]
     fn cache_path(&self, src: &Path, kind: Kind) -> Option<PathBuf> {
         Self::cache_path_for(&self.dir, self.embedded, src, kind, None)
     }
@@ -100,7 +101,7 @@ impl Thumbs {
     /// from `src`'s path, mtime and size plus a distinct tag, so it never
     /// collides with `get`'s thumbnail and is invalidated whenever the file is
     /// rewritten (which is what editing a cover does).
-    #[allow(clippy::wrong_self_convention)] // not a conversion; the name is the API
+    #[expect(clippy::wrong_self_convention)] // not a conversion; the name is the API
     pub async fn from_cover(&self, src: &Path, kind: Kind, cover: &[u8]) -> Option<PathBuf> {
         self.get_impl(src, kind, Some(cover)).await
     }

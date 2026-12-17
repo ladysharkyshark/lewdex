@@ -22,8 +22,11 @@ fn node(files: &[(&str, u64)], children: &[&str]) -> Node {
     node
 }
 
+/// A node's path, its files as `(name, size)`, and its child directory names.
+type Entry<'a> = (&'a str, &'a [(&'a str, u64)], &'a [&'a str]);
+
 /// The same bottom-up recomputation the scanner uses, without any I/O.
-fn catalogue(entries: &[(&str, &[(&str, u64)], &[&str])]) -> Catalogue {
+fn catalogue(entries: &[Entry<'_>]) -> Catalogue {
     let mut cat = Catalogue::default();
     for (path, files, children) in entries {
         cat.nodes.insert((*path).to_string(), node(files, children));
@@ -423,7 +426,7 @@ fn coalescing_preserves_unrelated_paths() {
 fn coalescing_root_subsumes_everything() {
     assert_eq!(
         coalesce(HashSet::from([
-            "".into(),
+            String::new(),
             "pro".into(),
             "amateur/Ada".into()
         ])),
@@ -439,7 +442,7 @@ fn coalescing_empty_set_produces_no_scans() {
 #[test]
 fn relative_paths_reject_hidden_and_parent_components() {
     assert_eq!(relative(Path::new("pro/Studio")), Some("pro/Studio".into()));
-    assert_eq!(relative(Path::new("")), Some("".into()));
+    assert_eq!(relative(Path::new("")), Some(String::new()));
     assert_eq!(relative(Path::new("pro/.private")), None);
     assert_eq!(relative(Path::new("../pro")), None);
     assert_eq!(relative(Path::new("/absolute")), None);
@@ -657,7 +660,7 @@ fn root_child_event_refreshes_root() {
         &mut dirty,
         &mut full,
     );
-    assert_eq!(dirty, HashSet::from(["".into()]));
+    assert_eq!(dirty, HashSet::from([String::new()]));
     assert!(!full);
 }
 
