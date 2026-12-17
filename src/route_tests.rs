@@ -493,6 +493,114 @@ fn the_initial_scan_uses_remembered_dates_added() {
     assert!(added("pro/new.mp4") > to_ns(SystemTime::UNIX_EPOCH));
 }
 
+/// Sends a mutating API request as the editor does.
+async fn send(
+    app: &TestApp,
+    method: &str,
+    uri: &str,
+    json: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header("X-PornVault-Request", "1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(json.map_or_else(Body::empty, |j| Body::from(j.to_string())))
+        .unwrap();
+    let resp = router(
+        app.state.clone(),
+        Arc::clone(&app.registry),
+        Arc::clone(&app.search),
+    )
+    .oneshot(req)
+    .await
+    .unwrap();
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn generated_thumbnails_are_embedded_as_webp_covers() {
+    let ffmpeg_ok = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ffmpeg_ok {
+        return;
+    }
+    let mut app = app(&[("amateur/x/photo.jpg".to_owned(), 10)]);
+    let video = app.media.join("pro/S/a.mkv");
+    std::fs::create_dir_all(video.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=320x240:rate=12:duration=3")
+        .args(["-pix_fmt", "yuv420p"])
+        .arg(&video)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    app.state.lib.tasks().rescan.trigger().unwrap();
+    let cache = Arc::clone(app.state.meta.cache());
+    eventually("the video to be read", || {
+        cache
+            .get("pro/S/a.mkv")
+            .is_some_and(|r| matches!(&r.state, crate::meta::cache::MetaState::Ready(_)))
+    })
+    .await;
+
+    let generate = "/api/cover-generate/animated/pro/S/a.mkv";
+    let (status, _) = send(&app, "POST", generate, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "editing is off");
+    app.state.policy = Policy { editing: true };
+    let (status, _) = send(
+        &app,
+        "POST",
+        "/api/cover-generate/still/amateur/x/photo.jpg",
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "photos have none"
+    );
+    let (status, _) = send(&app, "POST", "/api/cover-generate/other/pro/S/a.mkv", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    for (variant, animated) in [("still", false), ("animated", true)] {
+        let (status, staged) = send(
+            &app,
+            "POST",
+            &format!("/api/cover-generate/{variant}/pro/S/a.mkv"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{variant}: {staged}");
+        assert_eq!(staged["cover"]["mime"], "image/webp");
+        assert_eq!(staged["cover"]["animated"], animated);
+
+        let (status, current) = send(&app, "GET", "/api/meta/pro/S/a.mkv", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, saved) = send(
+            &app,
+            "PUT",
+            "/api/meta/pro/S/a.mkv",
+            Some(serde_json::json!({
+                "expected_etag": current["etag"],
+                "metadata": current["snapshot"]["metadata"],
+                "cover": { "action": "set", "token": staged["token"] },
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{variant}: {saved}");
+        assert_eq!(saved["snapshot"]["cover"], staged["cover"], "{variant}");
+    }
+}
+
 #[tokio::test]
 async fn cards_and_item_pages_show_titles_over_file_names() {
     use crate::meta::model::{Snapshot, Stamp};

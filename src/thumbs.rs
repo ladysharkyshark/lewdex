@@ -82,6 +82,13 @@ const PREVIEW: Preview = Preview {
     quality: 70,
 };
 
+/// Encoder options of JPEG stills.
+const JPEG_ARGS: [&str; 2] = ["-q:v", "4"];
+
+/// Encoder options of a WebP still, at the quality covers are transcoded at
+/// ([`crate::meta::cover::WEBP_QUALITY`]; a test keeps them equal).
+const WEBP_STILL_ARGS: [&str; 6] = ["-c:v", "libwebp", "-quality", "88", "-f", "webp"];
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,10 +201,78 @@ impl Thumbs {
         has_cover: bool,
         load_cover: impl AsyncFnOnce() -> Option<Vec<u8>>,
     ) -> Option<PathBuf> {
+        self.make(src, kind, variant, self.embedded, has_cover, load_cover)
+            .await
+    }
+
+    /// A WebP of `video` made from its own pictures alone, ignoring any stored
+    /// or embedded cover, for writing into the file as its cover.
+    ///
+    /// [`Variant::Animated`] is the grid preview as it would be without a
+    /// cover (and is cached like it). [`Variant::Still`] is the frame the
+    /// still thumbnail uses (the middle of the video, else its start) at the
+    /// same size, as a lossy WebP; it is made on each call, as it is wanted
+    /// once.
+    pub async fn generated(&self, video: &Path, variant: Variant) -> Option<Vec<u8>> {
+        let path = match variant {
+            Variant::Animated => {
+                self.make(video, Kind::Video, variant, false, false, async || None)
+                    .await?
+            }
+            Variant::Still => {
+                let waiting = self.queue.enter();
+                let _permit = self.permits.acquire().await.ok()?;
+                let mut working = waiting.start();
+                let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp = self.dir.join(format!("embed.{n}.tmp.webp"));
+                if video_thumb(video, &tmp, false, &WEBP_STILL_ARGS).await != Outcome::Done {
+                    working.fail();
+                    remove_temp(&tmp);
+                    return None;
+                }
+                let bytes = blocking({
+                    let tmp = tmp.clone();
+                    move || std::fs::read(&tmp)
+                })
+                .await;
+                remove_temp(&tmp);
+                return match bytes {
+                    Some(Ok(b)) => Some(b),
+                    Some(Err(e)) => {
+                        tracing::warn!(path = %tmp.display(), error = %e, "cannot read generated still");
+                        working.fail();
+                        None
+                    }
+                    None => {
+                        working.fail();
+                        None
+                    }
+                };
+            }
+        };
+        match blocking(move || std::fs::read(&path)).await? {
+            Ok(b) => Some(b),
+            Err(e) => {
+                tracing::warn!(path = %video.display(), error = %e, "cannot read generated preview");
+                None
+            }
+        }
+    }
+
+    /// [`Thumbs::get_with`] with the embedded-cover preference given.
+    async fn make(
+        &self,
+        src: &Path,
+        kind: Kind,
+        variant: Variant,
+        embedded: bool,
+        has_cover: bool,
+        load_cover: impl AsyncFnOnce() -> Option<Vec<u8>>,
+    ) -> Option<PathBuf> {
         if variant == Variant::Animated && kind != Kind::Video {
             return None;
         }
-        let (dir, embedded, source) = (self.dir.clone(), self.embedded, src.to_owned());
+        let (dir, source) = (self.dir.clone(), src.to_owned());
         let (out, state) = blocking(move || {
             let out = cache_path(&dir, embedded, &source, kind, variant, has_cover)?;
             let state = Cached::of(&out);
@@ -245,9 +320,7 @@ impl Thumbs {
             None
         };
         let outcome = match (variant, kind, cover) {
-            (Variant::Animated, _, cover) => {
-                animated(src, &tmp, self.embedded, cover.as_deref()).await
-            }
+            (Variant::Animated, _, cover) => animated(src, &tmp, embedded, cover.as_deref()).await,
             (Variant::Still, _, Some(bytes)) => {
                 let t = tmp.clone();
                 image_job(src, "cover thumbnail", move || cover_thumb(&bytes, &t)).await
@@ -257,7 +330,9 @@ impl Thumbs {
                 let (s, t) = (src.to_owned(), tmp.clone());
                 image_job(src, "photo thumbnail", move || photo_thumb(&s, &t)).await
             }
-            (Variant::Still, Kind::Video, None) => video_thumb(src, &tmp, self.embedded).await,
+            (Variant::Still, Kind::Video, None) => {
+                video_thumb(src, &tmp, embedded, &JPEG_ARGS).await
+            }
         };
 
         match outcome {
@@ -612,7 +687,10 @@ async fn run_ffmpeg(args: &[OsString], src: &Path, dst: &Path, timeout: Duration
 /// Video thumbnail: embedded cover if allowed and present, else a frame from
 /// the middle of the video, else (unknown duration, or the seek produced no
 /// frame) a frame from the start.
-async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool) -> Outcome {
+///
+/// `encode` are the output's encoder options ([`JPEG_ARGS`] or
+/// [`WEBP_STILL_ARGS`]).
+async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool, encode: &[&str]) -> Outcome {
     let probe = probe(src).await;
 
     if use_embedded && let Some(idx) = probe.cover_stream {
@@ -623,7 +701,7 @@ async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool) -> Outcome {
             src,
             dst,
             &[],
-            &["-map", &map, "-frames:v", "1", "-vf", &filter, "-q:v", "4"],
+            &[&["-map", &map, "-frames:v", "1", "-vf", &filter], encode].concat(),
         )
         .await
         {
@@ -656,7 +734,7 @@ async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool) -> Outcome {
             src,
             dst,
             &["-ss", seek],
-            &["-frames:v", "1", "-vf", &scale, "-q:v", "4"],
+            &[&["-frames:v", "1", "-vf", &scale], encode].concat(),
         )
         .await
         {
@@ -1032,6 +1110,59 @@ mod tests {
                 .is_none()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn generated_covers_are_webp_from_the_video_itself() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = scratch("generated");
+        let clip = make_clip(&dir);
+        // An embedded (magenta) cover must not leak into what is generated,
+        // even with embedded covers preferred for thumbnails.
+        let covered = add_cover(&dir, &clip, "mkv");
+        let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
+
+        let still = thumbs.generated(&covered, Variant::Still).await.unwrap();
+        assert_eq!(crate::meta::cover::sniff_mime(&still), Some("image/webp"));
+        assert!(!crate::meta::cover::webp_is_animated(&still));
+        let img = image::load_from_memory_with_format(&still, image::ImageFormat::WebP)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(img.width(), THUMB_PX);
+        assert!(is_green(rgb_at_centre(&img)), "middle frame, not the cover");
+
+        let anim = thumbs.generated(&covered, Variant::Animated).await.unwrap();
+        assert!(crate::meta::cover::webp_is_animated(&anim));
+        let path = dir.join("anim.webp");
+        std::fs::write(&path, &anim).unwrap();
+        let frames = webp_frames(&path);
+        assert!(frames.len() > 1);
+        assert_eq!((frames[0].0.width(), frames[0].0.height()), (480, 300));
+        assert!(is_green(rgb_at_centre(&frames[0].0)), "no cover poster");
+        // ... which the stored-cover pipeline accepts untouched.
+        assert_eq!(
+            crate::meta::cover::ingest(anim.clone()).unwrap().bytes,
+            anim
+        );
+
+        let stray = std::fs::read_dir(dir.join("cache"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!stray);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn still_webp_quality_matches_covers() {
+        let q = WEBP_STILL_ARGS[WEBP_STILL_ARGS
+            .iter()
+            .position(|a| *a == "-quality")
+            .unwrap()
+            + 1];
+        assert_eq!(q.parse::<f32>().unwrap(), crate::meta::cover::WEBP_QUALITY);
     }
 
     #[tokio::test]

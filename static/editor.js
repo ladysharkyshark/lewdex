@@ -290,7 +290,7 @@ function init(form) {
     let text = "No changes";
     if (state.saving) text = "Saving\u2026";
     else if (state.conflict) text = "Out of date";
-    else if (state.staging) text = "Uploading cover\u2026";
+    else if (state.staging) text = "Preparing cover\u2026";
     else if (dirty) text = "Unsaved changes";
     else if (state.justSaved) text = "All changes saved";
     statusEl.textContent = text;
@@ -380,6 +380,7 @@ function init(form) {
     badge: $("cover-badge"),
     info: $("cover-info"),
     choose: $("cover-choose"),
+    generate: [...form.querySelectorAll("[data-generate]")],
     remove: $("cover-remove"),
     undo: $("cover-undo"),
     file: $("cover-file"),
@@ -429,6 +430,7 @@ function init(form) {
       cover.remove.disabled = true;
     }
     cover.choose.disabled = state.saving || state.staging;
+    for (const b of cover.generate) b.disabled = state.saving || state.staging;
     cover.undo.disabled = state.saving;
     if (state.saving || state.staging) cover.remove.disabled = true;
   }
@@ -477,12 +479,37 @@ function init(form) {
       setError("cover", "That file is not an image.");
       return;
     }
+    await staging(0, "Uploading 0%", () => uploadCover(file), "The upload failed. Check your connection and try again.");
+  }
+
+  /** Stages the thumbnail the server generates from the video (`still` or `animated`). */
+  async function stageGenerated(variant) {
+    if (!coverOk || state.staging || state.saving) return;
+    clearError("cover");
+    const label = variant === "animated" ? "Generating preview\u2026 (this can take a minute)" : "Generating still\u2026";
+    await staging(-1, label, async () => {
+      const resp = await fetch(`/api/cover-generate/${variant}${coverBase.replace(/^\/cover/, "")}`, {
+        method: "POST",
+        headers: { "X-PornVault-Request": "1" },
+      });
+      let body = null;
+      try {
+        body = await resp.json();
+      } catch {
+        /* not JSON */
+      }
+      return { status: resp.status, body };
+    }, "Generating the thumbnail failed. Check your connection and try again.");
+  }
+
+  /** Runs `request` (which stages a cover) with the progress bar showing, then applies its result. */
+  async function staging(frac, text, request, failure) {
     state.staging = true;
-    setProgress(0, "Uploading 0%");
+    setProgress(frac, text);
     renderCover();
     updateUi();
     try {
-      const { status, body } = await uploadCover(file);
+      const { status, body } = await request();
       if (status >= 200 && status < 300 && body?.token && body.preview_url) {
         state.cover = { action: "set", token: body.token, previewUrl: body.preview_url, info: body.cover };
         state.justSaved = false;
@@ -490,7 +517,7 @@ function init(form) {
         setError("cover", describeError(status, body));
       }
     } catch {
-      setError("cover", "The upload failed. Check your connection and try again.");
+      setError("cover", failure);
     } finally {
       state.staging = false;
       setProgress(null);
@@ -503,6 +530,7 @@ function init(form) {
 
   if (coverOk) {
     cover.choose.addEventListener("click", () => cover.file.click());
+    for (const b of cover.generate) b.addEventListener("click", () => stageGenerated(b.dataset.generate));
     cover.file.addEventListener("change", () => {
       const f = cover.file.files?.[0];
       cover.file.value = "";
