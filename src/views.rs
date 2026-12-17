@@ -5,7 +5,10 @@ use maud::{DOCTYPE, Html, html};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::library::{AMATEUR, DirEntry, FileEntry, Kind, PRO, Stats};
-use crate::meta::model::{CoverInfo, Field, FileInfo, Snapshot, StreamInfo, StreamKind};
+use crate::meta::{
+    derived::PathAttrs,
+    model::{CoverInfo, Field, FileInfo, Metadata, Snapshot, StreamInfo, StreamKind},
+};
 
 /// Characters left unescaped inside a URL path segment.
 pub const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -267,12 +270,42 @@ pub struct Item<'a> {
     pub size: u64,
     pub prev: Option<&'a FileEntry>,
     pub next: Option<&'a FileEntry>,
-    /// `None`: this file type has no metadata support; the page is the plain viewer.
-    pub snapshot: Option<&'a Snapshot>,
-    /// Opaque version token of `snapshot`; echoed back by the editor as `expected_etag`.
-    pub etag: Option<&'a str>,
-    /// Whether the editor controls are rendered (otherwise a read-only summary).
+    pub meta: ItemMeta<'a>,
+    /// Whether the editor controls are rendered (otherwise a read-only
+    /// summary). Only honoured when the metadata is ready.
     pub editable: bool,
+}
+
+/// What the metadata pass knows about the file.
+#[derive(Clone, Copy, Debug)]
+pub enum ItemMeta<'a> {
+    /// No metadata support for this file type: the page is the plain viewer.
+    Unsupported,
+    /// The background pass hasn't read this file (or this version) yet.
+    Pending,
+    /// The pass couldn't read it; the message says why.
+    Unreadable(&'a str),
+    Ready {
+        snapshot: &'a Snapshot,
+        /// Opaque version token of `snapshot`; echoed back by the editor as `expected_etag`.
+        etag: &'a str,
+    },
+}
+
+impl<'a> Item<'a> {
+    fn snapshot(&self) -> Option<&'a Snapshot> {
+        match self.meta {
+            ItemMeta::Ready { snapshot, .. } => Some(snapshot),
+            _ => None,
+        }
+    }
+
+    fn etag(&self) -> Option<&'a str> {
+        match self.meta {
+            ItemMeta::Ready { etag, .. } => Some(etag),
+            _ => None,
+        }
+    }
 }
 
 pub fn item(i: &Item<'_>) -> Html {
@@ -295,7 +328,7 @@ pub fn item(i: &Item<'_>) -> Html {
             a.btn href=(url("/download", i.rel)) { "Download" }
             span.fileinfo id="file-line" {
                 (i.kind.label()) " · "
-                span data-info="size" { (human(i.snapshot.map_or(i.size, |s| size_or(s.info.size, i.size)))) }
+                span data-info="size" { (human(i.snapshot().map_or(i.size, |s| size_or(s.info.size, i.size)))) }
                 " · " (i.name)
             }
         }
@@ -312,21 +345,42 @@ pub fn item(i: &Item<'_>) -> Html {
         i.name,
         html! {
             (crumbs(parent, Some(i.name)))
-            @if let Some(snap) = i.snapshot {
-                div.itemlayout {
-                    div.viewcol { (viewer_column) }
-                    aside.side {
-                        (item_head(snap, i.name))
-                        (info_panel(&snap.info, i.size))
-                        @if i.editable {
-                            (editor_panel(i, snap))
-                        } @else {
-                            (summary_panel(i, snap))
+            @match i.meta {
+                ItemMeta::Unsupported => { (viewer_column) }
+                ItemMeta::Ready { snapshot: snap, .. } => {
+                    div.itemlayout {
+                        div.viewcol { (viewer_column) }
+                        aside.side {
+                            (item_head(i.rel, Some(snap), i.name))
+                            (info_panel(&snap.info, i.size))
+                            @if i.editable {
+                                (editor_panel(i, snap))
+                            } @else {
+                                (summary_panel(i, snap))
+                            }
                         }
                     }
                 }
-            } @else {
-                (viewer_column)
+                ItemMeta::Pending | ItemMeta::Unreadable(_) => {
+                    div.itemlayout {
+                        div.viewcol { (viewer_column) }
+                        aside.side {
+                            (item_head(i.rel, None, i.name))
+                            section.panel id="meta-status" aria-labelledby="status-h" {
+                                h2 id="status-h" { "Metadata" }
+                                @if let ItemMeta::Unreadable(why) = i.meta {
+                                    p.empty data-meta="unreadable" {
+                                        "This file's metadata couldn't be read: " (why)
+                                    }
+                                } @else {
+                                    p.empty data-meta="pending" {
+                                        "Metadata pending. It's read in the background; reload in a moment."
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         },
     )
@@ -336,20 +390,52 @@ fn size_or(snap_size: u64, fallback: u64) -> u64 {
     if snap_size == 0 { fallback } else { snap_size }
 }
 
-fn item_head(s: &Snapshot, name: &str) -> Html {
-    let m = &s.metadata;
+/// Title, performers and date, plus where the file sits: its studios
+/// (`pro/`) or collections (`amateur/`), linked to their folders. The
+/// performers start with the folder's person.
+fn item_head(rel: &str, s: Option<&Snapshot>, name: &str) -> Html {
+    let attrs = PathAttrs::of(rel);
+    let empty = Metadata::default();
+    let m = s.map_or(&empty, |s| &s.metadata);
     let title = m.title.as_deref().filter(|t| !t.is_empty()).unwrap_or(name);
     let mut sub = Vec::new();
-    if !m.performers.is_empty() {
-        sub.push(m.performers.join(", "));
+    let performers = attrs.performers(m);
+    if !performers.is_empty() {
+        sub.push(performers.join(", "));
     }
     if let Some(d) = m.date.as_deref().filter(|d| !d.is_empty()) {
         sub.push(d.to_owned());
     }
+    let (label, chain): (&str, Vec<(&str, String)>) = if attrs.studios.is_empty() {
+        let chain = attrs
+            .collections
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| Some((*c, attrs.collection_rel(i)?)))
+            .collect();
+        ("Collection", chain)
+    } else {
+        let chain = attrs
+            .studios
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| Some((*c, attrs.studio_rel(i)?)))
+            .collect();
+        ("Studio", chain)
+    };
     html! {
         div.itemhead id="item-head" data-fallback-title=(name) {
             h1.itemtitle { (title) }
             @if !sub.is_empty() { p.subtitle { (sub.join(" · ")) } }
+            @if !chain.is_empty() {
+                p.subtitle.origin {
+                    (label) ": "
+                    @for (n, (name, folder)) in chain.iter().enumerate() {
+                        @if n > 0 { " › " }
+                        a.link href=(url("", folder)) { (name) }
+                    }
+                }
+            }
         }
     }
 }
@@ -586,7 +672,7 @@ fn summary_panel(i: &Item<'_>, s: &Snapshot) -> Html {
             @if let Some(c) = &s.cover {
                 h3.subhead { "Cover" }
                 div.cover-frame {
-                    img src=(cover_url(i.rel, i.etag)) alt="Cover image";
+                    img src=(cover_url(i.rel, i.etag())) alt="Cover image";
                 }
                 p.cover-info { (cover_info_line(c)) }
             }
@@ -678,7 +764,7 @@ fn editor_panel(i: &Item<'_>, s: &Snapshot) -> Html {
             }
             form id="meta-form" novalidate autocomplete="off"
                 data-api=(url("/api/meta", i.rel))
-                data-etag=[i.etag]
+                data-etag=[i.etag()]
                 data-cover-base=(url("/cover", i.rel))
             {
                 fieldset.plain id="meta-fields" {
@@ -715,7 +801,7 @@ fn cover_editor(i: &Item<'_>, s: &Snapshot) -> Html {
         section.cover id="cover-section" data-supports-cover data-has-cover=(has) aria-labelledby="cover-h" {
             div.fieldhead { h3.subhead id="cover-h" { "Cover" } }
             div.cover-frame id="cover-frame" {
-                img id="cover-img" alt="Current cover" hidden[!has] src=[has.then(|| cover_url(i.rel, i.etag))];
+                img id="cover-img" alt="Current cover" hidden[!has] src=[has.then(|| cover_url(i.rel, i.etag()))];
                 div.cover-empty id="cover-empty" hidden[has] { "No cover" }
                 span.cover-badge id="cover-badge" hidden { "Not saved yet" }
             }
@@ -820,8 +906,10 @@ mod tests {
             size: 10,
             prev: Some(&prev),
             next: None,
-            snapshot: snap,
-            etag: Some("1\"2<x>-3"),
+            meta: snap.map_or(ItemMeta::Unsupported, |snapshot| ItemMeta::Ready {
+                snapshot,
+                etag: "1\"2<x>-3",
+            }),
             editable,
         })
         .into_string()
@@ -924,6 +1012,67 @@ mod tests {
         assert!(!out.contains("info-panel"));
         assert!(out.contains("class=\"viewer\""));
         assert!(out.contains("Download"));
+    }
+
+    fn render_meta(rel: &str, meta: ItemMeta<'_>) -> String {
+        item(&Item {
+            rel,
+            name: rel.rsplit('/').next().unwrap(),
+            kind: Kind::Video,
+            size: 10,
+            prev: None,
+            next: None,
+            meta,
+            editable: true,
+        })
+        .into_string()
+    }
+
+    #[test]
+    fn pending_and_unreadable_never_offer_the_editor() {
+        let rel = format!("amateur/Jane {HOSTILE}/Beach/clip.mp4");
+        let out = render_meta(&rel, ItemMeta::Pending);
+        assert_safe(&out);
+        assert!(out.contains("data-meta=\"pending\""));
+        assert!(out.contains("Metadata pending"));
+        assert!(!out.contains("meta-form") && !out.contains("editor.js"));
+        assert!(out.contains("class=\"viewer\""));
+
+        let why = format!("cannot read file: {HOSTILE}");
+        let out = render_meta(&rel, ItemMeta::Unreadable(&why));
+        assert_safe(&out);
+        assert!(out.contains("data-meta=\"unreadable\""));
+        assert!(out.contains("cannot read file: &lt;script&gt;"));
+        assert!(!out.contains("meta-form"));
+    }
+
+    #[test]
+    fn the_head_shows_path_derived_performer_studios_and_collections() {
+        let out = render_meta("amateur/Jane Doe/Beach/Day 2/clip.mp4", ItemMeta::Pending);
+        assert!(out.contains("<p class=\"subtitle\">Jane Doe</p>"), "{out}");
+        assert!(out.contains("Collection: "));
+        assert!(
+            out.contains(r#"href="/amateur/Jane%20Doe/Beach/Day%202">Day 2</a>"#),
+            "{out}"
+        );
+
+        let mut snap = hostile_snapshot(true);
+        snap.metadata.performers = vec!["Ann".into()];
+        let out = render_meta(
+            "pro/Big Studio/Sub/clip.mp4",
+            ItemMeta::Ready {
+                snapshot: &snap,
+                etag: "1-1",
+            },
+        );
+        assert!(out.contains("Studio: "));
+        assert!(
+            out.contains(r#"href="/pro/Big%20Studio">Big Studio</a> › <a"#),
+            "{out}"
+        );
+        assert!(out.contains(r#"href="/pro/Big%20Studio/Sub">Sub</a>"#));
+        // Folder-derived values never reach the editor, which edits the file.
+        assert!(!out.contains("value=\"Big Studio\""));
     }
 
     #[test]

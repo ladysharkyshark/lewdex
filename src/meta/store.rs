@@ -34,19 +34,34 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use std::collections::HashSet;
+
 use crate::{
+    clock::Clock,
     janitor::{self, Swept},
     library::FileEntry,
 };
 
 use super::{
     MetaError,
-    cache::{MetaCache, stamp_of},
+    cache::{self, MetaCache, MetaState, stamp_of},
     cover,
-    model::{Cover, CoverEdit, CoverInfo, Metadata, Snapshot},
+    model::{Cover, CoverEdit, CoverInfo, Metadata, Snapshot, Stamp},
     stage::Stager,
     write_edited,
 };
+
+/// The answer to [`MetaStore::lookup`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lookup {
+    /// The snapshot and its etag.
+    Ready(Arc<Snapshot>, String),
+    /// Not read yet, or the file changed since.
+    Pending,
+    Unreadable(Arc<str>),
+    /// No metadata support for this file type.
+    Unsupported,
+}
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const STAGED_TTL: Duration = Duration::from_secs(60 * 60);
@@ -61,11 +76,24 @@ pub struct MetaStore {
 }
 
 impl MetaStore {
-    pub fn new(cache_dir: &Path) -> std::io::Result<Self> {
+    pub fn new(cache_dir: &Path, clock: Arc<dyn Clock>) -> std::io::Result<Self> {
         let staged_dir = cache_dir.join("staged");
         fs::create_dir_all(&staged_dir)?;
+        // The per-file snapshot cache this replaces; the first pass rebuilds
+        // everything in it.
+        let old = cache_dir.join("meta");
+        if old.is_dir() {
+            match fs::remove_dir_all(&old) {
+                Ok(()) => {
+                    tracing::info!(path = %old.display(), "removed the old per-file metadata cache")
+                }
+                Err(error) => {
+                    tracing::warn!(path = %old.display(), %error, "cannot remove the old metadata cache")
+                }
+            }
+        }
         Ok(Self {
-            cache: Arc::new(MetaCache::new(cache_dir.join("meta"))?),
+            cache: Arc::new(MetaCache::open(cache_dir.join(cache::FILE_NAME), clock)?),
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             stager: Stager::new(),
             staged_dir,
@@ -78,14 +106,40 @@ impl MetaStore {
         self
     }
 
-    /// Snapshot + etag for a file.
-    pub async fn snapshot(
-        &self,
-        rel: &str,
-        path: &Path,
-    ) -> Result<(Arc<Snapshot>, String), MetaError> {
-        let (cache, rel, path) = (Arc::clone(&self.cache), rel.to_owned(), path.to_owned());
-        blocking(move || cache.get(&rel, &path).map(|(s, stamp)| (s, stamp.etag()))).await
+    /// The store every record lives in.
+    pub fn cache(&self) -> &Arc<MetaCache> {
+        &self.cache
+    }
+
+    /// What the metadata pass knows about `rel`, for the file as it is at
+    /// `current` (its stamp right now, if the caller has it). Memory only:
+    /// nothing is read, and a file the pass hasn't caught up with is pending.
+    pub fn lookup(&self, rel: &str, current: Option<Stamp>) -> Lookup {
+        let unsupported = || !super::is_implemented(Path::new(rel));
+        let Some(r) = self.cache.get(rel) else {
+            return if unsupported() {
+                Lookup::Unsupported
+            } else {
+                Lookup::Pending
+            };
+        };
+        let current = current.or(r.stamp);
+        if r.stamp.is_none() || r.stamp != current {
+            return if unsupported() {
+                Lookup::Unsupported
+            } else {
+                Lookup::Pending
+            };
+        }
+        match r.state {
+            MetaState::Ready(s) => {
+                let etag = r.stamp.map(|s| s.etag()).unwrap_or_default();
+                Lookup::Ready(s, etag)
+            }
+            MetaState::Unreadable(e) => Lookup::Unreadable(e),
+            MetaState::Unsupported => Lookup::Unsupported,
+            MetaState::Pending => Lookup::Pending,
+        }
     }
 
     /// The stored cover, with an etag.
@@ -184,15 +238,17 @@ impl MetaStore {
         .await
     }
 
-    /// Prunes the snapshot cache down to `files` and drops expired staged
-    /// covers; see [`crate::janitor`]. Blocking.
+    /// Drops the records of files the library no longer holds, writes the
+    /// store out, and drops expired staged covers; see [`crate::janitor`].
+    /// Blocking.
     pub fn prune(&self, files: &[(PathBuf, FileEntry)]) -> Swept {
-        let current = files
-            .iter()
-            .filter_map(|(_, f)| Some((f.rel.clone(), f.stamp?)))
-            .collect();
-        let mut swept = self.cache.prune(&current);
-        swept += sweep(&self.staged_dir);
+        let current: HashSet<&str> = files.iter().map(|(_, f)| f.rel.as_str()).collect();
+        let records = self.cache.retain(|rel| current.contains(rel));
+        if let Err(error) = self.cache.flush() {
+            tracing::warn!(%error, "cannot write the metadata store");
+        }
+        let mut swept = sweep(&self.staged_dir);
+        swept.files += records;
         swept
     }
 
@@ -299,7 +355,7 @@ mod tests {
             Sandbox { dir }
         }
         fn store(&self) -> MetaStore {
-            MetaStore::new(&self.dir.join("cache")).unwrap()
+            MetaStore::new(&self.dir.join("cache"), Arc::new(crate::clock::SystemClock)).unwrap()
         }
         fn clip(&self) -> PathBuf {
             let out = self.dir.join("clip.mp4");
@@ -356,6 +412,14 @@ mod tests {
         }
     }
 
+    fn read(p: &Path) -> Arc<Snapshot> {
+        Arc::new(crate::meta::read_snapshot(p).unwrap())
+    }
+
+    fn etag_of(p: &Path) -> String {
+        stamp_of(p).unwrap().etag()
+    }
+
     fn decodes(p: &Path) -> bool {
         Command::new("ffmpeg")
             .args(["-v", "error", "-i"])
@@ -384,7 +448,7 @@ mod tests {
         let sb = Sandbox::new("keep");
         let path = sb.clip();
         let store = sb.store();
-        let (snap, etag) = store.snapshot("clip.mp4", &path).await.unwrap();
+        let (snap, etag) = (read(&path), etag_of(&path));
         assert_eq!(
             snap.metadata.description.as_deref(),
             Some("old comment"),
@@ -415,7 +479,7 @@ mod tests {
         let sb = Sandbox::new("clear");
         let path = sb.clip();
         let store = sb.store();
-        let (_, etag) = store.snapshot("clip.mp4", &path).await.unwrap();
+        let etag = etag_of(&path);
         let mut m = md("T");
         m.description = None; // "old comment" is the current effective description
         let (snap, _) = store
@@ -510,7 +574,7 @@ mod tests {
         let sb = Sandbox::new("concurrent");
         let path = sb.clip();
         let store = Arc::new(sb.store());
-        let (_, etag) = store.snapshot("clip.mp4", &path).await.unwrap();
+        let etag = etag_of(&path);
         let mut writers = Vec::new();
         let mut readers = Vec::new();
         for i in 0..8 {
@@ -528,9 +592,11 @@ mod tests {
                     .await
                     .map(|_| ())
             }));
-            let (reader, rpath) = (Arc::clone(&store), path.clone());
+            let rpath = path.clone();
             readers.push(tokio::spawn(async move {
-                reader.snapshot("clip.mp4", &rpath).await.map(|_| ())
+                tokio::task::spawn_blocking(move || crate::meta::read_snapshot(&rpath).map(|_| ()))
+                    .await
+                    .unwrap()
             }));
         }
         let mut won = 0;
@@ -552,7 +618,7 @@ mod tests {
             "an edit based on the current etag must be able to win"
         );
         assert!(decodes(&path));
-        let (snap, _) = store.snapshot("clip.mp4", &path).await.unwrap();
+        let snap = read(&path);
         assert!(
             snap.metadata
                 .title
@@ -602,39 +668,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_is_invalidated_by_mtime_and_size_and_persists_on_disk() {
+    async fn edits_record_their_snapshot_and_keep_date_added() {
         if !have_ffmpeg() {
             return;
         }
-        let sb = Sandbox::new("cache");
+        let sb = Sandbox::new("record");
         let path = sb.clip();
         let store = sb.store();
-        let (a, _) = store.snapshot("clip.mp4", &path).await.unwrap();
-        assert!(
-            fs::read_dir(sb.dir.join("cache/meta")).unwrap().count() == 1,
-            "disk entry written"
+        assert_eq!(
+            store.lookup("clip.mp4", None),
+            Lookup::Pending,
+            "never read on demand"
         );
-
-        // A fresh store (new process) answers from the JSON file without parsing.
-        // Prove it by making the file unparsable while keeping (mtime, size).
-        let meta = fs::metadata(&path).unwrap();
-        let (mtime, len) = (meta.modified().unwrap(), meta.len());
-        let original = fs::read(&path).unwrap();
-        fs::write(&path, vec![0u8; len as usize]).unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(mtime)
+        let added = SystemTime::UNIX_EPOCH + Duration::from_secs(42);
+        store.cache().update("clip.mp4", |_| cache::Record {
+            stamp: None,
+            added,
+            state: MetaState::Pending,
+        });
+        let (snap, etag) = store
+            .edit(
+                "clip.mp4",
+                &path,
+                Some(&etag_of(&path)),
+                md("New"),
+                CoverEdit::Keep,
+            )
+            .await
             .unwrap();
-        let store2 = sb.store();
-        let (b, _) = store2.snapshot("clip.mp4", &path).await.unwrap();
-        assert_eq!(a, b);
-
-        // Any change of mtime or size invalidates it, so the corrupt file is parsed (and rejected).
-        fs::write(&path, &original[..20]).unwrap();
-        let store3 = sb.store();
-        assert!(store3.snapshot("clip.mp4", &path).await.is_err());
+        assert_eq!(etag, etag_of(&path));
+        assert_eq!(store.cache().added("clip.mp4"), Some(added));
+        let now = stamp_of(&path).unwrap();
+        assert_eq!(
+            store.lookup("clip.mp4", Some(now)),
+            Lookup::Ready(snap, etag)
+        );
+        // Once the file changes behind the store's back, it is pending again.
+        let later = Stamp {
+            mtime_ns: now.mtime_ns + 1,
+            ..now
+        };
+        assert_eq!(store.lookup("clip.mp4", Some(later)), Lookup::Pending);
+        assert_eq!(store.lookup("photo.webm", None), Lookup::Unsupported);
     }
 
     #[tokio::test]
