@@ -27,8 +27,9 @@ cargo run --release
 | Variable     | Default          | Meaning                                  |
 |--------------|------------------|------------------------------------------|
 | `MEDIA_ROOT` | `./media`        | Library root (`pro/` and `amateur/` are created if missing) |
-| `CACHE_DIR`  | `./cache`        | Thumbnails live in `<CACHE_DIR>/thumbs`  |
+| `CACHE_DIR`  | `./cache`        | Thumbnails live in `<CACHE_DIR>/thumbs`, metadata snapshots in `<CACHE_DIR>/meta`; both are pruned hourly to what the library still holds |
 | `BIND`       | `127.0.0.1:3000` | Listen address                           |
+| `ALLOWED_HOSTS` | (none)        | Comma-separated host names the server answers to, besides IP addresses and `localhost` (e.g. `vault.home.arpa`) |
 | `EMBEDDED_THUMBS` | `1`         | Use cover art embedded in videos as the thumbnail; `0`/`false`/`no`/`off` always generates a frame |
 | `EDITING`    | `auto`           | `on`, `off`, or `auto` (on only for a loopback `BIND`): whether metadata edits are accepted |
 | `REFLINK`    | `1`              | Try a reflink (instant copy-on-write clone) when staging an edit; `0`/`false`/`no`/`off` always copies |
@@ -43,6 +44,14 @@ It binds to localhost by default. There is **no authentication yet**; put it
 behind a reverse proxy with auth before exposing it. Metadata editing (below) is
 therefore only enabled automatically on loopback addresses: set `EDITING=on|off|auto`
 (default `auto`) to override.
+
+Requests for any host name other than an IP address, `localhost`, `*.localhost`
+or a name in `ALLOWED_HOSTS` are refused with 421. That stops DNS rebinding: a
+web page pointing its own domain at your machine to use the app from your
+browser. If you reach the server by a name (a LAN hostname, a reverse proxy
+that passes `Host` through), list that name in `ALLOWED_HOSTS`. Every response
+also carries `X-Content-Type-Options: nosniff` and
+`Content-Security-Policy: frame-ancestors 'none'` (no framing by other sites).
 
 ## Routes
 

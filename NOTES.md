@@ -86,7 +86,9 @@ src/views.rs              maud templates + URL/size helpers
 ```
 
 ### main.rs
-- `AppState { lib: Arc<Library>, thumbs: Arc<Thumbs> }`.
+- `AppState { lib, thumbs, meta, policy }`.
+- Whole router is wrapped in `security::host_guard` (421 unless Host is an IP literal, `localhost`/`*.localhost`, or in `ALLOWED_HOSTS`: DNS-rebinding defence) and `security::response_headers` (`nosniff`, `frame-ancestors 'none'`).
+- `prune_caches` runs `janitor::run` at startup and hourly (see janitor.rs below).
 - Routes: `/`, `/static/style.css`, `/pro`, `/pro/{*path}`, `/amateur`, `/amateur/{*path}`, `/view/{*path}`, `/file/{*path}`, `/download/{*path}`, `/thumb/{*path}`, `/preview/{*path}` (video grid thumbnail, animated WebP), `/static/preview.js`; fallback = 404 page.
 - Handlers use `blocking()` (`spawn_blocking`) for synchronous file validation/metadata;
   catalogue reads are in-memory, while directory scans run on the dedicated index worker.
@@ -94,7 +96,7 @@ src/views.rs              maud templates + URL/size helpers
 - `view()` builds the item page incl. prev/next siblings from the cached directory
   files; the selected media file and its size are still checked on disk.
 - `/file` = inline; `/download` = same plus `Content-Disposition: attachment; filename="<ascii fallback>"; filename*=UTF-8''<pct-encoded>`.
-- `/thumb` and `/preview` share one handler (`thumbnail`, differing only in `thumbs::Variant`); a stored cover from the editor is passed to both, retried without it if it fails to decode. Both set `Cache-Control: public, max-age=86400`.
+- `/thumb` and `/preview` share one handler (`thumbnail`, differing only in `thumbs::Variant`). Whether a stored cover exists comes from the cached snapshot; its bytes are only read from the file (via a loader passed to `Thumbs::get_with`) on a cache miss. Retried without the cover if that fails. Both set `Cache-Control: public, max-age=86400` (owner: content is fine to cache publicly).
 
 ### library.rs
 - `Library::new(root)` creates `pro/` and `amateur/`, canonicalizes root,
@@ -114,8 +116,13 @@ src/views.rs              maud templates + URL/size helpers
 - `scan()` follows symlinks and stops descending after depth 16. It ignores dot-prefixed entries and non-UTF-8 names; unsupported files are not indexed. The depth limit is not full symlink-cycle detection.
 - The index is **in memory only**, not persisted across restarts; startup always rescans. No eviction or maximum index size is implemented.
 
+### janitor.rs
+- Every cache file is named after its inputs, so one is current iff its name can be derived from an indexed file's current stamp. `janitor::run` (startup + hourly, blocking) deletes everything else in `CACHE_DIR/thumbs` and `CACHE_DIR/meta` once it is 2 h old (index lag on network mounts), expired `.failed` markers, temp files older than 1 h, staged covers past their TTL, and stale in-memory snapshots.
+- An empty index prunes nothing (unmounted media drive must not wipe the cache).
+- Needs `FileEntry::stamp`, recorded by the index scan.
+
 ### thumbs.rs
-- Cache key = hash(path, mtime secs, size) → `<hash>.jpg`; replacing a file invalidates it. Video keys also hash `VIDEO_CACHE_VERSION` and the embedded-covers setting (bump the const whenever video thumbnail selection changes; photo keys are unaffected).
+- Cache key = `cachekey::Key` (XXH3-128 over length-prefixed fields, stable across Rust versions) of (path, mtime ns, size, variant tags) → `<32 hex>.jpg`; replacing a file invalidates it. `thumbs::file_name` is the pure key function the janitor reuses. Video keys also hash `VIDEO_CACHE_VERSION` and the embedded-covers setting (bump the const whenever video thumbnail selection changes; photo keys are unaffected).
 - Photo thumbnails fit within 480×480; AVIF photos are made by ffmpeg (first frame, fitted like covers, never upscaled) because `image` only decodes AVIF with `avif-native` (dav1d) and ignores tile grids and `irot`/`imir`; embedded video covers also fit within 480×480 without upscaling. Generated video frames use `scale=480:-2` (width fixed at 480, so portrait frames can be taller). Semaphore of 4 bounds concurrent work. Temp file + atomic rename; unique temp names via an atomic counter.
 - Source metadata and thumbnail-cache existence checks in `get()` run via `spawn_blocking` rather than directly on Tokio worker threads.
 - Video: one `ffprobe -of flat=s=_` call yields `format_duration` and any video stream with `disposition_attached_pic=1` (verified for both MP4 `covr` and MKV cover attachments; ffmpeg exposes both as video streams). Order: embedded cover (`-map 0:<idx>`, fit in 480×480, never upscaled, so portrait covers stay portrait) → frame at `duration/2` (`-ss` before `-i`) → frame at 0s. Unknown duration → old fixed 5s then 0s. ffmpeg 30s / ffprobe 10s timeouts, `kill_on_drop`.
@@ -126,7 +133,7 @@ src/views.rs              maud templates + URL/size helpers
 - libwebp merges identical consecutive frames, so tests measure total delay rather than frame count. ffmpeg 6 cannot decode animated WebP; tests decode with `image::codecs::webp::WebPDecoder` + `AnimationDecoder`.
 - Photos have no embedded-thumbnail override on purpose: EXIF thumbnails are ~160px and worse than generating from the photo.
 - Tests (`cargo test`): `ffprobe` output parser, cache-key behaviour, and end-to-end mid-frame / embedded-cover tests that build synthetic clips with ffmpeg (skipped if ffmpeg is absent).
-- Failures are logged and return 404 (the UI shows a striped placeholder); they are **not** negatively cached, so they retry on each request.
+- Failures are logged and return 404 (the UI shows a striped placeholder). A failed generation leaves an empty `<key>.<ext>.failed` marker; it isn't retried for 24 h (`FAILURE_TTL`) unless the file changes (new key). A missing ffmpeg is not recorded.
 
 ### views.rs
 - `page()` layout (includes the standard RTA adult-content meta label), `home()`, `browse()`, `item()`, `not_found()`.
@@ -167,7 +174,6 @@ Use only synthetic/placeholder media when testing in a chat sandbox.
 - Network mounts may not emit usable `notify` events; otherwise missed changes may remain invisible until the hourly reconciliation. The watcher is not automatically recreated if it stops working.
 - Full reconciliation walks the tree and reads metadata; it does not reuse unchanged subtree scans. File-serving routes still validate the requested file on disk.
 - The watcher and background worker do not guarantee instant updates or detect every transient change. Symlink loops are bounded by depth, not tracked by inode/device.
-- Thumbnail failures aren't negatively cached.
 - Filename sort is plain case-insensitive, not natural (`file10` sorts before `file2`).
 - Home page has no "latest additions".
 - Thumbnail and indexing tests exist (pure in-memory tests plus a few filesystem-backed index tests); no HTTP route integration tests yet.
@@ -180,7 +186,6 @@ Use only synthetic/placeholder media when testing in a chat sandbox.
 4. Improve the existing in-memory index if profiling warrants it (watcher recovery, reconciliation efficiency, and network-mount behavior); do not reintroduce per-request scans.
 5. Latest-additions row on the home page.
 6. HTTP route and real filesystem-notification integration tests (axum `Router` + `tower::ServiceExt::oneshot`, temporary media library).
-7. Negative cache for failed thumbnails.
 8. Optional: person/studio cover override (e.g. a `cover.jpg` in the folder), sprite/hover previews for video. A black/blank mid-frame is not detected (could try ffmpeg's `thumbnail` filter).
 
 ## 9. Legal/operational reminder (owner has been told)
@@ -201,14 +206,14 @@ Code: `src/meta/` — `model` (common `Metadata`/`FileInfo`/`Snapshot`), `normal
 per-format read-priority tables; first read key = the single canonical write key), `video/{mp4,mkv,info}`
 (schemas, cover conventions, verification; the container work is in `crates/tagpatch`, see below),
 `photo/*` (JPEG/PNG; WebP/AVIF `unimplemented!()`, never dispatched because `is_implemented()` is false),
-`cover` (ingest -> WebP), `cache` (memory + `CACHE_DIR/meta/*.json`, valid while `(mtime,size)` matches),
+`cover` (ingest -> WebP), `cache` (memory + `CACHE_DIR/meta/<key of rel+stamp>.json`, valid while `(mtime,size)` matches),
 `stage` (reflink-first working copy via `reflink-copy`, copy fallback behind a `statvfs` space check, `patch()` that writes only changed 4 KiB windows),
 `store` (no locks: temp file + verify + fsync + atomic rename, etag + last-look stamp conflict check, staged covers),
 `auth` (seam: `Principal`, `Policy`, CSRF header guard; no real auth), `api` (JSON routes).
 
 Decisions (owner-approved unless marked): MP4 + MKV only; photos via XMP (EXIF/PNG text are read-only fallbacks);
 the original is never modified (edits patch a staged copy, then rename); per-path locks were removed on request (the rename is the atomic step; etag + a stamp check right before it catch concurrent edits, with a microsecond window left between that check and the rename); libraries only (mp4ameta for MP4 *reading*, own MP4 `ilst` patcher for writing, mkv-element + own EBML layer, xmpkit, mp4parse, webp, kamadak-exif);
-covers are WebP (static or animated, no size cap, transcoded from PNG/JPEG, no frame-from-video covers).
+covers are WebP (static or animated, uploads capped at 128 MiB and ingested two at a time, transcoded from PNG/JPEG, no frame-from-video covers).
 Clearing a video field removes its whole fallback chain; a photo field whose fallback lives in read-only EXIF/PNG
 text cannot be cleared (the API says so).
 **Open / flagged to owner**: MP4 `covr` cannot hold WebP, so a WebP cover is in the private atom
@@ -224,7 +229,7 @@ grow (refused with 415), QuickTime-style `meta` without version/flags (refused),
 the cover (they shift -> one rewrite), mkvmerge-made files were not available for testing (ffmpeg-made only).
 Known limits: xmpkit cannot write JPEG XMP > ~64 KB (extended XMP) or touch compressed PNG XMP, and reads whole
 files into memory for photos; photos and first-time MP4/MKV growth write a whole file (needs free space = file size when
-reflinks are unavailable); thumbs for video covers read the cover from the file per uncached request.
+reflinks are unavailable).
 Env: `EDITING=on|off|auto` (auto = only for loopback `BIND`), `REFLINK=on|off` (default on).
 
 **`crates/tagpatch`** (workspace member, `publish = false`, since 2026-12-17): the byte-level MP4 `ilst` and Matroska
