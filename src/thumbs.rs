@@ -1097,6 +1097,7 @@ async fn animated(src: &Path, dst: &Path, use_embedded: bool, cover: Option<&[u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{have_ffmpeg, scratch};
 
     const MULTI: &str = "streams_stream_0_index=0\n\
         streams_stream_0_codec_type=\"video\"\n\
@@ -1232,8 +1233,9 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let dir = scratch("anim");
-        let clip = make_clip(&dir);
+        let tmp = scratch();
+        let dir = tmp.path();
+        let clip = make_clip(dir);
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         let out = thumbs
             .get(&clip, Kind::Video, Variant::Animated, None)
@@ -1269,7 +1271,6 @@ mod tests {
                 .await
                 .is_none()
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1277,11 +1278,12 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let dir = scratch("generated");
-        let clip = make_clip(&dir);
+        let tmp = scratch();
+        let dir = tmp.path();
+        let clip = make_clip(dir);
         // An embedded (magenta) cover must not leak into what is generated,
         // even with embedded covers preferred for thumbnails.
-        let covered = add_cover(&dir, &clip, "mkv");
+        let covered = add_cover(dir, &clip, "mkv");
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
 
         let still = thumbs.generated(&covered, Variant::Still).await.unwrap();
@@ -1312,7 +1314,6 @@ mod tests {
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
         assert!(!stray);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1330,12 +1331,13 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let dir = scratch("anim-cover");
-        let clip = make_clip(&dir);
+        let tmp = scratch();
+        let dir = tmp.path();
+        let clip = make_clip(dir);
         let first = |out: PathBuf| rgb_at_centre(&webp_frames(&out)[0].0);
 
         // Embedded cover (portrait 201x301) becomes a 480x300 crop.
-        let covered = add_cover(&dir, &clip, "mp4");
+        let covered = add_cover(dir, &clip, "mp4");
         let on = Thumbs::new(dir.join("on"), true).unwrap();
         let out = on
             .get(&covered, Kind::Video, Variant::Animated, None)
@@ -1378,27 +1380,9 @@ mod tests {
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
         assert!(!stray);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- end-to-end, against real ffmpeg (skipped when it is not installed)
-
-    fn have_ffmpeg() -> bool {
-        ["ffmpeg", "ffprobe"].iter().all(|b| {
-            std::process::Command::new(b)
-                .arg("-version")
-                .output()
-                .is_ok_and(|o| o.status.success())
-        })
-    }
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("pornvault-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn ff(args: &[&str]) {
         let st = std::process::Command::new("ffmpeg")
@@ -1497,8 +1481,9 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let dir = scratch("mid");
-        let clip = make_clip(&dir);
+        let tmp = scratch();
+        let dir = tmp.path();
+        let clip = make_clip(dir);
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         let out = thumbs
             .get(&clip, Kind::Video, Variant::Still, None)
@@ -1509,7 +1494,6 @@ mod tests {
             g > 200 && r < 60 && b < 60,
             "expected green middle frame, got {r},{g},{b}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Creates `dir/name`, last modified `age` ago.
@@ -1526,7 +1510,8 @@ mod tests {
 
     #[test]
     fn prune_keeps_current_entries_and_drops_the_rest() {
-        let dir = scratch("prune");
+        let tmp = scratch();
+        let dir = tmp.path();
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         let cache = dir.join("cache");
         let stamp = Stamp {
@@ -1593,7 +1578,6 @@ mod tests {
         let mut want = keep.to_vec();
         want.sort();
         assert_eq!(left, want);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn stamp(path: &Path) -> Stamp {
@@ -1605,8 +1589,9 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let dir = scratch("stale");
-        let clip = make_clip(&dir);
+        let tmp = scratch();
+        let dir = tmp.path();
+        let clip = make_clip(dir);
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         let get = async |variant| thumbs.get(&clip, Kind::Video, variant, None).await;
         let made = std::fs::read(get(Variant::Still).await.unwrap()).unwrap();
@@ -1648,7 +1633,6 @@ mod tests {
         assert!(thumbs.refresh(&clip, Variant::Animated).is_some());
         drop(claim);
         assert!(thumbs.refresh(&clip, Variant::Still).is_some());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1656,8 +1640,9 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let dir = scratch("carry");
-        let clip = make_clip(&dir);
+        let tmp = scratch();
+        let dir = tmp.path();
+        let clip = make_clip(dir);
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         let get = async |variant| thumbs.get(&clip, Kind::Video, variant, None).await;
         let still = std::fs::read(get(Variant::Still).await.unwrap()).unwrap();
@@ -1688,12 +1673,12 @@ mod tests {
             thumbs.generated(&clip, Variant::Animated).await.unwrap(),
             unembedded
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn an_animated_cover_is_the_preview() {
-        let dir = scratch("animcover");
+        let tmp = scratch();
+        let dir = tmp.path();
         let video = dir.join("v.mkv");
         std::fs::write(&video, b"never decoded").unwrap();
         // The smallest animated WebP header: RIFF, WEBP, VP8X with the
@@ -1706,7 +1691,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(out).unwrap(), cover);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1714,7 +1698,8 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let dir = scratch("fail");
+        let tmp = scratch();
+        let dir = tmp.path();
         let broken = dir.join("broken.mp4");
         std::fs::write(&broken, b"not a video at all").unwrap();
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
@@ -1753,7 +1738,6 @@ mod tests {
             .set_modified(old)
             .unwrap();
         assert!(matches!(Cached::of(&out), Cached::Miss));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1761,10 +1745,11 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let dir = scratch("embedded");
-        let clip = make_clip(&dir);
+        let tmp = scratch();
+        let dir = tmp.path();
+        let clip = make_clip(dir);
         for ext in ["mp4", "mkv"] {
-            let covered = add_cover(&dir, &clip, ext);
+            let covered = add_cover(dir, &clip, ext);
 
             let on = Thumbs::new(dir.join(format!("cache-on-{ext}")), true).unwrap();
             let out = on
@@ -1790,12 +1775,12 @@ mod tests {
                 "{ext}: disabled -> expected green frame, got {r},{g},{b}"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn from_cover_makes_a_distinct_jpeg_thumbnail() {
-        let dir = scratch("cover");
+        let tmp = scratch();
+        let dir = tmp.path();
         let f = dir.join("a.mp4");
         std::fs::write(&f, b"not a real video").unwrap();
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
@@ -1850,12 +1835,12 @@ mod tests {
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().contains(".tmp.jpg"));
         assert!(!stray);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn toggling_embedded_changes_cache_key() {
-        let dir = scratch("key");
+        let tmp = scratch();
+        let dir = tmp.path();
         let f = dir.join("a.mp4");
         std::fs::write(&f, b"x").unwrap();
         let a = Thumbs::new(dir.join("c1"), true).unwrap().cache_path(
@@ -1884,7 +1869,6 @@ mod tests {
             false,
         );
         assert_eq!(pa, pb, "photo keys must not depend on the video setting");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The first AV1 encoder ffmpeg has, for writing AVIF test images.
@@ -1907,7 +1891,8 @@ mod tests {
         let Some(enc) = av1_encoder().filter(|_| have_ffmpeg()) else {
             return;
         };
-        let dir = scratch("avif");
+        let tmp = scratch();
+        let dir = tmp.path();
         let avif = |name: &str, size: &str| {
             let out = dir.join(name);
             ff(&[
@@ -1939,6 +1924,5 @@ mod tests {
                 "expected green, got {r},{g},{b}"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

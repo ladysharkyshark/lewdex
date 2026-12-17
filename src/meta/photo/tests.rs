@@ -63,7 +63,7 @@ fn packet(bytes: &[u8], jpeg: bool) -> String {
 
 #[test]
 fn jpeg_fallbacks_and_provenance() {
-    let d = Dir::new("jr");
+    let d = Dir::new();
     let p = d.file("a.jpg", &sample_jpeg());
     let s = snap(&p);
     let m = &s.metadata;
@@ -105,7 +105,7 @@ fn jpeg_fallbacks_and_provenance() {
 
 #[test]
 fn jpeg_comment_is_the_last_description_fallback() {
-    let d = Dir::new("jc");
+    let d = Dir::new();
     let j = insert_after_app0(
         &plain_jpeg(16, 16),
         &[jpeg_segment(0xFE, b"only a comment")],
@@ -118,7 +118,7 @@ fn jpeg_comment_is_the_last_description_fallback() {
 
 #[test]
 fn png_text_fallbacks_and_provenance() {
-    let d = Dir::new("pr");
+    let d = Dir::new();
     let p = d.file(
         "a.png",
         &insert_after_ihdr(
@@ -167,7 +167,7 @@ fn png_text_fallbacks_and_provenance() {
 
 #[test]
 fn png_comment_and_exif_chunk() {
-    let d = Dir::new("pe");
+    let d = Dir::new();
     let p = d.file("a.png", &sample_png());
     let s = snap(&p);
     // eXIf outranks png text.
@@ -195,7 +195,7 @@ fn png_comment_and_exif_chunk() {
 
 #[test]
 fn junk_dates_and_sources_never_block_edits() {
-    let d = Dir::new("junk");
+    let d = Dir::new();
     let p = d.file(
         "a.png",
         &insert_after_ihdr(
@@ -213,7 +213,7 @@ fn junk_dates_and_sources_never_block_edits() {
 // ---------------------------------------------------------------- writing
 
 fn check_write_roundtrip(name: &str, src_bytes: Vec<u8>, jpeg: bool) {
-    let d = Dir::new(name);
+    let d = Dir::new();
     let src = d.file(name, &src_bytes);
     let dst = d.path(&format!("out-{name}"));
     let before = read(&src);
@@ -274,7 +274,7 @@ fn png_write_roundtrip() {
 
 #[test]
 fn jpeg_other_segments_survive_byte_identical() {
-    let d = Dir::new("jseg");
+    let d = Dir::new();
     let src = d.file("a.jpg", &sample_jpeg());
     let dst = d.path("o.jpg");
     edit(&src, &dst, |m| *m = full()).unwrap();
@@ -294,7 +294,7 @@ fn jpeg_other_segments_survive_byte_identical() {
 
 #[test]
 fn png_other_chunks_survive_byte_identical() {
-    let d = Dir::new("pseg");
+    let d = Dir::new();
     let src = d.file("a.png", &sample_png());
     let dst = d.path("o.png");
     edit(&src, &dst, |m| *m = full()).unwrap();
@@ -316,7 +316,7 @@ fn resaving_does_not_grow_or_duplicate() {
         ("a.jpg", sample_jpeg(), true),
         ("a.png", sample_png(), false),
     ] {
-        let d = Dir::new(&format!("re{jpeg}"));
+        let d = Dir::new();
         let p0 = d.file(name, &bytes);
         let p1 = d.path(&format!("1-{name}"));
         edit(&p0, &p1, |m| *m = full()).unwrap();
@@ -377,7 +377,7 @@ fn unicode_and_xml_specials_survive() {
         ("a.jpg", plain_jpeg(16, 16), true),
         ("a.png", plain_png(16, 16), false),
     ] {
-        let d = Dir::new(&format!("uni{jpeg}"));
+        let d = Dir::new();
         let src = d.file(name, &bytes);
         let dst = d.path(&format!("o-{name}"));
         let want = Metadata {
@@ -415,7 +415,7 @@ fn unicode_and_xml_specials_survive() {
 
 #[test]
 fn control_characters_are_refused() {
-    let d = Dir::new("ctl");
+    let d = Dir::new();
     let src = d.file("a.png", &plain_png(8, 8));
     let e = edit(&src, &d.path("o.png"), |m| {
         m.title = Some("bad \u{1} title".into())
@@ -428,7 +428,7 @@ fn control_characters_are_refused() {
 
 #[test]
 fn clearing_fields() {
-    let d = Dir::new("clr");
+    let d = Dir::new();
     let src = d.file("a.png", &plain_png(8, 8));
     let one = d.path("1.png");
     edit(&src, &one, |m| *m = full()).unwrap();
@@ -465,7 +465,7 @@ fn clearing_fields() {
 
 #[test]
 fn clearing_a_field_with_a_read_only_fallback_is_refused_clearly() {
-    let d = Dir::new("clrfb");
+    let d = Dir::new();
     let src = d.file("a.jpg", &sample_jpeg());
     let e = edit(&src, &d.path("o.jpg"), |m| m.title = None).unwrap_err();
     match e {
@@ -494,7 +494,7 @@ fn clearing_a_field_with_a_read_only_fallback_is_refused_clearly() {
 
 #[test]
 fn clearing_a_junk_fallback_is_allowed() {
-    let d = Dir::new("clrjunk");
+    let d = Dir::new();
     let src = d.file(
         "a.png",
         &insert_after_ihdr(&plain_png(8, 8), &[text_chunk("Source", "Digital Camera")]),
@@ -525,7 +525,7 @@ fn with_foreign_xmp(jpeg: bool) -> Vec<u8> {
 #[test]
 fn foreign_xmp_properties_survive() {
     for (name, jpeg) in [("a.jpg", true), ("a.png", false)] {
-        let d = Dir::new(&format!("foreign{jpeg}"));
+        let d = Dir::new();
         let src = d.file(name, &with_foreign_xmp(jpeg));
         let s = snap(&src);
         // Plain-string dc:title and Seq dc:subject are readable.
@@ -586,7 +586,7 @@ fn foreign_xmp_properties_survive() {
 #[test]
 fn clearing_date_removes_xmp_fallbacks() {
     for (name, jpeg) in [("a.jpg", true), ("a.png", false)] {
-        let d = Dir::new(&format!("cleardate{jpeg}"));
+        let d = Dir::new();
         // Same foreign XMP but no EXIF: build from plain images.
         let base = if jpeg {
             plain_jpeg(16, 16)
@@ -619,7 +619,7 @@ fn clearing_date_removes_xmp_fallbacks() {
 
 #[test]
 fn unreadable_xmp_blocks_writes_but_not_reads() {
-    let d = Dir::new("badxmp");
+    let d = Dir::new();
     let mut p = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
     p.extend(b"<?xpacket begin=\"\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF><broken");
     let j = insert_after_app0(&sample_jpeg(), &[jpeg_segment(0xE1, &p)]);
@@ -639,7 +639,7 @@ fn unreadable_xmp_blocks_writes_but_not_reads() {
 
 #[test]
 fn photos_have_no_cover() {
-    let d = Dir::new("cover");
+    let d = Dir::new();
     let src = d.file("a.png", &plain_png(8, 8));
     let f = format_for(&src).unwrap();
     assert!(!f.supports_cover());
@@ -670,7 +670,7 @@ fn photos_have_no_cover() {
 
 #[test]
 fn metadata_less_images_load_and_save() {
-    let d = Dir::new("bare");
+    let d = Dir::new();
     for (name, bytes) in [("a.jpg", plain_jpeg(20, 10)), ("a.png", plain_png(20, 10))] {
         let src = d.file(name, &bytes);
         let s = snap(&src);
@@ -696,7 +696,7 @@ fn metadata_less_images_load_and_save() {
 
 #[test]
 fn corrupt_files_error_instead_of_panicking() {
-    let d = Dir::new("corrupt");
+    let d = Dir::new();
     let j = sample_jpeg();
     let p = sample_png();
     for (name, bytes) in [
@@ -726,4 +726,78 @@ fn webp_and_avif_are_declared_but_unimplemented() {
         read_snapshot(Path::new("x.webp")),
         Err(MetaError::Unsupported(_))
     ));
+}
+
+mod damage {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// A change to a file: overwrite, insert or delete bytes at a position
+    /// given as a fraction of the length, or cut the file there.
+    #[derive(Clone, Debug)]
+    enum Hurt {
+        Set(f64, u8),
+        Insert(f64, Vec<u8>),
+        Remove(f64, usize),
+        Truncate(f64),
+    }
+
+    fn hurt() -> impl Strategy<Value = Hurt> {
+        prop_oneof![
+            (0.0..1.0, any::<u8>()).prop_map(|(at, b)| Hurt::Set(at, b)),
+            (0.0..1.0, prop::collection::vec(any::<u8>(), 1..16))
+                .prop_map(|(at, b)| Hurt::Insert(at, b)),
+            (0.0..1.0, 1usize..64).prop_map(|(at, n)| Hurt::Remove(at, n)),
+            (0.0..1.0).prop_map(Hurt::Truncate),
+        ]
+    }
+
+    fn apply(mut bytes: Vec<u8>, hurts: &[Hurt]) -> Vec<u8> {
+        for h in hurts {
+            let at = |f: f64| ((bytes.len() as f64) * f) as usize;
+            match h {
+                Hurt::Set(f, b) => {
+                    let i = at(*f);
+                    if let Some(x) = bytes.get_mut(i) {
+                        *x = *b;
+                    }
+                }
+                Hurt::Insert(f, b) => {
+                    let i = at(*f);
+                    bytes.splice(i..i, b.iter().copied());
+                }
+                Hurt::Remove(f, n) => {
+                    let i = at(*f);
+                    let end = (i + n).min(bytes.len());
+                    bytes.drain(i..end);
+                }
+                Hurt::Truncate(f) => bytes.truncate(at(*f)),
+            }
+        }
+        bytes
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(200))]
+
+        #[test]
+        fn damaged_photos_are_errors_not_panics(
+            jpeg in any::<bool>(),
+            hurts in prop::collection::vec(hurt(), 1..6),
+        ) {
+            let d = Dir::new();
+            let (name, src) = if jpeg {
+                ("x.jpg", sample_jpeg())
+            } else {
+                ("x.png", sample_png())
+            };
+            let f = d.file(name, &apply(src, &hurts));
+            // Reading may fail; it must not panic.
+            if read_snapshot(&f).is_ok() {
+                // A file that reads must also survive an edit attempt.
+                let _ = edit(&f, &d.path("out"), |m| m.title = Some("t".into()));
+            }
+        }
+    }
 }

@@ -191,16 +191,10 @@ fn read_full(f: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
 mod tests {
     use super::*;
 
-    fn tmpdir(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("pv-stage-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     #[test]
     fn stage_copy_copies_bytes_and_permissions_whatever_the_filesystem() {
-        let d = tmpdir("copy");
+        let tmp = crate::testutil::scratch();
+        let d = tmp.path();
         let src = d.join("a.bin");
         fs::write(&src, b"hello").unwrap();
         for (i, st) in [Stager::new(), Stager::copy_only()].into_iter().enumerate() {
@@ -215,12 +209,12 @@ mod tests {
                 assert_eq!(how, Staged::Copied);
             }
         }
-        let _ = fs::remove_dir_all(d);
     }
 
     #[test]
     fn staging_over_an_existing_file_is_an_error_not_an_overwrite() {
-        let d = tmpdir("exists");
+        let tmp = crate::testutil::scratch();
+        let d = tmp.path();
         let (src, dst) = (d.join("a"), d.join("b"));
         fs::write(&src, b"a").unwrap();
         fs::write(&dst, b"b").unwrap();
@@ -239,24 +233,24 @@ mod tests {
             assert!(st.stage_copy(&src, &link).is_err());
             assert_eq!(fs::read(&victim).unwrap(), b"v");
         }
-        let _ = fs::remove_dir_all(d);
     }
 
     #[test]
     fn space_check_refuses_absurd_sizes_and_accepts_small_ones() {
-        let d = tmpdir("space");
+        let tmp = crate::testutil::scratch();
+        let d = tmp.path();
         let f = d.join("x");
         assert!(Stager::new().ensure_space(&f, 1024).is_ok());
         assert!(matches!(
             Stager::new().ensure_space(&f, u64::MAX / 2),
             Err(MetaError::NoSpace(_))
         ));
-        let _ = fs::remove_dir_all(d);
     }
 
     #[test]
     fn patch_writes_only_the_windows_that_differ() {
-        let d = tmpdir("patch");
+        let tmp = crate::testutil::scratch();
+        let d = tmp.path();
         let p = d.join("f");
         let orig: Vec<u8> = (0..5 * PATCH_BLOCK as usize)
             .map(|i| (i % 251) as u8)
@@ -278,7 +272,6 @@ mod tests {
         // appending past the end writes the new bytes
         assert_eq!(patch(&mut f, changed.len() as u64, b"tail").unwrap(), 4);
         assert_eq!(&fs::read(&p).unwrap()[changed.len()..], b"tail");
-        let _ = fs::remove_dir_all(d);
     }
 
     fn piece(start: u64, len: u64) -> tagpatch::Piece {
@@ -291,7 +284,8 @@ mod tests {
 
     #[test]
     fn execute_patches_in_place_and_streams_everything_else() {
-        let d = tmpdir("execute");
+        let tmp = crate::testutil::scratch();
+        let d = tmp.path();
         let src = d.join("src");
         let orig: Vec<u8> = (0..3 * PATCH_BLOCK as usize)
             .map(|i| (i % 249) as u8)
@@ -326,12 +320,12 @@ mod tests {
             }
         }
         assert_eq!(fs::read(&src).unwrap(), orig, "the source is never written");
-        let _ = fs::remove_dir_all(d);
     }
 
     #[test]
     fn execute_refuses_a_source_that_changed_since_planning() {
-        let d = tmpdir("execute-changed");
+        let tmp = crate::testutil::scratch();
+        let d = tmp.path();
         let src = d.join("src");
         fs::write(&src, vec![7u8; 1000]).unwrap();
         let in_place = Plan::new(vec![piece(0, 10), bytes(b"ab"), piece(12, 988)], 1000).unwrap();
@@ -346,12 +340,12 @@ mod tests {
                 .execute(&moved, &src, &d.join("b"))
                 .is_err()
         );
-        let _ = fs::remove_dir_all(d);
     }
 
     #[test]
     fn execute_never_overwrites_an_existing_destination() {
-        let d = tmpdir("execute-exists");
+        let tmp = crate::testutil::scratch();
+        let d = tmp.path();
         let (src, dst) = (d.join("src"), d.join("dst"));
         fs::write(&src, b"0123456789").unwrap();
         fs::write(&dst, b"keep").unwrap();
@@ -363,6 +357,5 @@ mod tests {
                 assert_eq!(fs::read(&dst).unwrap(), b"keep");
             }
         }
-        let _ = fs::remove_dir_all(d);
     }
 }

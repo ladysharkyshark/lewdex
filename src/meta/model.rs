@@ -316,3 +316,174 @@ pub struct Snapshot {
     /// Name of the canonical location writes go to, per field.
     pub write_targets: BTreeMap<Field, String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn sanitize_trims_dedupes_and_splits() {
+        let md = Metadata {
+            title: Some("  A\r\nTitle \t".into()),
+            performers: strings(&["  Ana   Bee ", "ana bee", "ANA BEE", "", "   ", "Cee"]),
+            tags: strings(&["Foo, bar ,,", "BAR", " multi   word ", "foo"]),
+            description: Some("   ".into()),
+            source: Some(" https://example.com/x ".into()),
+            date: Some(" 2024-02-29 ".into()),
+        }
+        .sanitize()
+        .unwrap();
+        assert_eq!(md.title.as_deref(), Some("A\nTitle"));
+        assert_eq!(md.performers, ["Ana Bee", "Cee"], "first spelling wins");
+        assert_eq!(md.tags, ["foo", "bar", "multi word"]);
+        assert_eq!(md.description, None, "blank is cleared");
+        assert_eq!(md.source.as_deref(), Some("https://example.com/x"));
+        assert_eq!(md.date.as_deref(), Some("2024-02-29"));
+        assert_eq!(md.clone().sanitize().unwrap(), md, "idempotent");
+    }
+
+    #[test]
+    fn sanitize_names_the_invalid_field() {
+        let bad_date = Metadata {
+            date: Some("2023-02-29".into()),
+            ..Metadata::default()
+        };
+        assert_eq!(bad_date.sanitize().unwrap_err().field, Field::Date);
+        let bad_source = Metadata {
+            source: Some("javascript:alert(1)".into()),
+            ..Metadata::default()
+        };
+        assert_eq!(bad_source.sanitize().unwrap_err().field, Field::Source);
+        assert_eq!(Metadata::default().sanitize(), Ok(Metadata::default()));
+    }
+
+    #[test]
+    fn dates() {
+        for ok in [
+            "2024",
+            "0000",
+            "2024-01",
+            "2024-12",
+            "2024-02-29",
+            "2000-02-29",
+            "2023-04-30",
+            "2023-01-31",
+            "2024-05-06T07:08:09Z",
+            "2024-05-06T07:08:09z",
+            "2024-05-06 07:08:09Z",
+            "2024-05-06T23:59:60Z",
+            "2024-05-06T07:08:09.123456Z",
+            "2024-05-06T07:08:09+02:00",
+            "2024-05-06T07:08:09-11:30",
+        ] {
+            assert!(valid_date(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "24",
+            "202",
+            "20245",
+            "2024-",
+            "2024-1",
+            "2024-00",
+            "2024-13",
+            "2024-1-01",
+            "2024/01/01",
+            "2024-01-00",
+            "2024-01-32",
+            "2023-02-29",
+            "1900-02-29",
+            "2023-04-31",
+            "2024-01-01T",
+            "2024-01-01X07:08:09Z",
+            "2024-01-01T7:08:09Z",
+            "2024-01-01T24:00:00Z",
+            "2024-01-01T07:60:00Z",
+            "2024-01-01T07:08:61Z",
+            "2024-01-01T07:08:09",
+            "2024-01-01T07:08:09.Z",
+            "2024-01-01T07:08:09+2:00",
+            "2024-01-01T07:08:09+24:00",
+            "2024-01-01T07:08:09+02:60",
+            "2024-01-01T07:08:09+0200",
+            "2024-01-01T07:08:09Zjunk",
+            "２０２４",
+            "2024-01-01T07:08:09+é:00",
+        ] {
+            assert!(!valid_date(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn urls() {
+        for ok in [
+            "http://a",
+            "https://example.com",
+            "https://example.com/path?q=1#frag",
+            "https://user@example.com:8443/",
+            "https://例え.jp/パス",
+        ] {
+            assert!(valid_url(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "example.com",
+            "ftp://example.com",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "HTTPS://example.com",
+            "https://",
+            "https:///path",
+            "https://?q",
+            "https://#x",
+            "https://exa mple.com",
+            "https://example.com/\n",
+            "https://example.com/\u{7}",
+            " https://example.com",
+        ] {
+            assert!(!valid_url(bad), "{bad:?}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn validators_never_panic(s in "\\PC*") {
+            let _ = valid_date(&s);
+            let _ = valid_url(&s);
+        }
+
+        #[test]
+        fn date_validation_never_panics_near_the_format(
+            s in "[0-9]{4}(-[0-9]{2}(-[0-9]{2}([T ][0-9:]{0,8}(\\.[0-9]{0,3})?[Zz+\\-é0-9:]{0,7})?)?)?"
+        ) {
+            let _ = valid_date(&s);
+        }
+
+        #[test]
+        fn calendar_dates_are_valid_exactly_when_the_day_exists(
+            y in 0u32..10000, m in 1u32..=12, d in 1u32..=31
+        ) {
+            let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+            let days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            let s = format!("{y:04}-{m:02}-{d:02}");
+            prop_assert_eq!(valid_date(&s), d <= days[m as usize - 1], "{}", s);
+        }
+
+        #[test]
+        fn sanitize_is_idempotent(
+            title in proptest::option::of("\\PC{0,20}"),
+            performers in proptest::collection::vec("[ a-zA-Z]{0,8}", 0..5),
+            tags in proptest::collection::vec("[ ,a-zA-Z]{0,8}", 0..5),
+        ) {
+            let md = Metadata { title, performers, tags, ..Metadata::default() };
+            let once = md.sanitize().unwrap();
+            prop_assert!(once.tags.iter().all(|t| !t.contains(',') && t.trim() == t && !t.is_empty()));
+            prop_assert_eq!(once.clone().sanitize().unwrap(), once);
+        }
+    }
+}

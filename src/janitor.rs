@@ -120,15 +120,130 @@ mod tests {
 
     #[test]
     fn sweeps_only_what_is_doomed() {
-        let dir = std::env::temp_dir().join(format!("pornvault-janitor-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let tmp = crate::testutil::scratch();
+        let dir = tmp.path();
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("keep"), b"1").unwrap();
         fs::write(dir.join("drop"), b"123").unwrap();
-        let swept = sweep_dir(&dir, |name, _| name != "keep");
+        let swept = sweep_dir(dir, |name, _| name != "keep");
         assert_eq!(swept, Swept { files: 1, bytes: 3 });
         assert!(dir.join("keep").is_file());
         assert!(dir.join("sub").is_dir(), "directories are left alone");
-        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file `name` in `dir`, last modified `age` ago.
+    fn aged(dir: &Path, name: &str, age: Duration) {
+        let p = dir.join(name);
+        fs::write(&p, b"x").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    }
+
+    struct Caches {
+        _tmp: tempfile::TempDir,
+        cache: std::path::PathBuf,
+        lib: Library,
+        thumbs: Thumbs,
+        meta: MetaStore,
+    }
+
+    /// A library holding `files` (placeholder bytes) and empty caches.
+    fn caches(files: &[&str]) -> Caches {
+        let tmp = crate::testutil::scratch();
+        let (media, cache) = (tmp.path().join("media"), tmp.path().join("cache"));
+        fs::create_dir_all(media.join("pro")).unwrap();
+        for rel in files {
+            let p = media.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"x").unwrap();
+        }
+        let clock: std::sync::Arc<dyn crate::clock::Clock> =
+            std::sync::Arc::new(crate::clock::SystemClock);
+        let meta = MetaStore::new(&cache, std::sync::Arc::clone(&clock)).unwrap();
+        let lib = Library::with_metadata(media, &clock, meta.cache()).unwrap();
+        let thumbs = Thumbs::new(cache.join("thumbs"), true).unwrap();
+        Caches {
+            _tmp: tmp,
+            cache,
+            lib,
+            thumbs,
+            meta,
+        }
+    }
+
+    /// Fills every cache with entries that belong to no indexed file, old
+    /// enough to go, and returns a check of which of them are left.
+    fn add_orphans(c: &Caches) -> impl Fn() -> [bool; 3] + '_ {
+        use crate::meta::model::{Snapshot, Stamp};
+        let stamp = Stamp {
+            mtime_ns: 1,
+            size: 1,
+        };
+        let records = c.meta.cache();
+        records.put(
+            "pro/gone.mp4",
+            stamp,
+            std::sync::Arc::new(Snapshot::default()),
+        );
+        aged(&c.cache.join("thumbs"), "orphan.jpg", ORPHAN_GRACE * 2);
+        aged(&c.cache.join("staged"), "0123.img", ORPHAN_GRACE * 2);
+        move || {
+            [
+                records.get("pro/gone.mp4").is_some(),
+                c.cache.join("thumbs/orphan.jpg").exists(),
+                c.cache.join("staged/0123.img").exists(),
+            ]
+        }
+    }
+
+    #[test]
+    fn an_empty_library_prunes_nothing() {
+        // What an unmounted media drive looks like.
+        let c = caches(&[]);
+        let left = add_orphans(&c);
+        run(&c.lib, &c.thumbs, &c.meta);
+        assert_eq!(left(), [true; 3]);
+    }
+
+    #[test]
+    fn a_pass_drops_every_orphan_and_writes_the_store() {
+        use crate::meta::model::{Snapshot, Stamp};
+        let c = caches(&["pro/S/here.mp4"]);
+        let stamp = Stamp {
+            mtime_ns: 1,
+            size: 1,
+        };
+        c.meta.cache().put(
+            "pro/S/here.mp4",
+            stamp,
+            std::sync::Arc::new(Snapshot::default()),
+        );
+        let left = add_orphans(&c);
+        // Recent orphans may belong to files the index hasn't caught up with.
+        aged(&c.cache.join("thumbs"), "recent.jpg", ORPHAN_GRACE / 2);
+
+        run(&c.lib, &c.thumbs, &c.meta);
+        assert_eq!(left(), [false; 3]);
+        assert!(c.meta.cache().get("pro/S/here.mp4").is_some());
+        assert!(c.cache.join("thumbs/recent.jpg").exists());
+        let stored = fs::read_to_string(c.cache.join(crate::meta::cache::FILE_NAME)).unwrap();
+        assert!(stored.contains("pro/S/here.mp4"), "{stored}");
+        assert!(!stored.contains("pro/gone.mp4"), "{stored}");
+    }
+
+    #[test]
+    fn missing_directories_are_not_an_error() {
+        let tmp = crate::testutil::scratch();
+        assert_eq!(
+            sweep_dir(&tmp.path().join("nope"), |_, _| true),
+            Swept::default()
+        );
+        let mut total = Swept { files: 1, bytes: 2 };
+        total += Swept { files: 3, bytes: 4 };
+        assert_eq!(total, Swept { files: 4, bytes: 6 });
     }
 }

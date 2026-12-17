@@ -133,7 +133,7 @@ src/views.rs              maud templates + URL/size helpers
 - Client (`static/preview.js`, loaded on every page): video cards carry `data-preview` + `data-thumb` (and a `<noscript>` JPEG). When a card comes within 300 px of the viewport, the WebP is streamed (`fetch` body → WebCodecs `ImageDecoder`; Chrome 94+, Firefox 133+, Safari 27.3+), frame 0 drawn on a canvas as soon as it decodes; hover/focus plays from frame 0 after `decoder.completed`, leave redraws frame 0. No ImageDecoder or a failed preview → static JPEG + a temporary `<img>` of the WebP while hovered. Honours `prefers-reduced-motion`.
 - libwebp merges identical consecutive frames, so tests measure total delay rather than frame count. ffmpeg 6 cannot decode animated WebP; tests decode with `image::codecs::webp::WebPDecoder` + `AnimationDecoder`.
 - Photos have no embedded-thumbnail override on purpose: EXIF thumbnails are ~160px and worse than generating from the photo.
-- Tests (`cargo test`): `ffprobe` output parser, cache-key behaviour, and end-to-end mid-frame / embedded-cover tests that build synthetic clips with ffmpeg (skipped if ffmpeg is absent).
+- Tests (`cargo test`): `ffprobe` output parser, cache-key behaviour, and end-to-end mid-frame / embedded-cover tests that build synthetic clips with ffmpeg (skipped if ffmpeg is absent, unless `PORNVAULT_REQUIRE_FFMPEG` is set: then they fail. CI sets it and installs ffmpeg; see `src/testutil.rs`).
 - Failures are logged and return 404 (the UI shows a striped placeholder). A failed generation leaves an empty `<key>.<ext>.failed` marker; it isn't retried for 24 h (`FAILURE_TTL`) unless the file changes (new key). A missing ffmpeg is not recorded.
 
 ### views.rs
@@ -248,4 +248,4 @@ Tags/Attachments/title writers, moved out of `src/meta/video`. Input `Read + See
 staged copy, others stream into a `create_new` file). mp4ameta stays the independent MP4 read-back check. Limits against
 hostile files: `MAX_CHILDREN` (4M boxes/elements per list), `MAX_PADDING` (1 GiB), `mem_limit` (512 MiB, a total budget
 for MKV). Tests: `cargo test -p tagpatch` (synthetic files + independent readers in `tests/common`, hostile inputs in
-`tests/hostile.rs`). Open: quick-xml 0.40 via xmpkit 0.1.6 has two DoS advisories (RUSTSEC-2026-0194/0195), no fixed xmpkit yet.
+`tests/hostile.rs`; fuzz targets in `crates/tagpatch/fuzz`, run with `cargo +nightly fuzz run mp4` or `mkv` from `crates/tagpatch`). Open: quick-xml 0.40 via xmpkit 0.1.6 has two DoS advisories (RUSTSEC-2026-0194/0195), no fixed xmpkit yet.

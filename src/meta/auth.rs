@@ -55,7 +55,12 @@ impl Policy {
     /// `EDITING=on|off|auto`. `auto` (the default) enables editing only when the server
     /// listens on a loopback address, because there is no authentication yet.
     pub fn from_env(bind: &str) -> Policy {
-        let var = std::env::var("EDITING").unwrap_or_else(|_| "auto".into());
+        Policy::from_setting(std::env::var("EDITING").ok().as_deref(), bind)
+    }
+
+    /// [`Policy::from_env`] for a given `EDITING` value (`None` when unset).
+    pub fn from_setting(setting: Option<&str>, bind: &str) -> Policy {
+        let var = setting.unwrap_or("auto");
         let loopback = bind
             .parse::<std::net::SocketAddr>()
             .map(|a| a.ip().is_loopback())
@@ -135,5 +140,63 @@ mod tests {
             ("origin", "http://evil.example"),
             ("host", "localhost:3000"),
         ])));
+    }
+
+    #[test]
+    fn editing_defaults_to_loopback_only() {
+        let editing = |setting, bind| Policy::from_setting(setting, bind).editing;
+        for bind in ["127.0.0.1:3000", "[::1]:3000", "127.8.9.1:80"] {
+            assert!(editing(None, bind), "{bind}");
+            assert!(editing(Some("auto"), bind), "{bind}");
+        }
+        for bind in [
+            "0.0.0.0:3000",
+            "192.168.1.5:3000",
+            "[::]:3000",
+            "localhost:3000",
+            "junk",
+        ] {
+            assert!(!editing(None, bind), "{bind}: not a loopback address");
+            assert!(!editing(Some("whatever"), bind), "{bind}");
+        }
+        for on in ["1", "true", "YES", " on "] {
+            assert!(editing(Some(on), "0.0.0.0:3000"), "{on}");
+        }
+        for off in ["0", "false", "No", "OFF "] {
+            assert!(!editing(Some(off), "127.0.0.1:3000"), "{off}");
+        }
+    }
+
+    #[test]
+    fn only_the_csrf_header_and_a_same_host_origin_pass() {
+        let csrf = (CSRF_HEADER, "1");
+        for (origin, host) in [
+            ("https://localhost:3000", "localhost:3000"),
+            ("http://VAULT.example", "vault.example"),
+        ] {
+            assert!(
+                same_origin_request(&headers(&[csrf, ("origin", origin), ("host", host)])),
+                "{origin}"
+            );
+        }
+        for (origin, host) in [
+            ("null", "localhost:3000"),
+            ("http://localhost:3001", "localhost:3000"),
+            ("http://localhost", "localhost:3000"),
+            ("localhost:3000", "localhost:3000"),
+            ("http://evil.example/localhost:3000", "localhost:3000"),
+        ] {
+            assert!(
+                !same_origin_request(&headers(&[csrf, ("origin", origin), ("host", host)])),
+                "{origin}"
+            );
+        }
+        // An Origin but no Host can't be checked.
+        assert!(!same_origin_request(&headers(&[
+            csrf,
+            ("origin", "http://localhost")
+        ])));
+        // The header's value doesn't matter, only that it is there.
+        assert!(same_origin_request(&headers(&[(CSRF_HEADER, "")])));
     }
 }
