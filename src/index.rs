@@ -39,6 +39,8 @@ pub use table::{FileId, FileRecord, FileTable, MetaState};
 
 const MAX_DEPTH: usize = 16;
 const RECONCILE_EVERY: Duration = Duration::from_secs(60 * 60);
+/// When the initial scan failed, the next full scan comes this soon.
+const RETRY_FAILED_SCAN: Duration = Duration::from_secs(60);
 const DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// A media file as a directory walk found it.
@@ -493,19 +495,39 @@ impl LibraryIndex {
                 None
             }
         };
-        // Do not publish a partial index if a directory is unreadable.
+        // Do not publish a partial index if a directory is unreadable: start
+        // empty instead (nothing is pruned from an empty library) and retry
+        // soon.
         let mut initial = ScanTree::default();
         let pass = tasks.scan.start("Initial scan");
-        scan(&root, "", 0, &mut initial)?;
         let shared = Arc::new(Shared::new(source));
-        shared.apply(vec![(String::new(), initial)]);
-        pass.finish(Outcome::Ok);
+        let started = Instant::now();
+        let retry_soon = match scan(&root, "", 0, &mut initial) {
+            Ok(()) => {
+                shared.apply(vec![(String::new(), initial)]);
+                tracing::info!(
+                    files = shared.read().files.len(),
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "library scanned"
+                );
+                pass.finish(Outcome::Ok);
+                false
+            }
+            Err(error) => {
+                tracing::error!(%error, retry_s = RETRY_FAILED_SCAN.as_secs(), "initial library scan failed; starting empty");
+                pass.finish(Outcome::Failed(format!(
+                    "{error}; retrying in {} s",
+                    RETRY_FAILED_SCAN.as_secs()
+                )));
+                true
+            }
+        };
         let worker = Arc::clone(&shared);
         let worker_tasks = tasks.clone();
         thread::Builder::new()
             .name("media-index".into())
             .spawn(move || {
-                run(root, &worker, rx, watcher, &worker_tasks);
+                run(root, &worker, rx, watcher, &worker_tasks, retry_soon);
             })?;
         Ok(Self {
             shared,
@@ -584,8 +606,14 @@ fn run(
     rx: mpsc::Receiver<Message>,
     _watcher: Option<RecommendedWatcher>,
     tasks: &IndexTasks,
+    retry_soon: bool,
 ) {
-    let mut next_full = Instant::now() + RECONCILE_EVERY;
+    let mut next_full = Instant::now()
+        + if retry_soon {
+            RETRY_FAILED_SCAN
+        } else {
+            RECONCILE_EVERY
+        };
     loop {
         let timeout = next_full.saturating_duration_since(Instant::now());
         match rx.recv_timeout(timeout) {
@@ -692,10 +720,17 @@ fn relative(path: &Path) -> Option<String> {
 
 fn reconcile(root: &Path, shared: &Shared) -> Outcome {
     let mut next = ScanTree::default();
+    let started = Instant::now();
     match scan(root, "", 0, &mut next) {
         Ok(()) => {
+            let folders = next.nodes.len();
             shared.apply(vec![(String::new(), next)]);
-            tracing::debug!("library index reconciled");
+            tracing::info!(
+                folders,
+                files = shared.read().files.len(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "library index reconciled"
+            );
             Outcome::Ok
         }
         Err(error) => {
@@ -769,13 +804,62 @@ fn refresh(root: &Path, shared: &Shared, dirty: HashSet<String>) -> Outcome {
 }
 
 fn scan(path: &Path, rel: &str, depth: usize, out: &mut ScanTree) -> io::Result<()> {
+    scan_dir(path, rel, depth, out, &mut Vec::new()).map(drop)
+}
+
+/// The identity of a directory (device and inode, symlinks followed), to
+/// notice a symlink that leads back into the path being walked.
+fn dir_id(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (meta.dev(), meta.ino())
+}
+
+/// `error` with the path it concerns in its message.
+fn at(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+/// Walks one directory into `out`. False if it was skipped (a symlink loop).
+///
+/// Failing to *read* a directory fails the walk, so a transient error never
+/// publishes a library with files missing (and the metadata pass never drops
+/// their records). An entry that can't be looked at is not a reason to stop:
+/// a broken symlink, a file with no permission or a non-UTF-8 name is
+/// skipped with a warning.
+fn scan_dir(
+    path: &Path,
+    rel: &str,
+    depth: usize,
+    out: &mut ScanTree,
+    ancestors: &mut Vec<(u64, u64)>,
+) -> io::Result<bool> {
     if depth > MAX_DEPTH {
-        return Ok(());
+        return Ok(false);
     }
+    let id = dir_id(&std::fs::metadata(path).map_err(|e| at(path, e))?);
+    if ancestors.contains(&id) {
+        tracing::warn!(path = %path.display(), "symlink loops back into its own folder; skipped");
+        return Ok(false);
+    }
+    ancestors.push(id);
+    let walked = walk(path, rel, depth, out, ancestors);
+    ancestors.pop();
+    walked.map(|()| true)
+}
+
+fn walk(
+    path: &Path,
+    rel: &str,
+    depth: usize,
+    out: &mut ScanTree,
+    ancestors: &mut Vec<(u64, u64)>,
+) -> io::Result<()> {
     let mut node = ScanNode::default();
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
+    for entry in std::fs::read_dir(path).map_err(|e| at(path, e))? {
+        let entry = entry.map_err(|e| at(path, e))?;
         let Ok(name) = entry.file_name().into_string() else {
+            let skipped = entry.path();
+            tracing::warn!(path = %skipped.display(), "file name is not UTF-8; skipped");
             continue;
         };
         if name.starts_with('.') {
@@ -783,16 +867,31 @@ fn scan(path: &Path, rel: &str, depth: usize, out: &mut ScanTree) -> io::Result<
         }
         let path = entry.path();
         // Follow symlinks, matching the original library's behavior.
-        let meta = std::fs::metadata(&path)?;
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "cannot look at this entry (a broken symlink?); skipped");
+                continue;
+            }
+        };
         let child = if rel.is_empty() {
             name.clone()
         } else {
             format!("{rel}/{name}")
         };
         if meta.is_dir() {
-            if depth < MAX_DEPTH {
-                scan(&path, &child, depth + 1, out)?;
-                node.children.push(child);
+            if depth >= MAX_DEPTH {
+                tracing::warn!(path = %path.display(), max = MAX_DEPTH, "folder nested too deep; skipped");
+                continue;
+            }
+            match scan_dir(&path, &child, depth + 1, out, ancestors) {
+                Ok(true) => node.children.push(child),
+                Ok(false) => {}
+                // Permanent, and nothing in it could be listed before either.
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    tracing::warn!(%error, "cannot read folder; skipped");
+                }
+                Err(error) => return Err(error),
             }
         } else if meta.is_file()
             && let Some(kind) = Kind::from_path(&path)
@@ -839,6 +938,53 @@ mod tests {
         assert_eq!(cat.files_in("pro/studio").unwrap().len(), 1);
         let a = cat.files.id_of("pro/studio/a.mp4").unwrap();
         assert!(cat.files.get(a).unwrap().added != 0);
+    }
+
+    #[test]
+    fn unreadable_entries_are_skipped_not_fatal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        std::fs::create_dir_all(base.join("pro/studio")).unwrap();
+        std::fs::write(base.join("pro/studio/a.mp4"), b"a").unwrap();
+        // A dangling symlink, once enough to stop the server starting.
+        std::os::unix::fs::symlink(base.join("gone.mp4"), base.join("pro/studio/broken.mp4"))
+            .unwrap();
+        std::os::unix::fs::symlink(base.join("gone"), base.join("pro/missing-folder")).unwrap();
+        let shared = shared_from(base);
+        let cat = shared.read();
+        assert_eq!(cat.stats(crate::library::PRO).items, 1);
+        assert!(cat.files.id_of("pro/studio/a.mp4").is_some());
+        assert!(cat.files.id_of("pro/studio/broken.mp4").is_none());
+    }
+
+    #[test]
+    fn symlink_loops_are_walked_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        std::fs::create_dir_all(base.join("pro/studio/sub")).unwrap();
+        std::fs::write(base.join("pro/studio/a.mp4"), b"a").unwrap();
+        std::fs::write(base.join("pro/studio/sub/b.mp4"), b"b").unwrap();
+        // Two links back up the tree: unguarded, 2^16 copies of it.
+        std::os::unix::fs::symlink(base.join("pro/studio"), base.join("pro/studio/sub/up"))
+            .unwrap();
+        std::os::unix::fs::symlink(base.join("pro"), base.join("pro/studio/sub/top")).unwrap();
+        let shared = shared_from(base);
+        let cat = shared.read();
+        assert_eq!(cat.files.len(), 2);
+        assert!(cat.files_in("pro/studio/sub/up").is_none());
+        // A link to a sibling (no loop) is still followed.
+        drop(cat);
+        std::fs::create_dir_all(base.join("pro/other")).unwrap();
+        std::fs::write(base.join("pro/other/c.mp4"), b"c").unwrap();
+        std::os::unix::fs::symlink(base.join("pro/other"), base.join("pro/studio/alias")).unwrap();
+        let shared = shared_from(base);
+        assert!(
+            shared
+                .read()
+                .files
+                .id_of("pro/studio/alias/c.mp4")
+                .is_some()
+        );
     }
 
     #[test]

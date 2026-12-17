@@ -144,7 +144,6 @@ impl FileTable {
     }
 
     /// Number of live records.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests; cheap to keep"))]
     pub fn len(&self) -> usize {
         self.by_rel.len()
     }
