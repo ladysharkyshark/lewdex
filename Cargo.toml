@@ -38,7 +38,7 @@ rust_2021_compatibility        = { level = "deny", priority = -1 }
 rust_2024_compatibility        = { level = "deny", priority = -1 }
 trivial_numeric_casts = "deny"
 
-[workspace.lints.clippy]
+[lints.clippy]
 too_many_lines = "allow"
 too_many_arguments = "allow"
 len_without_is_empty = "allow"
