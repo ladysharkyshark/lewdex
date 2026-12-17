@@ -46,6 +46,40 @@ a { color: inherit; text-decoration: none; }
 .top nav { display: flex; gap: 1.25rem; color: var(--muted); }
 .top nav a:hover { color: var(--text); }
 
+/* background task icon (top right) and its popover */
+.status-button {
+  margin-left: auto; display: grid; place-items: center;
+  width: 2.25rem; height: 2.25rem; padding: 0;
+  background: none; border: 1px solid transparent; border-radius: 8px;
+  color: var(--muted); cursor: pointer;
+}
+.status-button:hover, .status-button:focus-visible { color: var(--text); border-color: var(--border); }
+.status-button .ring { stroke-dasharray: 0 100; }
+.status-button.busy { color: var(--accent); }
+.status-button.busy .ring { stroke-dasharray: 14 43; transform-origin: center; animation: status-spin 1s linear infinite; }
+@keyframes status-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .status-button.busy .ring { animation: none; stroke-dasharray: none; }
+}
+.status-panel {
+  position: fixed; inset: 3.75rem 1rem auto auto; margin: 0;
+  width: min(24rem, calc(100vw - 2rem)); max-height: calc(100vh - 5rem); overflow: auto;
+  padding: 1rem; background: var(--panel); color: var(--text);
+  border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: 0 12px 32px rgb(0 0 0 / .25);
+}
+.status-panel h2 { margin-bottom: .75rem; }
+.status-panel ul { list-style: none; margin: 0; padding: 0; display: grid; gap: .75rem; }
+.status-task { display: grid; gap: .2rem; padding-bottom: .75rem; border-bottom: 1px solid var(--border); }
+.status-task:last-child { padding-bottom: 0; border-bottom: 0; }
+.status-head { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
+.status-name { font-weight: 600; }
+.status-state, .status-detail, .status-empty { color: var(--muted); font-size: .85rem; }
+.status-task[data-state="running"] .status-state { color: var(--accent); }
+.status-error { color: var(--accent); font-size: .85rem; overflow-wrap: anywhere; }
+.status-task progress { width: 100%; height: .4rem; accent-color: var(--accent); }
+.status-task [hidden] { display: none; }
+
 main { max-width: 1400px; margin: 0 auto; padding: 1.5rem; }
 h1 { margin: .25rem 0 1rem; font-size: 1.7rem; }
 h2 {

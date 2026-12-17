@@ -36,6 +36,12 @@ impl Principal {
     pub fn can_edit(&self, policy: &Policy, _rel: &str) -> bool {
         policy.editing
     }
+
+    /// May this principal see background tasks and start them? Same rule as
+    /// editing until there are users.
+    pub fn can_manage_tasks(&self, policy: &Policy) -> bool {
+        policy.editing
+    }
 }
 
 /// Deployment-level switches.

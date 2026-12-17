@@ -12,8 +12,10 @@ use std::{
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::{
+    clock::Clock,
     library::{DirEntry, FileEntry, Kind, Listing, Stats},
     meta::model::Stamp,
+    tasks::{Outcome, library::IndexTasks},
 };
 
 const MAX_DEPTH: usize = 16;
@@ -108,6 +110,7 @@ impl Catalogue {
 
 pub struct LibraryIndex {
     catalogue: Arc<RwLock<Catalogue>>,
+    tasks: IndexTasks,
     // Retain the sender so the worker stays alive for the lifetime of the index.
     _sender: mpsc::Sender<Message>,
 }
@@ -115,12 +118,16 @@ pub struct LibraryIndex {
 enum Message {
     Event(Event),
     WatchError(String),
+    /// A full rescan asked for by hand (see [`IndexTasks::rescan`]).
+    Rescan,
 }
 
 impl LibraryIndex {
-    pub fn start(root: PathBuf) -> io::Result<Self> {
+    pub fn start(root: PathBuf, clock: &Arc<dyn Clock>) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let callback_tx = tx.clone();
+        let rescan_tx = tx.clone();
+        let tasks = IndexTasks::new(clock, move || rescan_tx.send(Message::Rescan).is_ok());
         // Register before the initial scan so events during startup are queued.
         // Watcher creation can fail on unsupported mounts; reconciliation still works.
         let watcher = match notify::recommended_watcher(move |event: notify::Result<Event>| {
@@ -133,28 +140,38 @@ impl LibraryIndex {
             Ok(mut watcher) => {
                 if let Err(error) = watcher.watch(&root, RecursiveMode::Recursive) {
                     tracing::warn!(%error, "filesystem watch unavailable; periodic reconciliation remains active");
+                    tasks.watcher.unavailable(&error.to_string());
                 }
                 Some(watcher)
             }
             Err(error) => {
                 tracing::warn!(%error, "filesystem watcher creation failed; periodic reconciliation remains active");
+                tasks.watcher.unavailable(&error.to_string());
                 None
             }
         };
         // Do not publish a partial index if a directory is unreadable.
         let mut initial = Catalogue::default();
+        let pass = tasks.scan.start("Initial scan");
         scan(&root, "", 0, &mut initial)?;
+        pass.finish(Outcome::Ok);
         let catalogue = Arc::new(RwLock::new(initial));
         let shared = Arc::clone(&catalogue);
+        let worker_tasks = tasks.clone();
         thread::Builder::new()
             .name("media-index".into())
             .spawn(move || {
-                run(root, shared, rx, watcher);
+                run(root, shared, rx, watcher, worker_tasks);
             })?;
         Ok(Self {
             catalogue,
+            tasks,
             _sender: tx,
         })
+    }
+
+    pub fn tasks(&self) -> &IndexTasks {
+        &self.tasks
     }
 
     pub fn list(&self, rel: &str) -> Option<Listing> {
@@ -197,6 +214,7 @@ fn run(
     shared: Arc<RwLock<Catalogue>>,
     rx: mpsc::Receiver<Message>,
     _watcher: Option<RecommendedWatcher>,
+    tasks: IndexTasks,
 ) {
     let mut next_full = Instant::now() + RECONCILE_EVERY;
     loop {
@@ -205,23 +223,38 @@ fn run(
             Ok(first) => {
                 let mut dirty = HashSet::new();
                 let mut full = false;
+                let mut rescan = false;
+                report(&first, &tasks, &mut rescan);
                 collect(first, &root, &mut dirty, &mut full);
                 // Collect bursts before scanning. No concurrent scans can run.
                 let deadline = Instant::now() + DEBOUNCE;
                 while let Ok(message) =
                     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 {
+                    report(&message, &tasks, &mut rescan);
                     collect(message, &root, &mut dirty, &mut full);
                 }
-                if full {
-                    reconcile(&root, &shared);
+                if rescan {
+                    let run = tasks.rescan.start();
+                    run.finish(reconcile(&root, &shared));
                     next_full = Instant::now() + RECONCILE_EVERY;
-                } else {
-                    refresh(&root, &shared, dirty);
+                } else if full {
+                    let run = tasks
+                        .scan
+                        .start("Full reconciliation after a watcher error");
+                    run.finish(reconcile(&root, &shared));
+                    next_full = Instant::now() + RECONCILE_EVERY;
+                } else if !dirty.is_empty() {
+                    let run = tasks.scan.start(match dirty.len() {
+                        1 => "Update of 1 folder".to_owned(),
+                        n => format!("Update of {n} folders"),
+                    });
+                    run.finish(refresh(&root, &shared, dirty));
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                reconcile(&root, &shared);
+                let run = tasks.scan.start("Hourly reconciliation");
+                run.finish(reconcile(&root, &shared));
                 next_full = Instant::now() + RECONCILE_EVERY;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -229,8 +262,22 @@ fn run(
     }
 }
 
+/// Tells the status panel about a message before [`collect`] plans the work.
+fn report(message: &Message, tasks: &IndexTasks, rescan: &mut bool) {
+    match message {
+        Message::Rescan => *rescan = true,
+        Message::WatchError(error) => tasks.watcher.error(error),
+        Message::Event(event) if !matches!(event.kind, notify::EventKind::Access(_)) => {
+            tasks.watcher.event();
+        }
+        Message::Event(_) => {}
+    }
+}
+
 fn collect(message: Message, root: &Path, dirty: &mut HashSet<String>, full: &mut bool) {
     match message {
+        // Handled by `report`.
+        Message::Rescan => {}
         Message::WatchError(error) => {
             tracing::warn!(%error, "filesystem watcher error; scheduling full reconciliation");
             *full = true;
@@ -278,14 +325,18 @@ fn publish(shared: &RwLock<Catalogue>, next: Catalogue) {
     *shared.write().unwrap_or_else(|e| e.into_inner()) = next;
 }
 
-fn reconcile(root: &Path, shared: &RwLock<Catalogue>) {
+fn reconcile(root: &Path, shared: &RwLock<Catalogue>) -> Outcome {
     let mut next = Catalogue::default();
     match scan(root, "", 0, &mut next) {
         Ok(()) => {
             publish(shared, next);
             tracing::debug!("library index reconciled");
+            Outcome::Ok
         }
-        Err(error) => tracing::warn!(%error, "reconciliation failed; retaining previous index"),
+        Err(error) => {
+            tracing::warn!(%error, "reconciliation failed; retaining previous index");
+            Outcome::Failed(format!("{error}; kept the previous index"))
+        }
     }
 }
 
@@ -309,11 +360,12 @@ fn coalesce(dirty: HashSet<String>) -> Vec<String> {
     chosen
 }
 
-fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) {
+fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) -> Outcome {
     // A missing directory means its parent must be rescanned to remove the
     // stale child reference. Do not mistake other I/O errors for deletions.
     let mut pending = dirty;
     let mut replacements = Vec::new();
+    let mut failed = 0_usize;
     while !pending.is_empty() {
         let chosen = coalesce(std::mem::take(&mut pending));
         for rel in chosen {
@@ -342,6 +394,7 @@ fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) {
                 }
                 Err(error) => {
                     tracing::warn!(path = %path.display(), %error, "index update failed; retaining previous data");
+                    failed += 1;
                 }
             }
         }
@@ -352,6 +405,13 @@ fn refresh(root: &Path, shared: &RwLock<Catalogue>, dirty: HashSet<String>) {
         for (rel, replacement) in replacements {
             index.replace_subtree(&rel, replacement);
         }
+    }
+    match failed {
+        0 => Outcome::Ok,
+        1 => Outcome::Failed("1 folder could not be read; kept its previous contents".into()),
+        n => Outcome::Failed(format!(
+            "{n} folders could not be read; kept their previous contents"
+        )),
     }
 }
 
@@ -481,6 +541,43 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
         reconcile(&base, &shared);
         assert_eq!(shared.read().unwrap().stats("pro").items, 1);
+    }
+
+    #[test]
+    fn triggered_rescan_runs_on_the_worker_and_reports_back() {
+        use crate::tasks::{BackgroundTask, TaskStatus, Triggerable};
+
+        let base = std::env::temp_dir().join(format!("pornvault-rescan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("pro")).unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(crate::clock::SystemClock);
+        let index = LibraryIndex::start(base.clone(), &clock).unwrap();
+        let tasks = index.tasks();
+        assert!(matches!(
+            tasks.scan.status(),
+            TaskStatus::Finished {
+                outcome: Outcome::Ok,
+                ..
+            }
+        ));
+        assert_eq!(tasks.scan.detail().as_deref(), Some("Initial scan"));
+
+        tasks.rescan.trigger().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tasks.rescan.status().is_running() {
+            assert!(Instant::now() < deadline, "rescan never finished");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(matches!(
+            tasks.rescan.status(),
+            TaskStatus::Finished {
+                outcome: Outcome::Ok,
+                ..
+            }
+        ));
+        tasks.rescan.trigger().unwrap();
+        drop(index);
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
 

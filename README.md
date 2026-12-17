@@ -65,6 +65,24 @@ also carries `X-Content-Type-Options: nosniff` and
 | `/download/<path>`         | Same file with `Content-Disposition: attachment`          |
 | `/thumb/<path>`            | 480px JPEG thumbnail, generated on first request and cached |
 
+## Background tasks
+
+Where editing is allowed (the `EDITING` rule, until there are users), the header
+has an icon top right that spins while background work runs and opens a list of
+every task: the library scan (initial scan, updates after file changes, hourly
+reconciliation), the file watcher, the thumbnail queue (active, queued, failed)
+and the full library rescan, which has a Run button. Elsewhere the icon is not
+rendered and these routes answer 404:
+
+| Route                       | What it does                                          |
+|-----------------------------|-------------------------------------------------------|
+| `GET /api/status`           | JSON snapshot of every task                           |
+| `GET /api/status/events`    | Server-sent events: the snapshot now and on every change |
+| `POST /api/tasks/<id>/run`  | Starts a triggerable task (needs `X-PornVault-Request: 1`); 202, or 409 if it is already running |
+
+Tasks implement `tasks::BackgroundTask` (and `tasks::Triggerable` if a user may
+start them) and are registered in `main.rs`; see `src/tasks/`.
+
 ## Metadata (info + editor)
 
 Every item page shows file info (container, duration, bit rate, per-stream codec,

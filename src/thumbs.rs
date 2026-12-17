@@ -21,7 +21,10 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -30,9 +33,11 @@ use tokio::{process::Command, sync::Semaphore};
 
 use crate::{
     cachekey::Key,
+    clock::SystemClock,
     janitor::{self, Swept},
     library::{FileEntry, Kind},
     meta::model::Stamp,
+    tasks::thumbs::ThumbQueue,
 };
 
 const THUMB_PX: u32 = 480;
@@ -93,6 +98,8 @@ pub struct Thumbs {
     permits: Semaphore,
     /// Prefer a cover image embedded in a video over a generated frame.
     embedded: bool,
+    /// What the status panel shows about generation.
+    queue: Arc<ThumbQueue>,
 }
 
 impl Thumbs {
@@ -103,7 +110,13 @@ impl Thumbs {
             dir,
             permits: Semaphore::new(4),
             embedded,
+            queue: Arc::new(ThumbQueue::new(Arc::new(SystemClock))),
         })
+    }
+
+    /// The generation queue, for the status panel.
+    pub fn queue(&self) -> Arc<ThumbQueue> {
+        Arc::clone(&self.queue)
     }
 
     #[cfg(test)]
@@ -203,7 +216,9 @@ impl Thumbs {
             Cached::Miss => {}
         }
         tracing::debug!(path = %src.display(), ?kind, ?variant, "thumbnail cache miss");
+        let waiting = self.queue.enter();
         let _permit = self.permits.acquire().await.ok()?;
+        let mut working = waiting.start();
         // Another request may have finished (or failed) while we waited.
         let probe = out.clone();
         match blocking(move || Cached::of(&probe)).await? {
@@ -222,6 +237,7 @@ impl Thumbs {
         let cover = if has_cover {
             let Some(bytes) = load_cover().await else {
                 tracing::debug!(path = %src.display(), "stored cover could not be read");
+                working.fail();
                 return None;
             };
             Some(bytes)
@@ -264,6 +280,7 @@ impl Thumbs {
             // Not the file's fault (no ffmpeg): try again next time.
             Outcome::Unavailable => {}
         }
+        working.fail();
         remove_temp(&tmp);
         None
     }

@@ -8,8 +8,9 @@
 //!
 //! A shared in-memory index serves listings, counts and covers.
 
-use crate::{index::LibraryIndex, meta::model::Stamp};
+use crate::{clock::Clock, index::LibraryIndex, meta::model::Stamp, tasks::library::IndexTasks};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const PRO: &str = "pro";
 pub const AMATEUR: &str = "amateur";
@@ -80,12 +81,12 @@ pub struct Library {
 
 impl Library {
     /// Creates the section folders if needed and pins the root to an absolute path.
-    pub fn new(root: PathBuf) -> std::io::Result<Self> {
+    pub fn new(root: PathBuf, clock: &Arc<dyn Clock>) -> std::io::Result<Self> {
         std::fs::create_dir_all(root.join(PRO))?;
         std::fs::create_dir_all(root.join(AMATEUR))?;
         let root = root.canonicalize()?;
         tracing::debug!(path = %root.display(), "library initialized");
-        let index = LibraryIndex::start(root.clone())?;
+        let index = LibraryIndex::start(root.clone(), clock)?;
         Ok(Self { root, index })
     }
 
@@ -129,6 +130,11 @@ impl Library {
     pub fn siblings(&self, rel: &str) -> Option<Vec<FileEntry>> {
         self.safe_join(rel)?;
         self.index.siblings(rel.trim_matches('/'))
+    }
+
+    /// The index's background work, for the status panel.
+    pub fn tasks(&self) -> &IndexTasks {
+        self.index.tasks()
     }
 
     pub fn stats(&self, section: &str) -> Stats {

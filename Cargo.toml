@@ -81,6 +81,7 @@ mp4parse = "0.17.0"
 kamadak-exif = "0.6.2"
 webp = { version = "0.3.1", default-features = false }
 flate2 = "1.1.11"
+futures-util = { version = "0.3.34", default-features = false }
 reflink-copy = "0.1.34"
 rustix = { version = "1.1.6", features = ["fs"] }
 xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }
@@ -97,3 +98,4 @@ workspace = true
 insta = "1.49.0"
 proptest = "1.12.0"
 tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = ["test-util"] }
