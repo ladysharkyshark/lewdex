@@ -30,6 +30,7 @@
           mediainfo
           bacon
           repomix
+          cargo-audit
         ];
 
         # C/system libraries linked by crates (e.g., OpenSSL, SDL2, etc.)
