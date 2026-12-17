@@ -34,14 +34,17 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use std::collections::HashSet;
+
 use crate::{
+    clock::Clock,
     janitor::{self, Swept},
     library::FileEntry,
 };
 
 use super::{
     MetaError,
-    cache::{MetaCache, stamp_of},
+    cache::{self, MetaCache, stamp_of},
     cover,
     model::{Cover, CoverEdit, CoverInfo, Metadata, Snapshot},
     stage::Stager,
@@ -61,11 +64,24 @@ pub struct MetaStore {
 }
 
 impl MetaStore {
-    pub fn new(cache_dir: &Path) -> std::io::Result<Self> {
+    pub fn new(cache_dir: &Path, clock: Arc<dyn Clock>) -> std::io::Result<Self> {
         let staged_dir = cache_dir.join("staged");
         fs::create_dir_all(&staged_dir)?;
+        // The per-file snapshot cache this replaces; the first pass rebuilds
+        // everything in it.
+        let old = cache_dir.join("meta");
+        if old.is_dir() {
+            match fs::remove_dir_all(&old) {
+                Ok(()) => {
+                    tracing::info!(path = %old.display(), "removed the old per-file metadata cache")
+                }
+                Err(error) => {
+                    tracing::warn!(path = %old.display(), %error, "cannot remove the old metadata cache")
+                }
+            }
+        }
         Ok(Self {
-            cache: Arc::new(MetaCache::new(cache_dir.join("meta"))?),
+            cache: Arc::new(MetaCache::open(cache_dir.join(cache::FILE_NAME), clock)?),
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             stager: Stager::new(),
             staged_dir,
@@ -78,6 +94,11 @@ impl MetaStore {
         self
     }
 
+    /// The store every record lives in.
+    pub fn cache(&self) -> &Arc<MetaCache> {
+        &self.cache
+    }
+
     /// Snapshot + etag for a file.
     pub async fn snapshot(
         &self,
@@ -85,7 +106,16 @@ impl MetaStore {
         path: &Path,
     ) -> Result<(Arc<Snapshot>, String), MetaError> {
         let (cache, rel, path) = (Arc::clone(&self.cache), rel.to_owned(), path.to_owned());
-        blocking(move || cache.get(&rel, &path).map(|(s, stamp)| (s, stamp.etag()))).await
+        blocking(move || {
+            let stamp = stamp_of(&path)?;
+            if let Some(s) = cache.get(&rel).as_ref().and_then(|r| r.ready_at(stamp)) {
+                return Ok((Arc::clone(s), stamp.etag()));
+            }
+            let snapshot = Arc::new(super::read_snapshot(&path)?);
+            cache.put(&rel, stamp, Arc::clone(&snapshot));
+            Ok((snapshot, stamp.etag()))
+        })
+        .await
     }
 
     /// The stored cover, with an etag.
@@ -184,15 +214,17 @@ impl MetaStore {
         .await
     }
 
-    /// Prunes the snapshot cache down to `files` and drops expired staged
-    /// covers; see [`crate::janitor`]. Blocking.
+    /// Drops the records of files the library no longer holds, writes the
+    /// store out, and drops expired staged covers; see [`crate::janitor`].
+    /// Blocking.
     pub fn prune(&self, files: &[(PathBuf, FileEntry)]) -> Swept {
-        let current = files
-            .iter()
-            .filter_map(|(_, f)| Some((f.rel.clone(), f.stamp?)))
-            .collect();
-        let mut swept = self.cache.prune(&current);
-        swept += sweep(&self.staged_dir);
+        let current: HashSet<&str> = files.iter().map(|(_, f)| f.rel.as_str()).collect();
+        let records = self.cache.retain(|rel| current.contains(rel));
+        if let Err(error) = self.cache.flush() {
+            tracing::warn!(%error, "cannot write the metadata store");
+        }
+        let mut swept = sweep(&self.staged_dir);
+        swept.files += records;
         swept
     }
 
@@ -299,7 +331,7 @@ mod tests {
             Sandbox { dir }
         }
         fn store(&self) -> MetaStore {
-            MetaStore::new(&self.dir.join("cache")).unwrap()
+            MetaStore::new(&self.dir.join("cache"), Arc::new(crate::clock::SystemClock)).unwrap()
         }
         fn clip(&self) -> PathBuf {
             let out = self.dir.join("clip.mp4");
@@ -610,10 +642,8 @@ mod tests {
         let path = sb.clip();
         let store = sb.store();
         let (a, _) = store.snapshot("clip.mp4", &path).await.unwrap();
-        assert!(
-            fs::read_dir(sb.dir.join("cache/meta")).unwrap().count() == 1,
-            "disk entry written"
-        );
+        store.cache().flush().unwrap();
+        assert!(sb.dir.join("cache/meta.json").is_file(), "store written");
 
         // A fresh store (new process) answers from the JSON file without parsing.
         // Prove it by making the file unparsable while keeping (mtime, size).

@@ -82,7 +82,9 @@ async fn main() -> std::io::Result<()> {
     let state = AppState {
         lib: Arc::new(Library::new(media_root, &clock)?),
         thumbs: Arc::new(Thumbs::new(cache_dir.join("thumbs"), embedded)?),
-        meta: Arc::new(MetaStore::new(&cache_dir)?.with_stager(stager)),
+        meta: Arc::new(
+            MetaStore::new(&cache_dir, Arc::new(clock::SystemClock))?.with_stager(stager),
+        ),
         policy: Policy::from_env(&bind),
     };
     let registry = Arc::new(task_registry(&state));
