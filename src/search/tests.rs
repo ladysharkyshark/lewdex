@@ -5,14 +5,18 @@ use std::collections::BTreeMap;
 
 use proptest::prelude::*;
 
-use crate::{library::Kind, text::SortKey};
+use crate::{
+    index::{Cursor, Direction, FileId, SortBy},
+    library::Kind,
+    text::SortKey,
+};
 
 use super::{
     analyze::{auto_distance, date_period, fuzzy_allowed, truncate_chars},
     doc::{Field, RecordSource, SearchDoc},
     index::{Facet, FacetCount, Filters, Request, SearchIndex},
     query::{MAX_QUERY_CHARS, Query, QueryTerm},
-    sort::{Cursor, Dir, KeyParts, RankKey, SortBy},
+    sort::{self, KeyParts},
 };
 
 // ---- a plain-struct library ---------------------------------------------
@@ -140,7 +144,7 @@ impl Lib {
         self.index.remove(id);
         self.docs.remove(&id);
     }
-    fn run(&self, q: &str, filters: &Filters, sort: SortBy, dir: Dir) -> Vec<String> {
+    fn run(&self, q: &str, filters: &Filters, sort: SortBy, dir: Direction) -> Vec<String> {
         let query = Query::parse(q);
         let page = self.index.search(
             &self.docs,
@@ -159,7 +163,7 @@ impl Lib {
             .collect()
     }
     fn find(&self, q: &str) -> Vec<String> {
-        self.run(q, &Filters::default(), SortBy::Relevance, Dir::Desc)
+        self.run(q, &Filters::default(), SortBy::Relevance, Direction::Desc)
     }
 }
 
@@ -310,7 +314,7 @@ fn date_periods_and_overlap() {
             "",
             &Filters::default().with_dates(from, to),
             SortBy::Name,
-            Dir::Asc,
+            Direction::Asc,
         );
         r.sort();
         r
@@ -335,36 +339,59 @@ fn date_periods_and_overlap() {
 
 #[test]
 fn cursor_round_trip_and_rejection() {
-    let key = RankKey::new(
+    let order = sort::order(SortBy::Released, Direction::Asc);
+    let position = sort::position(
         SortBy::Released,
+        Direction::Asc,
         &KeyParts {
             score: 1.5,
             name_key: b"abc",
             added: -5,
             size: 9,
             released: None,
-            id: 42,
+            id: FileId(42),
         },
     );
-    let c = Cursor {
-        sort: SortBy::Released,
-        dir: Dir::Asc,
-        key,
-    };
+    let c = Cursor { order, position };
     let s = c.encode();
-    assert_eq!(Cursor::decode(&s, SortBy::Released, Dir::Asc), Some(c));
-    assert_eq!(Cursor::decode(&s, SortBy::Released, Dir::Desc), None);
-    assert_eq!(Cursor::decode(&s, SortBy::Name, Dir::Asc), None);
-    assert_eq!(
-        Cursor::decode(&s[..s.len() - 2], SortBy::Released, Dir::Asc),
-        None
-    );
-    assert_eq!(Cursor::decode("zz", SortBy::Released, Dir::Asc), None);
-    assert_eq!(Cursor::decode("é", SortBy::Released, Dir::Asc), None);
-    assert_eq!(
-        Cursor::decode(&"00".repeat(5000), SortBy::Released, Dir::Asc),
-        None
-    );
+    assert_eq!(Cursor::decode(&s, order), Ok(c));
+    for other in [
+        sort::order(SortBy::Released, Direction::Desc),
+        sort::order(SortBy::Name, Direction::Asc),
+    ] {
+        assert!(Cursor::decode(&s, other).is_err());
+    }
+    assert!(Cursor::decode(&s[..s.len() - 2], order).is_err());
+    assert!(Cursor::decode("zz", order).is_err());
+    assert!(Cursor::decode("é", order).is_err());
+    assert!(Cursor::decode(&"A".repeat(5000), order).is_err());
+}
+
+/// A descending name key orders exactly like the reversed names, for any
+/// bytes (zeros and prefixes included), and still ahead of the tiebreak.
+#[test]
+fn descending_names_reverse_exactly() {
+    let names: [&[u8]; 7] = [b"", b"\0", b"\0\0", b"a", b"a\0", b"ab", b"\xff"];
+    let pos = |name: &[u8]| {
+        let parts = KeyParts {
+            score: 0.0,
+            name_key: name,
+            added: 0,
+            size: 0,
+            released: None,
+            id: FileId(0),
+        };
+        sort::position(SortBy::Name, Direction::Desc, &parts)
+    };
+    for a in names {
+        for b in names {
+            assert_eq!(
+                sort::COMPARE.cmp(&pos(a), &pos(b)),
+                b.cmp(a),
+                "{a:?} vs {b:?}"
+            );
+        }
+    }
 }
 
 proptest! {
@@ -377,17 +404,18 @@ proptest! {
         added: i64,
         size: u64,
         released in prop::option::of(10000101u32..99991231),
-        id: u64,
+        id: u32,
     ) {
-        let dir = if desc { Dir::Desc } else { Dir::Asc };
-        let key = RankKey::new(sort, &KeyParts { score, name_key: &name, added, size, released, id });
-        let c = Cursor { sort, dir, key };
-        prop_assert_eq!(Cursor::decode(&c.encode(), sort, dir), Some(c));
+        let dir = if desc { Direction::Desc } else { Direction::Asc };
+        let parts = KeyParts { score, name_key: &name, added, size, released, id: FileId(id) };
+        let order = sort::order(sort, dir);
+        let c = Cursor { order, position: sort::position(sort, dir, &parts) };
+        prop_assert_eq!(Cursor::decode(&c.encode(), order), Ok(c));
     }
 
     #[test]
     fn cursor_decode_never_panics(s in "\\PC{0,64}") {
-        let _ = Cursor::decode(&s, SortBy::Name, Dir::Asc);
+        let _ = Cursor::decode(&s, sort::order(SortBy::Name, Direction::Asc));
     }
 
     #[test]
@@ -478,7 +506,7 @@ fn nucleo_falls_back_for_abbreviations() {
             query: &query,
             filters: &Filters::default(),
             sort: SortBy::Relevance,
-            dir: Dir::Desc,
+            dir: Direction::Desc,
             after: None,
             limit: 10,
         },
@@ -498,7 +526,7 @@ fn highlights_token_spans() {
             query: &query,
             filters: &Filters::default(),
             sort: SortBy::Relevance,
-            dir: Dir::Desc,
+            dir: Direction::Desc,
             after: None,
             limit: 10,
         },
@@ -525,7 +553,7 @@ fn filters_combine_with_and() {
         "",
         &f(&[(Facet::Performer, "jane DOE")], None),
         SortBy::Name,
-        Dir::Asc,
+        Direction::Asc,
     );
     r.sort();
     assert_eq!(
@@ -542,7 +570,7 @@ fn filters_combine_with_and() {
             None,
         ),
         SortBy::Name,
-        Dir::Asc,
+        Direction::Asc,
     );
     assert_eq!(r, ["jane-doe-interview.mkv"]);
     assert!(
@@ -550,18 +578,28 @@ fn filters_combine_with_and() {
             "",
             &f(&[(Facet::Tag, "nope")], None),
             SortBy::Name,
-            Dir::Asc
+            Direction::Asc
         )
         .is_empty()
     );
     assert_eq!(
-        lib.run("", &f(&[], Some(Kind::Photo)), SortBy::Name, Dir::Asc)
+        lib.run("", &f(&[], Some(Kind::Photo)), SortBy::Name, Direction::Asc)
             .len(),
         2
     );
-    let photos = lib.run("ana", &f(&[], Some(Kind::Photo)), SortBy::Name, Dir::Asc);
+    let photos = lib.run(
+        "ana",
+        &f(&[], Some(Kind::Photo)),
+        SortBy::Name,
+        Direction::Asc,
+    );
     assert_eq!(photos.len(), 2);
-    let videos = lib.run("ana", &f(&[], Some(Kind::Video)), SortBy::Name, Dir::Asc);
+    let videos = lib.run(
+        "ana",
+        &f(&[], Some(Kind::Video)),
+        SortBy::Name,
+        Direction::Asc,
+    );
     assert!(videos.iter().all(|v| !v.ends_with(".jpg")));
     // Nothing at all does nothing.
     assert!(lib.find("").is_empty());
@@ -621,7 +659,7 @@ fn facet_counts_follow_query_and_prefix() {
 #[test]
 fn release_sort_keeps_undated_last_both_ways() {
     let lib = library();
-    for dir in [Dir::Asc, Dir::Desc] {
+    for dir in [Direction::Asc, Direction::Desc] {
         let r = lib.run("-zzz", &Filters::default(), SortBy::Released, dir);
         let undated: Vec<_> = r.iter().skip(r.len() - 3).cloned().collect();
         // Undated: newest added first.
@@ -635,9 +673,19 @@ fn release_sort_keeps_undated_last_both_ways() {
             "{dir:?}"
         );
     }
-    let r = lib.run("-zzz", &Filters::default(), SortBy::Released, Dir::Desc);
+    let r = lib.run(
+        "-zzz",
+        &Filters::default(),
+        SortBy::Released,
+        Direction::Desc,
+    );
     assert_eq!(r[0], "Jane_Doe-Beach.Day.2024.1080p.mp4");
-    let r = lib.run("-zzz", &Filters::default(), SortBy::Released, Dir::Asc);
+    let r = lib.run(
+        "-zzz",
+        &Filters::default(),
+        SortBy::Released,
+        Direction::Asc,
+    );
     assert_eq!(r[0], "beachvolley-finals.mp4");
 }
 
@@ -646,7 +694,7 @@ fn paging_has_no_gaps_or_duplicates_while_files_arrive() {
     let mut lib = library();
     let query = Query::parse("-zzz");
     for sort in SortBy::ALL {
-        for dir in [Dir::Asc, Dir::Desc] {
+        for dir in [Direction::Asc, Direction::Desc] {
             let mut lib2 = Lib::new(lib.docs.values().cloned().collect());
             let mut seen = Vec::new();
             let mut after: Option<Cursor> = None;
@@ -747,7 +795,7 @@ fn ranking_goldens() {
                 query: &query,
                 filters: &Filters::default(),
                 sort: SortBy::Relevance,
-                dir: Dir::Desc,
+                dir: Direction::Desc,
                 after: None,
                 limit: 4,
             },

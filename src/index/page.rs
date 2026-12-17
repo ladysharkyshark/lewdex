@@ -31,6 +31,14 @@ pub enum SortBy {
 
 impl SortBy {
     pub const BROWSE: [SortBy; 4] = [SortBy::Name, SortBy::Added, SortBy::Released, SortBy::Size];
+    /// Search offers relevance too, first.
+    pub const ALL: [SortBy; 5] = [
+        SortBy::Relevance,
+        SortBy::Name,
+        SortBy::Added,
+        SortBy::Released,
+        SortBy::Size,
+    ];
 
     pub fn parse(s: &str) -> Option<SortBy> {
         Some(match s {
@@ -189,12 +197,12 @@ impl Order {
 }
 
 /// Big-endian with the sign bit flipped: byte order is numeric order.
-fn ordered_i64(v: i64) -> [u8; 8] {
+pub(crate) fn ordered_i64(v: i64) -> [u8; 8] {
     (v.cast_unsigned() ^ (1 << 63)).to_be_bytes()
 }
 
 /// Ascending byte order for "newest first".
-fn newest_first(v: i64) -> [u8; 8] {
+pub(crate) fn newest_first(v: i64) -> [u8; 8] {
     (!(v.cast_unsigned() ^ (1 << 63))).to_be_bytes()
 }
 

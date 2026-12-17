@@ -298,10 +298,6 @@ impl Library {
         self.index.page(rel.trim_matches('/'), request)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for the search index, which lands separately")
-    )]
     /// The live index: file table, change feed and the hooks that update records.
     pub fn index(&self) -> &LibraryIndex {
         &self.index

@@ -5,18 +5,24 @@
 
 use std::{fmt::Debug, hash::Hash};
 
-use crate::library::Kind;
+use crate::{index::FileId, library::Kind};
 
 /// An id the index can key postings by and put into a cursor.
 ///
-/// The app's `FileId(u32)` implements this; tests use plain `u32`.
+/// The app uses the catalogue's [`FileId`]; tests may use plain `u32`.
 pub trait DocId: Copy + Ord + Hash + Debug + Send + Sync + 'static {
-    fn to_u64(self) -> u64;
+    fn file_id(self) -> FileId;
 }
 
 impl DocId for u32 {
-    fn to_u64(self) -> u64 {
-        u64::from(self)
+    fn file_id(self) -> FileId {
+        FileId(self)
+    }
+}
+
+impl DocId for FileId {
+    fn file_id(self) -> FileId {
+        self
     }
 }
 

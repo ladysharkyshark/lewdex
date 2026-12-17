@@ -156,9 +156,9 @@ mtime) when the library first sees it, and edits keep it.
 - Path handling: every segment is validated (no empty, dot-prefixed, `\` or NUL
   segments) and only files under `pro/` or `amateur/` with a known extension are
   served. Symlinks inside the library are followed deliberately.
-- The library is re-read on every request, so new files appear immediately.
+- The library is indexed in memory and watched for changes; new files appear
+  within seconds (and at the latest at the hourly reconciliation).
 
 ## Not in the MVP
 
-Search, auth/age gate, caching of directory
-scans, and a retry-limit for thumbnails that fail to generate.
+Auth/age gate.

@@ -65,6 +65,7 @@ fn app(files: &[(String, usize)]) -> TestApp {
         policy: Policy { editing: false },
     };
     let search = Arc::new(SearchService::new(clock));
+    search.follow(&state.lib).unwrap();
     let registry = Arc::new(task_registry(&state, &search));
     TestApp {
         _dir: dir,
@@ -331,6 +332,73 @@ async fn library_changes_reach_the_metadata_store() {
     })
     .await;
     assert!(cache.get("pro/S/b.mp4").is_some());
+}
+
+/// Search results for `q`, by card link, once the search index has caught up.
+async fn search_for(app: &TestApp, q: &str) -> Vec<String> {
+    let (status, body, _) = get(app, &format!("/search?q={q}&sort=name")).await;
+    assert_eq!(status, StatusCode::OK);
+    cards(&body)
+}
+
+#[tokio::test]
+async fn search_follows_the_catalogue() {
+    let app = app(&[("pro/S/apple pie.mp4".to_owned(), 10)]);
+    let mut found = Vec::new();
+    for _ in 0..500 {
+        found = search_for(&app, "apple").await;
+        if !found.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(found, [view("pro/S/apple pie.mp4")]);
+
+    // New and removed files.
+    write(&app.media, "pro/S/apple tart.mp4", 5);
+    std::fs::remove_file(app.media.join("pro/S/apple pie.mp4")).unwrap();
+    app.state.lib.tasks().rescan.trigger().unwrap();
+    let mut found = Vec::new();
+    for _ in 0..500 {
+        found = search_for(&app, "apple").await;
+        if found == [view("pro/S/apple tart.mp4")] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(found, [view("pro/S/apple tart.mp4")]);
+
+    // Metadata stored for a file reaches search through the catalogue.
+    let cache = Arc::clone(app.state.meta.cache());
+    eventually("the new file in the store", || {
+        cache.get("pro/S/apple tart.mp4").is_some()
+    })
+    .await;
+    let worker = Arc::clone(&app.state.metadata);
+    tokio::task::spawn_blocking(move || worker.wait_idle())
+        .await
+        .unwrap();
+    let stamp =
+        cache
+            .get("pro/S/apple tart.mp4")
+            .unwrap()
+            .stamp
+            .unwrap_or(crate::meta::model::Stamp {
+                mtime_ns: 0,
+                size: 5,
+            });
+    let mut snapshot = crate::meta::model::Snapshot::default();
+    snapshot.metadata.title = Some("Quince Dessert".to_owned());
+    cache.put("pro/S/apple tart.mp4", stamp, Arc::new(snapshot));
+    let mut found = Vec::new();
+    for _ in 0..500 {
+        found = search_for(&app, "quince").await;
+        if !found.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(found, [view("pro/S/apple tart.mp4")]);
 }
 
 #[tokio::test]

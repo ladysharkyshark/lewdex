@@ -28,24 +28,13 @@ mod feed;
 mod page;
 mod table;
 
-#[expect(
-    unused_imports,
-    reason = "for the search index, which lands separately"
-)]
-pub use feed::Batch;
-pub use feed::Subscription;
+pub use feed::{Batch, Subscription};
 pub use feed::{Change, ChangeFeed};
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "for the search index, which lands separately"
-    )
-)]
-pub use page::Tie;
 pub use page::{
-    BadCursor, Cursor, Direction, FolderPlacement, Item, Order, Page, PageRequest, Position, SortBy,
+    BadCursor, Cursor, Direction, FolderPlacement, Item, Order, Page, PageRequest, Position,
+    SortBy, Tie,
 };
+pub(crate) use page::{newest_first, ordered_i64};
 pub use table::{FileId, FileRecord, FileTable, MetaState};
 
 const MAX_DEPTH: usize = 16;
@@ -549,7 +538,10 @@ impl LibraryIndex {
 
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "for the search index, which lands separately")
+        expect(
+            dead_code,
+            reason = "tests watch the feed directly; the app uses subscribe_with"
+        )
     )]
     pub fn feed(&self) -> &ChangeFeed {
         &self.shared.feed

@@ -169,7 +169,6 @@ Use only synthetic/placeholder media when testing in a chat sandbox.
 ## 7. Known limitations
 
 - No authentication or age gate. Binds to localhost by default. **Put it behind a reverse proxy with auth before exposing it.**
-- No search.
 - Initial indexing blocks server startup; index state lives only in process memory. A large or unavailable media root can delay or prevent startup.
 - Network mounts may not emit usable `notify` events; otherwise missed changes may remain invisible until the hourly reconciliation. The watcher is not automatically recreated if it stops working.
 - Full reconciliation walks the tree and reads metadata; it does not reuse unchanged subtree scans. File-serving routes still validate the requested file on disk.
@@ -181,7 +180,7 @@ Use only synthetic/placeholder media when testing in a chat sandbox.
 
 1. **Auth** (HTTP basic auth via a tower layer, or login page + sessions) — next step discussed.
 2. ~~Natural sort; pagination for big folders.~~ Done (cursor paging with infinite scroll).
-3. Search (by studio/person/filename).
+3. ~~Search (by studio/person/filename).~~ Done (`/search`, plan steps 6+7).
 4. Improve the existing in-memory index if profiling warrants it (watcher recovery, reconciliation efficiency, and network-mount behavior); do not reintroduce per-request scans.
 5. Latest-additions row on the home page.
 6. HTTP route and real filesystem-notification integration tests (axum `Router` + `tower::ServiceExt::oneshot`, temporary media library).
@@ -217,7 +216,9 @@ a read error is "unreadable" (shown on the item page, 422) and retried when the 
 triggered by hand. Date added = birth time (else mtime) when first seen under that path, carried over by edits.
 `Library::follow_metadata` connects the two: the catalogue's change feed sends `Seen`/`Gone` to the worker, and every
 store change updates the catalogue's `FileRecord.meta` and `added` (release-date and date-added sorting). The index
-seeds date added for new files from `MetaCache::added`.
+seeds date added for new files from `MetaCache::added`. Search (`SearchService::follow`) indexes the catalogue's
+records by `FileId` and follows the same change feed, so files, edits and finished reads reach search without polling;
+it pages with the catalogue's `SortBy`/`Direction`/`Cursor` (keys built in the requested direction, names A to Z on ties).
 
 Decisions (owner-approved unless marked): MP4 + MKV only; photos via XMP (EXIF/PNG text are read-only fallbacks);
 the original is never modified (edits patch a staged copy, then rename); per-path locks were removed on request (the rename is the atomic step; etag + a stamp check right before it catch concurrent edits, with a microsecond window left between that check and the rename); libraries only (mp4ameta for MP4 *reading*, own MP4 `ilst` patcher for writing, mkv-element + own EBML layer, xmpkit, mp4parse, webp, kamadak-exif);

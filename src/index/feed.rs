@@ -60,7 +60,10 @@ impl ChangeFeed {
     /// Receives every batch published from now on.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "for the search index, which lands separately")
+        expect(
+            dead_code,
+            reason = "the app's followers hold ids (LibraryIndex::subscribe_with)"
+        )
     )]
     pub fn subscribe(&self) -> Subscription {
         self.add(false)
@@ -128,20 +131,11 @@ pub struct Subscription {
 }
 
 impl Subscription {
-    #[expect(dead_code, reason = "for the search index, which lands separately")]
-    pub async fn recv(&mut self) -> Option<Batch> {
-        self.rx.recv().await
-    }
-
     /// For consumers on their own thread. Panics inside an async context.
     pub fn blocking_recv(&mut self) -> Option<Batch> {
         self.rx.blocking_recv()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for the search index, which lands separately")
-    )]
     pub fn try_recv(&mut self) -> Option<Batch> {
         self.rx.try_recv().ok()
     }
