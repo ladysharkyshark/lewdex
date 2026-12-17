@@ -38,6 +38,10 @@ pub struct Rule {
 
 #[derive(Debug)]
 pub struct Schema {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only read by `check`, which is test-only")
+    )]
     pub name: &'static str,
     pub rules: &'static [Rule],
 }
@@ -52,6 +56,7 @@ impl Schema {
     }
 
     /// Every canonical key — used by backends to know what they own.
+    #[cfg(test)]
     pub fn canonical_keys(&self) -> Vec<&'static str> {
         self.rules
             .iter()
@@ -60,6 +65,7 @@ impl Schema {
     }
 
     /// Invariant checked by tests: each field appears once and has a key.
+    #[cfg(test)]
     pub fn check(&self) -> Result<(), String> {
         for f in Field::ALL {
             let n = self.rules.iter().filter(|r| r.field == f).count();

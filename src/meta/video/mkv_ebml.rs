@@ -302,9 +302,8 @@ fn unknown_cluster_end<R: Read + Seek>(r: &mut R, body_start: u64, limit: u64) -
         if pos >= limit {
             return Ok(limit);
         }
-        let h = match read_header(r) {
-            Ok(Some(h)) => h,
-            Ok(None) | Err(_) => return Ok(limit),
+        let Ok(Some(h)) = read_header(r) else {
+            return Ok(limit);
         };
         if id::is_segment_level(h.id) {
             return Ok(pos);
@@ -482,7 +481,7 @@ impl Crc {
     }
 }
 
-/// `BF 84 xx xx xx xx`
+/// `BF 84 xx xx xx xx`.
 pub fn crc_element(crc: u32) -> Vec<u8> {
     let mut v = vec![id::CRC32 as u8, 0x84];
     v.extend_from_slice(&crc.to_le_bytes());

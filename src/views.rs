@@ -155,7 +155,7 @@ pub struct Browse<'a> {
     pub filter: Option<Kind>,
 }
 
-pub fn browse(b: &Browse) -> Html {
+pub fn browse(b: &Browse<'_>) -> Html {
     let depth = b.rel.split('/').count();
     let is_pro = b.rel.split('/').next() == Some(PRO);
     let title = if depth == 1 {
@@ -236,7 +236,7 @@ pub struct Item<'a> {
     pub editable: bool,
 }
 
-pub fn item(i: &Item) -> Html {
+pub fn item(i: &Item<'_>) -> Html {
     let parent = i.rel.rsplit_once('/').map_or("", |(p, _)| p);
     let file_url = url("/file", i.rel);
     let viewer_column = html! {
@@ -507,7 +507,7 @@ fn linkable(s: &str) -> bool {
 
 // ---- read-only summary
 
-fn summary_panel(i: &Item, s: &Snapshot) -> Html {
+fn summary_panel(i: &Item<'_>, s: &Snapshot) -> Html {
     let m = &s.metadata;
     let none = html! { span.none { "Not set" } };
     html! {
@@ -627,7 +627,7 @@ fn text_field(
     }
 }
 
-fn editor_panel(i: &Item, s: &Snapshot) -> Html {
+fn editor_panel(i: &Item<'_>, s: &Snapshot) -> Html {
     let m = &s.metadata;
     let supports_cover = i.kind == Kind::Video;
     html! {
@@ -670,7 +670,7 @@ fn editor_panel(i: &Item, s: &Snapshot) -> Html {
     }
 }
 
-fn cover_editor(i: &Item, s: &Snapshot) -> Html {
+fn cover_editor(i: &Item<'_>, s: &Snapshot) -> Html {
     let has = s.cover.is_some();
     html! {
         section.cover id="cover-section" data-supports-cover data-has-cover=(has) aria-labelledby="cover-h" {

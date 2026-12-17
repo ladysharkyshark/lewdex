@@ -84,7 +84,7 @@ impl Stager {
         let dir = dst
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+            .unwrap_or_else(|| Path::new("."));
         let Ok(st) = rustix::fs::statvfs(dir) else {
             return Ok(()); // cannot tell: let the write itself report ENOSPC
         };
