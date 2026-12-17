@@ -1,0 +1,61 @@
+---
+source: src/search/tests.rs
+expression: out
+---
+"jane" (3 matches)
+    5.249  Jane_Doe-Beach.Day.2024.1080p.mp4
+    5.249  jane-doe-interview.mkv
+    4.409  Janet Smith - Garden.mp4
+"jane doe" (2 matches)
+    9.242  Jane_Doe-Beach.Day.2024.1080p.mp4
+    9.242  jane-doe-interview.mkv
+"doe" (4 matches)
+    3.993  Jane_Doe-Beach.Day.2024.1080p.mp4
+    3.993  jane-doe-interview.mkv
+    3.993  John.Doe.City.Lights.webm
+    1.916  Émilie Rousseau - Plage.mp4
+"beach" (4 matches)
+    3.993  Jane_Doe-Beach.Day.2024.1080p.mp4
+    3.354  beachvolley-finals.mp4
+    2.396  Émilie Rousseau - Plage.mp4
+    0.799  jane-doe-interview.mkv
+"beach day" (1 matches)
+   14.735  Jane_Doe-Beach.Day.2024.1080p.mp4
+"jnae doe" (2 matches)
+    6.521  Jane_Doe-Beach.Day.2024.1080p.mp4
+    6.521  jane-doe-interview.mkv
+"emilie" (1 matches)
+    9.486  Émilie Rousseau - Plage.mp4
+"garden" (1 matches)
+    9.486  Janet Smith - Garden.mp4
+"studio" (2 matches)
+    4.159  Jane_Doe-Beach.Day.2024.1080p.mp4
+    4.159  jane-doe-interview.mkv
+"sunset" (2 matches)
+    4.159  Jane_Doe-Beach.Day.2024.1080p.mp4
+    4.159  jane-doe-interview.mkv
+"holiday" (2 matches)
+    4.159  IMG_2023_0002.jpg
+    4.159  IMG_2024_0001.jpg
+"jdoe" (3 matches)
+    3.149  Jane_Doe-Beach.Day.2024.1080p.mp4
+    3.149  jane-doe-interview.mkv
+    3.149  John.Doe.City.Lights.webm
+"city" (2 matches)
+    6.931  John.Doe.City.Lights.webm
+    1.386  jane-doe-interview.mkv
+"night owl" (1 matches)
+   11.383  John.Doe.City.Lights.webm
+"2024" (2 matches)
+    5.199  IMG_2024_0001.jpg
+    3.812  Jane_Doe-Beach.Day.2024.1080p.mp4
+"volley" (1 matches)
+    1.000  beachvolley-finals.mp4
+"beachv" (4 matches)
+    3.194  beachvolley-finals.mp4
+    1.916  Jane_Doe-Beach.Day.2024.1080p.mp4
+    1.437  Émilie Rousseau - Plage.mp4
+    0.479  jane-doe-interview.mkv
+"img" (2 matches)
+    3.466  IMG_2023_0002.jpg
+    3.466  IMG_2024_0001.jpg

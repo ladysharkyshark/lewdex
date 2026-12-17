@@ -90,11 +90,16 @@ icu_normalizer = { version = "2.4.0", default-features = false, features = ["com
 icu_properties = "2.4.0"
 icu_collator = "2.4.1"
 icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+fst = "0.4.7"
+levenshtein_automata = { version = "0.2.1", features = ["fst_automaton"] }
+nucleo-matcher = "0.3.1"
+form_urlencoded = "1.2.3"
 
 [lints]
 workspace = true
 
 [dev-dependencies]
+http-body-util = "0.1.5"
 insta = "1.49.0"
 proptest = "1.12.0"
 tempfile = "3.27.0"

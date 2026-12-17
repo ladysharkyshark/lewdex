@@ -130,13 +130,22 @@ const io = new IntersectionObserver(
   { rootMargin: "300px" },
 );
 
-for (const thumb of document.querySelectorAll(".thumb[data-preview]")) {
-  const p = new Preview(thumb);
-  previews.set(thumb, p);
-  io.observe(thumb);
-  const card = thumb.closest(".card") ?? thumb;
-  card.addEventListener("pointerenter", () => p.start());
-  card.addEventListener("pointerleave", () => p.stop());
-  card.addEventListener("focus", () => p.start());
-  card.addEventListener("blur", () => p.stop());
+/**
+ * Sets up previews for the video cards under `root` that don't have one yet.
+ * Runs once for the page; `scroll.js` calls it for cards it appends.
+ */
+export function attachPreviews(root = document) {
+  for (const thumb of root.querySelectorAll(".thumb[data-preview]")) {
+    if (previews.has(thumb)) continue;
+    const p = new Preview(thumb);
+    previews.set(thumb, p);
+    io.observe(thumb);
+    const card = thumb.closest(".card") ?? thumb;
+    card.addEventListener("pointerenter", () => p.start());
+    card.addEventListener("pointerleave", () => p.stop());
+    card.addEventListener("focus", () => p.start());
+    card.addEventListener("blur", () => p.stop());
+  }
 }
+
+attachPreviews();

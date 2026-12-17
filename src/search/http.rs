@@ -1,0 +1,480 @@
+//! `GET /search`, `GET /search/facets` and the search page's static files
+//! (plan step 7).
+//!
+//! Everything is a GET so result pages can be bookmarked and the back
+//! button works. Without JavaScript the form submits normally and the
+//! "More results" link pages; `static/search.js` adds the date picker,
+//! facet autocomplete and infinite scroll on top.
+
+use std::{ops::Range, sync::Arc};
+
+use axum::{
+    Json, Router,
+    extract::{RawQuery, State},
+    http::header,
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use maud::{Html, html};
+use serde_json::json;
+
+use crate::{library::Kind, views};
+
+use super::{
+    analyze::truncate_chars,
+    doc::{Field, RecordSource, SearchDoc},
+    index::{Facet, Filters, Highlighter, Request},
+    live::SearchService,
+    query::{MAX_QUERY_CHARS, Query},
+    sort::{Cursor, Dir, SortBy},
+};
+
+/// Cards per page (plan: 60 per batch).
+pub const PAGE_SIZE: usize = 60;
+/// Values per facet the server accepts; more are ignored.
+pub const MAX_FACET_VALUES: usize = 16;
+/// Longest facet value or prefix looked at, in characters.
+pub const MAX_VALUE_CHARS: usize = 256;
+/// Suggestions per facet picker request.
+pub const FACET_SUGGESTIONS: usize = 20;
+
+pub fn router(search: Arc<SearchService>) -> Router {
+    Router::new()
+        .route("/search", get(search_page))
+        .route("/search/facets", get(facets))
+        .route(
+            "/static/search.js",
+            get(|| asset(JS, include_str!("../../static/search.js"))),
+        )
+        .route(
+            "/static/scroll.js",
+            get(|| asset(JS, include_str!("../../static/scroll.js"))),
+        )
+        .route(
+            "/static/search.css",
+            get(|| asset(CSS, include_str!("../../static/search.css"))),
+        )
+        .route(
+            "/static/vendor/air-datepicker/air-datepicker.js",
+            get(|| {
+                asset(
+                    JS,
+                    include_str!("../../static/vendor/air-datepicker/air-datepicker.js"),
+                )
+            }),
+        )
+        .route(
+            "/static/vendor/air-datepicker/air-datepicker.css",
+            get(|| {
+                asset(
+                    CSS,
+                    include_str!("../../static/vendor/air-datepicker/air-datepicker.css"),
+                )
+            }),
+        )
+        .with_state(search)
+}
+
+const JS: &str = "text/javascript; charset=utf-8";
+const CSS: &str = "text/css; charset=utf-8";
+
+async fn asset(mime: &'static str, body: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, mime)], body).into_response()
+}
+
+/// The page's query string, parsed leniently: unknown keys and bad values
+/// are ignored, never an error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Params {
+    pub q: String,
+    pub sort: SortBy,
+    pub dir: Dir,
+    pub kind: Option<Kind>,
+    pub from: String,
+    pub to: String,
+    pub facets: Vec<(Facet, String)>,
+    pub after: Option<String>,
+    pub partial: bool,
+    /// Facet picker requests only.
+    pub field: Option<Facet>,
+    pub prefix: String,
+}
+
+impl Params {
+    pub fn parse(raw: Option<&str>) -> Params {
+        let mut p = Params {
+            q: String::new(),
+            sort: SortBy::Relevance,
+            dir: SortBy::Relevance.default_dir(),
+            kind: None,
+            from: String::new(),
+            to: String::new(),
+            facets: Vec::new(),
+            after: None,
+            partial: false,
+            field: None,
+            prefix: String::new(),
+        };
+        let mut dir = None;
+        let clip = |v: &str| truncate_chars(v.trim(), MAX_VALUE_CHARS).to_owned();
+        for (k, v) in form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
+            match &*k {
+                "q" if p.q.is_empty() => p.q = truncate_chars(&v, MAX_QUERY_CHARS).to_owned(),
+                "sort" => p.sort = SortBy::from_param(&v).unwrap_or(p.sort),
+                "dir" => dir = Dir::from_param(&v),
+                "kind" => {
+                    p.kind = match &*v {
+                        "video" => Some(Kind::Video),
+                        "photo" => Some(Kind::Photo),
+                        _ => None,
+                    }
+                }
+                "from" => p.from = truncate_chars(v.trim(), 32).to_owned(),
+                "to" => p.to = truncate_chars(v.trim(), 32).to_owned(),
+                "after" if v.len() <= 4096 => p.after = Some(v.into_owned()),
+                "partial" => p.partial = v == "1",
+                "field" => p.field = Facet::from_param(&v),
+                "prefix" => p.prefix = clip(&v),
+                key => {
+                    if let Some(f) = Facet::from_param(key) {
+                        let v = clip(&v);
+                        let count = p.facets.iter().filter(|(g, _)| *g == f).count();
+                        if !v.is_empty()
+                            && count < MAX_FACET_VALUES
+                            && !p.facets.iter().any(|(g, x)| *g == f && *x == v)
+                        {
+                            p.facets.push((f, v));
+                        }
+                    }
+                }
+            }
+        }
+        p.dir = dir.unwrap_or_else(|| p.sort.default_dir());
+        p
+    }
+
+    pub fn filters(&self) -> Filters {
+        Filters {
+            kind: self.kind,
+            facets: self.facets.clone(),
+            ..Filters::default()
+        }
+        .with_dates(Some(&self.from), Some(&self.to))
+    }
+
+    fn has_filters(&self) -> bool {
+        !self.filters().is_empty()
+    }
+
+    /// The query string for this search, optionally continuing after a cursor.
+    pub fn to_query(&self, after: Option<&str>, with_filters: bool) -> String {
+        let mut s = form_urlencoded::Serializer::new(String::new());
+        s.append_pair("q", &self.q);
+        s.append_pair("sort", self.sort.param());
+        s.append_pair("dir", self.dir.param());
+        if with_filters {
+            if let Some(k) = self.kind {
+                s.append_pair("kind", if k == Kind::Video { "video" } else { "photo" });
+            }
+            if !self.from.is_empty() {
+                s.append_pair("from", &self.from);
+            }
+            if !self.to.is_empty() {
+                s.append_pair("to", &self.to);
+            }
+            for (f, v) in &self.facets {
+                s.append_pair(f.param(), v);
+            }
+        }
+        if let Some(a) = after {
+            s.append_pair("after", a);
+        }
+        s.finish()
+    }
+}
+
+/// One page of results, rendered.
+struct Results {
+    total: usize,
+    cards: Vec<Html>,
+    next: Option<String>,
+}
+
+async fn search_page(
+    State(search): State<Arc<SearchService>>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let params = Params::parse(raw.as_deref());
+    let query = Query::parse(&params.q);
+    // An empty query with no filters does nothing.
+    let results = if query.is_empty() && !params.has_filters() {
+        None
+    } else {
+        let p = params.clone();
+        let rendered = tokio::task::spawn_blocking(move || run(&search, &p, &query)).await;
+        match rendered {
+            Ok(r) => Some(r),
+            Err(error) => {
+                tracing::error!(%error, "search failed");
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    views::not_found(),
+                )
+                    .into_response();
+            }
+        }
+    };
+    if params.partial {
+        return fragment(results.as_ref()).into_response();
+    }
+    page(&params, results.as_ref()).into_response()
+}
+
+fn run(search: &SearchService, params: &Params, query: &Query) -> Results {
+    let filters = params.filters();
+    let after = params
+        .after
+        .as_deref()
+        .and_then(|a| Cursor::decode(a, params.sort, params.dir));
+    let guard = search.read();
+    let page = guard.index.search(
+        &guard.source,
+        &Request {
+            query,
+            filters: &filters,
+            sort: params.sort,
+            dir: params.dir,
+            after: after.as_ref(),
+            limit: PAGE_SIZE,
+        },
+    );
+    let cards = page
+        .items
+        .iter()
+        .filter_map(|(id, _)| {
+            let rel = guard.source.rel(*id)?;
+            Some(result_card(rel, &guard.source.doc(*id)?, &page.highlighter))
+        })
+        .collect();
+    Results {
+        total: page.total,
+        cards,
+        next: page
+            .next
+            .map(|c| format!("/search?{}", params.to_query(Some(&c.encode()), true))),
+    }
+}
+
+/// `text` with the highlighted ranges in `<mark>`, all of it escaped.
+/// Ranges that overlap, run backwards or split a character are skipped.
+pub fn marked(text: &str, spans: &[Range<usize>]) -> Html {
+    let mut parts: Vec<(&str, bool)> = Vec::new();
+    let mut at = 0;
+    for r in spans {
+        if let (true, Some(before), Some(hit)) =
+            (r.start >= at, text.get(at..r.start), text.get(r.clone()))
+        {
+            parts.push((before, false));
+            parts.push((hit, true));
+            at = r.end;
+        }
+    }
+    parts.push((text.get(at..).unwrap_or_default(), false));
+    html! {
+        @for (s, hit) in parts {
+            @if hit { mark { (s) } } @else { (s) }
+        }
+    }
+}
+
+fn result_card(rel: &str, doc: &SearchDoc<'_>, hl: &Highlighter) -> Html {
+    let (field, name) = match doc.title {
+        Some(t) => (Field::Title, t),
+        None => (Field::Filename, doc.filename),
+    };
+    let title = marked(name, &hl.spans(field, name));
+    let chain: Vec<(Field, &str)> = doc
+        .studios
+        .iter()
+        .map(|s| (Field::Studios, *s))
+        .chain(doc.performers.first().map(|p| (Field::Performers, *p)))
+        .chain(doc.collections.iter().map(|c| (Field::Collections, *c)))
+        .collect();
+    let sub = html! {
+        (doc.kind.label())
+        @for (i, (f, part)) in chain.iter().enumerate() {
+            (if i == 0 { " · " } else { " › " })
+            (marked(part, &hl.spans(*f, part)))
+        }
+        " · " (views::human(doc.size))
+    };
+    views::card_marked(
+        &views::url("/view", rel),
+        Some(rel),
+        name,
+        title,
+        sub,
+        doc.kind == Kind::Video,
+    )
+}
+
+fn more_link(next: Option<&String>) -> Html {
+    html! {
+        @if let Some(href) = next {
+            a.more data-next href=(href) { "More results" }
+        }
+    }
+}
+
+/// Cards plus the next sentinel, for infinite scroll.
+fn fragment(results: Option<&Results>) -> Html {
+    html! {
+        @if let Some(r) = results {
+            @for c in &r.cards { (c) }
+            (more_link(r.next.as_ref()))
+        }
+    }
+}
+
+fn head() -> Html {
+    html! {
+        link rel="stylesheet" href="/static/vendor/air-datepicker/air-datepicker.css";
+        link rel="stylesheet" href="/static/search.css";
+        script defer src="/static/vendor/air-datepicker/air-datepicker.js" {}
+        script type="module" src="/static/search.js" {}
+    }
+}
+
+fn page(p: &Params, results: Option<&Results>) -> Html {
+    let title = if p.q.is_empty() {
+        "Search".to_owned()
+    } else {
+        format!("Search: {}", p.q)
+    };
+    views::page_with(
+        &title,
+        head(),
+        html! {
+            h1 { "Search" }
+            (form(p))
+            @match results {
+                None => p.empty { "Type something to search titles, names, studios, tags and descriptions, or pick filters." },
+                Some(r) if r.total == 0 => p.empty { "Nothing matches." },
+                Some(r) => {
+                    p.resultcount { (r.total) @if r.total == 1 { " result" } @else { " results" } }
+                    div.grid #results {
+                        @for c in &r.cards { (c) }
+                    }
+                    (more_link(r.next.as_ref()))
+                }
+            }
+        },
+    )
+}
+
+fn form(p: &Params) -> Html {
+    let kind = |k: Option<Kind>| p.kind == k;
+    html! {
+        form.search #search action="/search" method="get" role="search" {
+            div.searchbar {
+                input type="search" name="q" value=(p.q) maxlength=(MAX_QUERY_CHARS)
+                    autocomplete="off" aria-label="Search" autofocus[p.q.is_empty()];
+                select name="sort" aria-label="Sort by" {
+                    @for s in SortBy::ALL {
+                        option value=(s.param()) selected[p.sort == s] { (s.label()) }
+                    }
+                }
+                select name="dir" aria-label="Direction" {
+                    option value="desc" selected[p.dir == Dir::Desc] { "Descending" }
+                    option value="asc" selected[p.dir == Dir::Asc] { "Ascending" }
+                }
+                button type="submit" { "Search" }
+            }
+            details.filters #filters open[p.has_filters()] {
+                summary { "Filters" }
+                fieldset.kind {
+                    legend { "Kind" }
+                    label { input type="radio" name="kind" value="" checked[kind(None)]; " All" }
+                    label { input type="radio" name="kind" value="video" checked[kind(Some(Kind::Video))]; " Videos" }
+                    label { input type="radio" name="kind" value="photo" checked[kind(Some(Kind::Photo))]; " Photos" }
+                }
+                fieldset.daterange {
+                    legend { "Release date" }
+                    div.dates {
+                        label for="date-from" { "From" }
+                        input #date-from type="text" name="from" value=(p.from) inputmode="numeric"
+                            placeholder="YYYY or YYYY-MM-DD" pattern="\\d{4}(-\\d{2}(-\\d{2})?)?";
+                        label for="date-to" { "To" }
+                        input #date-to type="text" name="to" value=(p.to) inputmode="numeric"
+                            placeholder="YYYY or YYYY-MM-DD" pattern="\\d{4}(-\\d{2}(-\\d{2})?)?";
+                    }
+                    div.granularity role="radiogroup" aria-label="Pick by" {
+                        button type="button" data-gran="days" { "Day" }
+                        button type="button" data-gran="months" { "Month" }
+                        button type="button" data-gran="years" { "Year" }
+                    }
+                    div #date-picker {}
+                }
+                div.facets {
+                    @for f in Facet::ALL {
+                        @let id = format!("facet-{}", f.param());
+                        div.facet data-field=(f.param()) data-param=(f.param()) {
+                            label for=(id) { (f.label()) }
+                            ul.picked {
+                                @for (g, v) in &p.facets {
+                                    @if *g == f {
+                                        li {
+                                            input type="hidden" name=(f.param()) value=(v);
+                                            span { (v) }
+                                            button.unpick type="button" aria-label=(format!("Remove {v}")) { "×" }
+                                        }
+                                    }
+                                }
+                            }
+                            input.facet-input #(id) type="text" autocomplete="off" role="combobox"
+                                aria-expanded="false" aria-controls=(format!("{id}-list"));
+                            ul.suggestions #(format!("{id}-list")) role="listbox" hidden {}
+                        }
+                    }
+                }
+                p.actions {
+                    button type="submit" { "Apply" }
+                    a.clear href=(format!("/search?{}", p.to_query(None, false))) { "Clear filters" }
+                }
+            }
+        }
+    }
+}
+
+async fn facets(State(search): State<Arc<SearchService>>, RawQuery(raw): RawQuery) -> Response {
+    let params = Params::parse(raw.as_deref());
+    let Some(field) = params.field else {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({ "values": [] })),
+        )
+            .into_response();
+    };
+    let counted = tokio::task::spawn_blocking(move || {
+        let guard = search.read();
+        guard.index.facet_counts(
+            &guard.source,
+            field,
+            &Query::parse(&params.q),
+            &params.filters(),
+            &params.prefix,
+            FACET_SUGGESTIONS,
+        )
+    })
+    .await
+    .unwrap_or_default();
+    let values: Vec<_> = counted
+        .into_iter()
+        .map(|c| json!({ "value": c.value, "count": c.count }))
+        .collect();
+    Json(json!({ "values": values })).into_response()
+}
+
+#[cfg(test)]
+#[path = "http_tests.rs"]
+mod tests;

@@ -84,6 +84,11 @@ fn status_panel() -> Html {
 }
 
 pub fn page(title: &str, body: Html) -> Html {
+    page_with(title, html! {}, body)
+}
+
+/// [`page`] with extra `<head>` content (stylesheets, scripts).
+pub fn page_with(title: &str, head: Html, body: Html) -> Html {
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -95,6 +100,7 @@ pub fn page(title: &str, body: Html) -> Html {
                 title { (title) " · PornVault" }
                 link rel="stylesheet" href="/static/style.css";
                 script type="module" src="/static/preview.js" {}
+                (head)
             }
             body {
                 header.top {
@@ -102,6 +108,9 @@ pub fn page(title: &str, body: Html) -> Html {
                     nav {
                         a href="/pro" { "Pro" }
                         a href="/amateur" { "Amateur" }
+                    }
+                    form.headsearch action="/search" method="get" role="search" {
+                        input type="search" name="q" maxlength="256" placeholder="Search" aria-label="Search";
                     }
                     @if status_panel_enabled() { (status_panel()) }
                 }
@@ -165,6 +174,26 @@ fn crumbs(rel: &str, tail: Option<&str>) -> Html {
 }
 
 fn card(href: &str, thumb_rel: Option<&str>, title: &str, sub: &str, video: bool) -> Html {
+    card_marked(
+        href,
+        thumb_rel,
+        title,
+        html! { (title) },
+        html! { (sub) },
+        video,
+    )
+}
+
+/// A card whose title and sub-line are already rendered (search results
+/// wrap matches in `<mark>`). `title_attr` is the plain-text tooltip.
+pub fn card_marked(
+    href: &str,
+    thumb_rel: Option<&str>,
+    title_attr: &str,
+    title: Html,
+    sub: Html,
+    video: bool,
+) -> Html {
     html! {
         a.card href=(href) {
             @match thumb_rel {
@@ -179,7 +208,7 @@ fn card(href: &str, thumb_rel: Option<&str>, title: &str, sub: &str, video: bool
                 None => div.thumb { @if video { span.badge { "VIDEO" } } },
             }
             div.meta {
-                div.title title=(title) { (title) }
+                div.title title=(title_attr) { (title) }
                 div.sub { (sub) }
             }
         }
@@ -921,7 +950,8 @@ mod tests {
             !out.contains("alert(1)</script>"),
             "raw closing script in output"
         );
-        assert!(!out.contains("\"q\""), "unescaped quote in output");
+        // The hostile value has ` "q" &`; the header's `name="q"` is ours.
+        assert!(!out.contains(" \"q\" &"), "unescaped quote in output");
     }
 
     #[test]

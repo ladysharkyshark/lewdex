@@ -318,13 +318,6 @@ impl MetaCache {
     /// A receiver told the path of every record that changes or goes away
     /// from now on (edits included), for derived structures such as the
     /// search index.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "for the catalogue and search index, once they land"
-        )
-    )]
     pub fn subscribe(&self) -> mpsc::Receiver<String> {
         let (tx, rx) = mpsc::channel();
         self.subscribers

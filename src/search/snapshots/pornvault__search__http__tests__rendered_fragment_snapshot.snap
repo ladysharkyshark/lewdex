@@ -1,0 +1,16 @@
+---
+source: src/search/http_tests.rs
+expression: "frag.replace(\"><\", \">\\n<\")"
+---
+<a class="card" href="/view/pro/Night%20Owl/John.Doe.City.Lights.webm">
+<div class="thumb" data-preview="/preview/pro/Night%20Owl/John.Doe.City.Lights.webm" data-thumb="/thumb/pro/Night%20Owl/John.Doe.City.Lights.webm">
+<noscript>
+<img src="/thumb/pro/Night%20Owl/John.Doe.City.Lights.webm" loading="lazy" alt="">
+</noscript>
+<span class="badge">VIDEO</span>
+</div>
+<div class="meta">
+<div class="title" title="John.Doe.City.Lights.webm">John.<mark>Doe</mark>.<mark>City</mark>.Lights.webm</div>
+<div class="sub">Video · Night Owl · 700 B</div>
+</div>
+</a>
