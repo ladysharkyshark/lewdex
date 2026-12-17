@@ -66,6 +66,7 @@ impl Meta {
             stamp: None,
             added,
             name_key: SortKey::new(name),
+            title_key: FileRecord::title_key_of(&meta),
             meta,
         }
     }

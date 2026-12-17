@@ -70,10 +70,23 @@ pub struct FileRecord {
     pub added: i64,
     /// Collation key of the file name.
     pub name_key: SortKey,
+    /// Collation key of the title, when the metadata has a non-blank one.
+    /// Kept in step with `meta` by the catalogue.
+    pub title_key: Option<SortKey>,
     pub meta: MetaState,
 }
 
 impl FileRecord {
+    /// What the name sort orders by: the title's key, else the file name's.
+    pub fn display_key(&self) -> &SortKey {
+        self.title_key.as_ref().unwrap_or(&self.name_key)
+    }
+
+    /// The title key `meta` calls for.
+    pub fn title_key_of(meta: &MetaState) -> Option<SortKey> {
+        meta.snapshot()?.metadata.display_title().map(SortKey::new)
+    }
+
     pub fn name(&self) -> &str {
         self.rel.rsplit('/').next().unwrap_or(&self.rel)
     }
@@ -199,6 +212,7 @@ mod tests {
             stamp: None,
             added: 0,
             name_key: SortKey::new(rel),
+            title_key: None,
             meta: MetaState::Pending,
         }
     }
