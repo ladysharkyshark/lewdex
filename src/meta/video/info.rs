@@ -1,5 +1,5 @@
 //! Stream / bitrate / duration info for video files, from library parsers
-//! (`mp4parse`, `matroska`), never from external programs.
+//! (`mp4parse`, `mkv-element`), never from external programs.
 //!
 //! MP4: only the headers are read. A top-level box scan (seeking over `mdat`)
 //! pulls out `ftyp` and `moov`; those are handed to `mp4parse`, which is robust
@@ -7,11 +7,9 @@
 //! (sample-entry fourcc of codecs it does not know, track language, HEVC
 //! config), so a tiny box walker over the same in-memory `moov` fills the gaps
 //! and doubles as the fallback when `mp4parse` rejects the whole movie.
-use std::{
-    fs::File,
-    io::{Cursor, Read, Seek, SeekFrom},
-    path::Path,
-};
+use std::{fs::File, io::Cursor, path::Path};
+
+use tagpatch::mp4::read::{child, children, header_boxes};
 
 use mp4parse::{AudioCodecSpecific, CodecType, SampleEntry, Track, TrackType, VideoCodecSpecific};
 
@@ -27,12 +25,12 @@ const MAX_FTYP: u64 = 64 << 10;
 pub fn mp4(path: &Path, tag: &mp4ameta::Tag) -> Result<FileInfo, MetaError> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
-    let boxes = scan_top_level(&mut file, size).map_err(|e| match e {
+    let boxes = header_boxes(&mut file, MAX_FTYP, MAX_MOOV).map_err(|e| match e {
         // A box that claims more bytes than the file has is a bad file, not an I/O fault.
-        MetaError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
+        tagpatch::Error::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
             MetaError::Parse("file ends inside a box".into())
         }
-        e => e,
+        e => e.into(),
     })?;
 
     let walked = walk_moov(&boxes.moov);
@@ -116,96 +114,7 @@ fn rate(bytes: u64, secs: f64) -> Option<u64> {
     (secs > 0.0 && bytes > 0).then(|| (bytes as f64 * 8.0 / secs).round() as u64)
 }
 
-// ------------------------------------------------------------------ box scan
-
-struct TopLevel {
-    /// Complete `ftyp` box (header included); empty when the file has none.
-    ftyp: Vec<u8>,
-    /// Complete `moov` box (header included).
-    moov: Vec<u8>,
-}
-
-/// Walks top-level box headers, seeking over everything but `ftyp` / `moov`.
-fn scan_top_level(file: &mut File, len: u64) -> Result<TopLevel, MetaError> {
-    let mut ftyp = Vec::new();
-    let mut pos = 0u64;
-    while pos + 8 <= len {
-        file.seek(SeekFrom::Start(pos))?;
-        let mut head = [0u8; 16];
-        file.read_exact(&mut head[..8])?;
-        let mut size = u64::from(u32::from_be_bytes(head[..4].try_into().unwrap()));
-        let name: [u8; 4] = head[4..8].try_into().unwrap();
-        let mut header_len = 8u64;
-        if size == 1 {
-            file.read_exact(&mut head[8..16])?;
-            size = u64::from_be_bytes(head[8..16].try_into().unwrap());
-            header_len = 16;
-        } else if size == 0 {
-            size = len - pos; // extends to the end of the file
-        }
-        if size < header_len {
-            return Err(MetaError::Parse(format!(
-                "corrupt box size at offset {pos}"
-            )));
-        }
-        let end = pos.saturating_add(size);
-        match &name {
-            b"ftyp" if size <= MAX_FTYP && ftyp.is_empty() && end <= len => {
-                file.seek(SeekFrom::Start(pos))?;
-                ftyp = vec![0; size as usize];
-                file.read_exact(&mut ftyp)?;
-            }
-            b"moov" => {
-                // A truncated moov is unusable; do not pretend otherwise.
-                if size > MAX_MOOV || end > len {
-                    return Err(MetaError::Parse(
-                        "moov box is truncated or too large".into(),
-                    ));
-                }
-                file.seek(SeekFrom::Start(pos))?;
-                let mut moov = vec![0; size as usize];
-                file.read_exact(&mut moov)?;
-                return Ok(TopLevel { ftyp, moov });
-            }
-            _ => {}
-        }
-        pos = end;
-    }
-    Err(MetaError::Parse("not an MP4 file (no moov box)".into()))
-}
-
 // ---------------------------------------------------------------- box walker
-
-/// Children of a box payload as `(fourcc, payload)`, stopping at the first
-/// malformed header.
-fn children(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
-    let mut rest = data;
-    std::iter::from_fn(move || {
-        if rest.len() < 8 {
-            return None;
-        }
-        let size = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
-        let name: [u8; 4] = rest[4..8].try_into().unwrap();
-        let (hl, size) = match size {
-            0 => (8, rest.len()),
-            1 if rest.len() >= 16 => {
-                let big = u64::from_be_bytes(rest[8..16].try_into().unwrap());
-                (16, usize::try_from(big).ok()?)
-            }
-            n => (8, n),
-        };
-        if size < hl || size > rest.len() {
-            return None;
-        }
-        let payload = &rest[hl..size];
-        rest = &rest[size..];
-        Some((name, payload))
-    })
-}
-
-fn child<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
-    children(data).find(|(n, _)| n == name).map(|(_, p)| p)
-}
 
 /// What the walker learned about one `trak`.
 #[derive(Default)]

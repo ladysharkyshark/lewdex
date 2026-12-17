@@ -1,19 +1,16 @@
-//! Low-level EBML plumbing for the Matroska backend: element headers, a header-only
-//! scanner (media data is never read, only skipped), CRC-32 and the `Piece` model
-//! the writer assembles output from.
+//! Low-level EBML plumbing: element headers, a header-only scanner (media data is
+//! never read, only skipped), CRC-32 and helpers to encode elements.
 //!
 //! Positions are always absolute file offsets (`u64`) unless a name says `rel`
 //! (relative to the first byte after the Segment header, as Matroska stores them).
 
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 
-use crate::meta::MetaError;
+use crate::plan::{Piece, for_each_chunk, pieces_len};
+use crate::{Error, MAX_CHILDREN, Result as Res};
 
-pub type Res<T> = Result<T, MetaError>;
-
-pub fn bad(msg: impl Into<String>) -> MetaError {
-    MetaError::Parse(msg.into())
+pub(crate) fn bad(msg: impl Into<String>) -> Error {
+    Error::Malformed(msg.into())
 }
 
 /// Element IDs, in their on-disk form (length marker included).
@@ -83,7 +80,7 @@ pub mod id {
 // ------------------------------------------------------------------ headers
 
 /// One element located in a file or buffer.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Elem {
     pub id: u32,
     /// Offset of the first header byte.
@@ -257,9 +254,12 @@ pub fn scan_known<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Res<Vec<El
         if e.end() > end {
             return Err(bad("element overruns its parent"));
         }
+        if out.len() == MAX_CHILDREN {
+            return Err(Error::Unsupported("too many child elements".into()));
+        }
         out.push(e);
         pos = e.end();
-        r.seek(SeekFrom::Start(pos))?;
+        skip(r, size)?;
     }
     Ok(out)
 }
@@ -288,10 +288,24 @@ pub fn read_body<R: Read + Seek>(r: &mut R, e: &Elem, limit: u64) -> Res<Vec<u8>
             e.id, e.size
         )));
     }
+    let n = usize::try_from(e.size).map_err(|_| bad("element too large for memory"))?;
     r.seek(SeekFrom::Start(e.body()))?;
-    let mut buf = vec![0u8; e.size as usize];
+    let mut buf = vec![0u8; n];
     r.read_exact(&mut buf)?;
     Ok(buf)
+}
+
+/// Skips `n` bytes forward from the current position (just after a header).
+/// `seek_relative` lets a buffered reader keep what it has already read, so
+/// walking many small elements costs no system call per element.
+fn skip<R: Seek + ?Sized>(r: &mut R, n: u64) -> io::Result<()> {
+    match i64::try_from(n) {
+        Ok(d) => r.seek_relative(d),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "element size out of range",
+        )),
+    }
 }
 
 /// Where an element of unknown size ends: at the next Segment-level element.
@@ -315,7 +329,7 @@ fn unknown_cluster_end<R: Read + Seek>(r: &mut R, body_start: u64, limit: u64) -
         if pos > limit {
             return Ok(limit);
         }
-        r.seek(SeekFrom::Start(pos))?;
+        skip(r, size)?;
     }
 }
 
@@ -356,7 +370,7 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
         if pos > file_len {
             return Err(bad("file is truncated before the Segment"));
         }
-        r.seek(SeekFrom::Start(pos))?;
+        skip(r, size)?;
     };
 
     let mut damaged = None;
@@ -405,9 +419,19 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
             damaged.get_or_insert_with(|| "an element runs past the end of the data".to_owned());
             break;
         }
+        if children.len() == MAX_CHILDREN {
+            return Err(Error::Unsupported(
+                "too many elements in the Segment".into(),
+            ));
+        }
         children.push(e);
         p = e.end();
-        r.seek(SeekFrom::Start(p))?;
+        if unknown {
+            // `unknown_cluster_end` read ahead; go back to an absolute position.
+            r.seek(SeekFrom::Start(p))?;
+        } else {
+            skip(r, size)?;
+        }
     }
     if damaged.is_none() && declared_end.is_some() && p < data_end {
         damaged = Some("unparsable bytes at the end of the Segment".to_owned());
@@ -442,42 +466,20 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
 
 // ------------------------------------------------------------------ CRC-32
 
-const fn crc_table() -> [u32; 256] {
-    let mut t = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0xEDB8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        t[i] = c;
-        i += 1;
-    }
-    t
-}
-
-static CRC_TABLE: [u32; 256] = crc_table();
-
-/// IEEE CRC-32 as used by Matroska's CRC-32 element.
-pub struct Crc(u32);
+/// IEEE CRC-32 as used by Matroska's CRC-32 element (the zlib polynomial;
+/// `crc32fast` picks a SIMD implementation where the CPU has one).
+#[derive(Debug, Clone, Default)]
+pub struct Crc(crc32fast::Hasher);
 
 impl Crc {
     pub fn new() -> Self {
-        Crc(0xFFFF_FFFF)
+        Crc(crc32fast::Hasher::new())
     }
     pub fn update(&mut self, data: &[u8]) {
-        for b in data {
-            self.0 = CRC_TABLE[((self.0 ^ u32::from(*b)) & 0xFF) as usize] ^ (self.0 >> 8);
-        }
+        self.0.update(data);
     }
     pub fn finish(&self) -> u32 {
-        !self.0
+        self.0.clone().finalize()
     }
 }
 
@@ -512,65 +514,19 @@ pub fn master_bytes(id: u32, children: &[u8], with_crc: bool) -> Vec<u8> {
 
 // ------------------------------------------------------------------ pieces
 
-/// A run of output bytes: either literal or copied verbatim from the source file.
-#[derive(Debug)]
-pub enum Piece {
-    Bytes(Vec<u8>),
-    Src { start: u64, len: u64 },
-}
-
-impl Piece {
-    pub fn len(&self) -> u64 {
-        match self {
-            Piece::Bytes(b) => b.len() as u64,
-            Piece::Src { len, .. } => *len,
-        }
-    }
-    pub fn whole(e: &Elem) -> Piece {
-        Piece::Src {
-            start: e.start,
-            len: e.total(),
-        }
+/// The whole of a scanned element, as a source range.
+pub(crate) fn whole(e: &Elem) -> Piece {
+    Piece::Src {
+        start: e.start,
+        len: e.total(),
     }
 }
 
-pub fn pieces_len(p: &[Piece]) -> u64 {
-    p.iter().map(Piece::len).sum()
-}
-
-const COPY_BUF: usize = 1 << 20;
-
-fn for_each_chunk(
-    src: &mut File,
-    start: u64,
-    len: u64,
-    f: &mut dyn FnMut(&[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    src.seek(SeekFrom::Start(start))?;
-    let mut buf = vec![0u8; COPY_BUF.min(len.max(1) as usize)];
-    let mut left = len;
-    while left > 0 {
-        let n = buf.len().min(left as usize);
-        src.read_exact(&mut buf[..n])?;
-        f(&buf[..n])?;
-        left -= n as u64;
-    }
-    Ok(())
-}
-
-pub fn write_pieces<W: Write>(src: &mut File, pieces: &[Piece], w: &mut W) -> io::Result<()> {
-    for p in pieces {
-        match p {
-            Piece::Bytes(b) => w.write_all(b)?,
-            Piece::Src { start, len } => {
-                for_each_chunk(src, *start, *len, &mut |c| w.write_all(c))?
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn crc_pieces(src: &mut File, pieces: &[Piece]) -> io::Result<u32> {
+/// CRC-32 of the bytes `pieces` stand for.
+pub(crate) fn crc_pieces<R: Read + Seek + ?Sized>(
+    src: &mut R,
+    pieces: &[Piece],
+) -> io::Result<u32> {
     let mut crc = Crc::new();
     for p in pieces {
         match p {
@@ -585,8 +541,8 @@ pub fn crc_pieces(src: &mut File, pieces: &[Piece]) -> io::Result<u32> {
 }
 
 /// A master element whose children are `children`; the header (and CRC) are new.
-pub fn assemble_master(
-    src: &mut File,
+pub(crate) fn assemble_master<R: Read + Seek + ?Sized>(
+    src: &mut R,
     id: u32,
     children: Vec<Piece>,
     with_crc: bool,

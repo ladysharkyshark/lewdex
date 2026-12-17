@@ -12,13 +12,16 @@
 //!   full disk is reported as such instead of failing half way through.
 //!
 //! `patch` is the other half: it writes only the blocks that differ, so a patch
-//! that rewrites bytes with identical contents costs nothing.
+//! that rewrites bytes with identical contents costs nothing. `execute` puts the
+//! two together for a `tagpatch::Plan`.
 
 use std::{
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
+
+use tagpatch::Plan;
 
 use super::MetaError;
 
@@ -73,7 +76,7 @@ impl Stager {
             }
         }
         self.ensure_space_like(src, dst)?;
-        fs::copy(src, dst)?;
+        copy_new(src, dst)?;
         tracing::debug!(?src, "staged with a full copy");
         Ok(Staged::Copied)
     }
@@ -100,10 +103,53 @@ impl Stager {
         Ok(())
     }
 
+    /// Writes the output of `plan` (made from `src`) to `dst`, which must not
+    /// exist yet. A plan that keeps every source byte at its offset is applied
+    /// as a patch of a staged copy; any other plan is streamed into a new file.
+    pub fn execute(&self, plan: &Plan, src: &Path, dst: &Path) -> Result<(), MetaError> {
+        if plan.is_in_place() {
+            self.stage_copy(src, dst)?;
+            let mut w = fs::OpenOptions::new().read(true).write(true).open(dst)?;
+            // The copy must be the file the plan was made from.
+            if w.metadata()?.len() != plan.source_len() {
+                return Err(MetaError::Conflict);
+            }
+            for (offset, bytes) in plan.patches() {
+                patch(&mut w, offset, bytes)?;
+            }
+            if plan.len() != plan.source_len() {
+                w.set_len(plan.len())?;
+            }
+            return Ok(());
+        }
+        self.ensure_space(dst, plan.len())?;
+        let mut r = fs::File::open(src)?;
+        let mut w = io::BufWriter::with_capacity(1 << 20, fs::File::create_new(dst)?);
+        plan.write_to(&mut r, &mut w)?;
+        w.flush()?;
+        Ok(())
+    }
+
     /// `ensure_space` for a write that produces about as many bytes as `src` has.
     pub fn ensure_space_like(&self, src: &Path, dst: &Path) -> Result<(), MetaError> {
         self.ensure_space(dst, fs::metadata(src)?.len())
     }
+}
+
+/// Copies `src` to a new file `dst` with `src`'s permissions. Unlike
+/// `fs::copy`, never opens an existing `dst`: a file (or a symlink) planted at
+/// that name is an error, not something to write through. A half-written `dst`
+/// is removed.
+fn copy_new(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut r = fs::File::open(src)?;
+    let perms = r.metadata()?.permissions();
+    let mut w = fs::File::create_new(dst)?;
+    let done = io::copy(&mut r, &mut w).and_then(|_| w.set_permissions(perms));
+    if done.is_err() {
+        drop(w);
+        let _ = fs::remove_file(dst);
+    }
+    done
 }
 
 /// Writes `bytes` at `offset`, skipping every [`PATCH_BLOCK`]-aligned window that
@@ -178,10 +224,21 @@ mod tests {
         let (src, dst) = (d.join("a"), d.join("b"));
         fs::write(&src, b"a").unwrap();
         fs::write(&dst, b"b").unwrap();
-        // the reflink path refuses (create_new); the copy path would overwrite, so
-        // callers always pass a fresh name. Just make sure the original is untouched.
-        let _ = Stager::new().stage_copy(&src, &dst);
-        assert_eq!(fs::read(&src).unwrap(), b"a");
+        // Neither the reflink path nor the copy path may write into an existing
+        // file, or through a symlink planted at the destination name.
+        for st in [Stager::new(), Stager::copy_only()] {
+            assert!(st.stage_copy(&src, &dst).is_err());
+            assert_eq!(fs::read(&src).unwrap(), b"a");
+            assert_eq!(fs::read(&dst).unwrap(), b"b");
+        }
+        let victim = d.join("victim");
+        fs::write(&victim, b"v").unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        for st in [Stager::new(), Stager::copy_only()] {
+            assert!(st.stage_copy(&src, &link).is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"v");
+        }
         let _ = fs::remove_dir_all(d);
     }
 
@@ -221,6 +278,91 @@ mod tests {
         // appending past the end writes the new bytes
         assert_eq!(patch(&mut f, changed.len() as u64, b"tail").unwrap(), 4);
         assert_eq!(&fs::read(&p).unwrap()[changed.len()..], b"tail");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    fn piece(start: u64, len: u64) -> tagpatch::Piece {
+        tagpatch::Piece::Src { start, len }
+    }
+
+    fn bytes(b: &[u8]) -> tagpatch::Piece {
+        tagpatch::Piece::Bytes(b.to_vec())
+    }
+
+    #[test]
+    fn execute_patches_in_place_and_streams_everything_else() {
+        let d = tmpdir("execute");
+        let src = d.join("src");
+        let orig: Vec<u8> = (0..3 * PATCH_BLOCK as usize)
+            .map(|i| (i % 249) as u8)
+            .collect();
+        fs::write(&src, &orig).unwrap();
+        let n = orig.len() as u64;
+        let cases: Vec<(Vec<tagpatch::Piece>, bool)> = vec![
+            // overwrite in the middle
+            (
+                vec![piece(0, 5000), bytes(b"XYZ"), piece(5003, n - 5003)],
+                true,
+            ),
+            // grow at the end
+            (vec![piece(0, n), bytes(b"tail")], true),
+            // shrink at the end
+            (vec![piece(0, n - 100)], true),
+            // insert: everything behind moves
+            (vec![piece(0, 10), bytes(b"ins"), piece(10, n - 10)], false),
+            // drop a range
+            (vec![piece(0, 10), piece(20, n - 20)], false),
+        ];
+        for (i, (pieces, in_place)) in cases.into_iter().enumerate() {
+            let plan = Plan::new(pieces, n).unwrap();
+            assert_eq!(plan.is_in_place(), in_place, "case {i}");
+            let mut want = Vec::new();
+            plan.write_to(&mut io::Cursor::new(&orig), &mut want)
+                .unwrap();
+            for st in [Stager::new(), Stager::copy_only()] {
+                let dst = d.join(format!("out{i}-{}", st.reflink));
+                st.execute(&plan, &src, &dst).unwrap();
+                assert_eq!(fs::read(&dst).unwrap(), want, "case {i}");
+            }
+        }
+        assert_eq!(fs::read(&src).unwrap(), orig, "the source is never written");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn execute_refuses_a_source_that_changed_since_planning() {
+        let d = tmpdir("execute-changed");
+        let src = d.join("src");
+        fs::write(&src, vec![7u8; 1000]).unwrap();
+        let in_place = Plan::new(vec![piece(0, 10), bytes(b"ab"), piece(12, 988)], 1000).unwrap();
+        let moved = Plan::new(vec![bytes(b"ab"), piece(0, 1000)], 1000).unwrap();
+        fs::write(&src, vec![7u8; 999]).unwrap();
+        assert!(matches!(
+            Stager::copy_only().execute(&in_place, &src, &d.join("a")),
+            Err(MetaError::Conflict)
+        ));
+        assert!(
+            Stager::copy_only()
+                .execute(&moved, &src, &d.join("b"))
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn execute_never_overwrites_an_existing_destination() {
+        let d = tmpdir("execute-exists");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        fs::write(&src, b"0123456789").unwrap();
+        fs::write(&dst, b"keep").unwrap();
+        let moved = Plan::new(vec![bytes(b"x"), piece(0, 10)], 10).unwrap();
+        let in_place = Plan::new(vec![bytes(b"x"), piece(1, 9)], 10).unwrap();
+        for plan in [&moved, &in_place] {
+            for st in [Stager::new(), Stager::copy_only()] {
+                assert!(st.execute(plan, &src, &dst).is_err());
+                assert_eq!(fs::read(&dst).unwrap(), b"keep");
+            }
+        }
         let _ = fs::remove_dir_all(d);
     }
 }

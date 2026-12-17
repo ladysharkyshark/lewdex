@@ -1,4 +1,4 @@
-//! Matroska `Tags`: reading the global tags into the neutral `Raw` map and editing
+//! Matroska `Tags`: reading the global tags into a key -> values map and editing
 //! them without disturbing anything else.
 //!
 //! Editing works on the *raw* child elements (not on a typed re-encode), so every
@@ -8,13 +8,13 @@
 //! `SimpleTag` keeps its language / default flag / nested tags (just its
 //! `TagString` changes). New `SimpleTag`s are encoded with `mkv-element`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use mkv_element::io::blocking_impl::WriteTo;
 use mkv_element::prelude::*;
 
-use super::mkv_ebml::{self as ebml, Res, bad, body_of, id, scan_slice};
-use crate::meta::normalize::{Raw, RawWrite};
+use super::ebml::{self, bad, body_of, id, scan_slice};
+use crate::Result as Res;
 
 /// The `TargetTypeValue` we write to (ALBUM / MOVIE / EPISODE level).
 pub const WRITE_LEVEL: u64 = 50;
@@ -112,11 +112,13 @@ impl TagsRead {
         }
     }
 
-    /// Flattens the global tags into the `Raw` map. For each key the values come
-    /// from one tag only: the level-50 tag (what we write) if it has a non-blank
-    /// value, otherwise the first global tag that has one.
-    pub fn into_raw(self) -> Raw {
-        let mut raw = Raw::new();
+    /// Flattens the global tags into `UPPER-CASED NAME -> values`. For each key
+    /// the values come from one tag only: the level-50 tag (what [`plan`] writes)
+    /// if it has a non-blank value, otherwise the first global tag that has one.
+    ///
+    /// [`plan`]: super::plan
+    pub fn into_values(self) -> BTreeMap<String, Vec<String>> {
+        let mut raw = BTreeMap::new();
         let mut order: Vec<&(u64, Simple)> = self.globals.iter().collect();
         order.sort_by_key(|(level, _)| *level != WRITE_LEVEL); // stable: file order otherwise
         for (_, simple) in order {
@@ -260,10 +262,16 @@ fn set_key(parts: &mut Vec<Part>, key: &str, values: Option<&[String]>) -> Res<(
         }
     }
     let insert_at = existing.first().copied();
+    // A lookup table, not `existing.contains`: a tag made of a million
+    // SimpleTags of one name would make that quadratic.
+    let mut is_existing = vec![false; parts.len()];
+    for &i in &existing {
+        is_existing[i] = true;
+    }
     let mut out = Vec::with_capacity(parts.len() + replacement.len());
     let mut replacement = Some(replacement);
     for (i, p) in std::mem::take(parts).into_iter().enumerate() {
-        if existing.contains(&i) {
+        if is_existing[i] {
             if Some(i) == insert_at
                 && let Some(r) = replacement.take()
             {
@@ -280,34 +288,62 @@ fn set_key(parts: &mut Vec<Part>, key: &str, values: Option<&[String]>) -> Res<(
     Ok(())
 }
 
-/// What to do to the Tags of a file.
-pub struct TagEdit<'a> {
-    pub writes: &'a [RawWrite],
+/// What to do to the global tags of a file.
+///
+/// Keys are Matroska tag names; they are compared and written upper-cased.
+#[derive(Debug, Default, Clone)]
+pub struct TagEdit {
+    /// `(KEY, values)` written to the level-50 global tag, in order.
+    sets: Vec<(String, Vec<String>)>,
+    /// Keys removed from every global tag.
+    clears: Vec<String>,
 }
 
-impl TagEdit<'_> {
-    pub fn wants_any(&self) -> bool {
-        !self.writes.is_empty()
-    }
-
-    /// Whether some write sets a value (so a level-50 tag must exist).
-    pub fn needs_target_tag(&self) -> bool {
-        self.writes.iter().any(|w| w.values.is_some())
-    }
-
-    /// Keys removed from every global tag: cleared fields and their fallbacks.
-    fn cleared_keys(&self) -> Vec<&'static str> {
-        let mut v = Vec::new();
-        for w in self.writes.iter().filter(|w| w.values.is_none()) {
-            v.push(w.key);
-            v.extend(w.also_remove.iter().copied());
+impl TagEdit {
+    /// Sets `key` on the level-50 global tag (created when missing) to one
+    /// `SimpleTag` per value. Existing `SimpleTag`s of that name in that tag are
+    /// replaced in place and keep their language, default flag and nested tags;
+    /// the same key in other tags is left alone. No values means [`clear`].
+    ///
+    /// [`clear`]: Self::clear
+    pub fn set<I, S>(&mut self, key: &str, values: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let key = key.to_uppercase();
+        let values: Vec<String> = values.into_iter().map(Into::into).collect();
+        if values.is_empty() {
+            return self.clear(&key);
         }
-        v
+        self.clears.retain(|k| *k != key);
+        self.sets.retain(|(k, _)| *k != key);
+        self.sets.push((key, values));
+        self
+    }
+
+    /// Removes `key` from every global tag.
+    pub fn clear(&mut self, key: &str) -> &mut Self {
+        let key = key.to_uppercase();
+        self.sets.retain(|(k, _)| *k != key);
+        if !self.clears.contains(&key) {
+            self.clears.push(key);
+        }
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sets.is_empty() && self.clears.is_empty()
+    }
+
+    /// Whether some key gets a value (so a level-50 tag must exist).
+    pub(crate) fn needs_target_tag(&self) -> bool {
+        !self.sets.is_empty()
     }
 
     /// Edits one `Tag` body. `is_target` marks the level-50 global tag that
     /// receives the writes. `None` means "unchanged".
-    pub fn edit_tag(&self, tag_body: &[u8], is_target: bool) -> Res<Option<Vec<u8>>> {
+    pub(crate) fn edit_tag(&self, tag_body: &[u8], is_target: bool) -> Res<Option<Vec<u8>>> {
         let (crc, inner) = ebml::strip_crc(tag_body);
         let Some(target) = parse_target(inner) else {
             return Ok(None);
@@ -317,15 +353,14 @@ impl TagEdit<'_> {
         }
         let mut parts = split(inner)?;
         let before = join(&parts);
-        if is_target {
-            for w in self.writes {
-                set_key(&mut parts, w.key, w.values.as_deref())?;
-            }
-        }
-        for key in self.cleared_keys() {
-            // `SEGMENT_TITLE` and friends are not SimpleTags; removing a name that
-            // is not there is a no-op.
+        for key in &self.clears {
+            // Removing a name that is not there is a no-op.
             set_key(&mut parts, key, None)?;
+        }
+        if is_target {
+            for (key, values) in &self.sets {
+                set_key(&mut parts, key, Some(values))?;
+            }
         }
         let after = join(&parts);
         if after == before {
@@ -335,12 +370,12 @@ impl TagEdit<'_> {
     }
 
     /// A brand new level-50 `Tag` holding the writes that set values.
-    pub fn new_target_tag(&self) -> Res<Vec<u8>> {
+    pub(crate) fn new_target_tag(&self) -> Res<Vec<u8>> {
         let mut simple = Vec::new();
-        for w in self.writes {
-            for v in w.values.iter().flatten() {
+        for (key, values) in &self.sets {
+            for v in values {
                 simple.push(SimpleTag {
-                    tag_name: TagName(w.key.to_owned()),
+                    tag_name: TagName(key.clone()),
                     tag_language: TagLanguage("und".to_owned()),
                     tag_default: TagDefault(1),
                     tag_string: Some(TagString(v.clone())),
@@ -361,7 +396,7 @@ impl TagEdit<'_> {
 }
 
 /// Position of the level-50 global tag among the `Tag` children of a Tags body.
-pub fn find_target_tag(tags_body: &[u8]) -> Option<usize> {
+pub(crate) fn find_target_tag(tags_body: &[u8]) -> Option<usize> {
     let (_, body) = ebml::strip_crc(tags_body);
     let kids = scan_slice(body).ok()?;
     kids.iter().position(|k| {
@@ -373,9 +408,9 @@ pub fn find_target_tag(tags_body: &[u8]) -> Option<usize> {
 
 /// Rewrites a whole Tags body. `target` is the child index of the level-50 tag;
 /// `append` is an encoded new `Tag` to add. Returns `None` when nothing changed.
-pub fn edit_tags_body(
+pub(crate) fn edit_tags_body(
     tags_body: &[u8],
-    edit: &TagEdit<'_>,
+    edit: &TagEdit,
     target: Option<usize>,
     append: Option<Vec<u8>>,
 ) -> Res<Option<Vec<u8>>> {
@@ -404,15 +439,14 @@ pub fn edit_tags_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meta::model::Field;
 
-    fn write(key: &'static str, values: Option<Vec<&str>>) -> RawWrite {
-        RawWrite {
-            field: Field::Title,
-            key,
-            values: values.map(|v| v.into_iter().map(String::from).collect()),
-            also_remove: &[],
-        }
+    fn edit(key: &str, values: Option<Vec<&str>>) -> TagEdit {
+        let mut e = TagEdit::default();
+        match values {
+            Some(v) => e.set(key, v),
+            None => e.clear(key),
+        };
+        e
     }
 
     fn tag(level: u64, simple: &[(&str, &str)]) -> Vec<u8> {
@@ -465,15 +499,14 @@ mod tests {
         })
         .unwrap();
         let body = ebml::body_of(&t, &scan_slice(&t).unwrap()[0]).to_vec();
-        let w = [write("TITLE", Some(vec!["new"]))];
-        let new = TagEdit { writes: &w }
+        let new = edit("TITLE", Some(vec!["new"]))
             .edit_tag(&body, true)
             .unwrap()
             .unwrap();
 
         let mut read = TagsRead::default();
         read.add_tags_body(&new); // a Tags body is just a run of Tag elements
-        let raw = read.into_raw();
+        let raw = read.into_values();
         assert_eq!(raw["TITLE"], ["new"]);
         assert_eq!(raw["A"], ["1"]);
         // the nested sort tag and the binary tag survived byte-for-byte
@@ -490,8 +523,7 @@ mod tests {
     fn clearing_removes_everywhere_global_but_not_targeted_tags() {
         let g50 = tag(50, &[("TITLE", "a"), ("X", "keep")]);
         let g30 = tag(30, &[("TITLE", "b")]);
-        let w = [write("TITLE", None)];
-        let edit = TagEdit { writes: &w };
+        let edit = edit("TITLE", None);
         for t in [&g50, &g30] {
             let body = ebml::body_of(t, &scan_slice(t).unwrap()[0]).to_vec();
             let new = edit.edit_tag(&body, false).unwrap().unwrap();
@@ -503,9 +535,8 @@ mod tests {
     fn unchanged_tags_are_reported_as_unchanged() {
         let g = tag(50, &[("TITLE", "same")]);
         let body = ebml::body_of(&g, &scan_slice(&g).unwrap()[0]).to_vec();
-        let w = [write("TITLE", Some(vec!["same"]))];
         assert!(
-            TagEdit { writes: &w }
+            edit("TITLE", Some(vec!["same"]))
                 .edit_tag(&body, true)
                 .unwrap()
                 .is_none()
@@ -516,14 +547,13 @@ mod tests {
     fn multi_values_become_repeated_simple_tags() {
         let g = tag(50, &[("ACTOR", "x")]);
         let body = ebml::body_of(&g, &scan_slice(&g).unwrap()[0]).to_vec();
-        let w = [write("ACTOR", Some(vec!["a", "b", "c"]))];
-        let new = TagEdit { writes: &w }
+        let new = edit("ACTOR", Some(vec!["a", "b", "c"]))
             .edit_tag(&body, true)
             .unwrap()
             .unwrap();
         let mut read = TagsRead::default();
         read.add_tags_body(&new); // a Tags body is just a run of Tag elements
-        assert_eq!(read.into_raw()["ACTOR"], ["a", "b", "c"]);
+        assert_eq!(read.into_values()["ACTOR"], ["a", "b", "c"]);
     }
 
     #[test]
@@ -553,7 +583,7 @@ mod tests {
         let mut read = TagsRead::default();
         read.add_tags_body(&[g30, g50, track].concat());
         assert_eq!(read.track_bps[&7], 123456);
-        let raw = read.into_raw();
+        let raw = read.into_values();
         assert_eq!(raw["TITLE"], ["fifty"]);
         assert_eq!(raw["ARTIST"], ["only-here"]);
     }

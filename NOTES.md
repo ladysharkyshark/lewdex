@@ -198,7 +198,8 @@ The assistant has no repo access; use the patch workflow in section 2.
 ## 11. Metadata feature (info panel + editor), added 2026-12-17
 
 Code: `src/meta/` — `model` (common `Metadata`/`FileInfo`/`Snapshot`), `normalize` (declarative
-per-format read-priority tables; first read key = the single canonical write key), `video/{mp4,mkv*,info}`,
+per-format read-priority tables; first read key = the single canonical write key), `video/{mp4,mkv,info}`
+(schemas, cover conventions, verification; the container work is in `crates/tagpatch`, see below),
 `photo/*` (JPEG/PNG; WebP/AVIF `unimplemented!()`, never dispatched because `is_implemented()` is false),
 `cover` (ingest -> WebP), `cache` (memory + `CACHE_DIR/meta/*.json`, valid while `(mtime,size)` matches),
 `stage` (reflink-first working copy via `reflink-copy`, copy fallback behind a `statvfs` space check, `patch()` that writes only changed 4 KiB windows),
@@ -225,3 +226,12 @@ Known limits: xmpkit cannot write JPEG XMP > ~64 KB (extended XMP) or touch comp
 files into memory for photos; photos and first-time MP4/MKV growth write a whole file (needs free space = file size when
 reflinks are unavailable); thumbs for video covers read the cover from the file per uncached request.
 Env: `EDITING=on|off|auto` (auto = only for loopback `BIND`), `REFLINK=on|off` (default on).
+
+**`crates/tagpatch`** (workspace member, `publish = false`, since 2026-12-17): the byte-level MP4 `ilst` and Matroska
+Tags/Attachments/title writers, moved out of `src/meta/video`. Input `Read + Seek` + a key-level `Edit`, output a `Plan`
+(`Piece::Bytes` / `Piece::Src`); no paths, no app types. The app keeps schemas, normalisation, cover naming
+(`----:com.pornvault:cover`, `cover.*` attachments), verification and execution (`Stager::execute`: in-place plans patch a
+staged copy, others stream into a `create_new` file). mp4ameta stays the independent MP4 read-back check. Limits against
+hostile files: `MAX_CHILDREN` (4M boxes/elements per list), `MAX_PADDING` (1 GiB), `mem_limit` (512 MiB, a total budget
+for MKV). Tests: `cargo test -p tagpatch` (synthetic files + independent readers in `tests/common`, hostile inputs in
+`tests/hostile.rs`). Open: quick-xml 0.40 via xmpkit 0.1.6 has two DoS advisories (RUSTSEC-2026-0194/0195), no fixed xmpkit yet.
