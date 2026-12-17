@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod index;
 mod library;
 mod meta;
