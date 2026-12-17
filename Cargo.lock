@@ -2172,6 +2172,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "mkv-element",
+ "mp4ameta",
 ]
 
 [[package]]

@@ -382,6 +382,9 @@ mod tests {
             .unwrap();
         assert_eq!(snap.metadata, md("New"));
         assert_eq!(snap.provenance[&Field::Description], "desc");
+        // The snapshot handed back comes from the verifying read of the staged
+        // file; it must be exactly what a fresh read of the result says.
+        assert_eq!(*snap, crate::meta::read_snapshot(&path).unwrap());
         assert!(decodes(&path));
         // The old comment is still in the file (just shadowed by `desc`).
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
@@ -455,6 +458,7 @@ mod tests {
             .unwrap();
         assert_eq!(s.cover, Some(info));
         assert!(decodes(&path));
+        assert_eq!(*s, crate::meta::read_snapshot(&path).unwrap());
 
         let (s, _) = store
             .edit("clip.mp4", &path, None, md("T2"), CoverEdit::Remove)
@@ -462,6 +466,7 @@ mod tests {
             .unwrap();
         assert!(s.cover.is_none());
         assert!(decodes(&path));
+        assert_eq!(*s, crate::meta::read_snapshot(&path).unwrap());
     }
 
     #[tokio::test]

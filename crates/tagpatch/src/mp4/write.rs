@@ -179,7 +179,7 @@ fn build_item(key: &str, datas: &[Vec<u8>]) -> Result<Vec<u8>> {
     let typ: [u8; 4] = if let Some(rest) = key.strip_prefix("----:") {
         let (mean, name) = rest
             .split_once(':')
-            .ok_or_else(|| parse_err(format!("bad key {key}")))?;
+            .ok_or_else(|| Error::InvalidEdit(format!("bad key {key}")))?;
         for (t, v) in [(b"mean", mean), (b"name", name)] {
             let mut b = vec![0u8; 4]; // version + flags
             b.extend_from_slice(v.as_bytes());
@@ -191,8 +191,8 @@ fn build_item(key: &str, datas: &[Vec<u8>]) -> Result<Vec<u8>> {
             .chars()
             .map(|c| u8::try_from(u32::from(c)).ok())
             .collect::<Option<_>>()
-            .ok_or_else(|| parse_err(format!("bad key {key}")))?;
-        <[u8; 4]>::try_from(bytes).map_err(|_| parse_err(format!("bad key {key}")))?
+            .ok_or_else(|| Error::InvalidEdit(format!("bad key {key}")))?;
+        <[u8; 4]>::try_from(bytes).map_err(|_| Error::InvalidEdit(format!("bad key {key}")))?
     };
     for d in datas {
         body.extend_from_slice(d);
@@ -437,7 +437,7 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
     debug_assert_eq!(buf.len() as i64, moov.size as i64 + d);
 
     // ---- the output: everything before moov, the new moov, everything after it
-    Ok(Plan::new(
+    Plan::new(
         vec![
             Piece::Src {
                 start: 0,
@@ -450,7 +450,7 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
             },
         ],
         len,
-    ))
+    )
 }
 
 enum Wrap {

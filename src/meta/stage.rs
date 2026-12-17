@@ -253,4 +253,84 @@ mod tests {
         assert_eq!(&fs::read(&p).unwrap()[changed.len()..], b"tail");
         let _ = fs::remove_dir_all(d);
     }
+
+    fn piece(start: u64, len: u64) -> tagpatch::Piece {
+        tagpatch::Piece::Src { start, len }
+    }
+
+    fn bytes(b: &[u8]) -> tagpatch::Piece {
+        tagpatch::Piece::Bytes(b.to_vec())
+    }
+
+    #[test]
+    fn execute_patches_in_place_and_streams_everything_else() {
+        let d = tmpdir("execute");
+        let src = d.join("src");
+        let orig: Vec<u8> = (0..3 * PATCH_BLOCK as usize)
+            .map(|i| (i % 249) as u8)
+            .collect();
+        fs::write(&src, &orig).unwrap();
+        let n = orig.len() as u64;
+        let cases: Vec<(Vec<tagpatch::Piece>, bool)> = vec![
+            // overwrite in the middle
+            (
+                vec![piece(0, 5000), bytes(b"XYZ"), piece(5003, n - 5003)],
+                true,
+            ),
+            // grow at the end
+            (vec![piece(0, n), bytes(b"tail")], true),
+            // shrink at the end
+            (vec![piece(0, n - 100)], true),
+            // insert: everything behind moves
+            (vec![piece(0, 10), bytes(b"ins"), piece(10, n - 10)], false),
+            // drop a range
+            (vec![piece(0, 10), piece(20, n - 20)], false),
+        ];
+        for (i, (pieces, in_place)) in cases.into_iter().enumerate() {
+            let plan = Plan::new(pieces, n).unwrap();
+            assert_eq!(plan.is_in_place(), in_place, "case {i}");
+            let mut want = Vec::new();
+            plan.write_to(&mut io::Cursor::new(&orig), &mut want)
+                .unwrap();
+            for st in [Stager::new(), Stager::copy_only()] {
+                let dst = d.join(format!("out{i}-{}", st.reflink));
+                st.execute(&plan, &src, &dst).unwrap();
+                assert_eq!(fs::read(&dst).unwrap(), want, "case {i}");
+            }
+        }
+        assert_eq!(fs::read(&src).unwrap(), orig, "the source is never written");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn execute_refuses_a_source_that_changed_since_planning() {
+        let d = tmpdir("execute-changed");
+        let src = d.join("src");
+        fs::write(&src, vec![7u8; 1000]).unwrap();
+        let in_place = Plan::new(vec![piece(0, 10), bytes(b"ab"), piece(12, 988)], 1000).unwrap();
+        let moved = Plan::new(vec![bytes(b"ab"), piece(0, 1000)], 1000).unwrap();
+        fs::write(&src, vec![7u8; 999]).unwrap();
+        assert!(matches!(
+            Stager::copy_only().execute(&in_place, &src, &d.join("a")),
+            Err(MetaError::Conflict)
+        ));
+        assert!(
+            Stager::copy_only()
+                .execute(&moved, &src, &d.join("b"))
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn execute_never_overwrites_an_existing_destination_when_streaming() {
+        let d = tmpdir("execute-exists");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        fs::write(&src, b"0123456789").unwrap();
+        fs::write(&dst, b"keep").unwrap();
+        let moved = Plan::new(vec![bytes(b"x"), piece(0, 10)], 10).unwrap();
+        assert!(Stager::new().execute(&moved, &src, &dst).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(d);
+    }
 }

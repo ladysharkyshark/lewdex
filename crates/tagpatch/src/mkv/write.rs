@@ -521,7 +521,7 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
             len: lay.file_len - lay.data_end,
         });
     }
-    Ok(Plan::new(flat, lay.file_len))
+    Plan::new(flat, lay.file_len)
 }
 
 /// The `FileUID` of an encoded `AttachedFile` element.

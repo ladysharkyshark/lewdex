@@ -2,6 +2,8 @@
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
+use crate::{Error, Result};
+
 /// A run of output bytes: either literal, or copied verbatim from the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Piece {
@@ -62,8 +64,23 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// `src_len` is the length of the source the `Src` pieces refer to.
-    pub(crate) fn new(pieces: Vec<Piece>, src_len: u64) -> Plan {
+    /// A plan from `pieces`, where `src_len` is the length of the source the
+    /// `Src` pieces refer to. Fails with [`Error::InvalidEdit`] if a source
+    /// range does not lie inside the source, or the output length overflows.
+    pub fn new(pieces: Vec<Piece>, src_len: u64) -> Result<Plan> {
+        let mut total = 0u64;
+        for p in &pieces {
+            if let Piece::Src { start, len } = p
+                && start.checked_add(*len).is_none_or(|end| end > src_len)
+            {
+                return Err(Error::InvalidEdit(format!(
+                    "source range {start}+{len} is outside a {src_len}-byte source"
+                )));
+            }
+            total = total
+                .checked_add(p.len())
+                .ok_or_else(|| Error::InvalidEdit("output length overflows".into()))?;
+        }
         let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
         for p in pieces.into_iter().filter(|p| p.len() > 0) {
             match (out.last_mut(), p) {
@@ -76,10 +93,10 @@ impl Plan {
                 (_, p) => out.push(p),
             }
         }
-        Plan {
+        Ok(Plan {
             pieces: out,
             src_len,
-        }
+        })
     }
 
     pub fn pieces(&self) -> &[Piece] {
@@ -185,7 +202,8 @@ mod tests {
                 Piece::Src { start: 15, len: 85 },
             ],
             100,
-        );
+        )
+        .unwrap();
         assert!(p.is_in_place());
         assert_eq!(p.len(), 100);
         let patches: Vec<_> = p.patches().collect();
@@ -201,7 +219,8 @@ mod tests {
                 Piece::Src { start: 15, len: 85 },
             ],
             100,
-        );
+        )
+        .unwrap();
         assert!(!p.is_in_place());
         let mut out = Vec::new();
         p.write_to(&mut src(), &mut out).unwrap();
@@ -220,7 +239,8 @@ mod tests {
                 Piece::Src { start: 50, len: 0 },
             ],
             100,
-        );
+        )
+        .unwrap();
         assert_eq!(p.pieces().len(), 1);
         assert!(p.is_in_place());
     }
@@ -237,7 +257,8 @@ mod tests {
                 Piece::Src { start: 30, len: 5 },
             ],
             100,
-        );
+        )
+        .unwrap();
         assert_eq!(
             p.pieces(),
             [
@@ -251,8 +272,26 @@ mod tests {
 
     #[test]
     fn write_to_refuses_a_source_of_another_length() {
-        let p = Plan::new(vec![Piece::Src { start: 0, len: 4 }], 99);
+        let p = Plan::new(vec![Piece::Src { start: 0, len: 4 }], 99).unwrap();
         let err = p.write_to(&mut src(), &mut Vec::new()).unwrap_err();
         assert!(err.to_string().contains("source changed"));
+    }
+
+    #[test]
+    fn source_ranges_must_lie_inside_the_source() {
+        for bad in [
+            Piece::Src { start: 0, len: 101 },
+            Piece::Src { start: 100, len: 1 },
+            Piece::Src {
+                start: u64::MAX,
+                len: 2,
+            },
+        ] {
+            assert!(matches!(
+                Plan::new(vec![bad], 100),
+                Err(Error::InvalidEdit(_))
+            ));
+        }
+        assert!(Plan::new(vec![Piece::Src { start: 100, len: 0 }], 100).is_ok());
     }
 }
