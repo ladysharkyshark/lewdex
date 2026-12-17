@@ -63,6 +63,7 @@ media/                         MEDIA_ROOT (default ./media)
   pro/<Studio>/<Sub-studio>/…/<file>
   amateur/<Person>/<file>      (nested "collections" under a person also work)
 cache/thumbs/<hash>.jpg        CACHE_DIR (default ./cache)
+cache/thumbs/<hash>.webp       animated video previews (not served yet)
 ```
 
 - Photos: `jpg jpeg png webp gif avif bmp`. Videos: `mp4 m4v webm mkv mov avi wmv mpg mpeg`.
@@ -118,6 +119,8 @@ src/views.rs              maud templates + URL/size helpers
 - Photo thumbnails fit within 480×480; embedded video covers also fit within 480×480 without upscaling. Generated video frames use `scale=480:-2` (width fixed at 480, so portrait frames can be taller). Semaphore of 4 bounds concurrent work. Temp file + atomic rename; unique temp names via an atomic counter.
 - Source metadata and thumbnail-cache existence checks in `get()` run via `spawn_blocking` rather than directly on Tokio worker threads.
 - Video: one `ffprobe -of flat=s=_` call yields `format_duration` and any video stream with `disposition_attached_pic=1` (verified for both MP4 `covr` and MKV cover attachments; ffmpeg exposes both as video streams). Order: embedded cover (`-map 0:<idx>`, fit in 480×480, never upscaled, so portrait covers stay portrait) → frame at `duration/2` (`-ss` before `-i`) → frame at 0s. Unknown duration → old fixed 5s then 0s. ffmpeg 30s / ffprobe 10s timeouts, `kill_on_drop`.
+- Animated previews: every video `/thumb` request queues (background task, own semaphore of 2, in-flight set dedupes) an animated lossy WebP at `<hash>.webp`, keyed with `ANIM_KEY_TAG` (bump when `PREVIEW` or encoding changes). Frame 0 is a single still from `duration/2` (the poster / static thumbnail; clients can show just that frame and play on hover), then 12 evenly spaced 0.75 s clips at 12 fps over the middle 90%, 480 px wide (Stash's defaults). One ffmpeg process, one `-ss … -t … -i` input per clip, concat filter, `libwebp_anim -quality 70 -compression_level 4`. Short videos get one clip over the trimmed span; unknown duration or failed clips fall back to one 9 s clip from 0. ~3 s for a 10 min 1080p file. Not yet served or embedded.
+- libwebp merges identical consecutive frames, so tests measure total delay rather than frame count. ffmpeg 6 cannot decode animated WebP; tests decode with `image::codecs::webp::WebPDecoder` + `AnimationDecoder`.
 - Photos have no embedded-thumbnail override on purpose: EXIF thumbnails are ~160px and worse than generating from the photo.
 - Tests (`cargo test`): `ffprobe` output parser, cache-key behaviour, and end-to-end mid-frame / embedded-cover tests that build synthetic clips with ffmpeg (skipped if ffmpeg is absent).
 - Failures are logged and return 404 (the UI shows a striped placeholder); they are **not** negatively cached, so they retry on each request.

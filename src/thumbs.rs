@@ -8,13 +8,22 @@
 //!    embedded thumbnails are switched off;
 //! 2. a frame from the middle of the video;
 //! 3. if that yields nothing, a frame from the very start.
+//!
+//! Every video thumbnail request also queues, in the background, an animated
+//! WebP preview (`<hash>.webp`, see [`generate_animated`]): its first frame is a
+//! still from the middle of the video, so a client can show that frame alone
+//! as the static thumbnail and play the rest on hover.
 
 use std::{
-    collections::{BTreeMap, hash_map::DefaultHasher},
+    collections::{BTreeMap, HashSet, hash_map::DefaultHasher},
+    ffi::OsString,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -31,6 +40,33 @@ const FFPROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const VIDEO_CACHE_VERSION: u32 = 2;
 /// Cache-key component for thumbnails made from a stored cover image.
 const COVER_KEY_TAG: &str = "cover-v1";
+/// Cache-key component for animated previews. Bump when [`Preview`] or the
+/// encoding changes.
+const ANIM_KEY_TAG: &str = "anim-v1";
+/// Animated previews decode many short clips, so they get a longer budget.
+const ANIM_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How an animated preview samples the video. The defaults follow Stash's
+/// scene previews (12 clips of 0.75 s, 12 fps), with 5% trimmed from each end
+/// to skip intros, logos and credits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Preview {
+    clips: u32,
+    clip_secs: f64,
+    fps: u32,
+    /// Fraction of the duration skipped at the start and at the end.
+    trim: f64,
+    /// libwebp `-quality` (0-100, lossy).
+    quality: u32,
+}
+
+const PREVIEW: Preview = Preview {
+    clips: 12,
+    clip_secs: 0.75,
+    fps: 12,
+    trim: 0.05,
+    quality: 70,
+};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -40,6 +76,16 @@ pub struct Thumbs {
     permits: Semaphore,
     /// Prefer a cover image embedded in a video over a generated frame.
     embedded: bool,
+    anim: Arc<Anim>,
+}
+
+/// Background generation of animated previews. Separate from `permits` so a
+/// burst of previews never delays the static thumbnails of a grid.
+struct Anim {
+    permits: Semaphore,
+    /// Output paths queued or being generated, so a grid that is reloaded
+    /// doesn't start the same preview twice.
+    pending: Mutex<HashSet<PathBuf>>,
 }
 
 impl Thumbs {
@@ -50,12 +96,56 @@ impl Thumbs {
             dir,
             permits: Semaphore::new(4),
             embedded,
+            anim: Arc::new(Anim {
+                permits: Semaphore::new(2),
+                pending: Mutex::new(HashSet::new()),
+            }),
         })
     }
 
     #[cfg(test)]
     fn cache_path(&self, src: &Path, kind: Kind) -> Option<PathBuf> {
-        Self::cache_path_for(&self.dir, self.embedded, src, kind, None)
+        Self::cache_path_for(&self.dir, self.embedded, src, kind, None, "jpg")
+    }
+
+    /// Where the animated preview of `src` is (or will be) cached. Its key
+    /// ignores the embedded-cover setting: previews never use the cover.
+    fn anim_path(dir: &Path, src: &Path) -> Option<PathBuf> {
+        Self::cache_path_for(dir, false, src, Kind::Video, Some(ANIM_KEY_TAG), "webp")
+    }
+
+    /// Starts generating the animated preview of `src` in the background
+    /// unless it is cached or already queued. Returns immediately.
+    fn queue_animated(&self, src: &Path) {
+        let (src, dir, anim) = (src.to_owned(), self.dir.clone(), Arc::clone(&self.anim));
+        tokio::spawn(async move {
+            let lookup = {
+                let src = src.clone();
+                tokio::task::spawn_blocking(move || {
+                    let out = Self::anim_path(&dir, &src)?;
+                    let exists = out.is_file();
+                    Some((dir, out, exists))
+                })
+            };
+            let Ok(Some((dir, out, false))) = lookup.await else {
+                return;
+            };
+            if !anim
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(out.clone())
+            {
+                return;
+            }
+            if let Ok(_permit) = anim.permits.acquire().await {
+                generate_animated(&src, &dir, &out).await;
+            }
+            anim.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&out);
+        });
     }
 
     /// `tag` distinguishes thumbnails that are made from something other than
@@ -66,6 +156,7 @@ impl Thumbs {
         src: &Path,
         kind: Kind,
         tag: Option<&str>,
+        ext: &str,
     ) -> Option<PathBuf> {
         let meta = std::fs::metadata(src).map_err(|e| {
             tracing::warn!(path = %src.display(), error = %e, "cannot read thumbnail source metadata");
@@ -87,7 +178,7 @@ impl Thumbs {
             // keep serving thumbnails made the old way.
             (VIDEO_CACHE_VERSION, embedded).hash(&mut h);
         }
-        Some(dir.join(format!("{:016x}.jpg", h.finish())))
+        Some(dir.join(format!("{:016x}.{ext}", h.finish())))
     }
 
     /// Returns the cached thumbnail path, generating it if necessary.
@@ -111,8 +202,11 @@ impl Thumbs {
         let dir = self.dir.clone();
         let embedded = self.embedded;
         let tag = cover.is_some().then_some(COVER_KEY_TAG);
+        if kind == Kind::Video {
+            self.queue_animated(src);
+        }
         let out = tokio::task::spawn_blocking(move || {
-            let out = Self::cache_path_for(&dir, embedded, &source, kind, tag)?;
+            let out = Self::cache_path_for(&dir, embedded, &source, kind, tag, "jpg")?;
             let exists = out.is_file();
             Some((out, exists))
         })
@@ -216,6 +310,8 @@ struct Probe {
     duration: Option<f64>,
     /// ffmpeg stream index of an embedded cover image (`attached_pic`).
     cover_stream: Option<u32>,
+    /// ffmpeg stream index of the first real (non-cover) video stream.
+    video_stream: Option<u32>,
 }
 
 /// Parses `ffprobe -of flat=s=_` output, e.g.
@@ -253,10 +349,14 @@ fn parse_probe(out: &str) -> Probe {
             }
         }
     }
-    probe.cover_stream = streams
-        .into_iter()
-        .find(|(_, st)| st.video && st.attached_pic)
-        .map(|(n, st)| st.index.unwrap_or(n));
+    let first = |cover: bool| {
+        streams
+            .iter()
+            .find(|(_, st)| st.video && st.attached_pic == cover)
+            .map(|(n, st)| st.index.unwrap_or(*n))
+    };
+    probe.cover_stream = first(true);
+    probe.video_stream = first(false);
     probe
 }
 
@@ -304,17 +404,22 @@ enum Run {
 
 /// Runs `ffmpeg -nostdin -y <input_args> -i src <output_args> dst`.
 async fn ffmpeg(src: &Path, dst: &Path, input_args: &[&str], output_args: &[&str]) -> Run {
+    let mut args: Vec<OsString> = input_args.iter().map(OsString::from).collect();
+    args.extend([OsString::from("-i"), src.as_os_str().to_owned()]);
+    args.extend(output_args.iter().map(OsString::from));
+    run_ffmpeg(&args, src, dst, FFMPEG_TIMEOUT).await
+}
+
+/// Runs `ffmpeg -nostdin -v error -y <args> dst`. `src` is only for logs.
+async fn run_ffmpeg(args: &[OsString], src: &Path, dst: &Path, timeout: Duration) -> Run {
     let run = Command::new("ffmpeg")
         .args(["-nostdin", "-v", "error", "-y"])
-        .args(input_args)
-        .arg("-i")
-        .arg(src)
-        .args(output_args)
+        .args(args)
         .arg(dst)
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .status();
-    match tokio::time::timeout(FFMPEG_TIMEOUT, run).await {
+    match tokio::time::timeout(timeout, run).await {
         Ok(Ok(status)) => {
             let produced = std::fs::metadata(dst).map(|m| m.len() > 0).unwrap_or(false);
             if status.success() && produced {
@@ -400,6 +505,148 @@ async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool) -> bool {
     false
 }
 
+/// Which parts of a video an animated preview is made of.
+#[derive(Debug, PartialEq)]
+struct Plan {
+    /// Seek offset of the single-frame poster shown first, i.e. the static
+    /// thumbnail. `None` when the duration is unknown: the first clip's first
+    /// frame is the poster then.
+    poster: Option<f64>,
+    /// `(start, length)` in seconds of each clip, in order.
+    clips: Vec<(f64, f64)>,
+}
+
+/// Evenly spaced clips over the video minus `trim` at each end. A video too
+/// short to hold every clip becomes one clip covering the trimmed span, and an
+/// unknown duration becomes one clip from the start.
+fn plan_preview(duration: Option<f64>, p: Preview) -> Plan {
+    let total = f64::from(p.clips) * p.clip_secs;
+    let Some(d) = duration else {
+        return Plan {
+            poster: None,
+            clips: vec![(0.0, total)],
+        };
+    };
+    let start = d * p.trim;
+    let span = d - 2.0 * start;
+    let clips = if span < total {
+        vec![(start, span.max(p.clip_secs))]
+    } else {
+        let step = span / f64::from(p.clips);
+        (0..p.clips)
+            .map(|i| (start + f64::from(i) * step, p.clip_secs))
+            .collect()
+    };
+    Plan {
+        poster: Some(d / 2.0),
+        clips,
+    }
+}
+
+/// ffmpeg arguments (minus the output path) for `plan`: one input per clip,
+/// each seeked with `-ss` before `-i` so only the clip is decoded, then
+/// scaled, resampled to `p.fps` and concatenated into a looping lossy WebP.
+fn preview_args(src: &Path, stream: Option<u32>, plan: &Plan, p: Preview) -> Vec<OsString> {
+    let stream = stream.map_or_else(|| "v:0".to_owned(), |i| i.to_string());
+    let chain = format!(
+        "scale={THUMB_PX}:-2,setsar=1,fps={},format=yuv420p,setpts=PTS-STARTPTS",
+        p.fps
+    );
+    let mut args: Vec<OsString> = Vec::new();
+    let mut graph = String::new();
+    let mut labels = String::new();
+    let inputs = plan
+        .poster
+        .map(|t| (t, None))
+        .into_iter()
+        .chain(plan.clips.iter().map(|&(t, len)| (t, Some(len))));
+    for (i, (start, len)) in inputs.enumerate() {
+        args.extend(["-ss".into(), format!("{start:.3}").into()]);
+        if let Some(len) = len {
+            args.extend(["-t".into(), format!("{len:.3}").into()]);
+        }
+        args.extend(["-i".into(), src.as_os_str().to_owned()]);
+        let one = if len.is_none() {
+            "trim=end_frame=1,"
+        } else {
+            ""
+        };
+        graph.push_str(&format!("[{i}:{stream}]{one}{chain}[c{i}];"));
+        labels.push_str(&format!("[c{i}]"));
+    }
+    let n = plan.clips.len() + usize::from(plan.poster.is_some());
+    graph.push_str(&format!("{labels}concat=n={n}:v=1:a=0[out]"));
+    let quality = p.quality.to_string();
+    args.extend(
+        [
+            "-filter_complex",
+            &graph,
+            "-map",
+            "[out]",
+            "-an",
+            "-c:v",
+            "libwebp_anim",
+            "-quality",
+            &quality,
+            "-compression_level",
+            "4",
+            "-loop",
+            "0",
+            "-f",
+            "webp",
+        ]
+        .map(OsString::from),
+    );
+    args
+}
+
+/// Generates the animated preview of `src` at `out` (via a temp file and an
+/// atomic rename). Falls back to one clip from the start if the planned clips
+/// fail, e.g. on a broken index. Failures are logged, not cached.
+async fn generate_animated(src: &Path, dir: &Path, out: &Path) -> bool {
+    let probe = probe(src).await;
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let Some(stem) = out.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+        return false;
+    };
+    let tmp = dir.join(format!("{stem}.{n}.tmp.webp"));
+    let mut plans = vec![plan_preview(probe.duration, PREVIEW)];
+    if probe.duration.is_some() {
+        plans.push(plan_preview(None, PREVIEW));
+    }
+    let mut ok = false;
+    for plan in &plans {
+        let args = preview_args(src, probe.video_stream, plan, PREVIEW);
+        match run_ffmpeg(&args, src, &tmp, ANIM_TIMEOUT).await {
+            Run::Done => {
+                ok = true;
+                break;
+            }
+            Run::NoFfmpeg => break,
+            Run::Failed => {}
+        }
+    }
+    if ok {
+        match std::fs::rename(&tmp, out) {
+            Ok(()) => {
+                tracing::info!(path = %src.display(), "animated preview generated");
+                return true;
+            }
+            Err(e) => {
+                tracing::error!(path = %out.display(), error = %e, "cannot publish animated preview");
+            }
+        }
+    } else {
+        tracing::warn!(path = %src.display(), "animated preview failed");
+    }
+    if let Err(e) = std::fs::remove_file(&tmp)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(path = %tmp.display(), error = %e, "cannot remove temporary preview");
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,7 +668,8 @@ mod tests {
             parse_probe(MULTI),
             Probe {
                 duration: Some(20.0),
-                cover_stream: Some(2)
+                cover_stream: Some(2),
+                video_stream: Some(0),
             }
         );
     }
@@ -432,7 +680,13 @@ mod tests {
             streams_stream_0_codec_type=\"video\"\n\
             streams_stream_0_disposition_attached_pic=0\n\
             format_duration=\"N/A\"\n";
-        assert_eq!(parse_probe(out), Probe::default());
+        assert_eq!(
+            parse_probe(out),
+            Probe {
+                video_stream: Some(0),
+                ..Probe::default()
+            }
+        );
         assert_eq!(parse_probe(""), Probe::default());
     }
 
@@ -442,6 +696,114 @@ mod tests {
             streams_stream_0_disposition_attached_pic=1\n\
             format_duration=\"0.000000\"\n";
         assert_eq!(parse_probe(out), Probe::default());
+    }
+
+    #[test]
+    fn preview_plan_spacing() {
+        let p = plan_preview(Some(100.0), PREVIEW);
+        assert_eq!(p.poster, Some(50.0));
+        assert_eq!(p.clips.len(), 12);
+        assert!((p.clips[0].0 - 5.0).abs() < 1e-9);
+        assert!((p.clips[1].0 - 12.5).abs() < 1e-9);
+        let (last, len) = p.clips[11];
+        assert!(
+            last + len <= 95.0 + 1e-9,
+            "last clip ends in the trimmed tail"
+        );
+
+        // Too short for 12 separate clips: one clip over the trimmed span.
+        let p = plan_preview(Some(5.0), PREVIEW);
+        assert_eq!(p.clips.len(), 1);
+        assert!((p.clips[0].0 - 0.25).abs() < 1e-9 && (p.clips[0].1 - 4.5).abs() < 1e-9);
+
+        let p = plan_preview(None, PREVIEW);
+        assert_eq!(p.poster, None);
+        assert_eq!(p.clips, vec![(0.0, 9.0)]);
+    }
+
+    #[test]
+    fn preview_args_shape() {
+        let plan = plan_preview(Some(100.0), PREVIEW);
+        let args: Vec<String> = preview_args(Path::new("a.mp4"), Some(1), &plan, PREVIEW)
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        assert_eq!(args.iter().filter(|a| *a == "-i").count(), 13);
+        assert_eq!(args.iter().filter(|a| *a == "-t").count(), 12);
+        let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(graph.starts_with("[0:1]trim=end_frame=1,"), "{graph}");
+        assert!(graph.ends_with("concat=n=13:v=1:a=0[out]"), "{graph}");
+    }
+
+    /// Decoded frames with their display time in milliseconds.
+    fn webp_frames(path: &Path) -> Vec<(image::RgbaImage, f64)> {
+        use image::AnimationDecoder;
+        let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        image::codecs::webp::WebPDecoder::new(file)
+            .unwrap()
+            .into_frames()
+            .map(|f| {
+                let f = f.unwrap();
+                let (n, d) = f.delay().numer_denom_ms();
+                (f.into_buffer(), f64::from(n) / f64::from(d))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn animated_preview_starts_with_middle_frame() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = scratch("anim");
+        let clip = make_clip(&dir);
+        let out = dir.join("out.webp");
+        assert!(generate_animated(&clip, &dir, &out).await);
+        let frames = webp_frames(&out);
+        // libwebp merges identical consecutive frames, so count time, not
+        // frames: one poster frame + 12 clips of 0.75 s, each rounded up to whole
+        // source frames (this clip is 10 fps).
+        let total: f64 = frames.iter().map(|(_, ms)| ms).sum();
+        assert!((8500.0..=11000.0).contains(&total), "{total} ms");
+        let (first, _) = &frames[0];
+        assert_eq!(first.width(), 480);
+        let [r, g, b, _] = first.get_pixel(first.width() / 2, first.height() / 2).0;
+        assert!(
+            g > 200 && r < 60 && b < 60,
+            "poster should be green, got {r},{g},{b}"
+        );
+        // The clips cover all three colours.
+        let reds = frames
+            .iter()
+            .filter(|(f, _)| f.get_pixel(240, 100).0[0] > 200)
+            .count();
+        let blues = frames
+            .iter()
+            .filter(|(f, _)| f.get_pixel(240, 100).0[2] > 200)
+            .count();
+        assert!(reds > 0 && blues > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn video_thumbnail_request_queues_animated_preview() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = scratch("anim-queue");
+        let clip = make_clip(&dir);
+        let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
+        thumbs.get(&clip, Kind::Video).await.expect("thumbnail");
+        let want = Thumbs::anim_path(&dir.join("cache"), &clip).unwrap();
+        for _ in 0..600 {
+            if want.is_file() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(want.is_file(), "animated preview was not generated");
+        assert!(!webp_frames(&want).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- end-to-end, against real ffmpeg (skipped when it is not installed)
@@ -648,7 +1010,7 @@ mod tests {
         let stray = std::fs::read_dir(dir.join("cache"))
             .unwrap()
             .filter_map(Result::ok)
-            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp.jpg"));
         assert!(!stray);
         let _ = std::fs::remove_dir_all(&dir);
     }
