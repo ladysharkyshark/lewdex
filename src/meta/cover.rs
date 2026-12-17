@@ -87,9 +87,8 @@ pub fn ingest(bytes: Vec<u8>) -> Result<Cover, MetaError> {
 }
 
 pub fn encode_webp(img: &DynamicImage) -> Result<Vec<u8>, MetaError> {
-    let rgba = DynamicImage::ImageRgba8(img.to_rgba8());
-    let encoder = webp::Encoder::from_image(&rgba)
-        .map_err(|e| MetaError::Invalid(format!("cannot encode WebP: {e}")))?;
+    let rgba = img.to_rgba8();
+    let encoder = webp::Encoder::from_rgba(&rgba, rgba.width(), rgba.height());
     Ok(encoder.encode(WEBP_QUALITY).to_vec())
 }
 
