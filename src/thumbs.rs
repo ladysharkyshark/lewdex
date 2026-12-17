@@ -4,7 +4,8 @@
 //!
 //! Two variants exist:
 //!
-//! - [`Variant::Still`], a JPEG: photos, and the poster of the video player.
+//! - [`Variant::Still`], a JPEG: photos (decoded with `image`, except AVIF,
+//!   which goes through ffmpeg), and the poster of the video player.
 //!   For videos it is, in order of preference, a cover image passed in by the
 //!   caller (one set through the editor), the cover art embedded in the file
 //!   (MP4/MOV `covr`, MKV cover attachment, anything ffmpeg exposes as an
@@ -160,6 +161,7 @@ impl Thumbs {
                 let (bytes, t) = (bytes.to_vec(), tmp.clone());
                 image_job(src, "cover thumbnail", move || cover_thumb(&bytes, &t)).await
             }
+            (Variant::Still, Kind::Photo, None) if is_avif(src) => avif_thumb(src, &tmp).await,
             (Variant::Still, Kind::Photo, None) => {
                 let (s, t) = (src.to_owned(), tmp.clone());
                 image_job(src, "photo thumbnail", move || photo_thumb(&s, &t)).await
@@ -271,6 +273,43 @@ fn photo_thumb(src: &Path, dst: &Path) -> image::ImageResult<()> {
 }
 
 /// Thumbnail from encoded cover bytes (first frame of animated WebP).
+/// AVIF photos go through ffmpeg rather than `image`: the `image` decoder
+/// needs dav1d at build time and ignores tile grids (how cameras store large
+/// AVIFs) and `irot`/`imir` rotation, which ffmpeg handles (rotation since
+/// 8.0, tile grids since 8.1).
+fn is_avif(src: &Path) -> bool {
+    src.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("avif"))
+}
+
+/// Fits inside `THUMB_PX` x `THUMB_PX` without upscaling.
+fn fit_filter() -> String {
+    format!(
+        "scale=w='min({THUMB_PX},iw)':h='min({THUMB_PX},ih)':force_original_aspect_ratio=decrease"
+    )
+}
+
+/// AVIF photo thumbnail: the first frame (animated AVIFs have several), fitted
+/// like a cover. ffmpeg applies the image's rotation itself.
+async fn avif_thumb(src: &Path, dst: &Path) -> bool {
+    let filter = fit_filter();
+    match ffmpeg(
+        src,
+        dst,
+        &[],
+        &["-frames:v", "1", "-vf", &filter, "-q:v", "4"],
+    )
+    .await
+    {
+        Run::Done => true,
+        Run::NoFfmpeg => false,
+        Run::Failed => {
+            tracing::warn!(path = %src.display(), "AVIF thumbnail failed");
+            false
+        }
+    }
+}
+
 fn cover_thumb(bytes: &[u8], dst: &Path) -> image::ImageResult<()> {
     let img = image::load_from_memory(bytes)?;
     // JPEG has no alpha channel; drop it.
@@ -405,7 +444,9 @@ async fn run_ffmpeg(args: &[OsString], src: &Path, dst: &Path, timeout: Duration
             }
         }
         Ok(Err(e)) => {
-            tracing::warn!("could not run ffmpeg ({e}); video thumbnails need ffmpeg on PATH");
+            tracing::warn!(
+                "could not run ffmpeg ({e}); video and AVIF thumbnails need ffmpeg on PATH"
+            );
             Run::NoFfmpeg
         }
         Err(_) => {
@@ -422,10 +463,8 @@ async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool) -> bool {
     let probe = probe(src).await;
 
     if use_embedded && let Some(idx) = probe.cover_stream {
-        // Fit inside THUMB_PX x THUMB_PX without upscaling; covers are often portrait.
-        let filter = format!(
-            "scale=w='min({THUMB_PX},iw)':h='min({THUMB_PX},ih)':force_original_aspect_ratio=decrease"
-        );
+        // Covers are often portrait, so fit rather than scale to a width.
+        let filter = fit_filter();
         let map = format!("0:{idx}");
         match ffmpeg(
             src,
@@ -1153,6 +1192,61 @@ mod tests {
             false,
         );
         assert_eq!(pa, pb, "photo keys must not depend on the video setting");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first AV1 encoder ffmpeg has, for writing AVIF test images.
+    fn av1_encoder() -> Option<&'static str> {
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .ok()?;
+        let list = String::from_utf8_lossy(&out.stdout).into_owned();
+        ["libaom-av1", "libsvtav1", "librav1e"]
+            .into_iter()
+            .find(|e| {
+                list.lines()
+                    .any(|l| l.split_whitespace().nth(1) == Some(*e))
+            })
+    }
+
+    #[tokio::test]
+    async fn avif_photo_thumbnails_fit_without_upscaling() {
+        let Some(enc) = av1_encoder().filter(|_| have_ffmpeg()) else {
+            return;
+        };
+        let dir = scratch("avif");
+        let avif = |name: &str, size: &str| {
+            let out = dir.join(name);
+            ff(&[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=0x00ff00:s={size}"),
+                "-frames:v",
+                "1",
+                "-c:v",
+                enc,
+                out.to_str().unwrap(),
+            ]);
+            out
+        };
+        let wide = avif("wide.avif", "640x360");
+        let small = avif("SMALL.AVIF", "200x400");
+        let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
+
+        for (src, want) in [(&wide, (480, 270)), (&small, (200, 400))] {
+            let out = thumbs
+                .get(src, Kind::Photo, Variant::Still, None)
+                .await
+                .unwrap_or_else(|| panic!("no thumbnail for {}", src.display()));
+            let (img, [r, g, b]) = centre_rgb(&out);
+            assert_eq!(img.dimensions(), want, "{}", src.display());
+            assert!(
+                g > 200 && r < 60 && b < 60,
+                "expected green, got {r},{g},{b}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

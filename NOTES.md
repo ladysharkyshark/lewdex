@@ -46,7 +46,7 @@ Toolchain: rustc/cargo 1.97.0, edition 2024 (code uses let-chains: `if let … &
 | percent-encoding | 2.3.2 | URL path escaping |
 | tracing / tracing-subscriber | 0.1.44 / 0.3.23 | logging |
 
-System dependencies: `ffmpeg` and `ffprobe` on PATH (video thumbnails). Re-run `cargo add`/`cargo update` to check for newer versions before assuming these are current.
+System dependencies: `ffmpeg` and `ffprobe` on PATH (video and AVIF thumbnails; 8.1+ for AVIF rotation and tile grids). Re-run `cargo add`/`cargo update` to check for newer versions before assuming these are current.
 
 ### API facts verified from crate source (don't re-assume)
 
@@ -116,7 +116,7 @@ src/views.rs              maud templates + URL/size helpers
 
 ### thumbs.rs
 - Cache key = hash(path, mtime secs, size) → `<hash>.jpg`; replacing a file invalidates it. Video keys also hash `VIDEO_CACHE_VERSION` and the embedded-covers setting (bump the const whenever video thumbnail selection changes; photo keys are unaffected).
-- Photo thumbnails fit within 480×480; embedded video covers also fit within 480×480 without upscaling. Generated video frames use `scale=480:-2` (width fixed at 480, so portrait frames can be taller). Semaphore of 4 bounds concurrent work. Temp file + atomic rename; unique temp names via an atomic counter.
+- Photo thumbnails fit within 480×480; AVIF photos are made by ffmpeg (first frame, fitted like covers, never upscaled) because `image` only decodes AVIF with `avif-native` (dav1d) and ignores tile grids and `irot`/`imir`; embedded video covers also fit within 480×480 without upscaling. Generated video frames use `scale=480:-2` (width fixed at 480, so portrait frames can be taller). Semaphore of 4 bounds concurrent work. Temp file + atomic rename; unique temp names via an atomic counter.
 - Source metadata and thumbnail-cache existence checks in `get()` run via `spawn_blocking` rather than directly on Tokio worker threads.
 - Video: one `ffprobe -of flat=s=_` call yields `format_duration` and any video stream with `disposition_attached_pic=1` (verified for both MP4 `covr` and MKV cover attachments; ffmpeg exposes both as video streams). Order: embedded cover (`-map 0:<idx>`, fit in 480×480, never upscaled, so portrait covers stay portrait) → frame at `duration/2` (`-ss` before `-i`) → frame at 0s. Unknown duration → old fixed 5s then 0s. ffmpeg 30s / ffprobe 10s timeouts, `kill_on_drop`.
 - One entry point, `Thumbs::get(src, kind, Variant, cover)`: `Still` = JPEG (photos, the player's `poster`, the no-JS/no-ImageDecoder grid fallback); `Animated` = WebP, videos only, the grid thumbnail. Both share key derivation (`cache_path`; still keys unchanged so the existing cache survives), the semaphore of 4, temp file + rename.
