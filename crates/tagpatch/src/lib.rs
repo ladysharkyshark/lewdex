@@ -174,6 +174,11 @@
 
 use std::{fmt, io};
 
+// Compile and run the README's examples with the other doc tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 pub mod mkv;
 pub mod mp4;
 mod plan;
