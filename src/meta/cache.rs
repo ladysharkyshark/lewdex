@@ -231,18 +231,18 @@ impl MetaCache {
     }
 
     /// Date added, if known.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "for the catalogue and search index, once they land"
-        )
-    )]
     pub fn added(&self, rel: &str) -> Option<SystemTime> {
         self.read().get(rel).map(|r| r.added)
     }
 
     /// Every relative path with a record.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "superseded by the catalogue's change feed (Library::follow_metadata)"
+        )
+    )]
     pub fn rels(&self) -> Vec<String> {
         self.read().keys().cloned().collect()
     }

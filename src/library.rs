@@ -8,9 +8,25 @@
 //!
 //! A shared in-memory index serves listings, counts and covers.
 
-use crate::{clock::Clock, index::LibraryIndex, meta::model::Stamp, tasks::library::IndexTasks};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use crate::{
+    clock::Clock,
+    index::{
+        AddedSource, Change, FileId, FirstSeen, LibraryIndex, MetaState, Page, PageRequest,
+        RecordUpdate, ScannedFile,
+    },
+    meta::{
+        cache::{self, MetaCache},
+        model::Stamp,
+        worker::{MetaChange, MetadataWorker},
+    },
+    tasks::library::IndexTasks,
+};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Weak},
+    thread,
+};
 
 pub const PRO: &str = "pro";
 pub const AMATEUR: &str = "amateur";
@@ -61,17 +77,45 @@ pub struct DirEntry {
     pub count: usize,
     /// Relative path of a media file to use as the card thumbnail.
     pub cover: Option<String>,
-}
-
-#[derive(Default)]
-pub struct Listing {
-    pub dirs: Vec<DirEntry>,
-    pub files: Vec<FileEntry>,
+    /// Total size of the media inside, recursively.
+    pub total: u64,
 }
 
 pub struct Stats {
     pub items: usize,
     pub groups: usize,
+}
+
+/// Date added as the metadata store remembers it, else first seen now.
+struct StoredAdded {
+    cache: Arc<MetaCache>,
+    fallback: FirstSeen,
+}
+
+impl AddedSource for StoredAdded {
+    fn added(&self, file: &ScannedFile) -> i64 {
+        self.cache
+            .added(&file.rel)
+            .map_or_else(|| self.fallback.added(file), cache::to_ns)
+    }
+}
+
+/// Catalogue updates from the store's records for `ids` (paths without a
+/// record go back to pending; their date added stays).
+fn stored_updates(cache: &MetaCache, ids: Vec<(FileId, String)>) -> Vec<RecordUpdate> {
+    ids.into_iter()
+        .map(|(id, rel)| {
+            let record = cache.get(&rel);
+            RecordUpdate {
+                id,
+                meta: Some(match record.as_ref().map(|r| &r.state) {
+                    Some(cache::MetaState::Ready(s)) => MetaState::Ready(Arc::clone(s)),
+                    _ => MetaState::Pending,
+                }),
+                added: record.map(|r| cache::to_ns(r.added)),
+            }
+        })
+        .collect()
 }
 
 pub struct Library {
@@ -80,14 +124,140 @@ pub struct Library {
 }
 
 impl Library {
-    /// Creates the section folders if needed and pins the root to an absolute path.
-    pub fn new(root: PathBuf, clock: &Arc<dyn Clock>) -> std::io::Result<Self> {
+    /// Creates the section folders if needed, pins the root to an absolute
+    /// path and scans it. Dates added come from the metadata store, which
+    /// remembers when it first saw each file: load it first, so the initial
+    /// scan already sorts by the remembered dates.
+    pub fn with_metadata(
+        root: PathBuf,
+        clock: &Arc<dyn Clock>,
+        cache: &Arc<MetaCache>,
+    ) -> std::io::Result<Self> {
+        let source = StoredAdded {
+            cache: Arc::clone(cache),
+            fallback: FirstSeen(Arc::clone(clock)),
+        };
+        Self::with_added(root, clock, Box::new(source))
+    }
+
+    fn with_added(
+        root: PathBuf,
+        clock: &Arc<dyn Clock>,
+        added: Box<dyn AddedSource>,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(root.join(PRO))?;
         std::fs::create_dir_all(root.join(AMATEUR))?;
         let root = root.canonicalize()?;
         tracing::debug!(path = %root.display(), "library initialized");
-        let index = LibraryIndex::start(root.clone(), clock)?;
+        let index = LibraryIndex::start_with(root.clone(), clock, added)?;
         Ok(Self { root, index })
+    }
+
+    /// Keeps the catalogue and the background metadata pass in step, on two
+    /// threads that stop once the library or the worker is dropped:
+    ///
+    /// * catalogue → worker: files added or changed on disk are queued for
+    ///   reading (`Seen`), removed ones are dropped from the store (`Gone`);
+    /// * store → catalogue: every record the store gains, changes or loses
+    ///   updates the file's metadata and date added in the catalogue, so
+    ///   sorting by release date and date added follows the pass.
+    pub fn follow_metadata(self: &Arc<Self>, worker: &Arc<MetadataWorker>) -> std::io::Result<()> {
+        let cache = Arc::clone(worker.cache());
+
+        // Store → catalogue. Subscribe before the sweep, so nothing that
+        // changes in between is missed (a repeat is harmless).
+        let changed = cache.subscribe();
+        let ids = self
+            .index
+            .with_files(|t| t.iter().map(|(id, r)| (id, r.rel.to_string())).collect());
+        self.index.update_records(stored_updates(&cache, ids));
+        let lib = Arc::downgrade(self);
+        thread::Builder::new()
+            .name("metadata-to-index".into())
+            .spawn(move || {
+                while let Ok(first) = changed.recv() {
+                    let mut rels = vec![first];
+                    rels.extend(changed.try_iter());
+                    let Some(lib) = lib.upgrade() else { break };
+                    let ids = lib.index.with_files(|t| {
+                        rels.into_iter()
+                            .filter_map(|rel| Some((t.id_of(&rel)?, rel)))
+                            .collect()
+                    });
+                    lib.index.update_records(stored_updates(&cache, ids));
+                }
+            })?;
+
+        // Catalogue → worker.
+        let (mut feed, mut known) = self.index.subscribe_with(|t| {
+            t.iter()
+                .map(|(id, r)| (id, (Arc::clone(&r.rel), r.stamp)))
+                .collect::<HashMap<_, _>>()
+        });
+        let (lib, worker): (Weak<Library>, Weak<MetadataWorker>) =
+            (Arc::downgrade(self), Arc::downgrade(worker));
+        thread::Builder::new()
+            .name("index-to-metadata".into())
+            .spawn(move || {
+                while let Some(batch) = feed.blocking_recv() {
+                    let (Some(lib), Some(worker)) = (lib.upgrade(), worker.upgrade()) else {
+                        break;
+                    };
+                    for change in lib.changes_for_metadata(&batch.changes, &mut known) {
+                        worker.notify(change);
+                    }
+                    // The removed ids are forgotten: they may be reused now.
+                    feed.ack(batch.generation);
+                }
+            })?;
+        Ok(())
+    }
+
+    /// What the metadata pass needs to hear about a batch of catalogue
+    /// changes. `known` maps the ids this follower has seen to their path
+    /// and stamp; a `Changed` that leaves both alone (metadata or date added
+    /// arriving from the store itself) is not sent back.
+    fn changes_for_metadata(
+        &self,
+        changes: &[Change],
+        known: &mut HashMap<FileId, (Arc<str>, Option<Stamp>)>,
+    ) -> Vec<MetaChange> {
+        let now: Vec<_> = self.index.with_files(|t| {
+            changes
+                .iter()
+                .map(|c| match c {
+                    Change::Added(id) | Change::Changed(id) => {
+                        (*c, t.get(*id).map(|r| (Arc::clone(&r.rel), r.stamp)))
+                    }
+                    Change::Removed(_) => (*c, None),
+                })
+                .collect()
+        });
+        let mut out = Vec::new();
+        for (change, current) in now {
+            match change {
+                Change::Added(id) | Change::Changed(id) => {
+                    // Gone again in a later batch; its Removed follows.
+                    let Some(current) = current else { continue };
+                    if known.get(&id) == Some(&current) {
+                        continue;
+                    }
+                    let rel = current.0.to_string();
+                    known.insert(id, current);
+                    if let Some(path) = self.safe_join(&rel) {
+                        out.push(MetaChange::Seen { rel, path });
+                    }
+                }
+                Change::Removed(id) => {
+                    if let Some((rel, _)) = known.remove(&id) {
+                        out.push(MetaChange::Gone {
+                            rel: rel.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Maps a URL-derived relative path onto disk. Rejects empty segments,
@@ -122,9 +292,15 @@ impl Library {
         path.is_file().then_some((path, kind))
     }
 
-    pub fn list(&self, rel: &str) -> Option<Listing> {
+    /// One page of a folder's contents; `None` if the folder isn't indexed.
+    pub fn page(&self, rel: &str, request: &PageRequest) -> Option<Page> {
         self.safe_join(rel)?;
-        self.index.list(rel.trim_matches('/'))
+        self.index.page(rel.trim_matches('/'), request)
+    }
+
+    /// The live index: file table, change feed and the hooks that update records.
+    pub fn index(&self) -> &LibraryIndex {
+        &self.index
     }
 
     pub fn siblings(&self, rel: &str) -> Option<Vec<FileEntry>> {

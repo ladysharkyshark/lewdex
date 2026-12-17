@@ -62,6 +62,7 @@ license.workspace = true
 
 [dependencies]
 axum = "0.8.9"
+base64 = "0.23.1"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 notify = "8.2"
 maud = { version = "0.28.0", features = ["axum"] }

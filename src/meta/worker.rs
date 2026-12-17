@@ -181,10 +181,6 @@ impl MetadataWorker {
         Ok(worker)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for the catalogue's change feed, once it lands")
-    )]
     pub fn cache(&self) -> &Arc<MetaCache> {
         &self.cache
     }
@@ -198,6 +194,13 @@ impl MetadataWorker {
     /// what differs: files whose record is missing, pending or for another
     /// stamp, and records of files no longer listed. Memory only; cheap
     /// enough to run every few seconds.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "superseded by the catalogue's change feed (Library::follow_metadata)"
+        )
+    )]
     pub fn sync_with(&self, files: &[(String, PathBuf, Option<Stamp>)]) {
         if files.is_empty() {
             return;

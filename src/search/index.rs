@@ -13,7 +13,10 @@ use nucleo_matcher::{
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},
 };
 
-use crate::library::Kind;
+use crate::{
+    index::{Cursor, Direction, Position, SortBy},
+    library::Kind,
+};
 
 use super::{
     analyze::{auto_distance, date_period, elision_pieces, facet_key, field_tokens, fuzzy_allowed},
@@ -22,7 +25,7 @@ use super::{
     matcher::{Exact, Fuzzy, Prefix, Quality, TermMatcher},
     query::{Query, QueryTerm},
     score::{Bm25fLite, Hit, Scorer, idf},
-    sort::{Cursor, Dir, KeyParts, RankKey, SortBy},
+    sort::{self, KeyParts},
 };
 
 /// Merge the delta into a new fst once it holds this many terms.
@@ -137,7 +140,7 @@ pub struct Request<'a> {
     pub query: &'a Query,
     pub filters: &'a Filters,
     pub sort: SortBy,
-    pub dir: Dir,
+    pub dir: Direction,
     pub after: Option<&'a Cursor>,
     pub limit: usize,
 }
@@ -561,7 +564,7 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
     /// Runs a search and returns one page of it.
     pub fn search<R: RecordSource<Id = Id>>(&self, source: &R, req: &Request<'_>) -> Page<Id> {
         let (matches, highlighter) = self.matching(source, req.query, req.filters);
-        let mut keyed: Vec<(RankKey, Id, f32)> = matches
+        let mut keyed: Vec<(Position, Id, f32)> = matches
             .into_iter()
             .filter_map(|(id, score)| {
                 let doc = source.doc(id)?;
@@ -571,25 +574,21 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
                     added: doc.added,
                     size: doc.size,
                     released: self.docs.get(&id).and_then(|e| e.date).map(|d| d.0),
-                    id: id.to_u64(),
+                    id: id.file_id(),
                 };
-                Some((RankKey::new(req.sort, &parts), id, score))
+                Some((sort::position(req.sort, req.dir, &parts), id, score))
             })
             .collect();
         let total = keyed.len();
-        keyed.sort_by(|a, b| a.0.cmp_in(&b.0, req.sort, req.dir));
-        let start = req
-            .after
-            .filter(|c| c.sort == req.sort && c.dir == req.dir)
-            .map_or(0, |c| {
-                keyed
-                    .partition_point(|k| k.0.cmp_in(&c.key, req.sort, req.dir) != Ordering::Greater)
-            });
+        keyed.sort_by(|a, b| sort::COMPARE.cmp(&a.0, &b.0));
+        let order = sort::order(req.sort, req.dir);
+        let start = req.after.filter(|c| c.order == order).map_or(0, |c| {
+            keyed.partition_point(|k| sort::COMPARE.cmp(&k.0, &c.position) != Ordering::Greater)
+        });
         let end = start.saturating_add(req.limit).min(keyed.len());
         let next = (end < keyed.len() && end > start).then(|| Cursor {
-            sort: req.sort,
-            dir: req.dir,
-            key: keyed[end - 1].0.clone(),
+            order,
+            position: keyed[end - 1].0.clone(),
         });
         let items = keyed
             .drain(start..end)
@@ -672,7 +671,12 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
                     Some(i),
                     "dict maps {t}"
                 );
-                (t, p.iter().map(|(id, m)| (id.to_u64(), m.0)).collect())
+                (
+                    t,
+                    p.iter()
+                        .map(|(id, m)| (u64::from(id.file_id().0), m.0))
+                        .collect(),
+                )
             })
             .collect();
         let facets = Facet::ALL
@@ -681,7 +685,7 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
                 self.facets[f.slot()].iter().map(move |(k, v)| {
                     (
                         (f, k.to_string()),
-                        v.ids.iter().map(|i| i.to_u64()).collect(),
+                        v.ids.iter().map(|i| u64::from(i.file_id().0)).collect(),
                     )
                 })
             })

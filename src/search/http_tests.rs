@@ -1,11 +1,7 @@
 //! Route tests: `Router::oneshot` against a service synced from plain file
 //! entries. No real media and no filesystem.
 
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Router,
@@ -16,67 +12,75 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use crate::{
-    library::{FileEntry, Kind},
+    index::{Direction, FileId, FileRecord, MetaState, SortBy},
+    library::Kind,
     meta::model::{Metadata, Snapshot},
+    text::SortKey,
 };
 
 use super::{MAX_FACET_VALUES, PAGE_SIZE, Params, marked, router};
-use crate::search::{
-    live::{MetaLookup, SearchService},
-    query::MAX_QUERY_CHARS,
-    sort::{Dir, SortBy},
-};
+use crate::search::{live::SearchService, query::MAX_QUERY_CHARS};
 
-fn entry(rel: &str, size: u64) -> (PathBuf, FileEntry) {
-    let name = rel.rsplit('/').next().unwrap().to_owned();
-    (
-        PathBuf::from("/nonexistent").join(rel),
-        FileEntry {
-            kind: Kind::from_path(std::path::Path::new(&name)).unwrap(),
-            name,
-            rel: rel.into(),
-            size,
-            stamp: None,
-        },
-    )
-}
-
-fn library() -> Vec<(PathBuf, FileEntry)> {
+fn library() -> Vec<(&'static str, u64)> {
     let mut files = vec![
-        entry("pro/Sunset Studio/Talk/jane-doe-interview.mkv", 300),
-        entry("pro/Sunset Studio/Jane_Doe-Beach.Day.mp4", 900),
-        entry("pro/Night Owl/John.Doe.City.Lights.webm", 700),
-        entry("amateur/Ana/Holiday 2024/IMG_0001.jpg", 50),
-        entry("amateur/Ana/IMG_0002.jpg", 60),
-        entry("pro/Evil/<script>alert(1)</script> & \"x\".mp4", 10),
+        ("pro/Sunset Studio/Talk/jane-doe-interview.mkv", 300),
+        ("pro/Sunset Studio/Jane_Doe-Beach.Day.mp4", 900),
+        ("pro/Night Owl/John.Doe.City.Lights.webm", 700),
+        ("amateur/Ana/Holiday 2024/IMG_0001.jpg", 50),
+        ("amateur/Ana/IMG_0002.jpg", 60),
+        ("pro/Evil/<script>alert(1)</script> & \"x\".mp4", 10),
     ];
     for i in 0..130 {
-        files.push(entry(&format!("pro/Bulk/clip {i:03}.mp4"), i));
+        let rel: &'static str = format!("pro/Bulk/clip {i:03}.mp4").leak();
+        files.push((rel, i));
     }
     files
 }
 
-/// A stand-in for the metadata store: rel to (date added, metadata).
+/// What the metadata store knows: rel to (date added, metadata).
 #[derive(Default)]
-struct Meta(HashMap<String, (i64, Option<Arc<Snapshot>>)>);
-
-impl MetaLookup for Meta {
-    fn lookup(&self, rel: &str) -> Option<(i64, Option<Arc<Snapshot>>)> {
-        self.0.get(rel).cloned()
-    }
-}
+struct Meta(HashMap<String, (i64, Metadata)>);
 
 impl Meta {
     fn set(&mut self, rel: &str, added: i64, metadata: Metadata) {
-        let snapshot = Snapshot {
-            metadata,
-            ..Snapshot::default()
+        self.0.insert(rel.into(), (added, metadata));
+    }
+
+    /// The catalogue's record of a file, as the change feed delivers it.
+    fn record(&self, rel: &str, size: u64) -> FileRecord {
+        let name = rel.rsplit('/').next().unwrap();
+        let (added, meta) = match self.0.get(rel) {
+            Some((added, m)) => (
+                *added,
+                MetaState::Ready(Arc::new(Snapshot {
+                    metadata: m.clone(),
+                    ..Snapshot::default()
+                })),
+            ),
+            None => (0, MetaState::Pending),
         };
-        self.0.insert(rel.into(), (added, Some(Arc::new(snapshot))));
+        FileRecord {
+            rel: rel.into(),
+            kind: Kind::from_path(std::path::Path::new(name)).unwrap(),
+            size,
+            stamp: None,
+            added,
+            name_key: SortKey::new(name),
+            meta,
+        }
+    }
+
+    /// The whole library, with ids in [`library`] order.
+    fn load(&self) -> Vec<(FileId, Option<FileRecord>)> {
+        (0..)
+            .zip(library())
+            .map(|(id, (rel, size))| (FileId(id), Some(self.record(rel, size))))
+            .collect()
     }
 }
 
 const BEACH: &str = "pro/Sunset Studio/Jane_Doe-Beach.Day.mp4";
+const BEACH_ID: FileId = FileId(1);
 
 fn meta() -> Meta {
     let mut m = Meta::default();
@@ -97,7 +101,7 @@ fn meta() -> Meta {
 
 fn app() -> (Router, Arc<SearchService>) {
     let search = Arc::new(SearchService::default());
-    search.sync(library(), &meta());
+    search.apply(meta().load());
     (router(Arc::clone(&search)), search)
 }
 
@@ -181,9 +185,8 @@ async fn pages_with_cursors_and_fragments() {
     let mut pages = 1;
     while let Some(href) = next {
         // A file arriving between pages must not cause gaps or duplicates.
-        let mut files = library();
-        files.push(entry(&format!("pro/Bulk/clip 0{pages}a.mp4"), 1));
-        search.sync(files, &meta());
+        let rel = format!("pro/Bulk/clip 0{pages}a.mp4");
+        search.apply(vec![(FileId(1000 + pages), Some(meta().record(&rel, 1)))]);
         let (status, _, frag) = get(&app, &format!("{href}&partial=1")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!frag.contains("<html"), "fragment only");
@@ -275,10 +278,10 @@ fn params_are_lenient_and_bounded() {
     let p = Params::parse(Some("q=a&q=b&sort=bogus&dir=sideways&kind=x"));
     assert_eq!(p.q, "a");
     assert_eq!(p.sort, SortBy::Relevance);
-    assert_eq!(p.dir, Dir::Desc);
+    assert_eq!(p.dir, Direction::Desc);
     assert_eq!(p.kind, None);
     let p = Params::parse(Some("sort=name"));
-    assert_eq!(p.dir, Dir::Asc);
+    assert_eq!(p.dir, Direction::Asc);
     let many: String = (0..40).map(|i| format!("tag=t{i}&")).collect();
     let p = Params::parse(Some(&format!("{many}tag=t1&performer=+")));
     assert_eq!(p.facets.len(), MAX_FACET_VALUES);
@@ -325,7 +328,7 @@ async fn metadata_is_searched_and_edits_show_at_once() {
     let (_, _, body) = get(&app, "/search/facets?field=performer&prefix=lee").await;
     assert_eq!(body, r#"{"values":[{"count":1,"value":"Kim Lee"}]}"#);
 
-    // An edit: the store notifies, refresh reindexes that one file.
+    // An edit: the catalogue announces the changed record.
     let mut m = meta();
     m.set(
         BEACH,
@@ -335,7 +338,7 @@ async fn metadata_is_searched_and_edits_show_at_once() {
             ..Metadata::default()
         },
     );
-    search.refresh(&HashSet::from([BEACH.to_owned()]), &m);
+    search.apply(vec![(BEACH_ID, Some(m.record(BEACH, 900)))]);
     let (_, _, body) = get(&app, "/search?q=swim").await;
     assert_eq!(cards(&body).len(), 1);
     let (_, _, body) = get(&app, "/search?q=waves").await;
@@ -365,7 +368,7 @@ fn reports_sync_status() {
     };
     let search = SearchService::new(Arc::new(ManualClock::at_secs(100)));
     assert_eq!(search.status(), TaskStatus::Idle);
-    assert_eq!(search.sync(library(), &meta()), 136);
+    assert_eq!(search.apply(meta().load()), 136);
     assert!(matches!(
         search.status(),
         TaskStatus::Finished {
@@ -374,6 +377,6 @@ fn reports_sync_status() {
         }
     ));
     // Nothing changed: no run is recorded.
-    assert_eq!(search.sync(library(), &meta()), 0);
+    assert_eq!(search.apply(Vec::new()), 0);
     assert!(search.detail().unwrap().starts_with("136 files"));
 }

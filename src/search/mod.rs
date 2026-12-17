@@ -9,7 +9,7 @@
 //!                                   ▼
 //!                       BM25F-lite + nucleo bonus (or nucleo fallback)
 //!                                   ▼
-//!                      RankKey order ──▶ page + cursor ──▶ highlight
+//!                  catalogue Position order ──▶ page + cursor ──▶ highlight
 //! ```
 //!
 //! The index stores ids, folded terms and facet labels only. Text for

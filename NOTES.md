@@ -89,10 +89,11 @@ src/views.rs              maud templates + URL/size helpers
 - `AppState { lib, thumbs, meta, policy }`.
 - Whole router is wrapped in `security::host_guard` (421 unless Host is an IP literal, `localhost`/`*.localhost`, or in `ALLOWED_HOSTS`: DNS-rebinding defence) and `security::response_headers` (`nosniff`, `frame-ancestors 'none'`).
 - `prune_caches` runs `janitor::run` at startup and hourly (see janitor.rs below).
-- Routes: `/`, `/static/style.css`, `/pro`, `/pro/{*path}`, `/amateur`, `/amateur/{*path}`, `/view/{*path}`, `/file/{*path}`, `/download/{*path}`, `/thumb/{*path}`, `/preview/{*path}` (video grid thumbnail, animated WebP), `/static/preview.js`; fallback = 404 page.
+- Routes: `/`, `/static/style.css`, `/pro`, `/pro/{*path}`, `/amateur`, `/amateur/{*path}`, `/view/{*path}`, `/file/{*path}`, `/download/{*path}`, `/thumb/{*path}`, `/preview/{*path}` (video grid thumbnail, animated WebP), `/static/preview.js`, `/static/scroll.js`; fallback = 404 page. `router(state)` builds the whole app, so `src/route_tests.rs` drives it with `oneshot` against a temporary library.
 - Handlers use `blocking()` (`spawn_blocking`) for synchronous file validation/metadata;
   catalogue reads are in-memory, while directory scans run on the dedicated index worker.
-- `browse()` shared by the four section routes; `?kind=video|photo` parsed manually from `RawQuery` (no serde dependency).
+- `browse()` shared by the four section routes. Query (parsed manually from `RawQuery`; unknown values fall back to defaults): `sort=name|added|released|size`, `dir=asc|desc` (default asc for name, desc otherwise), `folders=first|last|mixed`, `kind=video|photo`, `after=<cursor>` (base64url, bound to its order; malformed or foreign → 400), `partial=1` (only the cards plus the next `a.more[data-next]` link, for `static/scroll.js`). 60 cards per page; without JS the next link is a plain full page.
+- Index (`src/index.rs` + `src/index/`): `FileTable` (one `FileRecord` per file, stable `FileId` while the path is unchanged), folder nodes with ids pre-sorted by name/added/size and cached count, cover, newest, total size; `ChangeFeed` publishes Added/Removed/Changed batches with generations; `page.rs` has orders, positions and cursors (pages never repeat or skip items that exist throughout). Names sort by `text::SortKey` (ICU collation, numeric).
 - `view()` builds the item page incl. prev/next siblings from the cached directory
   files; the selected media file and its size are still checked on disk.
 - `/file` = inline; `/download` = same plus `Content-Disposition: attachment; filename="<ascii fallback>"; filename*=UTF-8''<pct-encoded>`.
@@ -168,21 +169,18 @@ Use only synthetic/placeholder media when testing in a chat sandbox.
 ## 7. Known limitations
 
 - No authentication or age gate. Binds to localhost by default. **Put it behind a reverse proxy with auth before exposing it.**
-- No pagination (very large folders render everything; thumbnails are `loading="lazy"`).
-- No search.
 - Initial indexing blocks server startup; index state lives only in process memory. A large or unavailable media root can delay or prevent startup.
 - Network mounts may not emit usable `notify` events; otherwise missed changes may remain invisible until the hourly reconciliation. The watcher is not automatically recreated if it stops working.
 - Full reconciliation walks the tree and reads metadata; it does not reuse unchanged subtree scans. File-serving routes still validate the requested file on disk.
 - The watcher and background worker do not guarantee instant updates or detect every transient change. Symlink loops are bounded by depth, not tracked by inode/device.
-- Filename sort is plain case-insensitive, not natural (`file10` sorts before `file2`).
 - Home page has no "latest additions".
-- Thumbnail and indexing tests exist (pure in-memory tests plus a few filesystem-backed index tests); no HTTP route integration tests yet.
+- Thumbnail and indexing tests exist (pure in-memory tests, proptest model tests, a few filesystem-backed index tests) plus HTTP route tests for browsing; no real filesystem-notification integration tests yet.
 
 ## 8. Roadmap (suggested order)
 
 1. **Auth** (HTTP basic auth via a tower layer, or login page + sessions) — next step discussed.
-2. Natural sort; pagination for big folders.
-3. Search (by studio/person/filename).
+2. ~~Natural sort; pagination for big folders.~~ Done (cursor paging with infinite scroll).
+3. ~~Search (by studio/person/filename).~~ Done (`/search`, plan steps 6+7).
 4. Improve the existing in-memory index if profiling warrants it (watcher recovery, reconciliation efficiency, and network-mount behavior); do not reintroduce per-request scans.
 5. Latest-additions row on the home page.
 6. HTTP route and real filesystem-notification integration tests (axum `Router` + `tower::ServiceExt::oneshot`, temporary media library).
@@ -216,7 +214,11 @@ Metadata is never read on request (2026-12-17). Pages and the API look files up 
 record for its current stamp is "pending" (the item page says so and nudges the worker; `GET /api/meta` is 503),
 a read error is "unreadable" (shown on the item page, 422) and retried when the file changes or a scan is
 triggered by hand. Date added = birth time (else mtime) when first seen under that path, carried over by edits.
-Until the catalogue's change feed exists, `follow_library` in main.rs diffs the index against the store every 10 s.
+`Library::follow_metadata` connects the two: the catalogue's change feed sends `Seen`/`Gone` to the worker, and every
+store change updates the catalogue's `FileRecord.meta` and `added` (release-date and date-added sorting). The index
+seeds date added for new files from `MetaCache::added`. Search (`SearchService::follow`) indexes the catalogue's
+records by `FileId` and follows the same change feed, so files, edits and finished reads reach search without polling;
+it pages with the catalogue's `SortBy`/`Direction`/`Cursor` (keys built in the requested direction, names A to Z on ties).
 
 Decisions (owner-approved unless marked): MP4 + MKV only; photos via XMP (EXIF/PNG text are read-only fallbacks);
 the original is never modified (edits patch a staged copy, then rename); per-path locks were removed on request (the rename is the atomic step; etag + a stamp check right before it catch concurrent edits, with a microsecond window left between that check and the rename); libraries only (mp4ameta for MP4 *reading*, own MP4 `ilst` patcher for writing, mkv-element + own EBML layer, xmpkit, mp4parse, webp, kamadak-exif);

@@ -18,7 +18,11 @@ use axum::{
 use maud::{Html, html};
 use serde_json::json;
 
-use crate::{library::Kind, views};
+use crate::{
+    index::{Cursor, Direction, SortBy},
+    library::Kind,
+    views,
+};
 
 use super::{
     analyze::truncate_chars,
@@ -26,7 +30,7 @@ use super::{
     index::{Facet, Filters, Highlighter, Request},
     live::SearchService,
     query::{MAX_QUERY_CHARS, Query},
-    sort::{Cursor, Dir, SortBy},
+    sort,
 };
 
 /// Cards per page (plan: 60 per batch).
@@ -88,7 +92,7 @@ async fn asset(mime: &'static str, body: &'static str) -> Response {
 pub struct Params {
     pub q: String,
     pub sort: SortBy,
-    pub dir: Dir,
+    pub dir: Direction,
     pub kind: Option<Kind>,
     pub from: String,
     pub to: String,
@@ -105,7 +109,7 @@ impl Params {
         let mut p = Params {
             q: String::new(),
             sort: SortBy::Relevance,
-            dir: SortBy::Relevance.default_dir(),
+            dir: SortBy::Relevance.default_direction(),
             kind: None,
             from: String::new(),
             to: String::new(),
@@ -120,8 +124,8 @@ impl Params {
         for (k, v) in form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
             match &*k {
                 "q" if p.q.is_empty() => p.q = truncate_chars(&v, MAX_QUERY_CHARS).to_owned(),
-                "sort" => p.sort = SortBy::from_param(&v).unwrap_or(p.sort),
-                "dir" => dir = Dir::from_param(&v),
+                "sort" => p.sort = SortBy::parse(&v).unwrap_or(p.sort),
+                "dir" => dir = Direction::parse(&v),
                 "kind" => {
                     p.kind = match &*v {
                         "video" => Some(Kind::Video),
@@ -149,7 +153,7 @@ impl Params {
                 }
             }
         }
-        p.dir = dir.unwrap_or_else(|| p.sort.default_dir());
+        p.dir = dir.unwrap_or_else(|| p.sort.default_direction());
         p
     }
 
@@ -170,8 +174,8 @@ impl Params {
     pub fn to_query(&self, after: Option<&str>, with_filters: bool) -> String {
         let mut s = form_urlencoded::Serializer::new(String::new());
         s.append_pair("q", &self.q);
-        s.append_pair("sort", self.sort.param());
-        s.append_pair("dir", self.dir.param());
+        s.append_pair("sort", self.sort.as_str());
+        s.append_pair("dir", self.dir.as_str());
         if with_filters {
             if let Some(k) = self.kind {
                 s.append_pair("kind", if k == Kind::Video { "video" } else { "photo" });
@@ -235,7 +239,7 @@ fn run(search: &SearchService, params: &Params, query: &Query) -> Results {
     let after = params
         .after
         .as_deref()
-        .and_then(|a| Cursor::decode(a, params.sort, params.dir));
+        .and_then(|a| Cursor::decode(a, sort::order(params.sort, params.dir)).ok());
     let guard = search.read();
     let page = guard.index.search(
         &guard.source,
@@ -381,12 +385,12 @@ fn form(p: &Params) -> Html {
                     autocomplete="off" aria-label="Search" autofocus[p.q.is_empty()];
                 select name="sort" aria-label="Sort by" {
                     @for s in SortBy::ALL {
-                        option value=(s.param()) selected[p.sort == s] { (s.label()) }
+                        option value=(s.as_str()) selected[p.sort == s] { (s.label()) }
                     }
                 }
                 select name="dir" aria-label="Direction" {
-                    option value="desc" selected[p.dir == Dir::Desc] { "Descending" }
-                    option value="asc" selected[p.dir == Dir::Asc] { "Ascending" }
+                    option value="desc" selected[p.dir == Direction::Desc] { "Descending" }
+                    option value="asc" selected[p.dir == Direction::Asc] { "Ascending" }
                 }
                 button type="submit" { "Search" }
             }

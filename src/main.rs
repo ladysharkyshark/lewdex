@@ -20,6 +20,9 @@ mod text;
 mod thumbs;
 mod views;
 
+#[cfg(test)]
+mod route_tests;
+
 use std::{
     path::{Path as FsPath, PathBuf},
     sync::Arc,
@@ -40,7 +43,7 @@ use tower_http::services::ServeFile;
 use tracing_subscriber::EnvFilter;
 
 use clock::{Clock, SystemClock};
-use library::{AMATEUR, FileEntry, Kind, Library, PRO};
+use library::{AMATEUR, Kind, Library, PRO};
 use meta::{
     api::ApiState,
     auth::Policy,
@@ -90,7 +93,7 @@ async fn main() -> std::io::Result<()> {
     // The metadata store loads before the library's first scan, so date
     // added is known as soon as there is anything to sort.
     let meta = Arc::new(MetaStore::new(&cache_dir, Arc::clone(&clock))?.with_stager(stager));
-    let lib = Arc::new(Library::new(media_root, &clock)?);
+    let lib = Arc::new(Library::with_metadata(media_root, &clock, meta.cache())?);
     let listing = Arc::clone(&lib);
     let files: FileList = Arc::new(move || {
         listing
@@ -104,6 +107,7 @@ async fn main() -> std::io::Result<()> {
         Arc::new(FsReader),
         files,
     )?);
+    lib.follow_metadata(&metadata)?;
     let state = AppState {
         lib,
         thumbs: Arc::new(Thumbs::new(cache_dir.join("thumbs"), embedded)?),
@@ -112,17 +116,28 @@ async fn main() -> std::io::Result<()> {
         policy: Policy::from_env(&bind),
     };
     let search = Arc::new(search::live::SearchService::new(Arc::clone(&clock)));
-    search::live::keep_synced(
-        Arc::clone(&state.lib),
-        Arc::clone(state.meta.cache()),
-        Arc::clone(&search),
-    );
+    search.follow(&state.lib)?;
     let registry = Arc::new(task_registry(&state, &search));
     tokio::spawn(Arc::clone(&registry).publish_while_watched(STATUS_POLL));
     tracing::info!(editing = state.policy.editing, "metadata editing");
     views::enable_status_panel(meta::auth::Principal::Anonymous.can_manage_tasks(&state.policy));
     tokio::spawn(prune_caches(state.clone()));
-    tokio::spawn(follow_library(state.clone()));
+    let app = router(state, registry, search);
+
+    let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
+        tracing::error!(address = %bind, error = %e, "failed to bind listener");
+        e
+    })?;
+    tracing::info!("listening on http://{bind}");
+    axum::serve(listener, app).await
+}
+
+/// Every route, with the security layers.
+fn router(
+    state: AppState,
+    registry: Arc<TaskRegistry>,
+    search: Arc<search::live::SearchService>,
+) -> Router {
     let api = meta::api::router(ApiState {
         lib: Arc::clone(&state.lib),
         store: Arc::clone(&state.meta),
@@ -132,8 +147,7 @@ async fn main() -> std::io::Result<()> {
         registry,
         policy: state.policy.clone(),
     });
-
-    let app = Router::new()
+    Router::new()
         .route("/", get(home))
         .route("/static/style.css", get(css))
         .route("/pro", get(pro_root))
@@ -148,6 +162,7 @@ async fn main() -> std::io::Result<()> {
         .route("/static/editor.js", get(editor_js))
         .route("/static/preview.js", get(preview_js))
         .route("/static/status.js", get(status_js))
+        .route("/static/browse.js", get(browse_js))
         .fallback(|| async { not_found() })
         .with_state(state)
         .merge(api)
@@ -157,14 +172,7 @@ async fn main() -> std::io::Result<()> {
             security::AllowedHosts::from_env(),
             security::host_guard,
         ))
-        .layer(middleware::from_fn(security::response_headers));
-
-    let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
-        tracing::error!(address = %bind, error = %e, "failed to bind listener");
-        e
-    })?;
-    tracing::info!("listening on http://{bind}");
-    axum::serve(listener, app).await
+        .layer(middleware::from_fn(security::response_headers))
 }
 
 /// Every background task, in the order the status panel lists them.
@@ -192,33 +200,6 @@ async fn prune_caches(app: AppState) {
             Arc::clone(&app.meta),
         );
         blocking(move || janitor::run(&lib, &thumbs, &meta)).await;
-    }
-}
-
-/// How often [`follow_library`] compares the library with the metadata store.
-const FOLLOW_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Feeds the metadata pass the library's changes: every few seconds, the
-/// files whose stamp the store doesn't describe yet, and the records of files
-/// that went away. A memory-only comparison; nothing is read here.
-///
-/// Stands in for the catalogue's change feed, which replaces it.
-async fn follow_library(app: AppState) {
-    let mut every = tokio::time::interval(FOLLOW_EVERY);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    every.tick().await; // the worker's startup scan covers the first round
-    loop {
-        every.tick().await;
-        let (lib, worker) = (Arc::clone(&app.lib), Arc::clone(&app.metadata));
-        blocking(move || {
-            let files: Vec<_> = lib
-                .files()
-                .into_iter()
-                .map(|(path, f)| (f.rel, path, f.stamp))
-                .collect();
-            worker.sync_with(&files);
-        })
-        .await;
     }
 }
 
@@ -277,6 +258,13 @@ async fn status_js() -> impl IntoResponse {
     )
 }
 
+async fn browse_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../static/browse.js"),
+    )
+}
+
 async fn preview_js() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
@@ -305,46 +293,75 @@ async fn amateur_sub(
     browse(app, format!("{AMATEUR}/{sub}"), q).await
 }
 
-fn parse_kind(query: Option<&str>) -> Option<Kind> {
-    match query?.split('&').find_map(|kv| kv.strip_prefix("kind="))? {
-        "video" => Some(Kind::Video),
-        "photo" => Some(Kind::Photo),
-        _ => None,
+/// Browse settings from a raw query string. Unknown or repeated values fall
+/// back to the defaults (the last occurrence wins); only a malformed or
+/// foreign cursor is an error.
+fn parse_browse(
+    query: Option<&str>,
+) -> Result<(views::BrowseQuery, Option<index::Position>, bool), index::BadCursor> {
+    let (mut sort, mut dir, mut folders, mut kind, mut after, mut partial) =
+        (None, None, None, None, None, false);
+    for pair in query.unwrap_or("").split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "sort" => sort = index::SortBy::parse(value),
+            "dir" => dir = index::Direction::parse(value),
+            "folders" => folders = index::FolderPlacement::parse(value),
+            "kind" => {
+                kind = match value {
+                    "video" => Some(Kind::Video),
+                    "photo" => Some(Kind::Photo),
+                    _ => None,
+                }
+            }
+            "after" if !value.is_empty() => after = Some(value),
+            "partial" => partial = value == "1",
+            _ => {}
+        }
     }
+    // Relevance needs a query; browsing has none.
+    let sort = sort
+        .filter(|s| *s != index::SortBy::Relevance)
+        .unwrap_or_default();
+    let order = index::Order {
+        sort,
+        dir: dir.unwrap_or_else(|| sort.default_direction()),
+        folders: folders.unwrap_or_default(),
+    };
+    let after = after
+        .map(|c| index::Cursor::decode(c, order).map(|c| c.position))
+        .transpose()?;
+    Ok((views::BrowseQuery { order, kind }, after, partial))
 }
 
 async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
-    let filter = parse_kind(query.as_deref());
+    let Ok((browse, after, partial)) = parse_browse(query.as_deref()) else {
+        tracing::debug!(path = %rel, "rejected browse cursor");
+        return (StatusCode::BAD_REQUEST, "Invalid or outdated page link.").into_response();
+    };
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
-    let Some(listing) = blocking(move || lib.list(&r)).await else {
+    let request = index::PageRequest {
+        order: browse.order,
+        kind: browse.kind,
+        after,
+        limit: views::PAGE_SIZE,
+    };
+    let Some(page) = blocking(move || lib.page(&r, &request)).await else {
         tracing::debug!(path = %rel, "browse directory unavailable");
         return not_found();
     };
-
-    let n_videos = listing
-        .files
-        .iter()
-        .filter(|f| f.kind == Kind::Video)
-        .count();
-    let n_photos = listing.files.len() - n_videos;
-    let files: Vec<FileEntry> = listing
-        .files
-        .iter()
-        .filter(|f| filter.is_none_or(|k| f.kind == k))
-        .cloned()
-        .collect();
-
-    tracing::debug!(path = %rel, ?filter, directories = listing.dirs.len(), photos = n_photos, videos = n_videos, shown = files.len(), "directory listed");
-    views::browse(&views::Browse {
+    tracing::debug!(path = %rel, ?browse, partial, shown = page.items.len(), more = page.next.is_some(), "directory listed");
+    let view = views::Browse {
         rel: rel.trim_matches('/'),
-        dirs: &listing.dirs,
-        files: &files,
-        n_videos,
-        n_photos,
-        filter,
-    })
-    .into_response()
+        page: &page,
+        query: browse,
+    };
+    if partial {
+        views::browse_items(&view).into_response()
+    } else {
+        views::browse(&view).into_response()
+    }
 }
 
 async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response {
