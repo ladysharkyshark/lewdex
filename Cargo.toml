@@ -1,34 +1,12 @@
-[package]
-name = "pornvault"
-version = "0.1.0"
+[workspace]
+members = ["."]
+resolver = "3"
+
+[workspace.package]
 edition = "2024"
 license = "Unlicense"
 
-[dependencies]
-axum = "0.8.9"
-image = "0.25.10"
-notify = "8.2"
-maud = { version = "0.28.0", features = ["axum"] }
-percent-encoding = "2.3.2"
-tokio = { version = "1.54.2", features = ["full"] }
-tower = "0.5.3"
-tower-http = { version = "0.7.1", features = ["fs"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-serde = { version = "1.0.230", features = ["derive", "rc"] }
-serde_json = "1.0.157"
-mp4ameta = "0.13.0"
-mkv-element = "0.4.0"
-xmpkit = "0.1.6"
-matroska = "0.30.1"
-mp4parse = "0.17.0"
-kamadak-exif = "0.6.2"
-webp = "0.3.1"
-flate2 = "1.1.11"
-reflink-copy = "0.1.34"
-rustix = { version = "1.1.6", features = ["fs"] }
-
-[lints.rust]
+[workspace.lints.rust]
 explicit_outlives_requirements = "warn"
 trivial_casts = "warn"
 unexpected_cfgs = "deny"
@@ -38,7 +16,7 @@ rust_2021_compatibility        = { level = "deny", priority = -1 }
 rust_2024_compatibility        = { level = "deny", priority = -1 }
 trivial_numeric_casts = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 too_many_lines = "allow"
 too_many_arguments = "allow"
 len_without_is_empty = "allow"
@@ -75,3 +53,36 @@ field_scoped_visibility_modifiers = "deny"
 iter_with_drain = "deny"
 missing_fields_in_debug = "deny"
 or_fun_call = "deny"
+
+[package]
+name = "pornvault"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = "0.8.9"
+image = "0.25.10"
+notify = "8.2"
+maud = { version = "0.28.0", features = ["axum"] }
+percent-encoding = "2.3.2"
+tokio = { version = "1.54.2", features = ["full"] }
+tower = "0.5.3"
+tower-http = { version = "0.7.1", features = ["fs"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = "1.0.157"
+mp4ameta = "0.13.0"
+mkv-element = "0.4.0"
+xmpkit = "0.1.6"
+matroska = "0.30.1"
+mp4parse = "0.17.0"
+kamadak-exif = "0.6.2"
+webp = "0.3.1"
+flate2 = "1.1.11"
+reflink-copy = "0.1.34"
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[lints]
+workspace = true
