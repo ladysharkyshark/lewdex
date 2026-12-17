@@ -7,11 +7,19 @@ use crate::{Error, Result, add};
 /// A run of output bytes: either literal, or copied verbatim from the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Piece {
+    /// These bytes, as they are.
     Bytes(Vec<u8>),
-    Src { start: u64, len: u64 },
+    /// `len` bytes of the source, starting at offset `start`.
+    Src {
+        /// Offset of the first byte in the source.
+        start: u64,
+        /// Number of bytes.
+        len: u64,
+    },
 }
 
 impl Piece {
+    /// Number of output bytes this piece stands for.
     pub fn len(&self) -> u64 {
         match self {
             Piece::Bytes(b) => b.len() as u64,
@@ -57,6 +65,8 @@ pub(crate) fn for_each_chunk<R: Read + Seek + ?Sized>(
 
 /// The complete output of an edit, as literal bytes and ranges of the source.
 ///
+/// See [Executing a plan](crate#executing-a-plan) for how to carry one out.
+///
 /// Built by [`mp4::plan`](crate::mp4::plan) and [`mkv::plan`](crate::mkv::plan).
 /// Pieces are normalised on construction: empty pieces are dropped, and
 /// neighbours that continue each other (literal bytes after literal bytes, a
@@ -70,8 +80,37 @@ pub struct Plan {
 
 impl Plan {
     /// A plan from `pieces`, where `src_len` is the length of the source the
-    /// `Src` pieces refer to. Fails with [`Error::InvalidEdit`] if a source
-    /// range does not lie inside the source, or the output length overflows.
+    /// `Src` pieces refer to. The pieces are normalised as described on
+    /// [`Plan`].
+    ///
+    /// The writers in this crate build their plans with this; it is public so
+    /// that other code can describe outputs in the same form (and so tests can
+    /// build plans by hand).
+    ///
+    /// ```
+    /// use tagpatch::{Piece, Plan};
+    ///
+    /// let plan = Plan::new(
+    ///     vec![
+    ///         Piece::Src { start: 0, len: 4 },
+    ///         Piece::Bytes(b"new".to_vec()),
+    ///         Piece::Src { start: 7, len: 3 },
+    ///     ],
+    ///     10,
+    /// )?;
+    /// assert!(plan.is_in_place());
+    /// assert_eq!(plan.patches().collect::<Vec<_>>(), [(4, &b"new"[..])]);
+    ///
+    /// let mut out = Vec::new();
+    /// plan.write_to(&mut std::io::Cursor::new(b"0123456789"), &mut out)?;
+    /// assert_eq!(out, b"0123new789");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidEdit`] if a source range does not lie inside the
+    /// source, or the output length does not fit in a `u64`.
     pub fn new(pieces: Vec<Piece>, src_len: u64) -> Result<Plan> {
         // From here on the output length fits in a u64, which is what lets
         // `len`, `is_in_place` and `patches` use plain (saturating) sums.
@@ -107,6 +146,7 @@ impl Plan {
         })
     }
 
+    /// The normalised pieces, in output order.
     pub fn pieces(&self) -> &[Piece] {
         &self.pieces
     }
@@ -141,6 +181,10 @@ impl Plan {
     }
 
     /// Every literal piece with its offset in the output.
+    ///
+    /// For an in-place plan these are exactly the bytes that differ from the
+    /// source (or lie past its end); for any other plan they are of little use
+    /// on their own.
     pub fn patches(&self) -> impl Iterator<Item = (u64, &[u8])> {
         self.pieces
             .iter()
@@ -159,7 +203,18 @@ impl Plan {
     ///
     /// `src` must be the file the plan was made from; its length is checked so a
     /// source that changed size since planning is refused instead of producing a
-    /// short or garbled output.
+    /// short or garbled output. `w` is not flushed or synced.
+    ///
+    /// `w` must not write to the source itself: the output can overwrite data
+    /// that later pieces still read. Use [`patches`](Self::patches) to edit in place.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error from `src` or `w`; an error of kind
+    /// [`Other`](io::ErrorKind::Other) if the length of `src` is not
+    /// [`source_len`](Self::source_len), and of kind
+    /// [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) if it ends early anyway.
+    /// After an error, `w` holds part of the output.
     pub fn write_to<R: Read + Seek + ?Sized, W: Write + ?Sized>(
         &self,
         src: &mut R,

@@ -22,7 +22,9 @@ pub const WRITE_LEVEL: u64 = 50;
 /// What a `Targets` element points at.
 #[derive(Debug, Default, Clone)]
 pub struct Target {
+    /// `TargetTypeValue` (50 when missing, the Matroska default).
     pub level: u64,
+    /// Every `TagTrackUID`.
     pub track_uids: Vec<u64>,
     /// Any Edition / Chapter / Attachment UID present.
     pub other_uids: bool,
@@ -76,16 +78,24 @@ fn simple_tags(tag_body: &[u8]) -> Simple {
 /// A tag's top-level SimpleTags: `(UPPER-CASED NAME, string value)`.
 type Simple = Vec<(String, Option<String>)>;
 
-/// Everything the loader wants from the file's Tags elements.
-#[derive(Default)]
+/// Collects tags from the bodies of a file's `Tags` elements.
+///
+/// Feed it every `Tags` body with [`add_tags_body`](Self::add_tags_body)
+/// (a file may have several), then take the result with
+/// [`into_values`](Self::into_values). Malformed parts are skipped: reading
+/// tags is best-effort and never fails.
+#[derive(Debug, Default, Clone)]
 pub struct TagsRead {
     /// Global tags, in file order, with their level.
     globals: Vec<(u64, Simple)>,
-    /// `BPS` statistics tags per track UID.
+    /// `BPS` statistics tags per track UID (the bitrate that muxers such as
+    /// mkvmerge store in a tag aimed at one track).
     pub track_bps: HashMap<u64, u64>,
 }
 
 impl TagsRead {
+    /// Adds the tags of one `Tags` element body (a leading CRC-32 is
+    /// skipped, not checked).
     pub fn add_tags_body(&mut self, body: &[u8]) {
         let (_, body) = ebml::strip_crc(body);
         let Ok(kids) = scan_slice(body) else { return };
@@ -290,6 +300,8 @@ fn set_key(parts: &mut Vec<Part>, key: &str, values: Option<&[String]>) -> Res<(
 /// What to do to the global tags of a file.
 ///
 /// Keys are Matroska tag names; they are compared and written upper-cased.
+/// The last call for a key wins: `set` after `clear` sets, `clear` after `set`
+/// clears.
 #[derive(Debug, Default, Clone)]
 pub struct TagEdit {
     /// `(KEY, values)` written to the level-50 global tag, in order.
@@ -331,6 +343,7 @@ impl TagEdit {
         self
     }
 
+    /// Whether the edit sets and clears nothing.
     pub fn is_empty(&self) -> bool {
         self.sets.is_empty() && self.clears.is_empty()
     }

@@ -3,7 +3,12 @@ name = "tagpatch"
 version = "0.1.0"
 description = "Edit MP4 (ilst) and Matroska tags and attachments without re-muxing, as byte-level patch plans"
 edition.workspace = true
+rust-version = "1.88"
 license.workspace = true
+readme = "README.md"
+keywords = ["mp4", "matroska", "mkv", "metadata", "tags"]
+categories = ["multimedia::video", "multimedia::audio", "parser-implementations"]
+include = ["/src", "/examples", "/tests", "/doc", "/README.md", "/CHANGELOG.md"]
 publish = false
 
 [dependencies]
