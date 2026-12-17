@@ -13,9 +13,11 @@
 
 mod fold;
 mod sort;
+mod token;
 
 pub use fold::TextFold;
 pub use sort::SortKey;
+pub use token::{FilenameTokenizer, Token, Tokenizer, WordTokenizer};
 
 #[cfg(test)]
 mod tests;
