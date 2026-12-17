@@ -77,7 +77,9 @@ async fn main() -> std::io::Result<()> {
         .route("/file/{*path}", get(file))
         .route("/download/{*path}", get(download))
         .route("/thumb/{*path}", get(thumb))
+        .route("/preview/{*path}", get(preview))
         .route("/static/editor.js", get(editor_js))
+        .route("/static/preview.js", get(preview_js))
         .fallback(|| async { not_found() })
         .with_state(state)
         .merge(api);
@@ -135,6 +137,13 @@ async fn editor_js() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         include_str!("../static/editor.js"),
+    )
+}
+
+async fn preview_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../static/preview.js"),
     )
 }
 
@@ -334,6 +343,27 @@ async fn thumb(State(app): State<AppState>, Path(rel): Path<String>, req: Reques
     };
     let Some(cached) = cached else {
         tracing::debug!(path = %path.display(), "thumbnail unavailable");
+        return not_found();
+    };
+    let mut resp = serve_path(&cached, req).await;
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    resp
+}
+
+/// Animated WebP preview of a video (see `thumbs`). 404 until the background
+/// job has made it; the client then keeps showing the static thumbnail.
+async fn preview(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
+    let lib = Arc::clone(&app.lib);
+    let r = rel.clone();
+    let Some((path, Kind::Video)) = blocking(move || lib.media_file(&r)).await else {
+        tracing::debug!(path = %rel, "preview source unavailable");
+        return not_found();
+    };
+    let Some(cached) = app.thumbs.animated(&path).await else {
+        tracing::debug!(path = %path.display(), "animated preview not ready");
         return not_found();
     };
     let mut resp = serve_path(&cached, req).await;

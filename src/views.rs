@@ -58,6 +58,7 @@ pub fn page(title: &str, body: Html) -> Html {
                 meta name="rating" content="RTA-5042-1996-1400-1577-RTA";
                 title { (title) " · PornVault" }
                 link rel="stylesheet" href="/static/style.css";
+                script type="module" src="/static/preview.js" {}
             }
             body {
                 header.top {
@@ -129,7 +130,8 @@ fn crumbs(rel: &str, tail: Option<&str>) -> Html {
 fn card(href: &str, thumb_rel: Option<&str>, title: &str, sub: &str, video: bool) -> Html {
     html! {
         a.card href=(href) {
-            div.thumb {
+            // Video cards play their animated preview on hover (static/preview.js).
+            div.thumb data-preview=[thumb_rel.filter(|_| video).map(|rel| url("/preview", rel))] {
                 @if let Some(rel) = thumb_rel {
                     // A failed thumbnail just leaves the striped placeholder showing.
                     img src=(url("/thumb", rel)) loading="lazy" alt="";
@@ -880,6 +882,19 @@ mod tests {
         let out = render(Kind::Photo, Some(&snap), true);
         assert!(out.contains("data-prov-for=\"title\" hidden"));
         assert!(out.contains("(fallback)"));
+    }
+
+    #[test]
+    fn only_video_cards_get_a_preview() {
+        let video = card("/view/a", Some("pro/S/a b.mp4"), "a", "", true).into_string();
+        assert!(
+            video.contains(r#"data-preview="/preview/pro/S/a%20b.mp4""#),
+            "{video}"
+        );
+        let photo = card("/view/p", Some("pro/S/p.jpg"), "p", "", false).into_string();
+        assert!(!photo.contains("data-preview"), "{photo}");
+        let empty = card("/view/v", None, "v", "", true).into_string();
+        assert!(!empty.contains("data-preview"), "{empty}");
     }
 
     #[test]

@@ -114,6 +114,25 @@ impl Thumbs {
         Self::cache_path_for(dir, false, src, Kind::Video, Some(ANIM_KEY_TAG), "webp")
     }
 
+    /// The cached animated preview of a video, or `None` if it isn't ready
+    /// yet; in that case its generation is queued (if it isn't already), so a
+    /// later request finds it.
+    pub async fn animated(&self, src: &Path) -> Option<PathBuf> {
+        let (s, dir) = (src.to_owned(), self.dir.clone());
+        let out = tokio::task::spawn_blocking(move || Self::anim_path(&dir, &s))
+            .await
+            .ok()??;
+        let probe = out.clone();
+        if tokio::task::spawn_blocking(move || probe.is_file())
+            .await
+            .ok()?
+        {
+            return Some(out);
+        }
+        self.queue_animated(src);
+        None
+    }
+
     /// Starts generating the animated preview of `src` in the background
     /// unless it is cached or already queued. Returns immediately.
     fn queue_animated(&self, src: &Path) {
