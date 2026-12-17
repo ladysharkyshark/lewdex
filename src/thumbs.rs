@@ -17,19 +17,18 @@
 //!   spaced clips follow, which the client plays on hover.
 
 use std::{
-    collections::{BTreeMap, hash_map::DefaultHasher},
+    collections::BTreeMap,
     ffi::OsString,
-    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use image::ImageDecoder;
 use tokio::{process::Command, sync::Semaphore};
 
-use crate::library::Kind;
+use crate::{cachekey::Key, library::Kind, meta::model::Stamp};
 
 const THUMB_PX: u32 = 480;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
@@ -103,8 +102,7 @@ impl Thumbs {
     }
 
     #[cfg(test)]
-    /// Cache file for `src`. The still keys are unchanged from before the
-    /// animated variant existed, so upgrading keeps the existing cache.
+    /// Cache file for `src`.
     fn cache_path(&self, src: &Path, kind: Kind, variant: Variant, cover: bool) -> Option<PathBuf> {
         cache_path(&self.dir, self.embedded, src, kind, variant, cover)
     }
@@ -319,37 +317,44 @@ fn cache_path(
     let meta = std::fs::metadata(src).map_err(|e| {
         tracing::warn!(path = %src.display(), error = %e, "cannot read thumbnail source metadata");
     }).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    let mut h = DefaultHasher::new();
-    src.hash(&mut h);
-    mtime.hash(&mut h);
-    meta.len().hash(&mut h);
-    // Changing the strategy (or toggling embedded covers) must not keep
-    // serving thumbnails made the old way. A stored cover lives in the
-    // file, so editing it changes mtime/size and with them the key.
-    let ext = match (variant, cover) {
-        (Variant::Still, true) => {
-            COVER_KEY_TAG.hash(&mut h);
-            "jpg"
-        }
-        (Variant::Still, false) => {
-            if kind == Kind::Video {
-                (VIDEO_CACHE_VERSION, embedded).hash(&mut h);
-            }
-            "jpg"
-        }
-        (Variant::Animated, cover) => {
-            (ANIM_KEY_TAG, cover, embedded).hash(&mut h);
-            "webp"
-        }
-    };
-    Some(dir.join(format!("{:016x}.{ext}", h.finish())))
+    let stamp = Stamp::of(&meta)?;
+    Some(dir.join(file_name(src, stamp, kind, variant, cover, embedded)))
 }
+
+/// The cache file name for one thumbnail of `src` as it is at `stamp`
+/// (mtime and size: replacing or editing the file changes the name).
+/// Changing the strategy (or toggling embedded covers) must not keep serving
+/// thumbnails made the old way, so those are part of it too. A stored cover
+/// lives in the file, so editing it changes the stamp as well.
+pub fn file_name(
+    src: &Path,
+    stamp: Stamp,
+    kind: Kind,
+    variant: Variant,
+    cover: bool,
+    embedded: bool,
+) -> String {
+    let key = Key::new("thumb")
+        .os_str(src.as_os_str())
+        .i64(stamp.mtime_ns)
+        .u64(stamp.size);
+    let (key, ext) = match (variant, cover) {
+        (Variant::Still, true) => (key.str(COVER_KEY_TAG), "jpg"),
+        (Variant::Still, false) if kind == Kind::Video => (
+            key.str("video")
+                .u64(VIDEO_CACHE_VERSION.into())
+                .u64(embedded.into()),
+            "jpg",
+        ),
+        (Variant::Still, false) => (key.str("photo"), "jpg"),
+        (Variant::Animated, cover) => (
+            key.str(ANIM_KEY_TAG).u64(cover.into()).u64(embedded.into()),
+            "webp",
+        ),
+    };
+    format!("{}.{ext}", key.finish())
+}
+
 fn photo_thumb(src: &Path, dst: &Path) -> image::ImageResult<()> {
     let mut decoder = image::ImageReader::open(src)?
         .with_guessed_format()?

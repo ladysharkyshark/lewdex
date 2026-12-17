@@ -13,6 +13,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::cachekey::Key;
+
 use super::{
     MetaError,
     model::{Snapshot, Stamp},
@@ -41,14 +43,6 @@ pub struct MetaCache {
     mem: RwLock<HashMap<String, Entry>>,
 }
 
-/// FNV-1a: unlike `DefaultHasher` its output is stable across Rust versions, so
-/// the on-disk cache survives a toolchain upgrade.
-fn fnv1a(s: &str) -> u64 {
-    s.bytes().fold(0xcbf29ce484222325, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-    })
-}
-
 impl MetaCache {
     pub fn new(dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
@@ -59,7 +53,8 @@ impl MetaCache {
     }
 
     fn disk_path(&self, rel: &str) -> PathBuf {
-        self.dir.join(format!("{:016x}.json", fnv1a(rel)))
+        self.dir
+            .join(format!("{}.json", Key::new("meta").str(rel).finish()))
     }
 
     /// Returns the snapshot for `path` (blocking: stat, maybe a disk read, maybe a parse).

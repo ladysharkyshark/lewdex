@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod cachekey;
 mod index;
 mod library;
 mod meta;
