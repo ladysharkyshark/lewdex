@@ -34,7 +34,9 @@ struct TestDoc {
     date: Option<String>,
     added: i64,
     size: u64,
+    /// Title, else file name, like the catalogue's display key.
     name_key: SortKey,
+    filename_key: SortKey,
 }
 
 impl TestDoc {
@@ -52,10 +54,12 @@ impl TestDoc {
             added: 0,
             size: 0,
             name_key: SortKey::new(filename),
+            filename_key: SortKey::new(filename),
         }
     }
     fn title(mut self, t: &str) -> Self {
         self.title = Some(t.into());
+        self.name_key = SortKey::new(t);
         self
     }
     fn performers(mut self, p: &[&str]) -> Self {
@@ -111,6 +115,7 @@ impl TestDoc {
             added: self.added,
             size: self.size,
             name_key: self.name_key.as_bytes(),
+            filename_key: self.filename_key.as_bytes(),
         }
     }
 }
@@ -346,6 +351,7 @@ fn cursor_round_trip_and_rejection() {
         &KeyParts {
             score: 1.5,
             name_key: b"abc",
+            filename_key: b"abc.mp4",
             added: -5,
             size: 9,
             released: None,
@@ -376,20 +382,22 @@ fn descending_names_reverse_exactly() {
         let parts = KeyParts {
             score: 0.0,
             name_key: name,
+            filename_key: name,
             added: 0,
             size: 0,
             released: None,
             id: FileId(0),
         };
-        sort::position(SortBy::Name, Direction::Desc, &parts)
+        (
+            sort::position(SortBy::Name, Direction::Desc, &parts),
+            sort::position(SortBy::Filename, Direction::Desc, &parts),
+        )
     };
     for a in names {
         for b in names {
-            assert_eq!(
-                sort::COMPARE.cmp(&pos(a), &pos(b)),
-                b.cmp(a),
-                "{a:?} vs {b:?}"
-            );
+            let ((na, fa), (nb, fb)) = (pos(a), pos(b));
+            assert_eq!(sort::COMPARE.cmp(&na, &nb), b.cmp(a), "{a:?} vs {b:?}");
+            assert_eq!(sort::COMPARE.cmp(&fa, &fb), b.cmp(a), "{a:?} vs {b:?}");
         }
     }
 }
@@ -401,13 +409,14 @@ proptest! {
         desc: bool,
         score in 0.0f32..1e6,
         name in prop::collection::vec(any::<u8>(), 0..64),
+        filename in prop::collection::vec(any::<u8>(), 0..64),
         added: i64,
         size: u64,
         released in prop::option::of(10000101u32..99991231),
         id: u32,
     ) {
         let dir = if desc { Direction::Desc } else { Direction::Asc };
-        let parts = KeyParts { score, name_key: &name, added, size, released, id: FileId(id) };
+        let parts = KeyParts { score, name_key: &name, filename_key: &filename, added, size, released, id: FileId(id) };
         let order = sort::order(sort, dir);
         let c = Cursor { order, position: sort::position(sort, dir, &parts) };
         prop_assert_eq!(Cursor::decode(&c.encode(), order), Ok(c));

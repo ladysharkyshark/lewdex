@@ -1376,6 +1376,7 @@ mod tests {
         let src = PathBuf::from("/media/pro/S/clip.mp4");
         let entry = FileEntry {
             name: "clip.mp4".into(),
+            title: None,
             rel: "pro/S/clip.mp4".into(),
             kind: Kind::Video,
             size: stamp.size,

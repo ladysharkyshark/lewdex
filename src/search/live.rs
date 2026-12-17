@@ -57,7 +57,8 @@ impl RecordSource for LiveSource {
             date: meta.and_then(|m| m.date.as_deref()),
             added: r.added,
             size: r.size,
-            name_key: r.name_key.as_bytes(),
+            name_key: r.display_key().as_bytes(),
+            filename_key: r.name_key.as_bytes(),
         })
     }
 }

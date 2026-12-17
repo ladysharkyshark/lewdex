@@ -48,8 +48,11 @@ pub struct SearchDoc<'a> {
     /// Date added, in any unit that orders correctly (the app uses Unix ns).
     pub added: i64,
     pub size: u64,
-    /// Collation key of the file name ([`crate::text::SortKey`] bytes).
+    /// Collation key of the title, else the file name
+    /// ([`crate::text::SortKey`] bytes).
     pub name_key: &'a [u8],
+    /// Collation key of the file name.
+    pub filename_key: &'a [u8],
 }
 
 /// Where the index gets documents from when it needs their text: phrase

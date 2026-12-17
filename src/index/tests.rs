@@ -1188,13 +1188,7 @@ mod paging {
 
     fn any_order() -> impl Strategy<Value = Order> {
         (
-            prop::sample::select(vec![
-                SortBy::Name,
-                SortBy::Added,
-                SortBy::Released,
-                SortBy::Size,
-                SortBy::Relevance,
-            ]),
+            prop::sample::select(SortBy::ALL.to_vec()),
             prop::sample::select(vec![Direction::Asc, Direction::Desc]),
             prop::sample::select(FolderPlacement::ALL.to_vec()),
         )

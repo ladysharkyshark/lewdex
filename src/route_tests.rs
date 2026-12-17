@@ -600,3 +600,86 @@ async fn generated_thumbnails_are_embedded_as_webp_covers() {
         assert_eq!(saved["snapshot"]["cover"], staged["cover"], "{variant}");
     }
 }
+
+#[tokio::test]
+async fn cards_and_item_pages_show_titles_over_file_names() {
+    use crate::meta::model::{Snapshot, Stamp};
+
+    let files: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .map(|n| (format!("pro/S/{n}.mp4"), 1))
+        .collect();
+    let app = app(&files);
+    let cache = Arc::clone(app.state.meta.cache());
+    eventually("startup scan", || cache.len() == 3).await;
+    let worker = Arc::clone(&app.state.metadata);
+    tokio::task::spawn_blocking(move || worker.wait_idle())
+        .await
+        .unwrap();
+
+    // a: a real title; b: only whitespace; c: no title at all.
+    for (name, title) in [("a", Some("  Zebra ")), ("b", Some(" \t "))] {
+        let rel = format!("pro/S/{name}.mp4");
+        let stamp = cache.get(&rel).unwrap().stamp.unwrap_or(Stamp {
+            mtime_ns: 0,
+            size: 1,
+        });
+        let mut snapshot = Snapshot::default();
+        snapshot.metadata.title = title.map(str::to_owned);
+        cache.put(&rel, stamp, Arc::new(snapshot));
+    }
+    let index = app.state.lib.index();
+    eventually("titles in the catalogue", || {
+        index.with_files(|t| {
+            let id = t.id_of("pro/S/a.mp4").unwrap();
+            t.get(id).unwrap().meta.snapshot().is_some()
+        })
+    })
+    .await;
+
+    let (_, body, _) = get(&app, "/pro/S").await;
+    assert!(body.contains(r#"title="Zebra">Zebra</div>"#), "{body}");
+    assert!(body.contains(r#"title="b.mp4">b.mp4</div>"#), "{body}");
+    assert!(body.contains(r#"title="c.mp4">c.mp4</div>"#), "{body}");
+
+    let (_, body, _) = get(&app, &view("pro/S/a.mp4")).await;
+    assert!(body.contains("<title>Zebra · PornVault</title>"), "{body}");
+    assert!(
+        body.contains(r#"<span class="here">Zebra</span>"#),
+        "{body}"
+    );
+    assert!(body.contains("a.mp4"), "the file line keeps the file name");
+    // Prev/next follow the name sort: b.mp4, c.mp4, Zebra.
+    assert!(body.contains("← c.mp4"), "{body}");
+    let (_, body, _) = get(&app, &view("pro/S/b.mp4")).await;
+    assert!(body.contains("c.mp4 →"), "{body}");
+    assert!(body.contains("<title>b.mp4 · PornVault</title>"), "{body}");
+
+    // Name sorts by title, else file name; Filename by file name only.
+    let (seen, _) = all_pages(&app, "/pro/S", "?sort=name").await;
+    let in_order = |names: [&str; 3]| names.map(|n| view(&format!("pro/S/{n}.mp4")));
+    assert_eq!(seen, in_order(["b", "c", "a"]));
+    let (seen, _) = all_pages(&app, "/pro/S", "?sort=name&dir=desc").await;
+    assert_eq!(seen, in_order(["a", "c", "b"]));
+    let (seen, _) = all_pages(&app, "/pro/S", "?sort=filename").await;
+    assert_eq!(seen, in_order(["a", "b", "c"]));
+    let (_, body, _) = get(&app, "/pro/S").await;
+    assert!(
+        body.contains(r#"value="filename""#),
+        "the sort menu offers it"
+    );
+
+    // Search offers both too (it follows the catalogue on its own thread).
+    let mut found = Vec::new();
+    for _ in 0..500 {
+        let (_, body, _) = get(&app, "/search?q=mp4&sort=name").await;
+        found = cards(&body);
+        if found == in_order(["b", "c", "a"]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(found, in_order(["b", "c", "a"]));
+    let (_, body, _) = get(&app, "/search?q=mp4&sort=filename").await;
+    assert_eq!(cards(&body), in_order(["a", "b", "c"]), "{body}");
+}

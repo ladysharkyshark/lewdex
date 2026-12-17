@@ -20,8 +20,11 @@ use crate::library::{DirEntry, FileEntry, Kind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SortBy {
+    /// Title, else file name.
     #[default]
     Name,
+    /// File name only.
+    Filename,
     Added,
     Released,
     Size,
@@ -30,11 +33,18 @@ pub enum SortBy {
 }
 
 impl SortBy {
-    pub const BROWSE: [SortBy; 4] = [SortBy::Name, SortBy::Added, SortBy::Released, SortBy::Size];
+    pub const BROWSE: [SortBy; 5] = [
+        SortBy::Name,
+        SortBy::Filename,
+        SortBy::Added,
+        SortBy::Released,
+        SortBy::Size,
+    ];
     /// Search offers relevance too, first.
-    pub const ALL: [SortBy; 5] = [
+    pub const ALL: [SortBy; 6] = [
         SortBy::Relevance,
         SortBy::Name,
+        SortBy::Filename,
         SortBy::Added,
         SortBy::Released,
         SortBy::Size,
@@ -43,6 +53,7 @@ impl SortBy {
     pub fn parse(s: &str) -> Option<SortBy> {
         Some(match s {
             "name" => SortBy::Name,
+            "filename" => SortBy::Filename,
             "added" => SortBy::Added,
             "released" => SortBy::Released,
             "size" => SortBy::Size,
@@ -54,6 +65,7 @@ impl SortBy {
     pub fn as_str(self) -> &'static str {
         match self {
             SortBy::Name => "name",
+            SortBy::Filename => "filename",
             SortBy::Added => "added",
             SortBy::Released => "released",
             SortBy::Size => "size",
@@ -64,6 +76,7 @@ impl SortBy {
     pub fn label(self) -> &'static str {
         match self {
             SortBy::Name => "Name",
+            SortBy::Filename => "Filename",
             SortBy::Added => "Date added",
             SortBy::Released => "Release date",
             SortBy::Size => "Size",
@@ -74,7 +87,7 @@ impl SortBy {
     /// Names read A to Z; everything else reads newest or largest first.
     pub fn default_direction(self) -> Direction {
         match self {
-            SortBy::Name => Direction::Asc,
+            SortBy::Name | SortBy::Filename => Direction::Asc,
             SortBy::Added | SortBy::Released | SortBy::Size | SortBy::Relevance => Direction::Desc,
         }
     }
@@ -86,6 +99,7 @@ impl SortBy {
             SortBy::Released => 2,
             SortBy::Size => 3,
             SortBy::Relevance => 4,
+            SortBy::Filename => 5,
         }
     }
 }
@@ -208,12 +222,13 @@ pub(crate) fn newest_first(v: i64) -> [u8; 8] {
 
 pub(super) fn file_position(sort: SortBy, id: FileId, r: &FileRecord) -> Position {
     let (group, key) = match sort {
-        SortBy::Name | SortBy::Relevance => (0, r.name_key.as_bytes().to_vec()),
+        SortBy::Name | SortBy::Relevance => (0, r.display_key().as_bytes().to_vec()),
+        SortBy::Filename => (0, r.name_key.as_bytes().to_vec()),
         SortBy::Added => (0, ordered_i64(r.added).to_vec()),
         SortBy::Size => (0, r.size.to_be_bytes().to_vec()),
         SortBy::Released => match r.released() {
             Some(date) => (0, date.as_bytes().to_vec()),
-            None => (1, undated_key(r.added, r.name_key.as_bytes())),
+            None => (1, undated_key(r.added, r.display_key().as_bytes())),
         },
     };
     Position {
@@ -235,7 +250,7 @@ fn undated_key(added: i64, name_key: &[u8]) -> Vec<u8> {
 pub(super) fn dir_position(sort: SortBy, name: &str, n: &Node) -> Position {
     let newest = n.newest.unwrap_or(i64::MIN);
     let (group, key) = match sort {
-        SortBy::Name | SortBy::Relevance => (0, n.name_key.as_bytes().to_vec()),
+        SortBy::Name | SortBy::Filename | SortBy::Relevance => (0, n.name_key.as_bytes().to_vec()),
         SortBy::Added => (0, ordered_i64(newest).to_vec()),
         SortBy::Size => (0, n.total.to_be_bytes().to_vec()),
         SortBy::Released => (1, undated_key(newest, n.name_key.as_bytes())),
@@ -265,7 +280,8 @@ impl std::fmt::Display for BadCursor {
 
 impl std::error::Error for BadCursor {}
 
-const CURSOR_VERSION: u8 = 1;
+/// 2: the name sort uses titles (file names moved to [`SortBy::Filename`]).
+const CURSOR_VERSION: u8 = 2;
 /// Longest encoded cursor accepted; real ones are a few hundred bytes.
 pub const MAX_CURSOR_LEN: usize = 2048;
 
@@ -443,7 +459,8 @@ impl Catalogue {
         let sort = order.sort;
         let wanted = move |r: &FileRecord| req.kind.is_none_or(|k| r.kind == k);
         let list = match sort {
-            SortBy::Name | SortBy::Relevance => &node.by_name,
+            SortBy::Name | SortBy::Relevance => &node.by_title,
+            SortBy::Filename => &node.by_name,
             SortBy::Added => &node.by_added,
             SortBy::Size => &node.by_size,
             SortBy::Released => {

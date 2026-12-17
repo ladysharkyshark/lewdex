@@ -571,6 +571,7 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
                 let parts = KeyParts {
                     score,
                     name_key: doc.name_key,
+                    filename_key: doc.filename_key,
                     added: doc.added,
                     size: doc.size,
                     released: self.docs.get(&id).and_then(|e| e.date).map(|d| d.0),

@@ -49,6 +49,15 @@ pub struct Invalid {
 }
 
 impl Metadata {
+    /// The title to show in place of the file name: `None` when it is
+    /// missing or only whitespace, so callers fall back to the file name.
+    pub fn display_title(&self) -> Option<&str> {
+        self.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    }
+
     /// Trims, de-duplicates and validates. Reads are never run through this
     /// (we show what is in the file); only edits are.
     pub fn sanitize(mut self) -> Result<Metadata, Invalid> {
