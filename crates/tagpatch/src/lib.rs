@@ -154,8 +154,11 @@
 //! breaking change.
 
 #![forbid(unsafe_code)]
-#![deny(missing_docs, missing_debug_implementations, clippy::missing_errors_doc)]
-
+#![deny(
+    missing_docs,
+    missing_debug_implementations,
+    clippy::missing_errors_doc
+)]
 // Nothing a file contains may make the library panic: every index, every
 // arithmetic operation on a size or offset and every conversion is checked, and
 // a value out of range is an `Error`. Tests may panic freely.

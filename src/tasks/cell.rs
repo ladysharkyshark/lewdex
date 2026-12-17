@@ -62,6 +62,11 @@ impl Run<'_> {
         self.finished = true;
         self.cell.finish(outcome);
     }
+
+    /// Leaves the status running; someone else will finish it.
+    pub fn detach(mut self) {
+        self.finished = true;
+    }
 }
 
 impl Drop for Run<'_> {

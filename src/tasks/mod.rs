@@ -8,7 +8,9 @@
 //! read [`BackgroundTask::status`]; they never reach into a task.
 
 mod cell;
+pub mod library;
 mod registry;
+pub mod thumbs;
 
 use std::{borrow::Cow, fmt, time::SystemTime};
 
@@ -37,8 +39,14 @@ pub enum TaskStatus {
     /// Nothing has run yet, or the task is waiting for work.
     Idle,
     /// `total` is 0 when the amount of work isn't known.
-    Running { done: u64, total: u64 },
-    Finished { at: SystemTime, outcome: Outcome },
+    Running {
+        done: u64,
+        total: u64,
+    },
+    Finished {
+        at: SystemTime,
+        outcome: Outcome,
+    },
 }
 
 impl TaskStatus {

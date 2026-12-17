@@ -69,9 +69,15 @@ pub struct TaskView {
 pub enum StateView {
     Idle,
     /// `total` 0: unknown amount of work.
-    Running { done: u64, total: u64 },
+    Running {
+        done: u64,
+        total: u64,
+    },
     /// `at`: milliseconds since the Unix epoch; `error` set when it failed.
-    Finished { at: u64, error: Option<String> },
+    Finished {
+        at: u64,
+        error: Option<String>,
+    },
 }
 
 impl From<TaskStatus> for StateView {
@@ -279,7 +285,10 @@ pub mod tests {
         let snap = reg.snapshot();
         assert!(!snap.busy);
         assert_eq!(
-            snap.tasks.iter().map(|t| (t.id, t.triggerable)).collect::<Vec<_>>(),
+            snap.tasks
+                .iter()
+                .map(|t| (t.id, t.triggerable))
+                .collect::<Vec<_>>(),
             [("plain", false), ("trig", true)]
         );
         assert_eq!(snap.tasks[0].label, "Fake plain");
@@ -333,7 +342,10 @@ pub mod tests {
     async fn subscribers_see_current_state_then_changes_only() {
         let (reg, plain, _) = registry();
         let mut rx = reg.subscribe();
-        assert!(rx.has_changed().unwrap(), "first state is delivered at once");
+        assert!(
+            rx.has_changed().unwrap(),
+            "first state is delivered at once"
+        );
         assert!(!rx.borrow_and_update().busy);
 
         reg.publish();

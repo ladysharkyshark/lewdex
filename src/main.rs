@@ -39,8 +39,13 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use tracing_subscriber::EnvFilter;
 
+use clock::{Clock, SystemClock};
 use library::{AMATEUR, FileEntry, Kind, Library, PRO};
 use meta::{api::ApiState, auth::Policy, store::MetaStore};
+use tasks::{
+    TaskRegistry,
+    library::{RescanTask, ScanTask, WatcherTask},
+};
 use thumbs::{Thumbs, Variant};
 
 #[derive(Clone)]
@@ -70,12 +75,14 @@ async fn main() -> std::io::Result<()> {
     };
 
     tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), embedded_thumbs = embedded, "starting PornVault");
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let state = AppState {
-        lib: Arc::new(Library::new(media_root)?),
+        lib: Arc::new(Library::new(media_root, &clock)?),
         thumbs: Arc::new(Thumbs::new(cache_dir.join("thumbs"), embedded)?),
         meta: Arc::new(MetaStore::new(&cache_dir)?.with_stager(stager)),
         policy: Policy::from_env(&bind),
     };
+    let registry = Arc::new(task_registry(&state));
     tracing::info!(editing = state.policy.editing, "metadata editing");
     tokio::spawn(prune_caches(state.clone()));
     let api = meta::api::router(ApiState {
@@ -113,6 +120,17 @@ async fn main() -> std::io::Result<()> {
     })?;
     tracing::info!("listening on http://{bind}");
     axum::serve(listener, app).await
+}
+
+/// Every background task, in the order the status panel lists them.
+fn task_registry(app: &AppState) -> TaskRegistry {
+    let index = app.lib.tasks();
+    let mut registry = TaskRegistry::new();
+    registry.register(Arc::<ScanTask>::clone(&index.scan));
+    registry.register(Arc::<WatcherTask>::clone(&index.watcher));
+    registry.register(app.thumbs.queue());
+    registry.register_triggerable(Arc::<RescanTask>::clone(&index.rescan));
+    registry
 }
 
 /// Runs the cache janitor now (the index is already scanned) and then hourly.

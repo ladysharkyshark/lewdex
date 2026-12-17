@@ -587,8 +587,10 @@ fn publication_replaces_entire_snapshot() {
 #[test]
 fn indexed_siblings_are_sorted_and_do_not_include_nested_files() {
     let (tx, _rx) = mpsc::channel();
+    let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::SystemClock);
     let index = LibraryIndex {
         catalogue: Arc::new(RwLock::new(sample())),
+        tasks: IndexTasks::new(&clock, || false),
         _sender: tx,
     };
     let siblings = index.siblings("pro/Studio").unwrap();
