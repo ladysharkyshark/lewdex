@@ -13,49 +13,94 @@ pub(crate) fn bad(msg: impl Into<String>) -> Error {
     Error::Malformed(msg.into())
 }
 
-/// Element IDs, in their on-disk form (length marker included).
+/// Element IDs, in their on-disk form (length marker included), as named in
+/// the Matroska specification (RFC 9559).
+///
+/// Only the elements this crate looks at are listed.
 pub mod id {
+    /// `Void`: filler that readers skip; used as padding.
     pub const VOID: u32 = 0xEC;
+    /// `EBML`: the EBML header at the start of the file.
     pub const EBML: u32 = 0x1A45_DFA3;
+    /// `Segment`: the root element holding everything else.
     pub const SEGMENT: u32 = 0x1853_8067;
+    /// `SeekHead`: an index of the Segment's top-level elements.
     pub const SEEKHEAD: u32 = 0x114D_9B74;
+    /// `Seek`: one `SeekHead` entry.
     pub const SEEK: u32 = 0x4DBB;
+    /// `SeekID`: the ID of the element a `Seek` points at.
     pub const SEEK_ID: u32 = 0x53AB;
+    /// `SeekPosition`: where that element starts, relative to the Segment data.
     pub const SEEK_POSITION: u32 = 0x53AC;
+    /// `Info`: general information about the Segment.
     pub const INFO: u32 = 0x1549_A966;
+    /// `TimestampScale`: nanoseconds per timestamp tick.
     pub const TIMESTAMP_SCALE: u32 = 0x2A_D7B1;
+    /// `Duration`: the Segment duration, in ticks.
     pub const DURATION: u32 = 0x4489;
+    /// `Title`: the Segment title, in `Info`.
     pub const TITLE: u32 = 0x7BA9;
+    /// `Tracks`: the track list.
     pub const TRACKS: u32 = 0x1654_AE6B;
+    /// `TrackEntry`: one track.
     pub const TRACK_ENTRY: u32 = 0xAE;
+    /// `Cluster`: a block of media data.
     pub const CLUSTER: u32 = 0x1F43_B675;
+    /// `Cues`: the seeking index.
     pub const CUES: u32 = 0x1C53_BB6B;
+    /// `CuePoint`: one `Cues` entry.
     pub const CUE_POINT: u32 = 0xBB;
+    /// `CueTrackPositions`: where one track of a `CuePoint` is found.
     pub const CUE_TRACK_POSITIONS: u32 = 0xB7;
+    /// `CueReference`: a block a `CuePoint` depends on.
     pub const CUE_REFERENCE: u32 = 0xDB;
+    /// `CueClusterPosition`: the Cluster holding the cue, relative to the Segment data.
     pub const CUE_CLUSTER_POSITION: u32 = 0xF1;
+    /// `CueCodecState`: position of the codec state, relative to the Segment data.
     pub const CUE_CODEC_STATE: u32 = 0xEA;
+    /// `CueRefCluster`: the Cluster of a `CueReference`, relative to the Segment data.
     pub const CUE_REF_CLUSTER: u32 = 0x97;
+    /// `CueRefCodecState`: the codec state of a `CueReference`, relative to the Segment data.
     pub const CUE_REF_CODEC_STATE: u32 = 0xEB;
+    /// `Attachments`: the attached files.
     pub const ATTACHMENTS: u32 = 0x1941_A469;
+    /// `AttachedFile`: one attached file.
     pub const ATTACHED_FILE: u32 = 0x61A7;
+    /// `FileName`: the name of an attached file.
     pub const FILE_NAME: u32 = 0x466E;
+    /// `FileMediaType`: the media (MIME) type of an attached file.
     pub const FILE_MEDIA_TYPE: u32 = 0x4660;
+    /// `FileData`: the content of an attached file.
     pub const FILE_DATA: u32 = 0x465C;
+    /// `FileUID`: the unique ID of an attached file.
     pub const FILE_UID: u32 = 0x46AE;
+    /// `Chapters`: the chapter list.
     pub const CHAPTERS: u32 = 0x1043_A770;
+    /// `Tags`: the tag list.
     pub const TAGS: u32 = 0x1254_C367;
+    /// `Tag`: one set of tags with a common target.
     pub const TAG: u32 = 0x7373;
+    /// `Targets`: what a `Tag` applies to.
     pub const TARGETS: u32 = 0x63C0;
+    /// `TargetTypeValue`: the level of the target (50 is album / movie / episode).
     pub const TARGET_TYPE_VALUE: u32 = 0x68CA;
+    /// `TagTrackUID`: a track the `Tag` applies to.
     pub const TAG_TRACK_UID: u32 = 0x63C5;
+    /// `TagEditionUID`: an edition the `Tag` applies to.
     pub const TAG_EDITION_UID: u32 = 0x63C9;
+    /// `TagChapterUID`: a chapter the `Tag` applies to.
     pub const TAG_CHAPTER_UID: u32 = 0x63C4;
+    /// `TagAttachmentUID`: an attachment the `Tag` applies to.
     pub const TAG_ATTACHMENT_UID: u32 = 0x63C6;
+    /// `SimpleTag`: one name and value.
     pub const SIMPLE_TAG: u32 = 0x67C8;
+    /// `TagName`: the name of a `SimpleTag`.
     pub const TAG_NAME: u32 = 0x45A3;
+    /// `TagString`: the text value of a `SimpleTag`.
     pub const TAG_STRING: u32 = 0x4487;
+    /// `TagBinary`: the binary value of a `SimpleTag`.
     pub const TAG_BINARY: u32 = 0x4485;
+    /// `CRC-32`: a checksum of the other children of its parent.
     pub const CRC32: u32 = 0xBF;
 
     /// IDs that can only appear as direct children of the Segment: they end a
@@ -80,8 +125,19 @@ pub mod id {
 // ------------------------------------------------------------------ headers
 
 /// One element located in a file or buffer.
+///
+/// ```text
+/// +----------+------------+--------------------------------+
+/// | ID       | size       | body                           |
+/// | 1-4 B    | 1-8 B      | `size` bytes                   |
+/// +----------+------------+--------------------------------+
+/// ^ start                 ^ body()                         ^ end()
+/// |<------- hdr --------->|<------------ size ------------>|
+/// |<------------------------ total() --------------------->|
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Elem {
+    /// Element ID (see [`id`]).
     pub id: u32,
     /// Offset of the first header byte.
     pub start: u64,
@@ -97,19 +153,26 @@ pub struct Elem {
 // Saturating: an element that would end past u64::MAX ends at u64::MAX, which
 // lies outside every file and buffer and so fails the bounds checks that follow.
 impl Elem {
+    /// Offset of the first body byte.
     pub fn body(&self) -> u64 {
         self.start.saturating_add(self.hdr)
     }
+    /// Offset just past the element.
     pub fn end(&self) -> u64 {
         self.body().saturating_add(self.size)
     }
+    /// Length of the whole element, header included.
     pub fn total(&self) -> u64 {
         self.hdr.saturating_add(self.size)
     }
 }
 
+/// An element header as read by [`read_header`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawHeader {
+    /// Element ID (see [`id`]).
     pub id: u32,
+    /// Header length (ID + size field).
     pub hdr_len: u64,
     /// `None` = unknown size.
     pub size: Option<u64>,
@@ -137,6 +200,11 @@ fn all_ones(len: usize) -> u64 {
 }
 
 /// Reads an element header. `Ok(None)` is a clean end of input.
+///
+/// # Errors
+///
+/// [`Error::Io`] if reading fails, and [`Error::Malformed`] for an invalid ID
+/// or size field, or input that ends inside the header.
 pub fn read_header<R: Read + ?Sized>(r: &mut R) -> Res<Option<RawHeader>> {
     let Some(first) = read_byte(r)? else {
         return Ok(None);
@@ -185,6 +253,10 @@ pub fn size_len(v: u64) -> usize {
 
 /// Appends `v` as a size field of exactly `len` bytes. Fails if `len` is not
 /// 1..=8 or `v` does not fit in it.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] if `len` is not 1..=8 or `v` does not fit in it.
 pub fn put_size(out: &mut Vec<u8>, v: u64, len: usize) -> Res<()> {
     if !(1..=8).contains(&len) || v >= all_ones(len) {
         return Err(unsupported(format!(
@@ -207,6 +279,10 @@ pub fn put_size(out: &mut Vec<u8>, v: u64, len: usize) -> Res<()> {
 }
 
 /// A Void element that is exactly `total` bytes long (`total >= 2`).
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] if `total` is below 2 or too large to allocate.
 pub fn void_bytes(total: u64) -> Res<Vec<u8>> {
     let fits = |sl: usize| {
         total
@@ -229,6 +305,11 @@ pub fn void_bytes(total: u64) -> Res<Vec<u8>> {
 }
 
 /// Element header with the shortest size field.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] if `size` is at least 2<sup>56</sup> − 1, the
+/// largest size EBML can store.
 pub fn header_bytes(id: u32, size: u64) -> Res<Vec<u8>> {
     let mut out = id_bytes(id);
     put_size(&mut out, size, size_len(size))?;
@@ -236,6 +317,10 @@ pub fn header_bytes(id: u32, size: u64) -> Res<Vec<u8>> {
 }
 
 /// A complete element from an ID and an already encoded body.
+///
+/// # Errors
+///
+/// As [`header_bytes`].
 pub fn element_bytes(id: u32, body: &[u8]) -> Res<Vec<u8>> {
     let mut out = header_bytes(id, body.len() as u64)?;
     out.extend_from_slice(body);
@@ -251,10 +336,14 @@ pub fn uint8_element(id: u32, v: u64) -> Vec<u8> {
     out
 }
 
+/// An unsigned integer element body (big-endian; only the first 8 bytes of an
+/// over-long body are used, and an empty body is 0).
 pub fn read_uint(b: &[u8]) -> u64 {
     b.iter().take(8).fold(0u64, |a, x| (a << 8) | u64::from(*x))
 }
 
+/// A float element body: 4 or 8 bytes, big-endian. Any other length is
+/// `None` (an empty body means 0.0 in Matroska, but is reported as `None`).
 pub fn read_float(b: &[u8]) -> Option<f64> {
     match b.len() {
         4 => Some(f64::from(f32::from_be_bytes(b.try_into().ok()?))),
@@ -263,7 +352,8 @@ pub fn read_float(b: &[u8]) -> Option<f64> {
     }
 }
 
-/// UTF-8 element text: up to the first NUL.
+/// UTF-8 element text: up to the first NUL. Invalid UTF-8 is replaced with
+/// U+FFFD.
 pub fn read_text(b: &[u8]) -> String {
     let text = b.split(|x| *x == 0).next().unwrap_or(b);
     String::from_utf8_lossy(text).into_owned()
@@ -271,7 +361,14 @@ pub fn read_text(b: &[u8]) -> String {
 
 // ------------------------------------------------------------------ scanning
 
-/// Children of a master element whose extent is known. Reads headers only.
+/// Children of a master element whose body runs from `start` to `end`. Reads
+/// headers only, seeking over bodies.
+///
+/// # Errors
+///
+/// [`Error::Io`] if reading fails; [`Error::Malformed`] for a corrupt
+/// header, a child of unknown size or one that overruns `end`;
+/// [`Error::Unsupported`] for more than [`MAX_CHILDREN`] children.
 pub fn scan_known<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Res<Vec<Elem>> {
     let mut out = Vec::new();
     let mut pos = start;
@@ -302,29 +399,48 @@ pub fn scan_known<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Res<Vec<El
 }
 
 /// Children of an in-memory body, with offsets relative to the slice.
+///
+/// # Errors
+///
+/// As [`scan_known`].
 pub fn scan_slice(body: &[u8]) -> Res<Vec<Elem>> {
     scan_known(&mut io::Cursor::new(body), 0, body.len() as u64)
 }
 
 /// The slice holding one scanned element's body (an error if `e` does not
 /// lie inside `buf`).
+///
+/// # Errors
+///
+/// [`Error::Malformed`] if `e` does not lie inside `buf`.
 pub fn body_of<'a>(buf: &'a [u8], e: &Elem) -> Res<&'a [u8]> {
     range(buf, e.body(), e.end())
 }
 
 /// The slice holding one scanned element, header included.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] if `e` does not lie inside `buf`.
 pub fn whole_of<'a>(buf: &'a [u8], e: &Elem) -> Res<&'a [u8]> {
     range(buf, e.start, e.end())
 }
 
-/// First child with this ID in an in-memory body.
+/// Body of the first child with this ID in an in-memory body; `None` if there
+/// is none or the body does not parse.
 pub fn find_child(body: &[u8], want: u32) -> Option<&[u8]> {
     let kids = scan_slice(body).ok()?;
     let e = kids.iter().find(|e| e.id == want)?;
     body_of(body, e).ok()
 }
 
-/// Reads one element body from a file (refusing absurd sizes).
+/// Reads the body of `e` from a file, refusing bodies larger than `limit`.
+///
+/// # Errors
+///
+/// [`Error::Io`] if reading fails (including a body that runs past the end
+/// of the file), [`Error::Malformed`] if the body is larger than `limit`, and
+/// [`Error::Unsupported`] if it cannot be allocated.
 pub fn read_body<R: Read + Seek>(r: &mut R, e: &Elem, limit: u64) -> Res<Vec<u8>> {
     if e.size > limit {
         return Err(bad(format!(
@@ -377,7 +493,8 @@ fn unknown_cluster_end<R: Read + Seek>(r: &mut R, body_start: u64, limit: u64) -
     }
 }
 
-/// Everything we need to know about the file's structure.
+/// The structure of a Matroska file, as found by [`scan_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     /// Offset of the Segment header.
     pub seg_start: u64,
@@ -386,14 +503,28 @@ pub struct Layout {
     pub data_start: u64,
     /// End of the Segment (clamped to the file).
     pub data_end: u64,
+    /// The Segment's children, in file order, up to the first damage.
     pub children: Vec<Elem>,
     /// The file ends early or has junk inside the Segment: fine to read from,
     /// not safe to rewrite.
     pub damaged: Option<String>,
+    /// The `file_len` passed to [`scan_file`].
     pub file_len: u64,
 }
 
-/// Locates the (single) Segment and lists its children without reading any media.
+/// Locates the (single) Segment and lists its children without reading any
+/// media. `file_len` is the length of `r`.
+///
+/// A file that ends early or holds junk inside the Segment is not an error:
+/// the children before the damage are listed and [`Layout::damaged`] says what
+/// is wrong.
+///
+/// # Errors
+///
+/// [`Error::Io`] if reading fails; [`Error::Malformed`] if `r` does not start
+/// with an EBML header, has no Segment, is cut off before it, holds more than
+/// one Segment or has an element of unknown size other than a Cluster inside
+/// it; [`Error::Unsupported`] for more than [`MAX_CHILDREN`] children.
 pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
     r.seek(SeekFrom::Start(0))?;
     let mut pos = 0u64;
@@ -519,22 +650,35 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
 
 /// IEEE CRC-32 as used by Matroska's CRC-32 element (the zlib polynomial;
 /// `crc32fast` picks a SIMD implementation where the CPU has one).
+///
+/// ```
+/// use tagpatch::mkv::ebml::Crc;
+///
+/// let mut crc = Crc::new();
+/// crc.update(b"1234");
+/// crc.update(b"56789");
+/// assert_eq!(crc.finish(), 0xCBF4_3926);
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct Crc(crc32fast::Hasher);
 
 impl Crc {
+    /// A checksum of no data.
     pub fn new() -> Self {
         Crc(crc32fast::Hasher::new())
     }
+    /// Adds `data` to the checksum.
     pub fn update(&mut self, data: &[u8]) {
         self.0.update(data);
     }
+    /// The checksum of everything added so far.
     pub fn finish(&self) -> u32 {
         self.0.clone().finalize()
     }
 }
 
-/// `BF 84 xx xx xx xx`.
+/// A CRC-32 element holding `crc`: `BF 84 xx xx xx xx`, the value stored
+/// little-endian as Matroska requires.
 pub fn crc_element(crc: u32) -> Vec<u8> {
     let mut v = vec![id::CRC32 as u8, 0x84];
     v.extend_from_slice(&crc.to_le_bytes());
@@ -550,6 +694,10 @@ pub fn strip_crc(body: &[u8]) -> (bool, &[u8]) {
 }
 
 /// A master element from encoded children, with a fresh CRC-32 when asked.
+///
+/// # Errors
+///
+/// As [`header_bytes`].
 pub fn master_bytes(id: u32, children: &[u8], with_crc: bool) -> Res<Vec<u8>> {
     if with_crc {
         let mut c = Crc::new();

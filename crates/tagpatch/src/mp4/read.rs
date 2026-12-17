@@ -10,6 +10,7 @@ use crate::{Result, malformed};
 pub struct HeaderBoxes {
     /// `ftyp`; empty when the file has none (or a larger one than allowed).
     pub ftyp: Vec<u8>,
+    /// `moov`.
     pub moov: Vec<u8>,
 }
 
@@ -17,6 +18,12 @@ pub struct HeaderBoxes {
 /// and reads those two. Stops at `moov`, so whatever follows it is not checked.
 /// `ftyp` larger than `max_ftyp` is ignored; `moov` larger than `max_moov`, or
 /// running past the end of the file, is an error.
+///
+/// # Errors
+///
+/// [`Error::Io`](crate::Error::Io) if reading fails, and
+/// [`Error::Malformed`](crate::Error::Malformed) if no `moov` is found, it is
+/// larger than `max_moov` or truncated, or a box header before it is corrupt.
 pub fn header_boxes<R: Read + Seek + ?Sized>(
     file: &mut R,
     max_ftyp: u64,
@@ -81,6 +88,9 @@ fn read_range<R: Read + Seek + ?Sized>(file: &mut R, pos: u64, size: u64) -> Res
 
 /// Children of a box payload as `(fourcc, payload)`, stopping at the first
 /// malformed header. Handles 32- and 64-bit sizes and size 0 ("to the end").
+///
+/// `data` is the payload of a container box. For a full box such as `meta`,
+/// skip its four bytes of version and flags first.
 pub fn children(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let mut rest = data;
     std::iter::from_fn(move || {

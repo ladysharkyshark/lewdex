@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 262" width="640" style="max-width:100%;height:auto" role="img" aria-label="Two plans compared. In place: the source ranges before and after the tags keep their offsets and only the tag bytes are new. Not in place: the new tags are longer, so the range after them is copied to a later offset." font-family="sans-serif" font-size="13" fill="currentColor" stroke="currentColor">
+<text x="10" y="18" stroke="none" font-weight="bold">is_in_place() == true: overwrite the patches</text>
+<text x="10" y="49" stroke="none">source</text>
+<text x="10" y="105" stroke="none">output</text>
+<path d="M80 56H280V88H80Z M380 56H620V88H380Z" fill-opacity="0.07" stroke="none"/>
+<rect x="80" y="32" width="200" height="24" fill-opacity="0.15"/>
+<rect x="280" y="32" width="100" height="24" fill-opacity="0.04" stroke-dasharray="4 3"/>
+<rect x="380" y="32" width="240" height="24" fill-opacity="0.15"/>
+<rect x="80" y="88" width="200" height="24" fill-opacity="0.15"/>
+<rect x="280" y="88" width="100" height="24" fill="#e8912d" fill-opacity="0.6"/>
+<rect x="380" y="88" width="240" height="24" fill-opacity="0.15"/>
+<g stroke="none" text-anchor="middle">
+<text x="180" y="49">Src</text><text x="330" y="49">old tags</text><text x="500" y="49">Src</text>
+<text x="180" y="105">Src</text><text x="330" y="105">Bytes</text><text x="500" y="105">Src</text>
+</g>
+<text x="10" y="148" stroke="none" font-weight="bold">is_in_place() == false: stream with write_to</text>
+<text x="10" y="179" stroke="none">source</text>
+<text x="10" y="235" stroke="none">output</text>
+<path d="M80 186H280V218H80Z M380 186H580L620 218H420Z" fill-opacity="0.07" stroke="none"/>
+<rect x="80" y="162" width="200" height="24" fill-opacity="0.15"/>
+<rect x="280" y="162" width="100" height="24" fill-opacity="0.04" stroke-dasharray="4 3"/>
+<rect x="380" y="162" width="200" height="24" fill-opacity="0.15"/>
+<rect x="80" y="218" width="200" height="24" fill-opacity="0.15"/>
+<rect x="280" y="218" width="140" height="24" fill="#e8912d" fill-opacity="0.6"/>
+<rect x="420" y="218" width="200" height="24" fill-opacity="0.15"/>
+<g stroke="none" text-anchor="middle">
+<text x="180" y="179">Src</text><text x="330" y="179">old tags</text><text x="480" y="179">Src</text>
+<text x="180" y="235">Src</text><text x="350" y="235">Bytes</text><text x="520" y="235">Src (moved)</text>
+</g>
+</svg>

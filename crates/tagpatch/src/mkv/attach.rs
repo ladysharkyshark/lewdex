@@ -18,9 +18,13 @@ const SMALL: u64 = 64 * 1024;
 /// The descriptive fields of one `AttachedFile`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttFile {
+    /// `FileName`, or empty when missing.
     pub name: String,
+    /// `FileMediaType`, or empty when missing.
     pub mime: String,
+    /// `FileUID`, when present.
     pub uid: Option<u64>,
+    /// Where the `FileData` element is; read it with [`read_file_data`].
     pub data: Option<Elem>,
 }
 
@@ -37,6 +41,12 @@ pub struct Attachments {
 
 /// Lists the children of the `Attachments` element `elem` (as found by
 /// [`scan_file`](super::ebml::scan_file)), reading headers and small fields only.
+///
+/// # Errors
+///
+/// [`Error::Io`] if reading fails, and [`Error::Malformed`] if the element's
+/// children (or an `AttachedFile`'s) do not parse, or a name or media type is
+/// longer than 64 KiB.
 pub fn read_attachments<R: Read + Seek>(r: &mut R, elem: Elem) -> Res<Attachments> {
     let mut children = scan_known(r, elem.body(), elem.end())?;
     let has_crc = children
@@ -75,7 +85,12 @@ pub fn read_attachments<R: Read + Seek>(r: &mut R, elem: Elem) -> Res<Attachment
     })
 }
 
-/// The `FileData` of an attachment, refusing data larger than `limit` bytes.
+/// The `FileData` of an attachment (`None` if it has none), refusing data
+/// larger than `limit` bytes.
+///
+/// # Errors
+///
+/// As [`ebml::read_body`].
 pub fn read_file_data<R: Read + Seek>(r: &mut R, f: &AttFile, limit: u64) -> Res<Option<Vec<u8>>> {
     match f.data {
         Some(data) => Ok(Some(read_body(r, &data, limit)?)),
@@ -102,12 +117,16 @@ pub(crate) fn fresh_uid(taken: &HashSet<u64>) -> u64 {
     unreachable!("an unbounded loop returns")
 }
 
-/// An attachment to add.
+/// An attachment to add with [`Edit::add_attachment`](super::Edit::add_attachment).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAttachment {
+    /// `FileName`. Must not be empty.
     pub name: String,
+    /// `FileMediaType`, such as `image/jpeg`. Must not be empty.
     pub media_type: String,
+    /// `FileDescription`, if any.
     pub description: Option<String>,
+    /// `FileData`.
     pub data: Vec<u8>,
 }
 
