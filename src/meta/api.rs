@@ -5,6 +5,8 @@
 //! PUT    /api/meta/{path}          <- { expected_etag?, metadata, cover? }   -> { snapshot, etag, editable }
 //!                                     cover: {"action":"keep"} | {"action":"remove"} | {"action":"set","token":"..."}
 //! POST   /api/cover-stage          <- raw image bytes (up to 128 MiB)  -> { token, cover, preview_url }
+//! POST   /api/cover-generate/{still|animated}/{path}                  -> { token, cover, preview_url }
+//!                                     stages a WebP made from the video itself (see below)
 //! GET    /api/cover-stage/{token}  -> the staged (already transcoded) image
 //! GET    /cover/{path}             -> the stored cover (ETag, 304 aware)
 //! ```
@@ -13,6 +15,12 @@
 //! 400 invalid input, 403 not allowed, 404, 409 file changed, 415 unsupported type,
 //! 422 unreadable file, 500, 503 metadata not read yet (the background pass
 //! hasn't reached the file; nothing is read on demand).
+//!
+//! `cover-generate` stages, like an upload, the thumbnail the app generates
+//! for a video, built from the video's own frames (any stored or embedded
+//! cover is ignored): `still`, the middle frame as a WebP, or `animated`, the
+//! animated WebP grid preview. Saving it with `{"action":"set"}` embeds it.
+//! Videos only; photos get 415.
 //!
 //! Mutating requests need the `X-PornVault-Request: 1` header (see `auth`).
 
@@ -29,7 +37,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::library::Library;
+use crate::{
+    library::{Kind, Library},
+    thumbs::{Thumbs, Variant},
+};
 
 use super::{
     MetaError,
@@ -47,6 +58,7 @@ pub struct ApiState {
     pub lib: Arc<Library>,
     pub store: Arc<MetaStore>,
     pub policy: Policy,
+    pub thumbs: Arc<Thumbs>,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -59,6 +71,10 @@ pub fn router(state: ApiState) -> Router {
             post(stage_cover).layer(DefaultBodyLimit::max(MAX_COVER_BYTES)),
         )
         .route("/api/cover-stage/{token}", get(get_staged))
+        .route(
+            "/api/cover-generate/{variant}/{*path}",
+            post(stage_generated),
+        )
         .route("/cover/{*path}", get(get_cover))
         .layer(middleware::from_fn_with_state(
             state.policy.clone(),
@@ -124,9 +140,16 @@ pub struct MetaResponse {
 }
 
 async fn resolve(state: &ApiState, rel: &str) -> Result<std::path::PathBuf, MetaError> {
+    resolve_kind(state, rel).await.map(|(p, _)| p)
+}
+
+async fn resolve_kind(
+    state: &ApiState,
+    rel: &str,
+) -> Result<(std::path::PathBuf, Kind), MetaError> {
     let lib = Arc::clone(&state.lib);
     let rel = rel.to_owned();
-    tokio::task::spawn_blocking(move || lib.media_file(&rel).map(|(p, _)| p))
+    tokio::task::spawn_blocking(move || lib.media_file(&rel))
         .await
         .expect("blocking task panicked")
         .ok_or(MetaError::NotFound)
@@ -237,6 +260,49 @@ async fn stage_cover(
         return Err(forbidden());
     }
     let (token, cover) = state.store.stage(body.into()).await?;
+    Ok(Json(Staged {
+        preview_url: format!("/api/cover-stage/{token}"),
+        token,
+        cover,
+    }))
+}
+
+/// Which generated thumbnail `cover-generate` stages.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Generated {
+    Still,
+    Animated,
+}
+
+async fn stage_generated(
+    State(state): State<ApiState>,
+    Extension(who): Extension<Principal>,
+    Path((which, rel)): Path<(Generated, String)>,
+) -> Result<Json<Staged>, ApiError> {
+    if !who.can_view(&rel) {
+        return Err(MetaError::NotFound.into());
+    }
+    if !who.can_edit(&state.policy, &rel) {
+        return Err(forbidden());
+    }
+    let (path, kind) = resolve_kind(&state, &rel).await?;
+    if kind != Kind::Video {
+        return Err(MetaError::Unsupported(
+            "only videos have generated thumbnails to embed".into(),
+        )
+        .into());
+    }
+    let variant = match which {
+        Generated::Still => Variant::Still,
+        Generated::Animated => Variant::Animated,
+    };
+    let bytes = state
+        .thumbs
+        .generated(&path, variant)
+        .await
+        .ok_or_else(|| MetaError::Parse("could not generate a thumbnail from this video".into()))?;
+    let (token, cover) = state.store.stage(bytes).await?;
     Ok(Json(Staged {
         preview_url: format!("/api/cover-stage/{token}"),
         token,

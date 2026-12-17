@@ -940,11 +940,13 @@ fn cover_editor(i: &Item<'_>, s: &Snapshot) -> Html {
             }
             div.cover-actions {
                 button.btn.secondary.small type="button" id="cover-choose" { "Choose image…" }
+                button.btn.secondary.small type="button" id="cover-gen-still" data-generate="still" { "Use generated still" }
+                button.btn.secondary.small type="button" id="cover-gen-animated" data-generate="animated" { "Use generated preview" }
                 button.btn.secondary.small type="button" id="cover-remove" disabled[!has] { "Remove cover" }
                 button.btn.secondary.small type="button" id="cover-undo" hidden { "Undo" }
                 input type="file" id="cover-file" accept="image/*" hidden aria-label="Cover image file";
             }
-            p.hint { "Drop an image onto this section or paste one from the clipboard. An animated WebP is kept as is; PNG and JPEG images are converted to WebP." }
+            p.hint { "Drop an image onto this section or paste one from the clipboard. An animated WebP is kept as is; PNG and JPEG images are converted to WebP. The generated still and preview are made from the video itself and saved as WebP." }
             p.field-error id="e-cover" data-error-for="cover" role="alert" hidden {}
         }
     }

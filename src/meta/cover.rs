@@ -11,7 +11,7 @@ use super::{
 };
 
 /// WebP quality for transcoded covers.
-const WEBP_QUALITY: f32 = 88.0;
+pub const WEBP_QUALITY: f32 = 88.0;
 
 pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {

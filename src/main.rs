@@ -142,6 +142,7 @@ fn router(
         lib: Arc::clone(&state.lib),
         store: Arc::clone(&state.meta),
         policy: state.policy.clone(),
+        thumbs: Arc::clone(&state.thumbs),
     });
     let status_api = tasks::api::router(tasks::api::TasksState {
         registry,
