@@ -27,6 +27,7 @@ fn edit(src: &Path, dst: &Path, f: impl FnOnce(&mut Metadata)) -> Result<(), Met
         &CoverEdit::Keep,
         &crate::meta::stage::Stager::new(),
     )
+    .map(drop)
 }
 
 fn full() -> Metadata {

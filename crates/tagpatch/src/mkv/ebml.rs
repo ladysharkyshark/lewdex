@@ -256,7 +256,7 @@ pub fn scan_known<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Res<Vec<El
         }
         out.push(e);
         pos = e.end();
-        r.seek(SeekFrom::Start(pos))?;
+        skip(r, size)?;
     }
     Ok(out)
 }
@@ -291,6 +291,19 @@ pub fn read_body<R: Read + Seek>(r: &mut R, e: &Elem, limit: u64) -> Res<Vec<u8>
     Ok(buf)
 }
 
+/// Skips `n` bytes forward from the current position (just after a header).
+/// `seek_relative` lets a buffered reader keep what it has already read, so
+/// walking many small elements costs no system call per element.
+fn skip<R: Seek + ?Sized>(r: &mut R, n: u64) -> io::Result<()> {
+    match i64::try_from(n) {
+        Ok(d) => r.seek_relative(d),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "element size out of range",
+        )),
+    }
+}
+
 /// Where an element of unknown size ends: at the next Segment-level element.
 fn unknown_cluster_end<R: Read + Seek>(r: &mut R, body_start: u64, limit: u64) -> Res<u64> {
     let mut pos = body_start;
@@ -312,7 +325,7 @@ fn unknown_cluster_end<R: Read + Seek>(r: &mut R, body_start: u64, limit: u64) -
         if pos > limit {
             return Ok(limit);
         }
-        r.seek(SeekFrom::Start(pos))?;
+        skip(r, size)?;
     }
 }
 
@@ -353,7 +366,7 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
         if pos > file_len {
             return Err(bad("file is truncated before the Segment"));
         }
-        r.seek(SeekFrom::Start(pos))?;
+        skip(r, size)?;
     };
 
     let mut damaged = None;
@@ -404,7 +417,12 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
         }
         children.push(e);
         p = e.end();
-        r.seek(SeekFrom::Start(p))?;
+        if unknown {
+            // `unknown_cluster_end` read ahead; go back to an absolute position.
+            r.seek(SeekFrom::Start(p))?;
+        } else {
+            skip(r, size)?;
+        }
     }
     if damaged.is_none() && declared_end.is_some() && p < data_end {
         damaged = Some("unparsable bytes at the end of the Segment".to_owned());
@@ -439,49 +457,20 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
 
 // ------------------------------------------------------------------ CRC-32
 
-const fn crc_table() -> [u32; 256] {
-    let mut t = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0xEDB8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        t[i] = c;
-        i += 1;
-    }
-    t
-}
-
-static CRC_TABLE: [u32; 256] = crc_table();
-
-/// IEEE CRC-32 as used by Matroska's CRC-32 element.
-#[derive(Debug, Clone)]
-pub struct Crc(u32);
-
-impl Default for Crc {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// IEEE CRC-32 as used by Matroska's CRC-32 element (the zlib polynomial;
+/// `crc32fast` picks a SIMD implementation where the CPU has one).
+#[derive(Debug, Clone, Default)]
+pub struct Crc(crc32fast::Hasher);
 
 impl Crc {
     pub fn new() -> Self {
-        Crc(0xFFFF_FFFF)
+        Crc(crc32fast::Hasher::new())
     }
     pub fn update(&mut self, data: &[u8]) {
-        for b in data {
-            self.0 = CRC_TABLE[((self.0 ^ u32::from(*b)) & 0xFF) as usize] ^ (self.0 >> 8);
-        }
+        self.0.update(data);
     }
     pub fn finish(&self) -> u32 {
-        !self.0
+        self.0.clone().finalize()
     }
 }
 

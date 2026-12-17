@@ -51,7 +51,10 @@ pub(crate) fn for_each_chunk<R: Read + Seek + ?Sized>(
 /// The complete output of an edit, as literal bytes and ranges of the source.
 ///
 /// Built by [`mp4::plan`](crate::mp4::plan) and [`mkv::plan`](crate::mkv::plan).
-/// Empty pieces are dropped on construction, so every piece has a length.
+/// Pieces are normalised on construction: empty pieces are dropped, and
+/// neighbours that continue each other (literal bytes after literal bytes, a
+/// source range that starts where the previous one ended) are merged, so a
+/// Segment of thousands of Clusters is one source range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pieces: Vec<Piece>,
@@ -61,8 +64,22 @@ pub struct Plan {
 impl Plan {
     /// `src_len` is the length of the source the `Src` pieces refer to.
     pub(crate) fn new(pieces: Vec<Piece>, src_len: u64) -> Plan {
-        let pieces = pieces.into_iter().filter(|p| p.len() > 0).collect();
-        Plan { pieces, src_len }
+        let mut out: Vec<Piece> = Vec::with_capacity(pieces.len());
+        for p in pieces.into_iter().filter(|p| p.len() > 0) {
+            match (out.last_mut(), p) {
+                (Some(Piece::Bytes(prev)), Piece::Bytes(b)) => prev.extend_from_slice(&b),
+                (Some(Piece::Src { start, len }), Piece::Src { start: s, len: l })
+                    if *start + *len == s =>
+                {
+                    *len += l;
+                }
+                (_, p) => out.push(p),
+            }
+        }
+        Plan {
+            pieces: out,
+            src_len,
+        }
     }
 
     pub fn pieces(&self) -> &[Piece] {
@@ -131,7 +148,18 @@ impl Plan {
             match p {
                 Piece::Bytes(b) => w.write_all(b)?,
                 Piece::Src { start, len } => {
-                    for_each_chunk(src, *start, *len, &mut |c| w.write_all(c))?;
+                    src.seek(SeekFrom::Start(*start))?;
+                    // `io::copy` lets the kernel copy between two files
+                    // (`copy_file_range`, which can also share extents on
+                    // copy-on-write filesystems) instead of bouncing every byte
+                    // through user space.
+                    let n = io::copy(&mut Read::take(&mut *src, *len), w)?;
+                    if n != *len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "source ended early",
+                        ));
+                    }
                 }
             }
         }
@@ -195,6 +223,30 @@ mod tests {
         );
         assert_eq!(p.pieces().len(), 1);
         assert!(p.is_in_place());
+    }
+
+    #[test]
+    fn neighbours_are_merged() {
+        let p = Plan::new(
+            vec![
+                Piece::Src { start: 0, len: 4 },
+                Piece::Src { start: 4, len: 6 },
+                Piece::Bytes(vec![1]),
+                Piece::Bytes(vec![2, 3]),
+                Piece::Src { start: 20, len: 5 },
+                Piece::Src { start: 30, len: 5 },
+            ],
+            100,
+        );
+        assert_eq!(
+            p.pieces(),
+            [
+                Piece::Src { start: 0, len: 10 },
+                Piece::Bytes(vec![1, 2, 3]),
+                Piece::Src { start: 20, len: 5 },
+                Piece::Src { start: 30, len: 5 },
+            ]
+        );
     }
 
     #[test]

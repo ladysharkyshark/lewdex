@@ -39,7 +39,6 @@ use super::{
     cache::{MetaCache, stamp_of},
     cover,
     model::{Cover, CoverEdit, CoverInfo, Metadata, Snapshot},
-    read_snapshot,
     stage::Stager,
     write_edited,
 };
@@ -120,7 +119,7 @@ impl MetaStore {
             }
             let tmp = temp_path(&path);
             let result = (|| {
-                write_edited(&path, &tmp, &metadata, &cover_edit, &stager)?;
+                let snapshot = write_edited(&path, &tmp, &metadata, &cover_edit, &stager)?;
                 if let Ok(m) = fs::metadata(&path) {
                     let _ = fs::set_permissions(&tmp, m.permissions());
                 }
@@ -135,14 +134,15 @@ impl MetaStore {
                 {
                     let _ = d.sync_all();
                 }
-                Ok(())
+                Ok(snapshot)
             })();
             if result.is_err() {
                 let _ = fs::remove_file(&tmp);
             }
-            result?;
+            // The verifying read of the new file is its snapshot: the rename
+            // does not change its contents.
+            let snapshot = Arc::new(result?);
             let stamp = stamp_of(&path)?;
-            let snapshot = Arc::new(read_snapshot(&path)?);
             cache.put(&rel, stamp, Arc::clone(&snapshot));
             Ok((snapshot, stamp.etag()))
         })
