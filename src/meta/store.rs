@@ -45,10 +45,9 @@ use crate::{
 use super::{
     MetaError,
     cache::{self, MetaCache, MetaState, stamp_of},
-    cover,
+    cover, edit_file,
     model::{Cover, CoverEdit, CoverInfo, Metadata, Snapshot, Stamp},
     stage::Stager,
-    write_edited,
 };
 
 /// The answer to [`MetaStore::lookup`].
@@ -182,7 +181,7 @@ impl MetaStore {
             }
             let tmp = temp_path(&path);
             let result = (|| {
-                let snapshot = write_edited(&path, &tmp, &metadata, &cover_edit, &stager)?;
+                let edit = edit_file(&path, &tmp, &metadata, &cover_edit, &stager)?;
                 if let Ok(m) = fs::metadata(&path) {
                     let _ = fs::set_permissions(&tmp, m.permissions());
                 }
@@ -197,16 +196,39 @@ impl MetaStore {
                 {
                     let _ = d.sync_all();
                 }
-                Ok(snapshot)
+                Ok(edit)
             })();
             if result.is_err() {
                 let _ = fs::remove_file(&tmp);
             }
+            let edit = match result {
+                Ok(edit) => edit,
+                Err(MetaError::Conflict) => {
+                    tracing::debug!(
+                        path = rel,
+                        "edit refused: the file changed since it was read"
+                    );
+                    return Err(MetaError::Conflict);
+                }
+                Err(error) => {
+                    tracing::warn!(path = rel, %error, "metadata edit failed; file left as it was");
+                    return Err(error);
+                }
+            };
             // The verifying read of the new file is its snapshot: the rename
             // does not change its contents.
-            let snapshot = Arc::new(result?);
+            let snapshot = Arc::new(edit.snapshot);
             let after = stamp_of(&path)?;
             cache.put(&rel, after, Arc::clone(&snapshot));
+            log_edit(
+                &rel,
+                &edit.before,
+                &snapshot.metadata,
+                &cover_edit,
+                edit.cover_before.as_ref(),
+                snapshot.cover.as_ref(),
+                (&before.etag(), &after.etag()),
+            );
             Ok(Edited {
                 snapshot,
                 etag: after.etag(),
@@ -266,6 +288,61 @@ impl MetaStore {
         let mime = cover::sniff_mime(&bytes)?.to_owned();
         Some(Cover { mime, bytes })
     }
+}
+
+/// Logs an edit with every changed field's old and new value, so a mistake
+/// can be put right by hand from the log alone.
+fn log_edit(
+    rel: &str,
+    old: &Metadata,
+    new: &Metadata,
+    cover: &CoverEdit,
+    cover_old: Option<&CoverInfo>,
+    cover_new: Option<&CoverInfo>,
+    (etag_old, etag_new): (&str, &str),
+) {
+    let as_map = |m: &Metadata| match serde_json::to_value(m) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    let (old, new) = (as_map(old), as_map(new));
+    let null = serde_json::Value::Null;
+    let changes: serde_json::Map<String, serde_json::Value> = old
+        .keys()
+        .chain(new.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|k| {
+            let (o, n) = (old.get(k).unwrap_or(&null), new.get(k).unwrap_or(&null));
+            (o != n).then(|| (k.clone(), serde_json::json!({ "old": o, "new": n })))
+        })
+        .collect();
+    let describe = |c: Option<&CoverInfo>| match c {
+        Some(c) => format!(
+            "{} {}x{} {} bytes{}",
+            c.mime,
+            c.width.unwrap_or(0),
+            c.height.unwrap_or(0),
+            c.bytes,
+            if c.animated { " animated" } else { "" }
+        ),
+        None => "none".to_owned(),
+    };
+    let action = match cover {
+        CoverEdit::Keep => "keep",
+        CoverEdit::Remove => "remove",
+        CoverEdit::Set(_) => "set",
+    };
+    tracing::info!(
+        path = rel,
+        changes = %serde_json::Value::Object(changes),
+        cover = action,
+        cover_old = %describe(cover_old),
+        cover_new = %describe(cover_new),
+        etag_old,
+        etag_new,
+        "metadata edited"
+    );
 }
 
 /// What [`MetaStore::edit`] did.

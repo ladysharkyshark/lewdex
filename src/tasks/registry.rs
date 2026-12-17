@@ -178,6 +178,11 @@ impl TaskRegistry {
         Ok(())
     }
 
+    /// Event streams open right now.
+    pub fn listeners(&self) -> usize {
+        self.updates.receiver_count()
+    }
+
     /// A receiver that sees the latest snapshot now and every change after.
     pub fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
         self.publish();

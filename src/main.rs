@@ -39,7 +39,7 @@ use axum::{
 };
 use percent_encoding::utf8_percent_encode;
 use tower::ServiceExt;
-use tower_http::services::ServeFile;
+use tower_http::{catch_panic::CatchPanicLayer, services::ServeFile, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 
 use clock::{Clock, SystemClock};
@@ -77,6 +77,7 @@ async fn main() -> std::io::Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("pornvault=info")),
         )
         .init();
+    log_panics();
 
     let media_root = env_path("MEDIA_ROOT", "media");
     let cache_dir = env_path("CACHE_DIR", "cache");
@@ -141,6 +142,36 @@ async fn main() -> std::io::Result<()> {
     axum::serve(listener, app).await
 }
 
+/// Sends every panic, on any thread, through tracing (with a backtrace when
+/// `RUST_BACKTRACE` asks for one) instead of raw stderr. What a panic does
+/// is unchanged: a task's panic is still caught by tokio, a thread's still
+/// ends the thread.
+fn log_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("(no message)");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_default();
+        let backtrace = std::backtrace::Backtrace::capture();
+        let backtrace = match backtrace.status() {
+            std::backtrace::BacktraceStatus::Captured => format!("\n{backtrace}"),
+            _ => String::new(),
+        };
+        tracing::error!(
+            thread = thread.name().unwrap_or("unnamed"),
+            location,
+            "panicked: {message}{backtrace}"
+        );
+    }));
+}
+
 /// Every route, with the security layers.
 fn router(
     state: AppState,
@@ -183,6 +214,42 @@ fn router(
             security::host_guard,
         ))
         .layer(middleware::from_fn(security::response_headers))
+        // A handler that panics answers 500 instead of dropping the
+        // connection; the panic hook has logged it.
+        .layer(CatchPanicLayer::new())
+        .layer(request_tracing())
+}
+
+/// A span per request (method and path), so everything logged while
+/// handling it says which request it was for; each response is logged with
+/// its latency, at `warn` for server errors and `debug` otherwise.
+fn request_tracing() -> TraceLayer<
+    tower_http::classify::SharedClassifier<tower_http::classify::ServerErrorsAsFailures>,
+    impl Fn(&Request) -> tracing::Span + Clone,
+    (),
+    impl Fn(&Response, std::time::Duration, &tracing::Span) + Clone,
+    (),
+    (),
+    (),
+> {
+    TraceLayer::new_for_http()
+        .make_span_with(|req: &Request| {
+            tracing::info_span!("request", method = %req.method(), path = %req.uri().path())
+        })
+        .on_request(())
+        .on_response(
+            |resp: &Response, latency: std::time::Duration, _: &tracing::Span| {
+                let (status, latency_ms) = (resp.status().as_u16(), latency.as_millis());
+                if resp.status().is_server_error() {
+                    tracing::warn!(status, latency_ms, "request failed");
+                } else {
+                    tracing::debug!(status, latency_ms, "request");
+                }
+            },
+        )
+        .on_body_chunk(())
+        .on_eos(())
+        .on_failure(())
 }
 
 /// Every background task, in the order the status panel lists them.

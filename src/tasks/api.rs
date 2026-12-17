@@ -86,20 +86,33 @@ async fn events(State(state): State<TasksState>, Extension(who): Extension<Princ
         return not_found();
     }
     let rx = state.registry.subscribe();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+    tracing::debug!(
+        listeners = state.registry.listeners(),
+        "status panel connected"
+    );
+    let stream = futures_util::stream::unfold((rx, Listener), |(mut rx, l)| async move {
         // Ends the stream when the registry goes away (shutdown).
         rx.changed().await.ok()?;
         let snapshot = Arc::clone(&rx.borrow_and_update());
         let event = Event::default()
             .json_data(&*snapshot)
             .unwrap_or_else(|_| Event::default().comment("unserializable status"));
-        Some((Ok::<_, Infallible>(event), rx))
+        Some((Ok::<_, Infallible>(event), (rx, l)))
     });
     no_store(
         Sse::new(stream)
             .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
             .into_response(),
     )
+}
+
+/// Lives as long as one status panel's event stream.
+struct Listener;
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        tracing::debug!("status panel disconnected");
+    }
 }
 
 async fn run(
