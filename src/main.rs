@@ -533,11 +533,14 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
         tracing::debug!(path = %path.display(), ?variant, "thumbnail unavailable");
         return not_found();
     };
+    // The URL stays the same when the file is edited or replaced, so the
+    // browser must ask each time: `ServeFile` tags the cached thumbnail by its
+    // size and mtime and answers 304 while it is the one the browser holds.
+    // A new thumbnail is a new file (a carried-over one is the same file), so
+    // its tag changes exactly when the picture may have.
     let mut resp = serve_path(&cached, req).await;
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
-    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     resp
 }
 

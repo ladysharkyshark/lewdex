@@ -557,10 +557,20 @@ async fn app_with_video() -> (TestApp, PathBuf) {
 
 /// Sends a GET and returns the raw response.
 async fn get_bytes(app: &TestApp, uri: &str) -> (StatusCode, header::HeaderMap, Vec<u8>) {
-    let req = Request::get(uri)
-        .header(header::HOST, "localhost")
-        .body(Body::empty())
-        .unwrap();
+    get_if(app, uri, None).await
+}
+
+/// [`get_bytes`], revalidating a cached copy tagged `etag` if given.
+async fn get_if(
+    app: &TestApp,
+    uri: &str,
+    etag: Option<&header::HeaderValue>,
+) -> (StatusCode, header::HeaderMap, Vec<u8>) {
+    let mut req = Request::get(uri).header(header::HOST, "localhost");
+    if let Some(etag) = etag {
+        req = req.header(header::IF_NONE_MATCH, etag);
+    }
+    let req = req.body(Body::empty()).unwrap();
     let resp = router(
         app.state.clone(),
         Arc::clone(&app.registry),
@@ -652,10 +662,16 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     app.state.policy = Policy { editing: true };
     let preview = "/preview/pro/S/a.mkv";
 
-    // A preview made from the video itself, then cached by a grid visit.
+    // A preview made from the video itself, then cached by a grid visit. The
+    // browser keeps it but asks each time, and is told it still holds it.
     let (status, headers, made) = get_bytes(&app, preview).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=86400");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+    let etag = headers[header::ETAG].clone();
+    let (status, headers, body) = get_if(&app, preview, Some(&etag)).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+    assert!(body.is_empty());
 
     // Embedding a preview as the cover: the grid serves those very bytes.
     let (_, staged) = send(
@@ -675,11 +691,14 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(body, made);
     let mut body = Vec::new();
+    let mut new_etag = None;
     for _ in 0..100 {
-        let (status, headers, b) = get_bytes(&app, preview).await;
-        assert_eq!(status, StatusCode::OK);
-        if headers[header::CACHE_CONTROL] != "no-store" {
+        // A browser holding the old preview keeps it while it stands in
+        // (it is the same file), then gets the new one.
+        let (status, headers, b) = get_if(&app, preview, Some(&etag)).await;
+        if status == StatusCode::OK && headers[header::CACHE_CONTROL] != "no-store" {
             body = b;
+            new_etag = Some(headers[header::ETAG].clone());
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -696,11 +715,16 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     .await;
     let (status, headers, body) = get_bytes(&app, preview).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=86400");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
     assert_eq!(body, embedded);
+    // Carried over, it is the same file: a browser holding it keeps it.
+    let new_etag = new_etag.expect("the extracted preview was served");
+    assert_ne!(new_etag, etag);
+    let (status, _, _) = get_if(&app, preview, Some(&new_etag)).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
     let (status, headers, _) = get_bytes(&app, "/thumb/pro/S/a.mkv").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=86400");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
 }
 
 #[tokio::test]
