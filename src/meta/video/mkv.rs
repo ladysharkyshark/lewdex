@@ -402,9 +402,9 @@ fn codec_name(codec_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{have_ffmpeg, scratch};
     use std::path::PathBuf;
     use std::process::Command;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
     use crate::meta::{
         model::{Field, Metadata},
@@ -413,39 +413,19 @@ mod tests {
 
     // ------------------------------------------------------------ helpers
 
-    fn have(tool: &str) -> bool {
-        Command::new(tool)
-            .arg("-version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
     /// `None` (test is skipped) when ffmpeg / ffprobe are not installed.
     fn tools() -> Option<()> {
-        (have("ffmpeg") && have("ffprobe")).then_some(())
+        have_ffmpeg().then_some(())
     }
 
-    struct Dir(PathBuf);
+    struct Dir(tempfile::TempDir);
 
     impl Dir {
         fn new() -> Dir {
-            static N: AtomicU32 = AtomicU32::new(0);
-            let p = std::env::temp_dir().join(format!(
-                "pv-mkv-test-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&p).unwrap();
-            Dir(p)
+            Dir(scratch())
         }
         fn p(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-    }
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            self.0.path().join(name)
         }
     }
 

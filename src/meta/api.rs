@@ -381,3 +381,70 @@ fn image_response(mime: String, bytes: Vec<u8>, etag: Option<String>, req: &Head
     }
     resp
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn every_error_has_its_status_and_a_json_body() {
+        let io = || std::io::Error::other("disk on fire");
+        for (error, field, status) in [
+            (
+                MetaError::Invalid("bad".into()),
+                Some(Field::Date),
+                StatusCode::BAD_REQUEST,
+            ),
+            (MetaError::NotFound, None, StatusCode::NOT_FOUND),
+            (MetaError::Forbidden, None, StatusCode::FORBIDDEN),
+            (MetaError::Conflict, None, StatusCode::CONFLICT),
+            (
+                MetaError::Unsupported("x".into()),
+                None,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                MetaError::Parse("x".into()),
+                None,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                MetaError::NoSpace("x".into()),
+                None,
+                StatusCode::INSUFFICIENT_STORAGE,
+            ),
+            (MetaError::Io(io()), None, StatusCode::INTERNAL_SERVER_ERROR),
+            (MetaError::Pending, None, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let message = error.to_string();
+            let resp = ApiError(error, field).into_response();
+            assert_eq!(resp.status(), status, "{message}");
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/json");
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], message);
+            assert_eq!(body["field"], serde_json::json!(field), "{message}");
+        }
+    }
+
+    #[test]
+    fn image_responses_revalidate_by_etag() {
+        let mut req = HeaderMap::new();
+        let resp = image_response("image/webp".into(), vec![1], Some("v1".into()), &req);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::ETAG], "\"v1\"");
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/webp");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache");
+        req.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"v1\""));
+        let resp = image_response("image/webp".into(), vec![1], Some("v1".into()), &req);
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        let resp = image_response("image/webp".into(), vec![1], Some("v2".into()), &req);
+        assert_eq!(resp.status(), StatusCode::OK);
+        // No etag (a staged cover): never 304, and no tag sent.
+        let resp = image_response("image/webp".into(), vec![1], None, &req);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::ETAG).is_none());
+    }
+}

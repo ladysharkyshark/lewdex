@@ -13,7 +13,14 @@ use axum::{
 };
 use tower::ServiceExt;
 
+use crate::testutil::have_ffmpeg;
+
 use super::{AppState, Library, MetaStore, Policy, Thumbs, router, task_registry, views};
+use crate::security::AllowedHosts;
+
+mod api;
+mod files;
+mod guards;
 use crate::{
     clock::{Clock, SystemClock},
     meta::worker::{FileList, FsReader, MetadataWorker},
@@ -63,6 +70,7 @@ fn app(files: &[(String, usize)]) -> TestApp {
         meta,
         metadata,
         policy: Policy { editing: false },
+        hosts: AllowedHosts::parse("vault.example"),
     };
     let search = Arc::new(SearchService::new(clock));
     search.follow(&state.lib).unwrap();
@@ -76,19 +84,24 @@ fn app(files: &[(String, usize)]) -> TestApp {
     }
 }
 
-async fn get(app: &TestApp, uri: &str) -> (StatusCode, String, Option<String>) {
-    let req = Request::get(uri)
-        .header(header::HOST, "localhost")
-        .body(Body::empty())
-        .unwrap();
-    let resp = router(
+/// Sends `req` through the whole router, security layers included.
+async fn call(app: &TestApp, req: Request<Body>) -> axum::response::Response {
+    router(
         app.state.clone(),
         Arc::clone(&app.registry),
         Arc::clone(&app.search),
     )
     .oneshot(req)
     .await
-    .unwrap();
+    .unwrap()
+}
+
+async fn get(app: &TestApp, uri: &str) -> (StatusCode, String, Option<String>) {
+    let req = Request::get(uri)
+        .header(header::HOST, "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let resp = call(app, req).await;
     let status = resp.status();
     let ctype = resp
         .headers()
@@ -508,26 +521,12 @@ async fn send(
         .header(header::CONTENT_TYPE, "application/json")
         .body(json.map_or_else(Body::empty, |j| Body::from(j.to_string())))
         .unwrap();
-    let resp = router(
-        app.state.clone(),
-        Arc::clone(&app.registry),
-        Arc::clone(&app.search),
-    )
-    .oneshot(req)
-    .await
-    .unwrap();
+    let resp = call(app, req).await;
     let status = resp.status();
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
     (status, serde_json::from_slice(&body).unwrap_or_default())
-}
-
-fn have_ffmpeg() -> bool {
-    std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .output()
-        .is_ok_and(|o| o.status.success())
 }
 
 /// A library with a photo and a 3 s video, `pro/S/a.mkv`, whose metadata has
@@ -571,14 +570,7 @@ async fn get_if(
         req = req.header(header::IF_NONE_MATCH, etag);
     }
     let req = req.body(Body::empty()).unwrap();
-    let resp = router(
-        app.state.clone(),
-        Arc::clone(&app.registry),
-        Arc::clone(&app.search),
-    )
-    .oneshot(req)
-    .await
-    .unwrap();
+    let resp = call(app, req).await;
     let (parts, body) = resp.into_parts();
     let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
     (parts.status, parts.headers, body.to_vec())

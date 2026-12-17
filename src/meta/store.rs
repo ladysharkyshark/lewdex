@@ -404,6 +404,7 @@ fn sweep(dir: &Path) -> Swept {
 mod tests {
     use super::*;
     use crate::meta::model::{Cover, Field};
+    use crate::testutil::{have_ffmpeg, scratch};
     use std::process::Command;
 
     #[test]
@@ -429,24 +430,17 @@ mod tests {
 
     // ---- integration tests against real MP4 files (skipped without ffmpeg)
 
-    fn have_ffmpeg() -> bool {
-        Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
     struct Sandbox {
+        _tmp: tempfile::TempDir,
         dir: PathBuf,
     }
 
     impl Sandbox {
-        fn new(name: &str) -> Sandbox {
-            let dir =
-                std::env::temp_dir().join(format!("pornvault-store-{}-{name}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
+        fn new() -> Sandbox {
+            let tmp = scratch();
+            let dir = tmp.path().to_owned();
             fs::create_dir_all(dir.join("cache")).unwrap();
-            Sandbox { dir }
+            Sandbox { _tmp: tmp, dir }
         }
         fn store(&self) -> MetaStore {
             MetaStore::new(&self.dir.join("cache"), Arc::new(crate::clock::SystemClock)).unwrap()
@@ -500,12 +494,6 @@ mod tests {
         }
     }
 
-    impl Drop for Sandbox {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
-
     fn read(p: &Path) -> Arc<Snapshot> {
         Arc::new(crate::meta::read_snapshot(p).unwrap())
     }
@@ -539,7 +527,7 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let sb = Sandbox::new("keep");
+        let sb = Sandbox::new();
         let path = sb.clip();
         let store = sb.store();
         let (snap, etag) = (read(&path), etag_of(&path));
@@ -570,7 +558,7 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let sb = Sandbox::new("clear");
+        let sb = Sandbox::new();
         let path = sb.clip();
         let store = sb.store();
         let etag = etag_of(&path);
@@ -594,7 +582,7 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let sb = Sandbox::new("cover");
+        let sb = Sandbox::new();
         let path = sb.clip();
         let store = sb.store();
         let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
@@ -647,7 +635,7 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let sb = Sandbox::new("conflict");
+        let sb = Sandbox::new();
         let path = sb.clip();
         let store = sb.store();
         let before = fs::read(&path).unwrap();
@@ -665,7 +653,7 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let sb = Sandbox::new("concurrent");
+        let sb = Sandbox::new();
         let path = sb.clip();
         let store = Arc::new(sb.store());
         let etag = etag_of(&path);
@@ -728,7 +716,7 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let sb = Sandbox::new("race");
+        let sb = Sandbox::new();
         let path = sb.clip();
         let store = Arc::new(sb.store());
         let mut tasks = Vec::new();
@@ -766,7 +754,7 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let sb = Sandbox::new("record");
+        let sb = Sandbox::new();
         let path = sb.clip();
         let store = sb.store();
         assert_eq!(
@@ -812,7 +800,7 @@ mod tests {
 
     #[tokio::test]
     async fn staged_covers_are_transcoded_and_expire_by_token() {
-        let sb = Sandbox::new("stage");
+        let sb = Sandbox::new();
         let store = sb.store();
         let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
             10,

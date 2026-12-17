@@ -22,6 +22,8 @@ mod views;
 
 #[cfg(test)]
 mod route_tests;
+#[cfg(test)]
+mod testutil;
 
 use std::{
     path::{Path as FsPath, PathBuf},
@@ -68,6 +70,8 @@ struct AppState {
     /// The background metadata pass (the status panel's "metadata" task).
     metadata: Arc<MetadataWorker>,
     policy: Policy,
+    /// Host names accepted besides IP literals and `localhost`.
+    hosts: security::AllowedHosts,
 }
 
 #[tokio::main]
@@ -124,6 +128,7 @@ async fn main() -> std::io::Result<()> {
         meta,
         metadata,
         policy: Policy::from_env(&bind),
+        hosts: security::AllowedHosts::from_env(),
     };
     let search = Arc::new(search::live::SearchService::new(Arc::clone(&clock)));
     search.follow(&state.lib)?;
@@ -188,6 +193,7 @@ fn router(
         registry,
         policy: state.policy.clone(),
     });
+    let hosts = state.hosts.clone();
     Router::new()
         .route("/", get(home))
         .route("/static/style.css", get(css))
@@ -209,10 +215,7 @@ fn router(
         .merge(api)
         .merge(status_api)
         .merge(search::http::router(search))
-        .layer(middleware::from_fn_with_state(
-            security::AllowedHosts::from_env(),
-            security::host_guard,
-        ))
+        .layer(middleware::from_fn_with_state(hosts, security::host_guard))
         .layer(middleware::from_fn(security::response_headers))
         // A handler that panics answers 500 instead of dropping the
         // connection; the panic hook has logged it.
