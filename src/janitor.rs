@@ -7,7 +7,8 @@
 //! setting, for an old key scheme) is an orphan, and [`run`] deletes it:
 //!
 //! * thumbnails and their failure markers in `CACHE_DIR/thumbs`;
-//! * metadata snapshots in `CACHE_DIR/meta`, and the in-memory copies;
+//! * records in the metadata store (`CACHE_DIR/meta.json`) of files the
+//!   library no longer holds (the store is then written out);
 //! * staged cover uploads in `CACHE_DIR/staged` older than their TTL;
 //! * temp files left behind by a crash.
 //!

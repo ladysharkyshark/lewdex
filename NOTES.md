@@ -117,7 +117,7 @@ src/views.rs              maud templates + URL/size helpers
 - The index is **in memory only**, not persisted across restarts; startup always rescans. No eviction or maximum index size is implemented.
 
 ### janitor.rs
-- Every cache file is named after its inputs, so one is current iff its name can be derived from an indexed file's current stamp. `janitor::run` (startup + hourly, blocking) deletes everything else in `CACHE_DIR/thumbs` and `CACHE_DIR/meta` once it is 2 h old (index lag on network mounts), expired `.failed` markers, temp files older than 1 h, staged covers past their TTL, and stale in-memory snapshots.
+- Every cache file is named after its inputs, so one is current iff its name can be derived from an indexed file's current stamp. `janitor::run` (startup + hourly, blocking) deletes everything else in `CACHE_DIR/thumbs` once it is 2 h old (index lag on network mounts), expired `.failed` markers, temp files older than 1 h and staged covers past their TTL, and drops records of files no longer indexed from `CACHE_DIR/meta.json`.
 - An empty index prunes nothing (unmounted media drive must not wipe the cache).
 - Needs `FileEntry::stamp`, recorded by the index scan.
 
@@ -206,10 +206,17 @@ Code: `src/meta/` — `model` (common `Metadata`/`FileInfo`/`Snapshot`), `normal
 per-format read-priority tables; first read key = the single canonical write key), `video/{mp4,mkv,info}`
 (schemas, cover conventions, verification; the container work is in `crates/tagpatch`, see below),
 `photo/*` (JPEG/PNG; WebP/AVIF `unimplemented!()`, never dispatched because `is_implemented()` is false),
-`cover` (ingest -> WebP), `cache` (memory + `CACHE_DIR/meta/<key of rel+stamp>.json`, valid while `(mtime,size)` matches),
+`cover` (ingest -> WebP), `cache` (the metadata store: one `CACHE_DIR/meta.json`, a record per file with stamp, date added and snapshot/error; loaded at startup, flushed atomically and debounced),
+`worker` (`MetadataWorker`: the background pass, the only reader of files for metadata; own thread, change events before scans; the status panel's `metadata` task), `derived` (studio chain, collection chain and folder performer from the path; never stored),
 `stage` (reflink-first working copy via `reflink-copy`, copy fallback behind a `statvfs` space check, `patch()` that writes only changed 4 KiB windows),
 `store` (no locks: temp file + verify + fsync + atomic rename, etag + last-look stamp conflict check, staged covers),
 `auth` (seam: `Principal`, `Policy`, CSRF header guard; no real auth), `api` (JSON routes).
+
+Metadata is never read on request (2026-12-17). Pages and the API look files up in the store; a file without a
+record for its current stamp is "pending" (the item page says so and nudges the worker; `GET /api/meta` is 503),
+a read error is "unreadable" (shown on the item page, 422) and retried when the file changes or a scan is
+triggered by hand. Date added = birth time (else mtime) when first seen under that path, carried over by edits.
+Until the catalogue's change feed exists, `follow_library` in main.rs diffs the index against the store every 10 s.
 
 Decisions (owner-approved unless marked): MP4 + MKV only; photos via XMP (EXIF/PNG text are read-only fallbacks);
 the original is never modified (edits patch a staged copy, then rename); per-path locks were removed on request (the rename is the atomic step; etag + a stamp check right before it catch concurrent edits, with a microsecond window left between that check and the rename); libraries only (mp4ameta for MP4 *reading*, own MP4 `ilst` patcher for writing, mkv-element + own EBML layer, xmpkit, mp4parse, webp, kamadak-exif);
