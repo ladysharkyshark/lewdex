@@ -22,7 +22,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 use super::{BoxInfo, Data, Edit, Op, Options};
 use crate::plan::{Piece, Plan};
-use crate::{Error, Result, malformed as parse_err, unsupported};
+use crate::{Error, MAX_CHILDREN, MAX_PADDING, Result, malformed as parse_err, unsupported};
 
 // ------------------------------------------------------------------ boxes
 
@@ -47,7 +47,9 @@ pub(super) fn top_level<R: Read + Seek + ?Sized>(f: &mut R, len: u64) -> Result<
         if size < hdr {
             return Err(parse_err("box smaller than its own header"));
         }
-        if pos + size > len {
+        // `size` comes from the file: a 64-bit size near u64::MAX must not wrap
+        // around and send the walk backwards.
+        if pos.checked_add(size).is_none_or(|end| end > len) {
             if typ == *b"mdat" {
                 size = len - pos; // a truncated download: keep what is there
             } else {
@@ -56,6 +58,9 @@ pub(super) fn top_level<R: Read + Seek + ?Sized>(f: &mut R, len: u64) -> Result<
                     String::from_utf8_lossy(&typ)
                 )));
             }
+        }
+        if out.len() == MAX_CHILDREN {
+            return Err(unsupported("too many top-level boxes"));
         }
         out.push(BoxInfo {
             start: pos,
@@ -85,16 +90,22 @@ impl Kid {
 fn kids(buf: &[u8], from: usize, to: usize) -> Result<Vec<Kid>> {
     let mut out = Vec::new();
     let mut p = from;
-    while p + 8 <= to {
-        let s = u32::from_be_bytes(buf[p..p + 4].try_into().expect("4 bytes")) as usize;
+    while to.saturating_sub(p) >= 8 {
+        let s = usize::try_from(u32::from_be_bytes(
+            buf[p..p + 4].try_into().expect("4 bytes"),
+        ))
+        .map_err(|_| unsupported("box too large for this platform"))?;
         let typ = [buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7]];
         let size = match s {
             0 => to - p,
             1 => return Err(unsupported("64-bit box inside moov")),
             s => s,
         };
-        if size < 8 || p + size > to {
+        if size < 8 || size > to - p {
             return Err(parse_err("malformed box inside moov"));
+        }
+        if out.len() == MAX_CHILDREN {
+            return Err(unsupported("too many boxes inside moov"));
         }
         out.push(Kid { off: p, size, typ });
         p += size;
@@ -116,16 +127,19 @@ fn put_box(typ: &[u8; 4], body: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// A `free` box of exactly `total` bytes (0 or at least 8).
-fn free_box(total: usize) -> Vec<u8> {
-    debug_assert!(total == 0 || total >= 8);
+fn free_box(total: usize) -> Result<Vec<u8>> {
     if total == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let size = u32::try_from(total)
+        .ok()
+        .filter(|s| *s >= 8)
+        .ok_or_else(|| Error::InvalidEdit(format!("cannot make a {total}-byte free box")))?;
     let mut v = Vec::with_capacity(total);
-    v.extend_from_slice(&(total as u32).to_be_bytes());
+    v.extend_from_slice(&size.to_be_bytes());
     v.extend_from_slice(b"free");
     v.resize(total, 0);
-    v
+    Ok(v)
 }
 
 // ------------------------------------------------------------------ ilst items
@@ -239,57 +253,74 @@ fn apply(items: &mut Vec<Item>, edit: &Edit) -> Result<()> {
 
 /// Adds `d` to every chunk offset that points at or after `moov_end` (data that
 /// moves when `moov` changes size).
+///
+/// Chunk offset tables live at `moov/trak/mdia/minf/stbl/{stco,co64}`; only that
+/// path is followed. Descending into any box of those names wherever it
+/// appears would let a file nest `trak`s a million deep and overflow the stack.
 fn shift_offsets(buf: &mut [u8], moov_end: u64, d: i64) -> Result<()> {
-    fn walk(buf: &mut [u8], from: usize, to: usize, moov_end: u64, d: i64) -> Result<()> {
+    const PATH: [&[u8; 4]; 4] = [b"trak", b"mdia", b"minf", b"stbl"];
+    fn walk(
+        buf: &mut [u8],
+        from: usize,
+        to: usize,
+        depth: usize,
+        moov_end: u64,
+        d: i64,
+    ) -> Result<()> {
         for k in kids(buf, from, to)? {
-            match &k.typ {
-                b"trak" | b"mdia" | b"minf" | b"stbl" => {
-                    walk(buf, k.off + 8, k.end(), moov_end, d)?
+            if let Some(next) = PATH.get(depth) {
+                if k.typ == **next {
+                    walk(buf, k.off + 8, k.end(), depth + 1, moov_end, d)?;
                 }
-                b"stco" | b"co64" => {
-                    let wide = k.typ == *b"co64";
-                    let w = if wide { 8 } else { 4 };
-                    if k.size < 16 {
-                        return Err(parse_err("short chunk offset table"));
-                    }
-                    let n = u32::from_be_bytes(
-                        buf[k.off + 12..k.off + 16].try_into().expect("4 bytes"),
-                    ) as usize;
-                    if 16usize.saturating_add(n.saturating_mul(w)) > k.size {
-                        return Err(parse_err("chunk offset table runs past its box"));
-                    }
-                    for i in 0..n {
-                        let at = k.off + 16 + i * w;
-                        let v = if wide {
-                            u64::from_be_bytes(buf[at..at + 8].try_into().expect("8 bytes"))
-                        } else {
-                            u64::from(u32::from_be_bytes(
-                                buf[at..at + 4].try_into().expect("4 bytes"),
-                            ))
-                        };
-                        if v < moov_end {
-                            continue;
-                        }
-                        let nv = v
-                            .checked_add_signed(d)
-                            .ok_or_else(|| parse_err("chunk offset out of range"))?;
-                        if wide {
-                            buf[at..at + 8].copy_from_slice(&nv.to_be_bytes());
-                        } else {
-                            let nv = u32::try_from(nv).map_err(|_| {
-                                unsupported("the new chunk offsets need a co64 table")
-                            })?;
-                            buf[at..at + 4].copy_from_slice(&nv.to_be_bytes());
-                        }
-                    }
-                }
-                _ => {}
+                continue;
+            }
+            if k.typ == *b"stco" || k.typ == *b"co64" {
+                shift_table(buf, k, moov_end, d)?;
             }
         }
         Ok(())
     }
     let len = buf.len();
-    walk(buf, 8, len, moov_end, d)
+    walk(buf, 8, len, 0, moov_end, d)
+}
+
+fn shift_table(buf: &mut [u8], k: Kid, moov_end: u64, d: i64) -> Result<()> {
+    let wide = k.typ == *b"co64";
+    let w = if wide { 8 } else { 4 };
+    if k.size < 16 {
+        return Err(parse_err("short chunk offset table"));
+    }
+    let n = usize::try_from(u32::from_be_bytes(
+        buf[k.off + 12..k.off + 16].try_into().expect("4 bytes"),
+    ))
+    .map_err(|_| unsupported("chunk offset table too large for this platform"))?;
+    if 16usize.saturating_add(n.saturating_mul(w)) > k.size {
+        return Err(parse_err("chunk offset table runs past its box"));
+    }
+    for i in 0..n {
+        let at = k.off + 16 + i * w;
+        let v = if wide {
+            u64::from_be_bytes(buf[at..at + 8].try_into().expect("8 bytes"))
+        } else {
+            u64::from(u32::from_be_bytes(
+                buf[at..at + 4].try_into().expect("4 bytes"),
+            ))
+        };
+        if v < moov_end {
+            continue;
+        }
+        let nv = v
+            .checked_add_signed(d)
+            .ok_or_else(|| parse_err("chunk offset out of range"))?;
+        if wide {
+            buf[at..at + 8].copy_from_slice(&nv.to_be_bytes());
+        } else {
+            let nv = u32::try_from(nv)
+                .map_err(|_| unsupported("the new chunk offsets need a co64 table"))?;
+            buf[at..at + 4].copy_from_slice(&nv.to_be_bytes());
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ save
@@ -325,8 +356,10 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
 ) -> Result<Plan> {
     let slack = usize::try_from(opts.padding)
         .ok()
-        .filter(|p| *p >= 8)
-        .ok_or_else(|| Error::InvalidEdit("padding must be at least 8 bytes".into()))?;
+        .filter(|p| (8..=MAX_PADDING as usize).contains(p))
+        .ok_or_else(|| {
+            Error::InvalidEdit(format!("padding must be between 8 and {MAX_PADDING} bytes"))
+        })?;
     let max_keep = usize::try_from(opts.max_padding).unwrap_or(usize::MAX);
     let len = f.seek(SeekFrom::End(0))?;
     let tops = top_level(f, len)?;
@@ -343,7 +376,9 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
     }
     let moov_last = moov.end() == len;
 
-    let mut buf = vec![0u8; moov.size as usize];
+    let moov_len =
+        usize::try_from(moov.size).map_err(|_| unsupported("moov box is too large to edit"))?;
+    let mut buf = vec![0u8; moov_len];
     f.seek(SeekFrom::Start(moov.start))?;
     f.read_exact(&mut buf)?;
 
@@ -357,6 +392,9 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
     let meta = first(&udta_kids, b"meta").copied();
     let meta_kids = match &meta {
         Some(m) => {
+            if m.size < 12 {
+                return Err(parse_err("meta box too short for its version/flags"));
+            }
             if buf.get(m.off + 8..m.off + 12) != Some(&[0, 0, 0, 0]) {
                 return Err(unsupported(
                     "meta box without version/flags (QuickTime style)",
@@ -415,7 +453,7 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
         slack
     };
     let mut region = new_ilst;
-    region.extend(free_box(pad));
+    region.extend(free_box(pad)?);
     let insert = match wrap_in {
         Wrap::None => region,
         Wrap::Meta => wrap_meta(&region)?,

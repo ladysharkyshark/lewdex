@@ -7,7 +7,7 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::plan::{Piece, for_each_chunk, pieces_len};
-use crate::{Error, Result as Res};
+use crate::{Error, MAX_CHILDREN, Result as Res};
 
 pub(crate) fn bad(msg: impl Into<String>) -> Error {
     Error::Malformed(msg.into())
@@ -254,6 +254,9 @@ pub fn scan_known<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Res<Vec<El
         if e.end() > end {
             return Err(bad("element overruns its parent"));
         }
+        if out.len() == MAX_CHILDREN {
+            return Err(Error::Unsupported("too many child elements".into()));
+        }
         out.push(e);
         pos = e.end();
         skip(r, size)?;
@@ -285,8 +288,9 @@ pub fn read_body<R: Read + Seek>(r: &mut R, e: &Elem, limit: u64) -> Res<Vec<u8>
             e.id, e.size
         )));
     }
+    let n = usize::try_from(e.size).map_err(|_| bad("element too large for memory"))?;
     r.seek(SeekFrom::Start(e.body()))?;
-    let mut buf = vec![0u8; e.size as usize];
+    let mut buf = vec![0u8; n];
     r.read_exact(&mut buf)?;
     Ok(buf)
 }
@@ -414,6 +418,11 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
         if e.end() > data_end {
             damaged.get_or_insert_with(|| "an element runs past the end of the data".to_owned());
             break;
+        }
+        if children.len() == MAX_CHILDREN {
+            return Err(Error::Unsupported(
+                "too many elements in the Segment".into(),
+            ));
         }
         children.push(e);
         p = e.end();

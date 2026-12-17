@@ -145,31 +145,41 @@ fn seekhead_bytes(entries: &[(u32, u64)]) -> Vec<u8> {
     ebml::element_bytes(id::SEEKHEAD, &body)
 }
 
+/// The master elements followed on the way from `Cues` to the positions that
+/// need re-pointing: `CuePoint`, then `CueTrackPositions`, then `CueReference`.
+const CUE_PATH: [u32; 3] = [id::CUE_POINT, id::CUE_TRACK_POSITIONS, id::CUE_REFERENCE];
+
 /// `CueClusterPosition`-style fields are re-pointed through `map`; widths are fixed.
-fn remap_children(body: &[u8], map: &dyn Fn(u64) -> u64) -> Res<(bool, Vec<u8>)> {
+/// `depth` is the number of [`CUE_PATH`] levels above `body`; a master element
+/// is only entered where the format puts it, so a file cannot nest CuePoints a
+/// million deep and overflow the stack, and anything elsewhere is copied as is.
+fn remap_children(body: &[u8], depth: usize, map: &dyn Fn(u64) -> u64) -> Res<(bool, Vec<u8>)> {
     let (crc, inner) = ebml::strip_crc(body);
     let mut out = Vec::with_capacity(inner.len() + inner.len() / 4);
     for e in scan_slice(inner)? {
         let b = body_of(inner, &e);
+        let raw = &inner[e.start as usize..e.end() as usize];
         match e.id {
-            id::CUE_POINT | id::CUE_TRACK_POSITIONS | id::CUE_REFERENCE => {
-                let (c, kids) = remap_children(b, map)?;
+            _ if CUE_PATH.get(depth) == Some(&e.id) => {
+                let (c, kids) = remap_children(b, depth + 1, map)?;
                 out.extend(ebml::master_bytes(e.id, &kids, c));
             }
-            id::CUE_CLUSTER_POSITION | id::CUE_REF_CLUSTER => {
+            id::CUE_CLUSTER_POSITION | id::CUE_REF_CLUSTER if depth >= 2 => {
                 out.extend(ebml::uint8_element(e.id, map(ebml::read_uint(b))));
             }
-            id::CUE_CODEC_STATE | id::CUE_REF_CODEC_STATE if ebml::read_uint(b) != 0 => {
+            id::CUE_CODEC_STATE | id::CUE_REF_CODEC_STATE
+                if depth >= 2 && ebml::read_uint(b) != 0 =>
+            {
                 out.extend(ebml::uint8_element(e.id, map(ebml::read_uint(b))));
             }
-            _ => out.extend_from_slice(&inner[e.start as usize..e.end() as usize]),
+            _ => out.extend_from_slice(raw),
         }
     }
     Ok((crc, out))
 }
 
 fn remap_cues(body: &[u8], map: &dyn Fn(u64) -> u64) -> Res<Vec<u8>> {
-    let (crc, kids) = remap_children(body, map)?;
+    let (crc, kids) = remap_children(body, 0, map)?;
     Ok(ebml::master_bytes(id::CUES, &kids, crc))
 }
 
@@ -202,6 +212,19 @@ fn parse_seek_positions(body: &[u8]) -> Vec<u64> {
         .collect()
 }
 
+/// What is left of [`Options::mem_limit`]: every element body read into memory
+/// counts against it, so a file cannot add up many elements just under the
+/// limit.
+struct Budget(u64);
+
+impl Budget {
+    fn read<R: Read + Seek>(&mut self, r: &mut R, e: &Elem) -> Res<Vec<u8>> {
+        let body = read_body(r, e, self.0)?;
+        self.0 -= body.len() as u64;
+        Ok(body)
+    }
+}
+
 /// Plans the edited copy of `src`. See the module documentation.
 pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> Res<Plan> {
     if opts.padding < 2 {
@@ -209,8 +232,14 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
             "padding must be at least 2 bytes".into(),
         ));
     }
+    if opts.padding > crate::MAX_PADDING {
+        return Err(Error::InvalidEdit(format!(
+            "padding must be at most {} bytes",
+            crate::MAX_PADDING
+        )));
+    }
     let slack = opts.padding;
-    let mem_limit = opts.mem_limit;
+    let mut budget = Budget(opts.mem_limit);
     let mut rd = BufReader::new(src);
     let file_len = rd.seek(SeekFrom::End(0))?;
     let lay = ebml::scan_file(&mut rd, file_len)?;
@@ -241,7 +270,7 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
         };
         match e.id {
             id::SEEKHEAD => {
-                old_refs.extend(parse_seek_positions(&read_body(&mut rd, e, mem_limit)?));
+                old_refs.extend(parse_seek_positions(&budget.read(&mut rd, e)?));
                 if have_seekhead {
                     continue;
                 }
@@ -256,7 +285,7 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
             id::INFO => {
                 item.kind = Kind::Info;
                 if clear_title {
-                    let body = read_body(&mut rd, e, mem_limit)?;
+                    let body = budget.read(&mut rd, e)?;
                     let (crc, inner) = ebml::strip_crc(&body);
                     let kids = scan_slice(inner)?;
                     if kids.iter().any(|k| k.id == id::TITLE) {
@@ -305,7 +334,7 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
     if !edit.tags.is_empty() {
         let mut bodies = Vec::new();
         for (_, e, _) in &tags_items {
-            bodies.push(read_body(&mut rd, e, mem_limit)?);
+            bodies.push(budget.read(&mut rd, e)?);
         }
         let target = bodies
             .iter()
@@ -419,7 +448,7 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
         let e = it
             .src
             .ok_or_else(|| bad("internal: Cues without a source"))?;
-        let body = read_body(&mut rd, &e, mem_limit)?;
+        let body = budget.read(&mut rd, &e)?;
         it.pieces = vec![Piece::Bytes(remap_cues(&body, &|v| v)?)];
         cue_bodies.push((i, body));
     }

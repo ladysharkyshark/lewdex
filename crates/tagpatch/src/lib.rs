@@ -69,6 +69,16 @@ impl From<io::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Most padding either writer adds in one go ([`mp4::Options::padding`],
+/// [`mkv::Options::padding`]).
+pub const MAX_PADDING: u64 = 1 << 30;
+
+/// Most children one box / element list may have. Real files have a few
+/// thousand at most (Clusters of a long video, items of a tag list); a file
+/// made of millions of tiny boxes is refused instead of being turned into
+/// tens of times its size in bookkeeping.
+pub const MAX_CHILDREN: usize = 1 << 22;
+
 pub(crate) fn malformed(m: impl Into<String>) -> Error {
     Error::Malformed(m.into())
 }

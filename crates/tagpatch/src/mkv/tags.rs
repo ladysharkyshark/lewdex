@@ -262,10 +262,16 @@ fn set_key(parts: &mut Vec<Part>, key: &str, values: Option<&[String]>) -> Res<(
         }
     }
     let insert_at = existing.first().copied();
+    // A lookup table, not `existing.contains`: a tag made of a million
+    // SimpleTags of one name would make that quadratic.
+    let mut is_existing = vec![false; parts.len()];
+    for &i in &existing {
+        is_existing[i] = true;
+    }
     let mut out = Vec::with_capacity(parts.len() + replacement.len());
     let mut replacement = Some(replacement);
     for (i, p) in std::mem::take(parts).into_iter().enumerate() {
-        if existing.contains(&i) {
+        if is_existing[i] {
             if Some(i) == insert_at
                 && let Some(r) = replacement.take()
             {

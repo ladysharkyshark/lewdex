@@ -96,9 +96,11 @@ impl Edit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// Void padding added behind a rebuilt element that no longer fits where the
-    /// old one was. At least 2 (the smallest Void element).
+    /// old one was. At least 2 (the smallest Void element), at most
+    /// [`MAX_PADDING`](crate::MAX_PADDING).
     pub padding: u64,
-    /// Largest element (SeekHead, Info, Tags, Cues) read into memory.
+    /// Most bytes of element bodies (SeekHead, Info, Tags, Cues) read into
+    /// memory by one call to [`plan`], all elements together.
     pub mem_limit: u64,
 }
 

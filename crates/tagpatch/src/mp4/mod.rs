@@ -90,7 +90,8 @@ impl Edit {
 /// Tunables for [`plan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
-    /// `free` padding added when an edit does not fit (at least 8 bytes).
+    /// `free` padding added when an edit does not fit (at least 8 bytes, at
+    /// most [`MAX_PADDING`](crate::MAX_PADDING)).
     pub padding: u64,
     /// Padding larger than this is given back when that moves nothing (`moov`
     /// is the last box).

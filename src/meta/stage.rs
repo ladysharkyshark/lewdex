@@ -76,7 +76,7 @@ impl Stager {
             }
         }
         self.ensure_space_like(src, dst)?;
-        fs::copy(src, dst)?;
+        copy_new(src, dst)?;
         tracing::debug!(?src, "staged with a full copy");
         Ok(Staged::Copied)
     }
@@ -134,6 +134,22 @@ impl Stager {
     pub fn ensure_space_like(&self, src: &Path, dst: &Path) -> Result<(), MetaError> {
         self.ensure_space(dst, fs::metadata(src)?.len())
     }
+}
+
+/// Copies `src` to a new file `dst` with `src`'s permissions. Unlike
+/// `fs::copy`, never opens an existing `dst`: a file (or a symlink) planted at
+/// that name is an error, not something to write through. A half-written `dst`
+/// is removed.
+fn copy_new(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut r = fs::File::open(src)?;
+    let perms = r.metadata()?.permissions();
+    let mut w = fs::File::create_new(dst)?;
+    let done = io::copy(&mut r, &mut w).and_then(|_| w.set_permissions(perms));
+    if done.is_err() {
+        drop(w);
+        let _ = fs::remove_file(dst);
+    }
+    done
 }
 
 /// Writes `bytes` at `offset`, skipping every [`PATCH_BLOCK`]-aligned window that
@@ -208,10 +224,21 @@ mod tests {
         let (src, dst) = (d.join("a"), d.join("b"));
         fs::write(&src, b"a").unwrap();
         fs::write(&dst, b"b").unwrap();
-        // the reflink path refuses (create_new); the copy path would overwrite, so
-        // callers always pass a fresh name. Just make sure the original is untouched.
-        let _ = Stager::new().stage_copy(&src, &dst);
-        assert_eq!(fs::read(&src).unwrap(), b"a");
+        // Neither the reflink path nor the copy path may write into an existing
+        // file, or through a symlink planted at the destination name.
+        for st in [Stager::new(), Stager::copy_only()] {
+            assert!(st.stage_copy(&src, &dst).is_err());
+            assert_eq!(fs::read(&src).unwrap(), b"a");
+            assert_eq!(fs::read(&dst).unwrap(), b"b");
+        }
+        let victim = d.join("victim");
+        fs::write(&victim, b"v").unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        for st in [Stager::new(), Stager::copy_only()] {
+            assert!(st.stage_copy(&src, &link).is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"v");
+        }
         let _ = fs::remove_dir_all(d);
     }
 
@@ -323,14 +350,19 @@ mod tests {
     }
 
     #[test]
-    fn execute_never_overwrites_an_existing_destination_when_streaming() {
+    fn execute_never_overwrites_an_existing_destination() {
         let d = tmpdir("execute-exists");
         let (src, dst) = (d.join("src"), d.join("dst"));
         fs::write(&src, b"0123456789").unwrap();
         fs::write(&dst, b"keep").unwrap();
         let moved = Plan::new(vec![bytes(b"x"), piece(0, 10)], 10).unwrap();
-        assert!(Stager::new().execute(&moved, &src, &dst).is_err());
-        assert_eq!(fs::read(&dst).unwrap(), b"keep");
+        let in_place = Plan::new(vec![bytes(b"x"), piece(1, 9)], 10).unwrap();
+        for plan in [&moved, &in_place] {
+            for st in [Stager::new(), Stager::copy_only()] {
+                assert!(st.execute(plan, &src, &dst).is_err());
+                assert_eq!(fs::read(&dst).unwrap(), b"keep");
+            }
+        }
         let _ = fs::remove_dir_all(d);
     }
 }
