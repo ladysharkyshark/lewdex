@@ -1,0 +1,498 @@
+//! Reads and writes, without locks.
+//!
+//! An edit never touches the original until the very end:
+//!
+//! 1. stage a working copy as a hidden temp file in the same directory: a reflink
+//!    where the filesystem has them, otherwise a copy after a free-space check
+//!    (`stage`),
+//! 2. patch the copy (in place where the backend can, otherwise rewrite it),
+//! 3. re-parse the copy and check it says what we meant (`write_edited`),
+//! 4. `fsync` it, check the original did not change meanwhile, `rename` it over
+//!    the original (atomic on the same filesystem),
+//! 5. `fsync` the directory and refresh the cache.
+//!
+//! Because the swap is a rename, readers see the old file or the new file, never
+//! a mix: they hold the old inode open until they are done. Two edits of the same
+//! file are caught by the etag the client sends and by the stamp check right
+//! before the rename (the second one gets a `Conflict`). A crash or error at any
+//! point leaves the original byte-for-byte intact; the temp file is
+//! dot-prefixed so the library scanner ignores it.
+//!
+//! What this does not do is serialise writers: with no etag from the client, two
+//! edits that start at the same moment can both pass the check, and the later
+//! rename wins. The window is the few microseconds between the last stamp check
+//! and the rename.
+
+use std::{
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
+
+use super::{
+    MetaError,
+    cache::{MetaCache, stamp_of},
+    cover,
+    model::{Cover, CoverEdit, CoverInfo, Metadata, Snapshot},
+    read_snapshot,
+    stage::Stager,
+    write_edited,
+};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const STAGED_TTL: Duration = Duration::from_secs(60 * 60);
+
+pub struct MetaStore {
+    cache: Arc<MetaCache>,
+    stager: Stager,
+    staged_dir: PathBuf,
+}
+
+impl MetaStore {
+    pub fn new(cache_dir: &Path) -> std::io::Result<Self> {
+        let staged_dir = cache_dir.join("staged");
+        fs::create_dir_all(&staged_dir)?;
+        Ok(Self {
+            cache: Arc::new(MetaCache::new(cache_dir.join("meta"))?),
+            stager: Stager::new(),
+            staged_dir,
+        })
+    }
+
+    /// Replaces how working copies are made (see `Stager::copy_only`).
+    pub fn with_stager(mut self, stager: Stager) -> Self {
+        self.stager = stager;
+        self
+    }
+
+    /// Snapshot + etag for a file.
+    pub async fn snapshot(&self, rel: &str, path: &Path) -> Result<(Arc<Snapshot>, String), MetaError> {
+        let (cache, rel, path) = (Arc::clone(&self.cache), rel.to_owned(), path.to_owned());
+        blocking(move || cache.get(&rel, &path).map(|(s, stamp)| (s, stamp.etag()))).await
+    }
+
+    /// The stored cover, with an etag.
+    pub async fn cover(&self, rel: &str, path: &Path) -> Result<Option<(Cover, String)>, MetaError> {
+        let (rel, path) = (rel.to_owned(), path.to_owned());
+        blocking(move || {
+            let Some(fmt) = super::format_for(&path).filter(|_| super::is_implemented(&path)) else {
+                return Err(MetaError::Unsupported("no metadata support for this file type".into()));
+            };
+            let etag = stamp_of(&path)?.etag();
+            let _ = rel;
+            Ok(fmt.cover(&path)?.map(|c| (c, etag)))
+        })
+        .await
+    }
+
+    /// Applies an edit. `expected_etag` is the etag the client last saw, if it sent one.
+    pub async fn edit(
+        &self,
+        rel: &str,
+        path: &Path,
+        expected_etag: Option<&str>,
+        metadata: Metadata,
+        cover_edit: CoverEdit,
+    ) -> Result<(Arc<Snapshot>, String), MetaError> {
+        let (cache, rel, path) = (Arc::clone(&self.cache), rel.to_owned(), path.to_owned());
+        let stager = self.stager;
+        let expected = expected_etag.map(str::to_owned);
+        blocking(move || {
+            let before = stamp_of(&path)?;
+            if expected.as_deref().is_some_and(|e| e != before.etag()) {
+                return Err(MetaError::Conflict);
+            }
+            let tmp = temp_path(&path);
+            let result = (|| {
+                write_edited(&path, &tmp, &metadata, &cover_edit, &stager)?;
+                if let Ok(m) = fs::metadata(&path) {
+                    let _ = fs::set_permissions(&tmp, m.permissions());
+                }
+                fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+                // Last look before the swap: refuse if someone changed the file meanwhile.
+                if stamp_of(&path)? != before {
+                    return Err(MetaError::Conflict);
+                }
+                fs::rename(&tmp, &path)?;
+                if let Some(dir) = path.parent()
+                    && let Ok(d) = fs::File::open(dir)
+                {
+                    let _ = d.sync_all();
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            result?;
+            let stamp = stamp_of(&path)?;
+            let snapshot = Arc::new(read_snapshot(&path)?);
+            cache.put(&rel, stamp, Arc::clone(&snapshot));
+            Ok((snapshot, stamp.etag()))
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------ staged covers
+
+    /// Validates and transcodes an uploaded cover and parks it until an edit uses it.
+    pub async fn stage(&self, bytes: Vec<u8>) -> Result<(String, CoverInfo), MetaError> {
+        let dir = self.staged_dir.clone();
+        blocking(move || {
+            sweep(&dir);
+            let cover = cover::ingest(bytes)?;
+            let info = cover::info_of(&cover.bytes)
+                .ok_or_else(|| MetaError::Invalid("unrecognised image".into()))?;
+            let token = new_token();
+            let tmp = dir.join(format!("{token}.tmp"));
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&cover.bytes)?;
+            f.sync_all()?;
+            fs::rename(&tmp, dir.join(format!("{token}.img")))?;
+            Ok((token, info))
+        })
+        .await
+    }
+
+    pub async fn staged(&self, token: &str) -> Option<Cover> {
+        if !valid_token(token) {
+            return None;
+        }
+        let path = self.staged_dir.join(format!("{token}.img"));
+        let bytes = blocking(move || fs::read(path).ok()).await?;
+        let mime = cover::sniff_mime(&bytes)?.to_owned();
+        Some(Cover { mime, bytes })
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.expect("blocking task panicked")
+}
+
+fn temp_path(target: &Path) -> PathBuf {
+    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    target.with_file_name(format!(".{name}.{}.{n}.pvtmp", std::process::id()))
+}
+
+fn valid_token(t: &str) -> bool {
+    t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 128 random-ish bits. `RandomState` is seeded from the OS per process; mixing in
+/// a counter and the clock makes each token unique. Tokens only name staged files
+/// (they are not credentials), so this does not need a CSPRNG dependency.
+fn new_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let part = |salt: u64| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(now ^ salt);
+        h.write_u64(n);
+        h.finish()
+    };
+    format!("{:016x}{:016x}", part(1), part(2))
+}
+
+fn sweep(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STAGED_TTL);
+        if old {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::model::{Cover, Field};
+    use std::process::Command;
+
+    #[test]
+    fn tokens_are_unique_and_valid() {
+        let (a, b) = (new_token(), new_token());
+        assert_ne!(a, b);
+        assert!(valid_token(&a));
+        assert!(!valid_token("../../etc/passwd"));
+    }
+
+    #[test]
+    fn temp_files_are_hidden_siblings() {
+        let t = temp_path(Path::new("/media/pro/S/clip.mp4"));
+        assert_eq!(t.parent(), Some(Path::new("/media/pro/S")));
+        assert!(t.file_name().unwrap().to_str().unwrap().starts_with(".clip.mp4."));
+    }
+
+    // ---- integration tests against real MP4 files (skipped without ffmpeg)
+
+    fn have_ffmpeg() -> bool {
+        Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success())
+    }
+
+    struct Sandbox {
+        dir: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new(name: &str) -> Sandbox {
+            let dir = std::env::temp_dir().join(format!("pornvault-store-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("cache")).unwrap();
+            Sandbox { dir }
+        }
+        fn store(&self) -> MetaStore {
+            MetaStore::new(&self.dir.join("cache")).unwrap()
+        }
+        fn clip(&self) -> PathBuf {
+            let out = self.dir.join("clip.mp4");
+            let st = Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=3:size=160x90:rate=10"])
+                .args(["-f", "lavfi", "-i", "sine=duration=3", "-c:v", "libx264", "-c:a", "aac", "-pix_fmt", "yuv420p"])
+                .args(["-metadata", "title=Old Title", "-metadata", "comment=old comment", "-metadata", "artist=Someone"])
+                .arg(&out)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            out
+        }
+        fn leftovers(&self) -> Vec<String> {
+            fs::read_dir(&self.dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".pvtmp"))
+                .collect()
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn decodes(p: &Path) -> bool {
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(p)
+            .args(["-f", "null", "-"])
+            .output()
+            .is_ok_and(|o| o.status.success() && o.stderr.is_empty())
+    }
+
+    fn md(title: &str) -> Metadata {
+        Metadata {
+            title: Some(title.into()),
+            performers: vec!["Ann".into(), "Bo".into()],
+            date: Some("2026-12-01".into()),
+            tags: vec!["a".into(), "b".into()],
+            description: Some("desc".into()),
+            source: Some("https://example.com".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn mp4_edit_keeps_other_metadata_and_stays_playable() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let sb = Sandbox::new("keep");
+        let path = sb.clip();
+        let store = sb.store();
+        let (snap, etag) = store.snapshot("clip.mp4", &path).await.unwrap();
+        assert_eq!(snap.metadata.description.as_deref(), Some("old comment"), "falls back to the comment atom");
+
+        let (snap, _) = store.edit("clip.mp4", &path, Some(&etag), md("New"), CoverEdit::Keep).await.unwrap();
+        assert_eq!(snap.metadata, md("New"));
+        assert_eq!(snap.provenance[&Field::Description], "desc");
+        assert!(decodes(&path));
+        // The old comment is still in the file (just shadowed by `desc`).
+        let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
+        assert_eq!(tag.comment(), Some("old comment"));
+        assert!(sb.leftovers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn clearing_a_field_also_clears_its_fallbacks() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let sb = Sandbox::new("clear");
+        let path = sb.clip();
+        let store = sb.store();
+        let (_, etag) = store.snapshot("clip.mp4", &path).await.unwrap();
+        let mut m = md("T");
+        m.description = None; // "old comment" is the current effective description
+        let (snap, _) = store.edit("clip.mp4", &path, Some(&etag), m, CoverEdit::Keep).await.unwrap();
+        assert_eq!(snap.metadata.description, None);
+        assert!(mp4ameta::Tag::read_from_path(&path).unwrap().comment().is_none());
+    }
+
+    #[tokio::test]
+    async fn cover_set_keep_remove() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let sb = Sandbox::new("cover");
+        let path = sb.clip();
+        let store = sb.store();
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(40, 30, image::Rgb([9, 99, 199])));
+        let cover = Cover { mime: "image/webp".into(), bytes: crate::meta::cover::encode_webp(&img).unwrap() };
+
+        let (s, _) = store.edit("clip.mp4", &path, None, md("T"), CoverEdit::Set(cover.clone())).await.unwrap();
+        let info = s.cover.clone().expect("cover stored");
+        assert_eq!((info.mime.as_str(), info.width, info.height), ("image/webp", Some(40), Some(30)));
+        let (got, _) = store.cover("clip.mp4", &path).await.unwrap().unwrap();
+        assert_eq!(got.bytes, cover.bytes);
+
+        let (s, _) = store.edit("clip.mp4", &path, None, md("T2"), CoverEdit::Keep).await.unwrap();
+        assert_eq!(s.cover, Some(info));
+        assert!(decodes(&path));
+
+        let (s, _) = store.edit("clip.mp4", &path, None, md("T2"), CoverEdit::Remove).await.unwrap();
+        assert!(s.cover.is_none());
+        assert!(decodes(&path));
+    }
+
+    #[tokio::test]
+    async fn stale_etag_is_a_conflict_and_leaves_the_file_alone() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let sb = Sandbox::new("conflict");
+        let path = sb.clip();
+        let store = sb.store();
+        let before = fs::read(&path).unwrap();
+        let err = store.edit("clip.mp4", &path, Some("1-1"), md("X"), CoverEdit::Keep).await.unwrap_err();
+        assert!(matches!(err, MetaError::Conflict));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(sb.leftovers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_edits_never_corrupt_and_losers_get_a_conflict() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let sb = Sandbox::new("concurrent");
+        let path = sb.clip();
+        let store = Arc::new(sb.store());
+        let (_, etag) = store.snapshot("clip.mp4", &path).await.unwrap();
+        let mut writers = Vec::new();
+        let mut readers = Vec::new();
+        for i in 0..8 {
+            let (writer, wpath, wtag) = (Arc::clone(&store), path.clone(), etag.clone());
+            // Everyone saw the same file and edits it: at most one can win.
+            writers.push(tokio::spawn(async move {
+                writer.edit("clip.mp4", &wpath, Some(&wtag), md(&format!("title {i}")), CoverEdit::Keep).await.map(|_| ())
+            }));
+            let (reader, rpath) = (Arc::clone(&store), path.clone());
+            readers.push(tokio::spawn(async move { reader.snapshot("clip.mp4", &rpath).await.map(|_| ()) }));
+        }
+        let mut won = 0;
+        for w in writers {
+            match w.await.unwrap() {
+                Ok(()) => won += 1,
+                Err(MetaError::Conflict) => {}
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        for r in readers {
+            // Readers racing the rename see the old or the new file, never a broken one.
+            r.await.unwrap().unwrap();
+        }
+        // Normally exactly one; the stamp check before the rename is not atomic with
+        // the rename, so in a freak race two can slip through (the later one wins).
+        assert!(won >= 1, "an edit based on the current etag must be able to win");
+        assert!(decodes(&path));
+        let (snap, _) = store.snapshot("clip.mp4", &path).await.unwrap();
+        assert!(snap.metadata.title.as_deref().unwrap().starts_with("title "));
+        assert!(sb.leftovers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn edits_without_an_etag_never_corrupt_even_when_they_race() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let sb = Sandbox::new("race");
+        let path = sb.clip();
+        let store = Arc::new(sb.store());
+        let mut tasks = Vec::new();
+        for i in 0..8 {
+            let (writer, wpath) = (Arc::clone(&store), path.clone());
+            tasks.push(tokio::spawn(async move {
+                writer.edit("clip.mp4", &wpath, None, md(&format!("title {i}")), CoverEdit::Keep).await.map(|_| ())
+            }));
+        }
+        let mut won = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                Ok(()) => won += 1,
+                Err(MetaError::Conflict) => {}
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        assert!(won >= 1);
+        assert!(decodes(&path));
+        assert!(mp4ameta::Tag::read_from_path(&path).is_ok());
+        assert!(sb.leftovers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cache_is_invalidated_by_mtime_and_size_and_persists_on_disk() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let sb = Sandbox::new("cache");
+        let path = sb.clip();
+        let store = sb.store();
+        let (a, _) = store.snapshot("clip.mp4", &path).await.unwrap();
+        assert!(fs::read_dir(sb.dir.join("cache/meta")).unwrap().count() == 1, "disk entry written");
+
+        // A fresh store (new process) answers from the JSON file without parsing.
+        // Prove it by making the file unparsable while keeping (mtime, size).
+        let meta = fs::metadata(&path).unwrap();
+        let (mtime, len) = (meta.modified().unwrap(), meta.len());
+        let original = fs::read(&path).unwrap();
+        fs::write(&path, vec![0u8; len as usize]).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+        let store2 = sb.store();
+        let (b, _) = store2.snapshot("clip.mp4", &path).await.unwrap();
+        assert_eq!(a, b);
+
+        // Any change of mtime or size invalidates it, so the corrupt file is parsed (and rejected).
+        fs::write(&path, &original[..20]).unwrap();
+        let store3 = sb.store();
+        assert!(store3.snapshot("clip.mp4", &path).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn staged_covers_are_transcoded_and_expire_by_token() {
+        let sb = Sandbox::new("stage");
+        let store = sb.store();
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(10, 10, image::Rgb([1, 2, 3])));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let (token, info) = store.stage(png).await.unwrap();
+        assert_eq!(info.mime, "image/webp");
+        assert_eq!(store.staged(&token).await.unwrap().mime, "image/webp");
+        assert!(store.staged("0123456789abcdef0123456789abcdef").await.is_none());
+        assert!(store.stage(b"not an image".to_vec()).await.is_err());
+    }
+}

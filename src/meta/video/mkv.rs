@@ -1,0 +1,819 @@
+//! Matroska (`.mkv`) backend.
+//!
+//! Reading walks the element headers only (Cluster bodies are skipped, so a
+//! multi-GB file costs a handful of small reads); tags and attachments are parsed
+//! with `mkv-element`/raw EBML. Writing never touches the source: `save` produces
+//! a complete new file in which every Cluster is streamed across byte-for-byte
+//! and only SeekHead, Tags, Attachments and Cues are rebuilt (see `mkv_write`).
+//!
+//! Keys are Matroska tag names, upper-cased. Read priority / canonical write key
+//! (the first key is the one written):
+//!
+//! | field       | keys                                             |
+//! |-------------|--------------------------------------------------|
+//! | title       | `TITLE`, `SEGMENT_TITLE` (Segment Info's Title)  |
+//! | performers  | `ACTOR`, `ARTIST`, `LEAD_PERFORMER`              |
+//! | date        | `DATE_RELEASED`, `DATE_RECORDED`                 |
+//! | tags        | `KEYWORDS` (one comma separated SimpleTag), `GENRE` |
+//! | description | `DESCRIPTION`, `SUMMARY`, `SYNOPSIS`, `COMMENT`  |
+//! | source      | `URL`                                            |
+//!
+//! Reads come from every *global* Tag (no Track/Edition/Chapter/Attachment UID);
+//! for each key the level-50 tag wins. Writes go to the global level-50 tag
+//! (created when missing). Clearing a field removes its keys from every global
+//! tag (and the Segment Info title for `SEGMENT_TITLE`), otherwise a lower
+//! priority copy would shine through and the field could never be emptied.
+//!
+//! Cover: attachment `cover.webp` (WebP, static or animated, any size), else
+//! `cover.jpg`/`cover.jpeg`/`cover.png`, else any `cover.*` image. Setting a cover
+//! replaces every `cover.*` attachment and puts the new one first.
+
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+
+use mkv_element::prelude::{Element, TrackEntry};
+
+use super::mkv_attach as attach;
+use super::mkv_ebml::{self as ebml, Elem, Res, id};
+use super::mkv_tags::{TagEdit, TagsRead};
+use super::mkv_write;
+use crate::meta::{
+    Format, Loaded, MetaError,
+    cover::info_of,
+    model::{Cover, CoverEdit, Field, FileInfo, StreamInfo, StreamKind},
+    normalize::{Codec, Raw, RawWrite, Rule, Schema},
+    stage::Stager,
+};
+
+pub struct Mkv;
+
+pub static SCHEMA: Schema = Schema {
+    name: "mkv",
+    rules: &[
+        Rule { field: Field::Title, read: &["TITLE", "SEGMENT_TITLE"], codec: Codec::Text },
+        Rule { field: Field::Performers, read: &["ACTOR", "ARTIST", "LEAD_PERFORMER"], codec: Codec::List },
+        Rule { field: Field::Date, read: &["DATE_RELEASED", "DATE_RECORDED"], codec: Codec::Text },
+        Rule { field: Field::Tags, read: &["KEYWORDS", "GENRE"], codec: Codec::CommaList },
+        Rule {
+            field: Field::Description,
+            read: &["DESCRIPTION", "SUMMARY", "SYNOPSIS", "COMMENT"],
+            codec: Codec::Text,
+        },
+        Rule { field: Field::Source, read: &["URL"], codec: Codec::Text },
+    ],
+};
+
+/// Tags and Info are read fully into memory; refuse anything absurd.
+const MEM_LIMIT: u64 = 256 << 20;
+
+struct Opened {
+    rd: BufReader<File>,
+    lay: ebml::Layout,
+}
+
+fn open(path: &Path) -> Res<Opened> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut rd = BufReader::new(file);
+    let lay = ebml::scan_file(&mut rd, len)?;
+    Ok(Opened { rd, lay })
+}
+
+fn first(lay: &ebml::Layout, want: u32) -> Option<Elem> {
+    lay.children.iter().find(|e| e.id == want).copied()
+}
+
+/// Cover attachment of the file, if any: `(attachment, bytes)`.
+fn find_cover(o: &mut Opened) -> Option<Cover> {
+    let e = first(&o.lay, id::ATTACHMENTS)?;
+    let atts = attach::read_attachments(&mut o.rd, e).ok()?;
+    let chosen = attach::pick_cover(&atts)?;
+    attach::read_cover(&mut o.rd, chosen).ok().flatten()
+}
+
+impl Format for Mkv {
+    fn schema(&self) -> &'static Schema {
+        &SCHEMA
+    }
+
+    fn supports_cover(&self) -> bool {
+        true
+    }
+
+    fn load(&self, path: &Path) -> Result<Loaded, MetaError> {
+        let mut o = open(path)?;
+        let size = std::fs::metadata(path)?.len();
+
+        let mut tags = TagsRead::default();
+        for e in o.lay.children.iter().filter(|e| e.id == id::TAGS) {
+            let body = ebml::read_body(&mut o.rd, e, MEM_LIMIT)?;
+            tags.add_tags_body(&body);
+        }
+        let track_bps = tags.track_bps.clone();
+        let mut raw: Raw = tags.into_raw();
+
+        let info_body = match first(&o.lay, id::INFO) {
+            Some(e) => Some(ebml::read_body(&mut o.rd, &e, MEM_LIMIT)?),
+            None => None,
+        };
+        let seg = info_body.as_deref().map(parse_segment_info).unwrap_or_default();
+        if let Some(t) = seg.title.filter(|t| !t.trim().is_empty()) {
+            raw.entry("SEGMENT_TITLE".to_owned()).or_default().push(t);
+        }
+
+        let mut info = FileInfo { container: "Matroska".into(), size, ..FileInfo::default() };
+        info.duration_secs = seg.duration_secs;
+        info.bit_rate = seg
+            .duration_secs
+            .filter(|d| *d > 0.0)
+            .map(|d| (size as f64 * 8.0 / d).round() as u64);
+        if let Some(e) = first(&o.lay, id::TRACKS) {
+            let body = ebml::read_body(&mut o.rd, &e, MEM_LIMIT)?;
+            info.streams = parse_tracks(&body, &track_bps);
+            if let Some(v) = info.streams.iter().find(|s| s.kind == Some(StreamKind::Video)) {
+                (info.width, info.height) = (v.width, v.height);
+            }
+        }
+
+        let cover = find_cover(&mut o).and_then(|c| info_of(&c.bytes));
+        Ok(Loaded { raw, info, cover })
+    }
+
+    fn cover(&self, path: &Path) -> Result<Option<Cover>, MetaError> {
+        Ok(find_cover(&mut open(path)?))
+    }
+
+    fn save(
+        &self,
+        src: &Path,
+        dst: &Path,
+        writes: &[RawWrite],
+        cover: &CoverEdit,
+        stage: &Stager,
+    ) -> Result<(), MetaError> {
+        mkv_write::rewrite(src, dst, &TagEdit { writes }, cover, stage)
+    }
+}
+
+// ------------------------------------------------------------------ info
+
+#[derive(Default)]
+struct SegmentInfo {
+    title: Option<String>,
+    duration_secs: Option<f64>,
+}
+
+fn parse_segment_info(body: &[u8]) -> SegmentInfo {
+    let (_, body) = ebml::strip_crc(body);
+    let mut scale = 1_000_000u64;
+    let mut duration = None;
+    let mut title = None;
+    for e in ebml::scan_slice(body).unwrap_or_default() {
+        let b = ebml::body_of(body, &e);
+        match e.id {
+            id::TIMESTAMP_SCALE => scale = ebml::read_uint(b).max(1),
+            id::DURATION => duration = ebml::read_float(b),
+            id::TITLE => title = Some(ebml::read_text(b)),
+            _ => {}
+        }
+    }
+    SegmentInfo {
+        title,
+        duration_secs: duration.filter(|d| d.is_finite() && *d >= 0.0).map(|d| d * scale as f64 / 1e9),
+    }
+}
+
+fn parse_tracks(body: &[u8], bps: &std::collections::HashMap<u64, u64>) -> Vec<StreamInfo> {
+    let (_, body) = ebml::strip_crc(body);
+    let mut out = Vec::new();
+    for e in ebml::scan_slice(body).unwrap_or_default() {
+        if e.id != id::TRACK_ENTRY {
+            continue;
+        }
+        // An entry we cannot decode is skipped rather than failing the whole load.
+        let Ok(t) = TrackEntry::decode_body(&mut &ebml::body_of(body, &e)[..]) else { continue };
+        let kind = match *t.track_type {
+            1 => StreamKind::Video,
+            2 => StreamKind::Audio,
+            17 => StreamKind::Subtitle,
+            _ => StreamKind::Other,
+        };
+        let lang = t
+            .language_bcp47
+            .as_ref()
+            .map(|l| l.0.clone())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| t.language.0.clone());
+        let mut s = StreamInfo {
+            kind: Some(kind),
+            codec: codec_name(&t.codec_id.0),
+            language: (!lang.is_empty() && lang != "und").then_some(lang),
+            fps: t
+                .default_duration
+                .filter(|d| d.0 > 0 && kind == StreamKind::Video)
+                .map(|d| (1e9 / d.0 as f64 * 1000.0).round() / 1000.0),
+            bit_rate: bps.get(&t.track_uid.0).copied(),
+            ..StreamInfo::default()
+        };
+        if let Some(v) = &t.video {
+            s.width = u32::try_from(v.pixel_width.0).ok();
+            s.height = u32::try_from(v.pixel_height.0).ok();
+        }
+        if let Some(a) = &t.audio {
+            s.channels = u32::try_from(a.channels.0).ok();
+            s.sample_rate = Some(a.sampling_frequency.0.round() as u32).filter(|r| *r > 0);
+        }
+        out.push(s);
+    }
+    out
+}
+
+fn codec_name(codec_id: &str) -> String {
+    let known = match codec_id {
+        "V_MPEG4/ISO/AVC" => "H.264",
+        "V_MPEGH/ISO/HEVC" => "H.265",
+        "V_AV1" => "AV1",
+        "V_VP9" => "VP9",
+        "V_VP8" => "VP8",
+        "V_MPEG4/ISO/ASP" => "MPEG-4 ASP",
+        "V_MPEG2" => "MPEG-2",
+        "V_MPEG1" => "MPEG-1",
+        "A_OPUS" => "Opus",
+        "A_FLAC" => "FLAC",
+        "A_AC3" => "AC-3",
+        "A_EAC3" => "E-AC-3",
+        "A_VORBIS" => "Vorbis",
+        "A_MPEG/L3" => "MP3",
+        "A_MPEG/L2" => "MP2",
+        "A_TRUEHD" => "TrueHD",
+        "S_TEXT/UTF8" => "SubRip",
+        "S_TEXT/ASS" | "S_ASS" => "ASS",
+        "S_TEXT/SSA" | "S_SSA" => "SSA",
+        "S_TEXT/WEBVTT" => "WebVTT",
+        "S_HDMV/PGS" => "PGS",
+        "S_VOBSUB" => "VobSub",
+        _ if codec_id.starts_with("A_AAC") => "AAC",
+        _ if codec_id.starts_with("A_DTS") => "DTS",
+        _ if codec_id.starts_with("A_PCM") => "PCM",
+        _ => return codec_id.to_owned(),
+    };
+    known.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::meta::{
+        model::{Field, Metadata},
+        normalize, read_snapshot, write_edited,
+    };
+
+    // ------------------------------------------------------------ helpers
+
+    fn have(tool: &str) -> bool {
+        Command::new(tool).arg("-version").output().is_ok_and(|o| o.status.success())
+    }
+
+    /// `None` (test is skipped) when ffmpeg / ffprobe are not installed.
+    fn tools() -> Option<()> {
+        (have("ffmpeg") && have("ffprobe")).then_some(())
+    }
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Dir {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let p = std::env::temp_dir()
+                .join(format!("pv-mkv-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir_all(&p).unwrap();
+            Dir(p)
+        }
+        fn p(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run(cmd: &str, args: &[&str]) -> (bool, String, String) {
+        let o = Command::new(cmd).args(args).output().unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    }
+
+    fn ffmpeg_ok(args: &[&str]) {
+        let (ok, _, err) = run("ffmpeg", &[&["-y", "-v", "error"], args].concat());
+        assert!(ok && err.trim().is_empty(), "ffmpeg {args:?} failed: {err}");
+    }
+
+    /// Synthetic 6 s file: H.264 + AAC, global tags, a track tag, 3 chapters, a
+    /// font-ish attachment and a `cover.png` attachment.
+    fn make_source(dir: &Dir, extra: &[&str]) -> PathBuf {
+        std::fs::write(
+            dir.p("fake.ttf"),
+            (0..3000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        ffmpeg_ok(&["-f", "lavfi", "-i", "color=c=red:s=16x16", "-frames:v", "1", dir.p("cover.png").to_str().unwrap()]);
+        std::fs::write(
+            dir.p("meta.txt"),
+            ";FFMETADATA1\ntitle=Old Title\nartist=Old Artist\ncomment=old comment\nCUSTOM_THING=hello\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=One\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Two\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=4000\nEND=6000\ntitle=Three\n",
+        )
+        .unwrap();
+        let out = dir.p("src.mkv");
+        let mut args = vec![
+            "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=25",
+            "-f", "lavfi", "-i", "sine=duration=6",
+            "-i", dir.p("meta.txt").to_str().unwrap().to_owned().leak(),
+            "-map", "0:v", "-map", "1:a", "-map_metadata", "2", "-map_chapters", "2",
+            "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-metadata:s:a:0", "title=Audio track", "-metadata:s:a:0", "language=eng",
+            "-attach", dir.p("fake.ttf").to_str().unwrap().to_owned().leak(),
+            "-metadata:s:t:0", "mimetype=font/ttf",
+            "-attach", dir.p("cover.png").to_str().unwrap().to_owned().leak(),
+            "-metadata:s:t:1", "mimetype=image/png",
+        ];
+        args.extend_from_slice(extra);
+        args.push(out.to_str().unwrap().to_owned().leak());
+        ffmpeg_ok(&args);
+        out
+    }
+
+    fn webp(w: u32, h: u32) -> Cover {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(w, h, image::Rgb([20, 200, 90])));
+        Cover { mime: "image/webp".into(), bytes: crate::meta::cover::encode_webp(&img).unwrap() }
+    }
+
+    fn wanted() -> Metadata {
+        Metadata {
+            title: Some("New Title".into()),
+            performers: vec!["Ann Example".into(), "Bo Example".into()],
+            date: Some("2024-05-06".into()),
+            tags: vec!["femboy".into(), "gay".into()],
+            description: Some("Line one\nline two".into()),
+            source: Some("https://example.com/video/1".into()),
+        }
+    }
+
+    fn frame_md5(path: &Path, map: &str) -> String {
+        let (ok, out, err) = run("ffmpeg", &["-v", "error", "-i", path.to_str().unwrap(), "-map", map, "-f", "framemd5", "-"]);
+        assert!(ok && err.trim().is_empty(), "framemd5 failed: {err}");
+        let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with('#')).collect();
+        assert!(lines.len() > 50, "suspiciously few frames");
+        lines.join("\n")
+    }
+
+    fn assert_decodes_and_seeks(path: &Path) {
+        let p = path.to_str().unwrap();
+        let (ok, _, err) = run("ffmpeg", &["-v", "error", "-i", p, "-f", "null", "-"]);
+        assert!(ok && err.trim().is_empty(), "decode errors: {err}");
+        let (ok, _, err) = run("ffmpeg", &["-v", "error", "-ss", "4", "-i", p, "-frames:v", "1", "-f", "null", "-"]);
+        assert!(ok && err.trim().is_empty(), "seek errors: {err}");
+    }
+
+    fn probe(path: &Path, what: &[&str]) -> serde_json::Value {
+        let mut args = vec!["-v", "error", "-of", "json"];
+        args.extend_from_slice(what);
+        args.push(path.to_str().unwrap());
+        let (ok, out, err) = run("ffprobe", &args);
+        assert!(ok, "ffprobe failed: {err}");
+        serde_json::from_str(&out).unwrap()
+    }
+
+    fn attachment_names(path: &Path) -> Vec<String> {
+        let v = probe(path, &["-show_streams"]);
+        v["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["codec_type"] == "attachment")
+            .map(|s| s["tags"]["filename"].as_str().unwrap_or("").to_owned())
+            .collect()
+    }
+
+    /// Independent structural validation: SeekHead and Cues point at the right
+    /// elements, every CRC-32 is valid, the Segment size matches the file.
+    fn check_structure(path: &Path) {
+        let mut o = open(path).unwrap();
+        let lay = &o.lay;
+        assert!(lay.damaged.is_none(), "{:?}", lay.damaged);
+        let at = |abs: u64| lay.children.iter().find(|e| e.start == abs);
+        let mut clusters = 0;
+        let mut cue_points = 0;
+        let mut crcs = 0;
+        for e in lay.children.clone() {
+            let body = if e.size < (64 << 20) { Some(ebml::read_body(&mut o.rd, &e, 64 << 20).unwrap()) } else { None };
+            if let Some(b) = &body
+                && b.len() >= 6
+                && b[0] == 0xBF
+                && b[1] == 0x84
+                && e.id != id::CLUSTER
+            {
+                let mut c = ebml::Crc::new();
+                c.update(&b[6..]);
+                assert_eq!(c.finish().to_le_bytes(), b[2..6], "bad CRC in element 0x{:X}", e.id);
+                crcs += 1;
+            }
+            match e.id {
+                id::CLUSTER => clusters += 1,
+                id::SEEKHEAD => {
+                    let b = body.unwrap();
+                    for s in ebml::scan_slice(&b).unwrap().iter().filter(|s| s.id == id::SEEK) {
+                        let sb = ebml::body_of(&b, s);
+                        let sid = ebml::read_uint(ebml::find_child(sb, id::SEEK_ID).unwrap()) as u32;
+                        let pos = ebml::read_uint(ebml::find_child(sb, id::SEEK_POSITION).unwrap());
+                        let target = at(lay.data_start + pos).unwrap_or_else(|| panic!("SeekHead entry {sid:X} -> {pos} hits no element"));
+                        assert_eq!(target.id, sid, "SeekHead entry points at the wrong element");
+                    }
+                }
+                id::CUES => {
+                    let b = body.unwrap();
+                    let (_, inner) = ebml::strip_crc(&b);
+                    for cp in ebml::scan_slice(inner).unwrap().iter().filter(|c| c.id == id::CUE_POINT) {
+                        let cpb = ebml::body_of(inner, cp);
+                        for tp in ebml::scan_slice(cpb).unwrap().iter().filter(|c| c.id == id::CUE_TRACK_POSITIONS) {
+                            let pos = ebml::read_uint(ebml::find_child(ebml::body_of(cpb, tp), id::CUE_CLUSTER_POSITION).unwrap());
+                            let t = at(lay.data_start + pos).expect("cue points at no element");
+                            assert_eq!(t.id, id::CLUSTER, "cue points at a non-cluster");
+                            cue_points += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let has_cues = lay.children.iter().any(|e| e.id == id::CUES);
+        assert!(clusters > 0 && (cue_points > 0 || !has_cues), "{clusters} clusters, {cue_points} cues");
+        let _ = crcs;
+        assert_eq!(lay.data_end, lay.file_len);
+    }
+
+    fn global_tags(path: &Path) -> serde_json::Value {
+        probe(path, &["-show_entries", "format_tags:stream_tags"])
+    }
+
+    // ------------------------------------------------------------ tests
+
+    #[test]
+    fn schema_is_consistent_and_canonical_keys_are_first() {
+        SCHEMA.check().unwrap();
+        assert_eq!(SCHEMA.canonical(Field::Title), Some("TITLE"));
+        assert_eq!(SCHEMA.canonical(Field::Tags), Some("KEYWORDS"));
+        assert_eq!(SCHEMA.canonical(Field::Source), Some("URL"));
+    }
+
+    #[test]
+    fn reads_the_source_file() {
+        let Some(()) = tools() else { return };
+        let d = Dir::new();
+        let src = make_source(&d, &[]);
+        let snap = read_snapshot(&src).unwrap();
+        assert_eq!(snap.metadata.title.as_deref(), Some("Old Title"));
+        assert_eq!(snap.provenance[&Field::Title], "SEGMENT_TITLE");
+        assert_eq!(snap.metadata.performers, ["Old Artist"]);
+        assert_eq!(snap.provenance[&Field::Performers], "ARTIST");
+        assert_eq!(snap.metadata.description.as_deref(), Some("old comment"));
+        assert_eq!(snap.provenance[&Field::Description], "COMMENT");
+        let c = snap.cover.expect("cover.png is the cover");
+        assert_eq!((c.mime.as_str(), c.width, c.height), ("image/png", Some(16), Some(16)));
+        let i = &snap.info;
+        assert_eq!((i.container.as_str(), i.width, i.height), ("Matroska", Some(320), Some(240)));
+        assert!((i.duration_secs.unwrap() - 6.0).abs() < 0.2, "{:?}", i.duration_secs);
+        assert!(i.bit_rate.unwrap() > 0 && i.size > 0);
+        assert_eq!(i.streams.len(), 2);
+        assert_eq!((i.streams[0].codec.as_str(), i.streams[0].kind), ("H.264", Some(StreamKind::Video)));
+        assert_eq!(i.streams[0].fps, Some(25.0));
+        let a = &i.streams[1];
+        assert_eq!((a.codec.as_str(), a.kind, a.channels), ("AAC", Some(StreamKind::Audio), Some(1)));
+        assert_eq!((a.language.as_deref(), a.sample_rate), (Some("eng"), Some(44100)));
+        check_structure(&src);
+    }
+
+    #[test]
+    fn full_edit_keeps_everything_else_and_is_idempotent() {
+        let Some(()) = tools() else { return };
+        let d = Dir::new();
+        let src = make_source(&d, &[]);
+        let before = std::fs::read(&src).unwrap();
+        let (v0, a0) = (frame_md5(&src, "0:v:0"), frame_md5(&src, "0:a:0"));
+        let chapters0 = probe(&src, &["-show_chapters"]);
+
+        let out = d.p("out.mkv");
+        let cover = webp(32, 24);
+        write_edited(&src, &out, &wanted(), &CoverEdit::Set(cover.clone()), &crate::meta::stage::Stager::new()).unwrap();
+
+        // (8) the source is untouched
+        assert_eq!(std::fs::read(&src).unwrap(), before);
+
+        // (1) reads back exactly what was written, from the canonical keys
+        let snap = read_snapshot(&out).unwrap();
+        assert_eq!(snap.metadata, wanted());
+        let p = &snap.provenance;
+        assert_eq!(p[&Field::Title], "TITLE");
+        assert_eq!(p[&Field::Performers], "ACTOR");
+        assert_eq!(p[&Field::Date], "DATE_RELEASED");
+        assert_eq!(p[&Field::Tags], "KEYWORDS");
+        assert_eq!(p[&Field::Description], "DESCRIPTION");
+        assert_eq!(p[&Field::Source], "URL");
+        let ci = snap.cover.unwrap();
+        assert_eq!((ci.mime.as_str(), ci.width, ci.height, ci.bytes), ("image/webp", Some(32), Some(24), cover.bytes.len() as u64));
+        let got = Mkv.cover(&out).unwrap().unwrap();
+        assert_eq!((got.mime.as_str(), got.bytes), ("image/webp", cover.bytes));
+
+        // (2) (3) (5) decodes, same frames, seeks, structure is valid
+        assert_decodes_and_seeks(&out);
+        assert_eq!(frame_md5(&out, "0:v:0"), v0);
+        assert_eq!(frame_md5(&out, "0:a:0"), a0);
+        check_structure(&out);
+
+        // (4) nothing else was lost
+        assert_eq!(probe(&out, &["-show_chapters"]), chapters0);
+        let tags = global_tags(&out);
+        assert_eq!(tags["format"]["tags"]["CUSTOM_THING"], "hello");
+        assert_eq!(tags["format"]["tags"]["ARTIST"], "Old Artist", "shadowed, not deleted");
+        assert_eq!(tags["format"]["tags"]["COMMENT"], "old comment");
+        assert_eq!(tags["streams"][1]["tags"]["title"], "Audio track");
+        let names = attachment_names(&out);
+        assert_eq!(names, ["cover.webp", "fake.ttf"], "cover first, cover.png replaced, font kept");
+        let font = probe(&out, &["-show_streams"]);
+        assert!(font["streams"].as_array().unwrap().iter().any(|s| s["tags"]["mimetype"] == "font/ttf"));
+        let info = &snap.info;
+        assert_eq!(info.streams.len(), 2);
+
+        // (6) a second edit works; a no-op edit changes nothing at all
+        let again = d.p("again.mkv");
+        let mut w2 = wanted();
+        w2.title = Some("Second Title".into());
+        w2.performers = vec!["Cy".into()];
+        w2.tags = vec!["one".into()];
+        write_edited(&out, &again, &w2, &CoverEdit::Keep, &crate::meta::stage::Stager::new()).unwrap();
+        assert_eq!(read_snapshot(&again).unwrap().metadata, w2);
+        assert_eq!(Mkv.cover(&again).unwrap().unwrap().bytes, Mkv.cover(&out).unwrap().unwrap().bytes);
+        assert_decodes_and_seeks(&again);
+        check_structure(&again);
+        assert_eq!(frame_md5(&again, "0:v:0"), v0);
+
+        let noop = d.p("noop.mkv");
+        Mkv.save(&out, &noop, &[], &CoverEdit::Keep, &crate::meta::stage::Stager::new()).unwrap();
+        assert_eq!(std::fs::read(&noop).unwrap(), std::fs::read(&out).unwrap(), "no-op edit must be byte-identical");
+        // and same-value writes are no-ops at the plan level too
+        let cur = normalize::read(&SCHEMA, &Mkv.load(&out).unwrap().raw).metadata;
+        assert!(normalize::plan_writes(&SCHEMA, &cur, &wanted()).is_empty());
+
+        // (7) removing the cover removes cover.* only
+        let nocover = d.p("nocover.mkv");
+        write_edited(&out, &nocover, &wanted(), &CoverEdit::Remove, &crate::meta::stage::Stager::new()).unwrap();
+        assert_eq!(attachment_names(&nocover), ["fake.ttf"]);
+        assert!(read_snapshot(&nocover).unwrap().cover.is_none());
+        assert_decodes_and_seeks(&nocover);
+        check_structure(&nocover);
+
+        // and removing the last non-cover attachment's neighbour keeps tags
+        let tags2 = global_tags(&nocover);
+        assert_eq!(tags2["format"]["tags"]["CUSTOM_THING"], "hello");
+    }
+
+    fn differing_blocks(a: &Path, b: &Path) -> usize {
+        const B: usize = crate::meta::stage::PATCH_BLOCK as usize;
+        let (x, y) = (std::fs::read(a).unwrap(), std::fs::read(b).unwrap());
+        (0..x.len().max(y.len()).div_ceil(B))
+            .filter(|i| x.get(i * B..((i + 1) * B).min(x.len())) != y.get(i * B..((i + 1) * B).min(y.len())))
+            .count()
+    }
+
+    #[test]
+    fn void_elements_have_exactly_the_requested_size() {
+        for total in [2u64, 3, 9, 127, 128, 129, 130, 1000, 16_383, 16_384, 16_385, 20_000, 2_000_000] {
+            let v = ebml::void_bytes(total);
+            assert_eq!(v.len() as u64, total);
+            let e = ebml::scan_slice(&v).unwrap();
+            assert_eq!(e.len(), 1, "total {total}");
+            assert_eq!((e[0].id, e[0].total()), (id::VOID, total), "total {total}");
+        }
+    }
+
+    #[test]
+    fn once_padded_tag_edits_are_in_place_patches() {
+        let Some(()) = tools() else { return };
+        for st in [crate::meta::stage::Stager::new(), crate::meta::stage::Stager::copy_only()] {
+            let d = Dir::new();
+            let src = make_source(&d, &[]);
+            let (v0, a0) = (frame_md5(&src, "0:v:0"), frame_md5(&src, "0:a:0"));
+
+            // First edit: Tags grow past their footprint, so the file is written whole.
+            let one = d.p("one.mkv");
+            write_edited(&src, &one, &wanted(), &CoverEdit::Keep, &st).unwrap();
+            check_structure(&one);
+
+            // Second edit: longer text, still fits the padding -> same length, a few blocks.
+            let mut w = wanted();
+            w.title = Some("A much longer title than before, to make the Tags element grow a little".into());
+            w.description = Some("d ".repeat(200).trim_end().to_owned());
+            let two = d.p("two.mkv");
+            write_edited(&one, &two, &w, &CoverEdit::Keep, &st).unwrap();
+            assert_eq!(std::fs::metadata(&one).unwrap().len(), std::fs::metadata(&two).unwrap().len());
+            let n = differing_blocks(&one, &two);
+            assert!((1..=4).contains(&n), "{n} blocks differ");
+            assert_eq!(read_snapshot(&two).unwrap().metadata, w);
+            check_structure(&two);
+            assert_decodes_and_seeks(&two);
+            assert_eq!((frame_md5(&two, "0:v:0"), frame_md5(&two, "0:a:0")), (v0.clone(), a0.clone()));
+
+            // Third edit shrinks again: still in place.
+            let three = d.p("three.mkv");
+            write_edited(&two, &three, &wanted(), &CoverEdit::Keep, &st).unwrap();
+            assert_eq!(std::fs::metadata(&two).unwrap().len(), std::fs::metadata(&three).unwrap().len());
+            assert!(differing_blocks(&two, &three) <= 4);
+            assert_eq!(read_snapshot(&three).unwrap().metadata, wanted());
+            check_structure(&three);
+
+            // A no-op edit changes nothing at all.
+            let four = d.p("four.mkv");
+            write_edited(&three, &four, &wanted(), &CoverEdit::Keep, &st).unwrap();
+            assert_eq!(std::fs::read(&three).unwrap(), std::fs::read(&four).unwrap());
+        }
+    }
+
+    #[test]
+    fn swapping_a_cover_is_a_patch_when_it_is_the_only_attachment() {
+        let Some(()) = tools() else { return };
+        let d = Dir::new();
+        let src = d.p("plain.mkv");
+        ffmpeg_ok(&[
+            "-f", "lavfi", "-i", "testsrc2=duration=4:size=320x180:rate=25,noise=alls=30:allf=t",
+            "-f", "lavfi", "-i", "sine=duration=4", "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", src.to_str().unwrap(),
+        ]);
+        let st = crate::meta::stage::Stager::new();
+        let one = d.p("one.mkv");
+        write_edited(&src, &one, &wanted(), &CoverEdit::Set(webp(32, 24)), &st).unwrap();
+        let two = d.p("two.mkv");
+        let bigger = {
+            let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(96, 64, |x, y| image::Rgb([(x * 5) as u8, (y * 9) as u8, (x ^ y) as u8])));
+            Cover { mime: "image/webp".into(), bytes: crate::meta::cover::encode_webp(&img).unwrap() }
+        };
+        write_edited(&one, &two, &wanted(), &CoverEdit::Set(bigger.clone()), &st).unwrap();
+        assert_eq!(std::fs::metadata(&one).unwrap().len(), std::fs::metadata(&two).unwrap().len(), "fits the padding");
+        assert!(differing_blocks(&one, &two) <= 6);
+        assert_eq!(Mkv.cover(&two).unwrap().unwrap().bytes, bigger.bytes);
+        check_structure(&two);
+        assert_decodes_and_seeks(&two);
+
+        // removing it leaves the layout alone too
+        let three = d.p("three.mkv");
+        write_edited(&two, &three, &wanted(), &CoverEdit::Remove, &st).unwrap();
+        assert_eq!(std::fs::metadata(&two).unwrap().len(), std::fs::metadata(&three).unwrap().len());
+        assert!(Mkv.cover(&three).unwrap().is_none());
+        check_structure(&three);
+        assert_decodes_and_seeks(&three);
+    }
+
+    #[test]
+    fn clearing_every_field_empties_it_even_with_fallback_keys() {
+        let Some(()) = tools() else { return };
+        let d = Dir::new();
+        let src = make_source(&d, &[]);
+        let out = d.p("cleared.mkv");
+        write_edited(&src, &out, &Metadata::default(), &CoverEdit::Keep, &crate::meta::stage::Stager::new()).unwrap();
+        let snap = read_snapshot(&out).unwrap();
+        assert_eq!(snap.metadata, Metadata::default());
+        // the Segment title is gone too, the unrelated tag is not
+        assert_eq!(global_tags(&out)["format"]["tags"].get("title"), None);
+        assert_eq!(global_tags(&out)["format"]["tags"]["CUSTOM_THING"], "hello");
+        assert_decodes_and_seeks(&out);
+        check_structure(&out);
+    }
+
+    #[test]
+    fn works_with_cues_in_front() {
+        let Some(()) = tools() else { return };
+        let d = Dir::new();
+        let src = make_source(&d, &["-cues_to_front", "1"]);
+        {
+            let o = open(&src).unwrap();
+            let cues = o.lay.children.iter().position(|e| e.id == id::CUES).unwrap();
+            let cl = o.lay.children.iter().position(|e| e.id == id::CLUSTER).unwrap();
+            assert!(cues < cl, "ffmpeg did not put the cues first");
+        }
+        let v0 = frame_md5(&src, "0:v:0");
+        let out = d.p("out.mkv");
+        write_edited(&src, &out, &wanted(), &CoverEdit::Set(webp(40, 40)), &crate::meta::stage::Stager::new()).unwrap();
+        assert_decodes_and_seeks(&out);
+        assert_eq!(frame_md5(&out, "0:v:0"), v0);
+        check_structure(&out);
+    }
+
+    /// Rewrites every Cluster size field in place as "unknown" (same field width).
+    fn make_clusters_unknown(src: &Path, dst: &Path) -> usize {
+        let o = open(src).unwrap();
+        let mut bytes = std::fs::read(src).unwrap();
+        let mut n = 0;
+        for e in o.lay.children.iter().filter(|e| e.id == id::CLUSTER) {
+            let at = (e.start + 4) as usize;
+            let len = (e.hdr - 4) as usize;
+            bytes[at] = 0xFF >> (len - 1);
+            bytes[at..at + len].iter_mut().skip(1).for_each(|b| *b = 0xFF);
+            n += 1;
+        }
+        std::fs::write(dst, bytes).unwrap();
+        n
+    }
+
+    fn check_unknown_sized_roundtrip(d: &Dir, src: &Path, ffmpeg_reads_source: bool) {
+        let live = d.p("unknown.mkv");
+        assert!(make_clusters_unknown(src, &live) > 3);
+        let lay = open(&live).unwrap().lay;
+        assert!(lay.children.iter().filter(|e| e.id == id::CLUSTER).all(|e| e.unknown_size));
+        assert!(lay.damaged.is_none());
+        let v0 = frame_md5(src, "0:v:0");
+        if ffmpeg_reads_source {
+            // (ffmpeg only accepts unknown-size clusters inside an unknown-size Segment)
+            assert_eq!(frame_md5(&live, "0:v:0"), v0, "ffmpeg reads the patched file the same");
+        }
+
+        let out = d.p("out.mkv");
+        write_edited(&live, &out, &wanted(), &CoverEdit::Set(webp(20, 20)), &crate::meta::stage::Stager::new()).unwrap();
+        assert_eq!(read_snapshot(&out).unwrap().metadata, wanted());
+        assert_eq!(frame_md5(&out, "0:v:0"), v0);
+        assert_eq!(frame_md5(&out, "0:a:0"), frame_md5(src, "0:a:0"));
+        assert_decodes_and_seeks(&out);
+        check_structure(&out);
+        let lay = open(&out).unwrap().lay;
+        assert!(lay.children.iter().all(|e| !e.unknown_size), "clusters now have explicit sizes");
+    }
+
+    #[test]
+    fn unknown_size_clusters_are_made_explicit_and_cues_follow() {
+        let Some(()) = tools() else { return };
+        let d = Dir::new();
+        let src = make_source(&d, &[]);
+        check_unknown_sized_roundtrip(&d, &src, false);
+    }
+
+    #[test]
+    fn live_style_file_with_unknown_segment_and_clusters() {
+        let Some(()) = tools() else { return };
+        let d = Dir::new();
+        let src = make_source(&d, &["-live", "1"]);
+        let lay = open(&src).unwrap().lay;
+        assert_eq!(lay.data_end, lay.file_len);
+        assert!(!lay.children.iter().any(|e| e.id == id::CUES), "live files have no cues");
+        check_unknown_sized_roundtrip(&d, &src, true);
+    }
+
+    #[test]
+    fn animated_webp_cover_is_kept_as_is() {
+        let Some(()) = tools() else { return };
+        let d = Dir::new();
+        let src = make_source(&d, &[]);
+        let anim = d.p("anim.webp");
+        ffmpeg_ok(&["-f", "lavfi", "-i", "testsrc=duration=1:size=64x48:rate=5", "-loop", "0", anim.to_str().unwrap()]);
+        let bytes = std::fs::read(&anim).unwrap();
+        let cover = Cover { mime: "image/webp".into(), bytes: bytes.clone() };
+        let out = d.p("out.mkv");
+        write_edited(&src, &out, &Metadata::default(), &CoverEdit::Set(cover), &crate::meta::stage::Stager::new()).unwrap();
+        let snap = read_snapshot(&out).unwrap();
+        assert!(snap.cover.unwrap().animated);
+        assert_eq!(Mkv.cover(&out).unwrap().unwrap().bytes, bytes);
+        assert_decodes_and_seeks(&out);
+    }
+
+    #[test]
+    fn refuses_damaged_and_multi_segment_files() {
+        let Some(()) = tools() else { return };
+        let d = Dir::new();
+        let src = make_source(&d, &[]);
+        let bytes = std::fs::read(&src).unwrap();
+
+        let cut = d.p("cut.mkv");
+        std::fs::write(&cut, &bytes[..bytes.len() * 2 / 3]).unwrap();
+        assert!(Mkv.load(&cut).is_ok(), "a truncated file can still be read");
+        let err = Mkv.save(&cut, &d.p("o1.mkv"), &[], &CoverEdit::Keep, &crate::meta::stage::Stager::new()).unwrap_err();
+        assert!(matches!(err, MetaError::Parse(m) if m.contains("damaged")));
+
+        let two = d.p("two.mkv");
+        std::fs::write(&two, [bytes.clone(), bytes].concat()).unwrap();
+        let err = Mkv.save(&two, &d.p("o2.mkv"), &[], &CoverEdit::Keep, &crate::meta::stage::Stager::new()).unwrap_err();
+        assert!(matches!(err, MetaError::Parse(ref m) if m.contains("more than one Segment")), "{err}");
+
+        let junk = d.p("junk.mkv");
+        std::fs::write(&junk, b"not a matroska file at all").unwrap();
+        assert!(matches!(Mkv.load(&junk), Err(MetaError::Parse(_))));
+    }
+}

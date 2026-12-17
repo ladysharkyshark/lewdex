@@ -1,5 +1,6 @@
 mod index;
 mod library;
+mod meta;
 mod thumbs;
 mod views;
 
@@ -22,12 +23,15 @@ use tower_http::services::ServeFile;
 use tracing_subscriber::EnvFilter;
 
 use library::{AMATEUR, FileEntry, Kind, Library, PRO};
+use meta::{api::ApiState, auth::Policy, store::MetaStore};
 use thumbs::Thumbs;
 
 #[derive(Clone)]
 struct AppState {
     lib: Arc<Library>,
     thumbs: Arc<Thumbs>,
+    meta: Arc<MetaStore>,
+    policy: Policy,
 }
 
 #[tokio::main]
@@ -42,12 +46,25 @@ async fn main() -> std::io::Result<()> {
     let cache_dir = env_path("CACHE_DIR", "cache");
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
     let embedded = env_bool("EMBEDDED_THUMBS", true);
+    let stager = if env_bool("REFLINK", true) {
+        meta::stage::Stager::new()
+    } else {
+        meta::stage::Stager::copy_only()
+    };
 
     tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), embedded_thumbs = embedded, "starting PornVault");
     let state = AppState {
         lib: Arc::new(Library::new(media_root)?),
         thumbs: Arc::new(Thumbs::new(cache_dir.join("thumbs"), embedded)?),
+        meta: Arc::new(MetaStore::new(&cache_dir)?.with_stager(stager)),
+        policy: Policy::from_env(&bind),
     };
+    tracing::info!(editing = state.policy.editing, "metadata editing");
+    let api = meta::api::router(ApiState {
+        lib: state.lib.clone(),
+        store: state.meta.clone(),
+        policy: state.policy.clone(),
+    });
 
     let app = Router::new()
         .route("/", get(home))
@@ -60,8 +77,10 @@ async fn main() -> std::io::Result<()> {
         .route("/file/{*path}", get(file))
         .route("/download/{*path}", get(download))
         .route("/thumb/{*path}", get(thumb))
+        .route("/static/editor.js", get(editor_js))
         .fallback(|| async { not_found() })
-        .with_state(state);
+        .with_state(state)
+        .merge(api);
 
     let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
         tracing::error!(address = %bind, error = %e, "failed to bind listener");
@@ -109,6 +128,13 @@ async fn css() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
         include_str!("../static/style.css"),
+    )
+}
+
+async fn editor_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../static/editor.js"),
     )
 }
 
@@ -183,12 +209,26 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
         let size = std::fs::metadata(&path).ok()?.len();
         let parent = r.rsplit_once('/').map_or("", |(p, _)| p);
         let siblings = lib.siblings(parent)?;
-        Some((kind, size, siblings))
+        Some((path, kind, size, siblings))
     })
     .await;
-    let Some((kind, size, siblings)) = found else {
+    let Some((path, kind, size, siblings)) = found else {
         tracing::debug!(path = %rel, "media view unavailable");
         return not_found();
+    };
+
+    // File info + metadata come from the cache; an unsupported or unreadable file
+    // just gets the plain viewer.
+    let (snapshot, etag) = if meta::is_implemented(&path) {
+        match app.meta.snapshot(rel.trim_matches('/'), &path).await {
+            Ok((s, e)) => (Some(s), Some(e)),
+            Err(error) => {
+                tracing::debug!(path = %rel, %error, "no metadata for this file");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
     };
 
     tracing::debug!(path = %rel, ?kind, size, siblings = siblings.len(), "media view resolved");
@@ -204,6 +244,9 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
         size,
         prev,
         next,
+        snapshot: snapshot.as_deref(),
+        etag: etag.as_deref(),
+        editable: app.policy.editing && snapshot.is_some(),
     })
     .into_response()
 }
@@ -276,7 +319,20 @@ async fn thumb(State(app): State<AppState>, Path(rel): Path<String>, req: Reques
         tracing::debug!(path = %rel, "thumbnail source unavailable");
         return not_found();
     };
-    let Some(cached) = app.thumbs.get(&path, kind).await else {
+    // A cover stored in the file (set through the editor) beats a generated frame.
+    let mut cached = None;
+    if kind == Kind::Video
+        && let Ok((snapshot, _)) = app.meta.snapshot(rel.trim_matches('/'), &path).await
+        && snapshot.cover.is_some()
+        && let Ok(Some((cover, _))) = app.meta.cover(rel.trim_matches('/'), &path).await
+    {
+        cached = app.thumbs.from_cover(&path, kind, &cover.bytes).await;
+    }
+    let cached = match cached {
+        Some(c) => Some(c),
+        None => app.thumbs.get(&path, kind).await,
+    };
+    let Some(cached) = cached else {
         tracing::debug!(path = %path.display(), "thumbnail unavailable");
         return not_found();
     };

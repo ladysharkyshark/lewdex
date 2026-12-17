@@ -29,6 +29,8 @@ const FFPROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bump when the way video thumbnails are chosen changes, so stale ones are
 /// regenerated. (Photo thumbnails are unaffected and keep their cache keys.)
 const VIDEO_CACHE_VERSION: u32 = 2;
+/// Cache-key component for thumbnails made from a stored cover image.
+const COVER_KEY_TAG: &str = "cover-v1";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -52,10 +54,18 @@ impl Thumbs {
     }
 
     fn cache_path(&self, src: &Path, kind: Kind) -> Option<PathBuf> {
-        Self::cache_path_for(&self.dir, self.embedded, src, kind)
+        Self::cache_path_for(&self.dir, self.embedded, src, kind, None)
     }
 
-    fn cache_path_for(dir: &Path, embedded: bool, src: &Path, kind: Kind) -> Option<PathBuf> {
+    /// `tag` distinguishes thumbnails that are made from something other than
+    /// the file's own pixels (see `from_cover`). `None` keeps the original keys.
+    fn cache_path_for(
+        dir: &Path,
+        embedded: bool,
+        src: &Path,
+        kind: Kind,
+        tag: Option<&str>,
+    ) -> Option<PathBuf> {
         let meta = std::fs::metadata(src).map_err(|e| {
             tracing::warn!(path = %src.display(), error = %e, "cannot read thumbnail source metadata");
         }).ok()?;
@@ -69,7 +79,9 @@ impl Thumbs {
         src.hash(&mut h);
         mtime.hash(&mut h);
         meta.len().hash(&mut h);
-        if kind == Kind::Video {
+        if let Some(tag) = tag {
+            tag.hash(&mut h);
+        } else if kind == Kind::Video {
             // Changing the strategy (or toggling embedded covers) must not
             // keep serving thumbnails made the old way.
             (VIDEO_CACHE_VERSION, embedded).hash(&mut h);
@@ -79,11 +91,27 @@ impl Thumbs {
 
     /// Returns the cached thumbnail path, generating it if necessary.
     pub async fn get(&self, src: &Path, kind: Kind) -> Option<PathBuf> {
+        self.get_impl(src, kind, None).await
+    }
+
+    /// Like `get`, but the thumbnail is made from the stored cover image
+    /// `cover` (PNG, JPEG or WebP, static or animated: the first frame is
+    /// used) instead of from the file's own frames. The cache key is derived
+    /// from `src`'s path, mtime and size plus a distinct tag, so it never
+    /// collides with `get`'s thumbnail and is invalidated whenever the file is
+    /// rewritten (which is what editing a cover does).
+    #[allow(clippy::wrong_self_convention)] // not a conversion; the name is the API
+    pub async fn from_cover(&self, src: &Path, kind: Kind, cover: &[u8]) -> Option<PathBuf> {
+        self.get_impl(src, kind, Some(cover)).await
+    }
+
+    async fn get_impl(&self, src: &Path, kind: Kind, cover: Option<&[u8]>) -> Option<PathBuf> {
         let source = src.to_owned();
         let dir = self.dir.clone();
         let embedded = self.embedded;
+        let tag = cover.is_some().then_some(COVER_KEY_TAG);
         let out = tokio::task::spawn_blocking(move || {
-            let out = Self::cache_path_for(&dir, embedded, &source, kind)?;
+            let out = Self::cache_path_for(&dir, embedded, &source, kind, tag)?;
             let exists = out.is_file();
             Some((out, exists))
         })
@@ -109,8 +137,22 @@ impl Thumbs {
         let stem = out.file_stem()?.to_string_lossy().into_owned();
         let tmp = self.dir.join(format!("{stem}.{n}.tmp.jpg"));
 
-        let ok = match kind {
-            Kind::Photo => {
+        let ok = match (kind, cover) {
+            (_, Some(bytes)) => {
+                let (bytes, t) = (bytes.to_vec(), tmp.clone());
+                match tokio::task::spawn_blocking(move || cover_thumb(&bytes, &t)).await {
+                    Ok(Ok(())) => true,
+                    Ok(Err(e)) => {
+                        tracing::warn!("cover thumbnail failed for {}: {e}", src.display());
+                        false
+                    }
+                    Err(e) => {
+                        tracing::error!(path = %src.display(), error = %e, "cover thumbnail worker failed");
+                        false
+                    }
+                }
+            }
+            (Kind::Photo, None) => {
                 let (s, t) = (src.to_owned(), tmp.clone());
                 match tokio::task::spawn_blocking(move || photo_thumb(&s, &t)).await {
                     Ok(Ok(())) => true,
@@ -124,7 +166,7 @@ impl Thumbs {
                     }
                 }
             }
-            Kind::Video => video_thumb(src, &tmp, self.embedded).await,
+            (Kind::Video, None) => video_thumb(src, &tmp, self.embedded).await,
         };
 
         if ok {
@@ -154,6 +196,14 @@ fn photo_thumb(src: &Path, dst: &Path) -> image::ImageResult<()> {
     let orientation = decoder.orientation()?; // honour EXIF rotation
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
+    image::DynamicImage::ImageRgb8(img.thumbnail(THUMB_PX, THUMB_PX).into_rgb8())
+        .save_with_format(dst, image::ImageFormat::Jpeg)
+}
+
+/// Thumbnail from encoded cover bytes (first frame of animated WebP).
+fn cover_thumb(bytes: &[u8], dst: &Path) -> image::ImageResult<()> {
+    let img = image::load_from_memory(bytes)?;
+    // JPEG has no alpha channel; drop it.
     image::DynamicImage::ImageRgb8(img.thumbnail(THUMB_PX, THUMB_PX).into_rgb8())
         .save_with_format(dst, image::ImageFormat::Jpeg)
 }
@@ -549,6 +599,56 @@ mod tests {
                 "{ext}: disabled -> expected green frame, got {r},{g},{b}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn from_cover_makes_a_distinct_jpeg_thumbnail() {
+        let dir = scratch("cover");
+        let f = dir.join("a.mp4");
+        std::fs::write(&f, b"not a real video").unwrap();
+        let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
+
+        let big = image::RgbaImage::from_pixel(1200, 800, image::Rgba([255, 0, 255, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        big.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut webp = std::io::Cursor::new(Vec::new());
+        big.write_to(&mut webp, image::ImageFormat::WebP).unwrap();
+
+        let a = thumbs
+            .from_cover(&f, Kind::Video, png.get_ref())
+            .await
+            .expect("png cover thumbnail");
+        assert_ne!(Some(a.clone()), thumbs.cache_path(&f, Kind::Video));
+        assert_eq!(
+            image::guess_format(&std::fs::read(&a).unwrap()).unwrap(),
+            image::ImageFormat::Jpeg
+        );
+        let (img, [r, g, b]) = centre_rgb(&a);
+        assert_eq!((img.width(), img.height()), (480, 320));
+        assert!(r > 200 && b > 200 && g < 60, "got {r},{g},{b}");
+
+        // Same file stamp -> same cache entry; WebP covers decode too.
+        assert_eq!(
+            thumbs.from_cover(&f, Kind::Video, webp.get_ref()).await,
+            Some(a.clone())
+        );
+        let _ = std::fs::remove_file(&a);
+        let b = thumbs
+            .from_cover(&f, Kind::Video, webp.get_ref())
+            .await
+            .expect("webp cover thumbnail");
+        let (img, _) = centre_rgb(&b);
+        assert!(img.width() <= 480 && img.height() <= 480);
+
+        // Garbage covers fail cleanly and leave no temp files behind.
+        std::fs::write(&f, b"changed, so a new key").unwrap();
+        assert!(thumbs.from_cover(&f, Kind::Video, b"junk").await.is_none());
+        let stray = std::fs::read_dir(dir.join("cache"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!stray);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

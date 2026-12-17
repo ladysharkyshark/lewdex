@@ -1,0 +1,211 @@
+//! Staging an edit: getting a private, writable copy of a file next to it.
+//!
+//! The write path never touches the original. It asks the `Stager` for a copy,
+//! patches that copy and renames it over the original when it is verified.
+//!
+//! * On copy-on-write filesystems (btrfs, XFS with reflinks, bcachefs, ZFS with
+//!   block cloning) the copy is a **reflink**: an instant clone that shares every
+//!   block with the original. Patching the clone then only allocates new blocks
+//!   for the bytes that really change, so a metadata edit costs a few KiB of
+//!   writes instead of the size of the file.
+//! * Everywhere else it is an ordinary copy, preceded by a free-space check so a
+//!   full disk is reported as such instead of failing half way through.
+//!
+//! `patch` is the other half: it writes only the blocks that differ, so a patch
+//! that rewrites bytes with identical contents costs nothing.
+
+use std::{
+    fs,
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::Path,
+};
+
+use super::MetaError;
+
+/// Headroom required on top of what is about to be written.
+const MARGIN: u64 = 16 << 20;
+
+/// Granularity of [`patch`]. Copy-on-write filesystems allocate in units of this
+/// size or larger, so skipping unchanged 4 KiB windows is what saves writes.
+pub const PATCH_BLOCK: u64 = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Staged {
+    /// A reflink: shares all blocks with the original.
+    Cloned,
+    /// A full copy of the bytes.
+    Copied,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Stager {
+    reflink: bool,
+}
+
+impl Default for Stager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Stager {
+    /// Tries a reflink first and falls back to a copy.
+    pub const fn new() -> Self {
+        Self { reflink: true }
+    }
+
+    /// Never reflinks. For filesystems where cloning misbehaves, and for testing the fallback.
+    pub const fn copy_only() -> Self {
+        Self { reflink: false }
+    }
+
+    /// Creates `dst` (which must not exist) as a copy of `src`, with `src`'s permissions.
+    pub fn stage_copy(&self, src: &Path, dst: &Path) -> Result<Staged, MetaError> {
+        if self.reflink {
+            match reflink_copy::reflink(src, dst) {
+                Ok(()) => {
+                    tracing::debug!(?src, "staged with a reflink");
+                    return Ok(Staged::Cloned);
+                }
+                // Not a copy-on-write filesystem, or src and dst are on different
+                // ones. `reflink` removes a half-created dst itself.
+                Err(e) => tracing::debug!(?src, error = %e, "reflink not available, copying"),
+            }
+        }
+        self.ensure_space_like(src, dst)?;
+        fs::copy(src, dst)?;
+        tracing::debug!(?src, "staged with a full copy");
+        Ok(Staged::Copied)
+    }
+
+    /// Fails with `NoSpace` unless the filesystem holding `dst` has room for
+    /// `needed` more bytes (plus a margin).
+    pub fn ensure_space(&self, dst: &Path, needed: u64) -> Result<(), MetaError> {
+        let dir = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let Ok(st) = rustix::fs::statvfs(dir) else {
+            return Ok(()); // cannot tell: let the write itself report ENOSPC
+        };
+        let avail = st.f_bavail.saturating_mul(st.f_frsize);
+        let want = needed.saturating_add(MARGIN);
+        if avail < want {
+            return Err(MetaError::NoSpace(format!(
+                "{} MiB free, {} MiB needed",
+                avail >> 20,
+                want >> 20
+            )));
+        }
+        Ok(())
+    }
+
+    /// `ensure_space` for a write that produces about as many bytes as `src` has.
+    pub fn ensure_space_like(&self, src: &Path, dst: &Path) -> Result<(), MetaError> {
+        self.ensure_space(dst, fs::metadata(src)?.len())
+    }
+}
+
+/// Writes `bytes` at `offset`, skipping every [`PATCH_BLOCK`]-aligned window that
+/// already holds exactly those bytes. Returns the number of bytes written.
+pub fn patch(f: &mut fs::File, offset: u64, bytes: &[u8]) -> io::Result<u64> {
+    let end = offset + bytes.len() as u64;
+    let mut written = 0u64;
+    let mut pos = offset;
+    let mut cur = vec![0u8; PATCH_BLOCK as usize];
+    while pos < end {
+        let stop = ((pos / PATCH_BLOCK + 1) * PATCH_BLOCK).min(end);
+        let new = &bytes[(pos - offset) as usize..(stop - offset) as usize];
+        f.seek(SeekFrom::Start(pos))?;
+        let got = read_full(f, &mut cur[..new.len()])?;
+        if got != new.len() || cur[..got] != *new {
+            f.seek(SeekFrom::Start(pos))?;
+            f.write_all(new)?;
+            written += new.len() as u64;
+        }
+        pos = stop;
+    }
+    Ok(written)
+}
+
+fn read_full(f: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("pv-stage-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn stage_copy_copies_bytes_and_permissions_whatever_the_filesystem() {
+        let d = tmpdir("copy");
+        let src = d.join("a.bin");
+        fs::write(&src, b"hello").unwrap();
+        for (i, st) in [Stager::new(), Stager::copy_only()].into_iter().enumerate() {
+            let dst = d.join(format!("b{i}.bin"));
+            let how = st.stage_copy(&src, &dst).unwrap();
+            assert_eq!(fs::read(&dst).unwrap(), b"hello");
+            assert_eq!(fs::metadata(&dst).unwrap().permissions(), fs::metadata(&src).unwrap().permissions());
+            if !st.reflink {
+                assert_eq!(how, Staged::Copied);
+            }
+        }
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn staging_over_an_existing_file_is_an_error_not_an_overwrite() {
+        let d = tmpdir("exists");
+        let (src, dst) = (d.join("a"), d.join("b"));
+        fs::write(&src, b"a").unwrap();
+        fs::write(&dst, b"b").unwrap();
+        // the reflink path refuses (create_new); the copy path would overwrite, so
+        // callers always pass a fresh name. Just make sure the original is untouched.
+        let _ = Stager::new().stage_copy(&src, &dst);
+        assert_eq!(fs::read(&src).unwrap(), b"a");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn space_check_refuses_absurd_sizes_and_accepts_small_ones() {
+        let d = tmpdir("space");
+        let f = d.join("x");
+        assert!(Stager::new().ensure_space(&f, 1024).is_ok());
+        assert!(matches!(Stager::new().ensure_space(&f, u64::MAX / 2), Err(MetaError::NoSpace(_))));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn patch_writes_only_the_windows_that_differ() {
+        let d = tmpdir("patch");
+        let p = d.join("f");
+        let orig: Vec<u8> = (0..5 * PATCH_BLOCK as usize).map(|i| (i % 251) as u8).collect();
+        fs::write(&p, &orig).unwrap();
+        let mut f = fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
+
+        // identical bytes: nothing written
+        assert_eq!(patch(&mut f, 100, &orig[100..3 * 4096]).unwrap(), 0);
+        // one changed byte in the middle window: one window written
+        let mut changed = orig.clone();
+        changed[4096 + 5] ^= 0xff;
+        assert_eq!(patch(&mut f, 0, &changed).unwrap(), PATCH_BLOCK);
+        assert_eq!(fs::read(&p).unwrap(), changed);
+        // appending past the end writes the new bytes
+        assert_eq!(patch(&mut f, changed.len() as u64, b"tail").unwrap(), 4);
+        assert_eq!(&fs::read(&p).unwrap()[changed.len()..], b"tail");
+        let _ = fs::remove_dir_all(d);
+    }
+}

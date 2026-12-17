@@ -1,6 +1,6 @@
 # PornVault — project notes (handoff for a new chat)
 
-Last updated: 2026-12-14.
+Last updated: 2026-12-17.
 
 ## 1. What this is
 
@@ -188,3 +188,34 @@ exposure. Don't commit media to git (`.gitignore` already excludes `/media`,
 ## 10. Git
 
 The assistant has no repo access; use the patch workflow in section 2.
+
+## 11. Metadata feature (info panel + editor), added 2026-12-17
+
+Code: `src/meta/` — `model` (common `Metadata`/`FileInfo`/`Snapshot`), `normalize` (declarative
+per-format read-priority tables; first read key = the single canonical write key), `video/{mp4,mkv*,info}`,
+`photo/*` (JPEG/PNG; WebP/AVIF `unimplemented!()`, never dispatched because `is_implemented()` is false),
+`cover` (ingest -> WebP), `cache` (memory + `CACHE_DIR/meta/*.json`, valid while `(mtime,size)` matches),
+`stage` (reflink-first working copy via `reflink-copy`, copy fallback behind a `statvfs` space check, `patch()` that writes only changed 4 KiB windows),
+`store` (no locks: temp file + verify + fsync + atomic rename, etag + last-look stamp conflict check, staged covers),
+`auth` (seam: `Principal`, `Policy`, CSRF header guard; no real auth), `api` (JSON routes).
+
+Decisions (owner-approved unless marked): MP4 + MKV only; photos via XMP (EXIF/PNG text are read-only fallbacks);
+the original is never modified (edits patch a staged copy, then rename); per-path locks were removed on request (the rename is the atomic step; etag + a stamp check right before it catch concurrent edits, with a microsecond window left between that check and the rename); libraries only (mp4ameta for MP4 *reading*, own MP4 `ilst` patcher for writing, mkv-element + own EBML layer, xmpkit, mp4parse, webp, kamadak-exif);
+covers are WebP (static or animated, no size cap, transcoded from PNG/JPEG, no frame-from-video covers).
+Clearing a video field removes its whole fallback chain; a photo field whose fallback lives in read-only EXIF/PNG
+text cannot be cleared (the API says so).
+**Open / flagged to owner**: MP4 `covr` cannot hold WebP, so a WebP cover is in the private atom
+`----:com.pornvault:cover` (other players don't show it); MKV cover is attachment `cover.webp` (matroska.org only
+lists jpg/png names, so some players may ignore it). MP4 description is written to `desc`; older `©cmt` stays but is shadowed.
+Wear design (2026-12-17): MP4 writes `ilst` + a `free` pad inside `meta` (first fit = same size, otherwise grow by 32 KiB
+once, no pad when `moov` is last); MKV rebuilt elements (SeekHead/Tags/Attachments) are followed by a Void that absorbs size
+changes (16 KiB pad when they do not fit). Plan = list of Pieces; if every unchanged `Src` piece keeps its offset the edit is a
+patch of a staged copy, else a full rewrite. Measured on a loop btrfs (100 MB files, device writes after sync): ~0.45 MB per edit
+once padded vs ~102 MB for the first edit of an unpadded faststart MP4 / MKV. `std::fs::copy` also cloned on that kernel
+(6.18), but that is not guaranteed, hence the explicit `FICLONE`. Not handled: MP4 with `moof`/`sidx` behind a `moov` that must
+grow (refused with 415), QuickTime-style `meta` without version/flags (refused), MKV cover swaps when other attachments follow
+the cover (they shift -> one rewrite), mkvmerge-made files were not available for testing (ffmpeg-made only).
+Known limits: xmpkit cannot write JPEG XMP > ~64 KB (extended XMP) or touch compressed PNG XMP, and reads whole
+files into memory for photos; photos and first-time MP4/MKV growth write a whole file (needs free space = file size when
+reflinks are unavailable); thumbs for video covers read the cover from the file per uncached request.
+Env: `EDITING=on|off|auto` (auto = only for loopback `BIND`), `REFLINK=on|off` (default on).

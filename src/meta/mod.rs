@@ -1,0 +1,205 @@
+//! File metadata: reading, editing, caching and the JSON API.
+//!
+//! Layout
+//! * `model`      common `Metadata`, `FileInfo`, `Snapshot`, ...
+//! * `normalize`  declarative per-format read priority / canonical write key
+//! * `video`      MP4 and Matroska backends
+//! * `photo`      JPEG / PNG backends (WebP / AVIF are stubs)
+//! * `cover`      cover ingestion (transcode to WebP, animated detection)
+//! * `cache`      in-memory + on-disk JSON snapshot cache, validated by (mtime, size)
+//! * `stage`      reflink-first staging of the working copy, block-level patching
+//! * `store`      temp-file + atomic rename writes, optimistic concurrency (etag)
+//! * `auth`       the seam where real authentication plugs in later
+//! * `api`        routes
+
+pub mod api;
+pub mod auth;
+pub mod cache;
+pub mod cover;
+pub mod model;
+pub mod normalize;
+pub mod photo;
+pub mod stage;
+pub mod store;
+pub mod video;
+
+use std::{fmt, io, path::Path};
+
+use model::{Cover, CoverEdit, CoverInfo, FileInfo, Metadata, Snapshot};
+use normalize::{Raw, Schema};
+
+#[derive(Debug)]
+pub enum MetaError {
+    /// This file type has no metadata backend (or the backend is a stub).
+    Unsupported(String),
+    /// The file could not be parsed.
+    Parse(String),
+    /// The edit was rejected before touching the file.
+    Invalid(String),
+    /// The file changed since the client last looked.
+    Conflict,
+    /// The principal may not do this (editing disabled, or no permission).
+    Forbidden,
+    NotFound,
+    /// Not enough free space to stage the edit; nothing was written.
+    NoSpace(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for MetaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MetaError::Unsupported(s) => write!(f, "unsupported: {s}"),
+            MetaError::Parse(s) => write!(f, "cannot read file: {s}"),
+            MetaError::Invalid(s) => write!(f, "{s}"),
+            MetaError::Conflict => write!(f, "the file changed on disk; reload and try again"),
+            MetaError::Forbidden => write!(f, "editing is disabled"),
+            MetaError::NotFound => write!(f, "not found"),
+            MetaError::NoSpace(s) => write!(f, "not enough free disk space ({s})"),
+            MetaError::Io(e) => write!(f, "i/o error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for MetaError {}
+
+impl From<io::Error> for MetaError {
+    fn from(e: io::Error) -> Self {
+        match e.kind() {
+            io::ErrorKind::NotFound => MetaError::NotFound,
+            io::ErrorKind::StorageFull => MetaError::NoSpace("the disk filled up while writing".into()),
+            _ => MetaError::Io(e),
+        }
+    }
+}
+
+/// What a backend extracts from a file in one pass.
+pub struct Loaded {
+    pub raw: Raw,
+    pub info: FileInfo,
+    pub cover: Option<CoverInfo>,
+}
+
+/// One container / image format. Backends only translate between the file and
+/// the neutral `Raw` map; priorities live in `schema()`.
+pub trait Format: Send + Sync {
+    fn schema(&self) -> &'static Schema;
+
+    /// Whether the cover art can be edited for this format.
+    fn supports_cover(&self) -> bool {
+        false
+    }
+
+    fn load(&self, path: &Path) -> Result<Loaded, MetaError>;
+
+    fn cover(&self, path: &Path) -> Result<Option<Cover>, MetaError>;
+
+    /// Writes a complete, edited copy of `src` to `dst`, a path that does not
+    /// exist yet. Must preserve every tag and stream it does not explicitly
+    /// change, and must not modify `src`.
+    ///
+    /// Backends that can patch in place should get their working copy from
+    /// `stage.stage_copy(src, dst)` (a reflink where the filesystem has them) and
+    /// change only the bytes that differ with `stage::patch`. Backends that have
+    /// to write the whole file call `stage.ensure_space` first.
+    fn save(
+        &self,
+        src: &Path,
+        dst: &Path,
+        writes: &[normalize::RawWrite],
+        cover: &CoverEdit,
+        stage: &stage::Stager,
+    ) -> Result<(), MetaError>;
+}
+
+/// Picks a backend by extension. `None` means "no metadata support": the UI
+/// still shows the file, just without an editor.
+pub fn format_for(path: &Path) -> Option<&'static dyn Format> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" => Some(&video::mp4::Mp4),
+        "mkv" => Some(&video::mkv::Mkv),
+        "jpg" | "jpeg" => Some(&photo::jpeg::Jpeg),
+        "png" => Some(&photo::png::Png),
+        "webp" => Some(&photo::webp::Webp),
+        "avif" => Some(&photo::avif::Avif),
+        _ => None,
+    }
+}
+
+/// Whether `format_for(path)` can really be used. WebP and AVIF are declared
+/// (so the dispatch table is complete) but not implemented yet; callers check
+/// this instead of letting the `unimplemented!()` stubs panic.
+pub fn is_implemented(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+        Some("mp4" | "m4v" | "mkv" | "jpg" | "jpeg" | "png")
+    )
+}
+
+/// Reads and normalises a file. This is the slow path; callers go through the cache.
+pub fn read_snapshot(path: &Path) -> Result<Snapshot, MetaError> {
+    let fmt = format_for(path)
+        .filter(|_| is_implemented(path))
+        .ok_or_else(|| MetaError::Unsupported("no metadata support for this file type".into()))?;
+    let loaded = fmt.load(path)?;
+    let n = normalize::read(fmt.schema(), &loaded.raw);
+    let mut info = loaded.info;
+    info.size = std::fs::metadata(path)?.len();
+    Ok(Snapshot {
+        metadata: n.metadata,
+        provenance: n.provenance,
+        info,
+        cover: loaded.cover,
+        write_targets: model::Field::ALL
+            .into_iter()
+            .filter_map(|f| fmt.schema().canonical(f).map(|k| (f, k.to_owned())))
+            .collect(),
+    })
+}
+
+/// Applies `wanted` (already sanitised) and `cover` to `src`, writing the result
+/// to `dst`. Re-reads `dst` afterwards and fails if it does not say what we meant.
+pub fn write_edited(
+    src: &Path,
+    dst: &Path,
+    wanted: &Metadata,
+    cover: &CoverEdit,
+    stage: &stage::Stager,
+) -> Result<(), MetaError> {
+    let fmt = format_for(src)
+        .filter(|_| is_implemented(src))
+        .ok_or_else(|| MetaError::Unsupported("no metadata support for this file type".into()))?;
+    if !matches!(cover, CoverEdit::Keep) && !fmt.supports_cover() {
+        return Err(MetaError::Invalid("this file type has no cover art".into()));
+    }
+    let before = fmt.load(src)?;
+    let current = normalize::read(fmt.schema(), &before.raw).metadata;
+    let writes = normalize::plan_writes(fmt.schema(), &current, wanted);
+    fmt.save(src, dst, &writes, cover, stage)?;
+
+    // Verify: the new file must parse and read back what we asked for.
+    let after = fmt.load(dst)?;
+    let got = normalize::read(fmt.schema(), &after.raw).metadata;
+    let expect = normalize::expect_after(fmt.schema(), &current, wanted);
+    if got != expect {
+        return Err(MetaError::Parse(format!(
+            "verification failed after write (expected {expect:?}, got {got:?})"
+        )));
+    }
+    match cover {
+        CoverEdit::Keep => {
+            if before.cover != after.cover {
+                return Err(MetaError::Parse("cover changed unexpectedly".into()));
+            }
+        }
+        CoverEdit::Remove if after.cover.is_some() => {
+            return Err(MetaError::Parse("cover was not removed".into()));
+        }
+        CoverEdit::Set(_) if after.cover.is_none() => {
+            return Err(MetaError::Parse("cover was not written".into()));
+        }
+        _ => {}
+    }
+    Ok(())
+}

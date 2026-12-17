@@ -5,6 +5,7 @@ use maud::{DOCTYPE, Html, html};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::library::{AMATEUR, DirEntry, FileEntry, Kind, PRO, Stats};
+use crate::meta::model::{CoverInfo, Field, FileInfo, Snapshot, StreamInfo, StreamKind};
 
 /// Characters left unescaped inside a URL path segment.
 pub const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -218,6 +219,9 @@ pub fn browse(b: &Browse) -> Html {
     )
 }
 
+
+// ---------------------------------------------------------------- item page
+
 pub struct Item<'a> {
     pub rel: &'a str,
     pub name: &'a str,
@@ -225,39 +229,620 @@ pub struct Item<'a> {
     pub size: u64,
     pub prev: Option<&'a FileEntry>,
     pub next: Option<&'a FileEntry>,
+    /// `None`: this file type has no metadata support; the page is the plain viewer.
+    pub snapshot: Option<&'a Snapshot>,
+    /// Opaque version token of `snapshot`; echoed back by the editor as `expected_etag`.
+    pub etag: Option<&'a str>,
+    /// Whether the editor controls are rendered (otherwise a read-only summary).
+    pub editable: bool,
 }
 
 pub fn item(i: &Item) -> Html {
     let parent = i.rel.rsplit_once('/').map_or("", |(p, _)| p);
     let file_url = url("/file", i.rel);
+    let viewer_column = html! {
+        div.viewer {
+            @match i.kind {
+                Kind::Video => {
+                    video controls preload="metadata" poster=(url("/thumb", i.rel)) src=(file_url) {
+                        "This browser can't play this format. Use the download button instead."
+                    }
+                }
+                Kind::Photo => {
+                    a href=(file_url) { img src=(file_url) alt=(i.name); }
+                }
+            }
+        }
+        div.actions {
+            a.btn href=(url("/download", i.rel)) { "Download" }
+            span.fileinfo id="file-line" {
+                (i.kind.label()) " · "
+                span data-info="size" { (human(i.snapshot.map_or(i.size, |s| size_or(s.info.size, i.size)))) }
+                " · " (i.name)
+            }
+        }
+        div.pager {
+            span {
+                @if let Some(p) = i.prev { a href=(url("/view", &p.rel)) { "← " (p.name) } }
+            }
+            span {
+                @if let Some(n) = i.next { a href=(url("/view", &n.rel)) { (n.name) " →" } }
+            }
+        }
+    };
     page(
         i.name,
         html! {
             (crumbs(parent, Some(i.name)))
-            div.viewer {
-                @match i.kind {
-                    Kind::Video => {
-                        video controls preload="metadata" poster=(url("/thumb", i.rel)) src=(file_url) {
-                            "This browser can't play this format. Use the download button instead."
+            @if let Some(snap) = i.snapshot {
+                div.itemlayout {
+                    div.viewcol { (viewer_column) }
+                    aside.side {
+                        (item_head(snap, i.name))
+                        (info_panel(&snap.info, i.size))
+                        @if i.editable {
+                            (editor_panel(i, snap))
+                        } @else {
+                            (summary_panel(i, snap))
                         }
                     }
-                    Kind::Photo => {
-                        a href=(file_url) { img src=(file_url) alt=(i.name); }
-                    }
                 }
-            }
-            div.actions {
-                a.btn href=(url("/download", i.rel)) { "Download" }
-                span.fileinfo { (i.kind.label()) " · " (human(i.size)) " · " (i.name) }
-            }
-            div.pager {
-                span {
-                    @if let Some(p) = i.prev { a href=(url("/view", &p.rel)) { "← " (p.name) } }
-                }
-                span {
-                    @if let Some(n) = i.next { a href=(url("/view", &n.rel)) { (n.name) " →" } }
-                }
+            } @else {
+                (viewer_column)
             }
         },
     )
+}
+
+fn size_or(snap_size: u64, fallback: u64) -> u64 {
+    if snap_size == 0 { fallback } else { snap_size }
+}
+
+fn item_head(s: &Snapshot, name: &str) -> Html {
+    let m = &s.metadata;
+    let title = m.title.as_deref().filter(|t| !t.is_empty()).unwrap_or(name);
+    let mut sub = Vec::new();
+    if !m.performers.is_empty() {
+        sub.push(m.performers.join(", "));
+    }
+    if let Some(d) = m.date.as_deref().filter(|d| !d.is_empty()) {
+        sub.push(d.to_owned());
+    }
+    html! {
+        div.itemhead id="item-head" data-fallback-title=(name) {
+            h1.itemtitle { (title) }
+            @if !sub.is_empty() { p.subtitle { (sub.join(" · ")) } }
+        }
+    }
+}
+
+// ---- info panel
+
+pub fn duration_hms(secs: f64) -> String {
+    let total = if secs.is_finite() && secs > 0.0 { secs.round() as u64 } else { 0 };
+    format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
+}
+
+pub fn bit_rate(bps: u64) -> String {
+    if bps >= 1_000_000 {
+        format!("{:.1} Mb/s", bps as f64 / 1e6)
+    } else if bps >= 1_000 {
+        format!("{:.0} kb/s", bps as f64 / 1e3)
+    } else {
+        format!("{bps} b/s")
+    }
+}
+
+fn trim_num(v: f64, decimals: usize) -> String {
+    let s = format!("{v:.decimals$}");
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_owned() } else { s }
+}
+
+fn channels(n: u32) -> String {
+    match n {
+        1 => "mono".into(),
+        2 => "stereo".into(),
+        6 => "5.1 (6 ch)".into(),
+        8 => "7.1 (8 ch)".into(),
+        n => format!("{n} ch"),
+    }
+}
+
+fn stream_kind_label(k: Option<StreamKind>) -> &'static str {
+    match k {
+        Some(StreamKind::Video) => "Video",
+        Some(StreamKind::Audio) => "Audio",
+        Some(StreamKind::Subtitle) => "Subtitle",
+        Some(StreamKind::Other) | None => "Stream",
+    }
+}
+
+fn stream_desc(s: &StreamInfo) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !s.codec.is_empty() {
+        parts.push(match s.profile.as_deref().filter(|p| !p.is_empty()) {
+            Some(p) => format!("{} ({p})", s.codec),
+            None => s.codec.clone(),
+        });
+    }
+    if let (Some(w), Some(h)) = (s.width, s.height) {
+        parts.push(format!("{w}×{h}"));
+    }
+    if let Some(f) = s.fps.filter(|f| f.is_finite() && *f > 0.0) {
+        parts.push(format!("{} fps", trim_num(f, 3)));
+    }
+    if let Some(c) = s.channels.filter(|c| *c > 0) {
+        parts.push(channels(c));
+    }
+    if let Some(r) = s.sample_rate.filter(|r| *r > 0) {
+        parts.push(format!("{} kHz", trim_num(f64::from(r) / 1000.0, 1)));
+    }
+    if let Some(l) = s.language.as_deref().filter(|l| !l.is_empty() && *l != "und") {
+        parts.push(l.to_owned());
+    }
+    if let Some(b) = s.bit_rate.filter(|b| *b > 0) {
+        parts.push(bit_rate(b));
+    }
+    if parts.is_empty() { "unknown".into() } else { parts.join(" · ") }
+}
+
+fn info_panel(info: &FileInfo, fallback_size: u64) -> Html {
+    let size = size_or(info.size, fallback_size);
+    html! {
+        section.panel id="info-panel" aria-labelledby="info-h" {
+            h2 id="info-h" { "Info" }
+            dl.kv {
+                @if !info.container.is_empty() {
+                    dt { "Container" } dd { (info.container) }
+                }
+                dt { "Size" } dd { (human(size)) }
+                @if let Some(d) = info.duration_secs {
+                    dt { "Duration" } dd { (duration_hms(d)) }
+                }
+                @if let Some(b) = info.bit_rate.filter(|b| *b > 0) {
+                    dt { "Bit rate" } dd { (bit_rate(b)) }
+                }
+                @if let (Some(w), Some(h)) = (info.width, info.height) {
+                    dt { "Resolution" } dd { (w) "×" (h) }
+                }
+                @for (k, v) in &info.extra {
+                    dt { (k) } dd { (v) }
+                }
+            }
+            @if !info.streams.is_empty() {
+                h3.subhead { "Streams" }
+                ol.streams {
+                    @for s in &info.streams {
+                        li {
+                            span.skind { (stream_kind_label(s.kind)) }
+                            span.sdesc { (stream_desc(s)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- shared metadata bits
+
+fn field_label(f: Field) -> &'static str {
+    match f {
+        Field::Title => "Title",
+        Field::Performers => "Performers",
+        Field::Date => "Release date",
+        Field::Tags => "Tags",
+        Field::Description => "Description",
+        Field::Source => "Source URL",
+    }
+}
+
+fn field_key(f: Field) -> &'static str {
+    match f {
+        Field::Title => "title",
+        Field::Performers => "performers",
+        Field::Date => "date",
+        Field::Tags => "tags",
+        Field::Description => "description",
+        Field::Source => "source",
+    }
+}
+
+/// The raw key a value was read from, when that is not where a save would put it.
+fn fallback_key(s: &Snapshot, f: Field) -> Option<&str> {
+    match (s.provenance.get(&f), s.write_targets.get(&f)) {
+        (Some(p), Some(t)) if p != t => Some(p.as_str()),
+        _ => None,
+    }
+}
+
+fn prov_hint(s: &Snapshot, f: Field) -> Html {
+    let key = fallback_key(s, f);
+    html! {
+        span.prov data-prov-for=(field_key(f)) hidden[key.is_none()] {
+            @if let Some(k) = key { "from " code { (k) } " (fallback)" }
+        }
+    }
+}
+
+fn cover_info_line(c: &CoverInfo) -> String {
+    let mut parts = vec![c.mime.clone(), format!("animated: {}", if c.animated { "yes" } else { "no" })];
+    if let (Some(w), Some(h)) = (c.width, c.height) {
+        parts.push(format!("{w}×{h}"));
+    }
+    parts.push(human(c.bytes));
+    parts.join(" · ")
+}
+
+fn cover_url(rel: &str, etag: Option<&str>) -> String {
+    let base = url("/cover", rel);
+    match etag {
+        Some(e) => format!("{base}?v={}", utf8_percent_encode(e, SEGMENT)),
+        None => base,
+    }
+}
+
+/// Only http(s) values become links; anything else is shown as plain text.
+fn linkable(s: &str) -> bool {
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
+// ---- read-only summary
+
+fn summary_panel(i: &Item, s: &Snapshot) -> Html {
+    let m = &s.metadata;
+    let none = html! { span.none { "Not set" } };
+    html! {
+        section.panel id="meta-summary" aria-labelledby="summary-h" {
+            h2 id="summary-h" { "Metadata" }
+            dl.kv {
+                dt { "Title" }
+                dd { @if let Some(t) = &m.title { (t) } @else { (none) } (prov_hint(s, Field::Title)) }
+                dt { "Performers" }
+                dd {
+                    @if m.performers.is_empty() { (none) } @else {
+                        ul.pills role="list" { @for p in &m.performers { li.pill { span.pilltext { (p) } } } }
+                    }
+                    (prov_hint(s, Field::Performers))
+                }
+                dt { "Release date" }
+                dd { @if let Some(d) = &m.date { (d) } @else { (none) } (prov_hint(s, Field::Date)) }
+                dt { "Tags" }
+                dd {
+                    @if m.tags.is_empty() { (none) } @else {
+                        ul.pills role="list" { @for t in &m.tags { li.pill { span.pilltext { (t) } } } }
+                    }
+                    (prov_hint(s, Field::Tags))
+                }
+                dt { "Description" }
+                dd.prewrap { @if let Some(d) = &m.description { (d) } @else { (none) } (prov_hint(s, Field::Description)) }
+                dt { "Source" }
+                dd.wrapany {
+                    @match &m.source {
+                        Some(u) if linkable(u) => { a.link href=(u) rel="noopener noreferrer nofollow external" { (u) } }
+                        Some(u) => { (u) }
+                        None => { (none) }
+                    }
+                    (prov_hint(s, Field::Source))
+                }
+            }
+            @if let Some(c) = &s.cover {
+                h3.subhead { "Cover" }
+                div.cover-frame {
+                    img src=(cover_url(i.rel, i.etag)) alt="Cover image";
+                }
+                p.cover-info { (cover_info_line(c)) }
+            }
+        }
+    }
+}
+
+// ---- editor
+
+fn field_head(s: &Snapshot, f: Field, input_id: &str) -> Html {
+    html! {
+        div.fieldhead {
+            label for=(input_id) { (field_label(f)) }
+            span.fieldmeta {
+                (prov_hint(s, f))
+                @if let Some(t) = s.write_targets.get(&f) {
+                    span.writes { "writes to " code { (t) } }
+                }
+            }
+        }
+    }
+}
+
+fn field_foot(f: Field, hint: &str) -> Html {
+    let k = field_key(f);
+    html! {
+        p.hint id=(format!("h-{k}")) { (hint) }
+        p.field-error id=(format!("e-{k}")) data-error-for=(k) role="alert" hidden {}
+    }
+}
+
+fn described(f: Field) -> String {
+    let k = field_key(f);
+    format!("h-{k} e-{k}")
+}
+
+fn chip_field(s: &Snapshot, f: Field, values: &[String], placeholder: &str, hint: &str) -> Html {
+    let k = field_key(f);
+    let input_id = format!("f-{k}");
+    html! {
+        div.field data-field=(k) {
+            (field_head(s, f, &input_id))
+            div.chipfield data-chipfield=(k) {
+                ul.chiplist role="list" aria-label=(field_label(f)) {
+                    @for v in values {
+                        li.pill data-value=(v) {
+                            span.pilltext { (v) }
+                            button.pillx type="button" aria-label=(format!("Remove {v}")) { "×" }
+                        }
+                    }
+                }
+                input id=(input_id) type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+                    placeholder=(placeholder) aria-describedby=(described(f));
+            }
+            (field_foot(f, hint))
+        }
+    }
+}
+
+fn text_field(s: &Snapshot, f: Field, value: Option<&str>, kind: &str, placeholder: &str, hint: &str) -> Html {
+    let k = field_key(f);
+    let id = format!("f-{k}");
+    html! {
+        div.field data-field=(k) {
+            (field_head(s, f, &id))
+            input.control id=(id) name=(k) type=(kind) value=(value.unwrap_or(""))
+                placeholder=(placeholder) autocomplete="off" aria-describedby=(described(f));
+            (field_foot(f, hint))
+        }
+    }
+}
+
+fn editor_panel(i: &Item, s: &Snapshot) -> Html {
+    let m = &s.metadata;
+    let supports_cover = i.kind == Kind::Video;
+    html! {
+        section.panel.editor id="editor" aria-labelledby="editor-h" {
+            h2 id="editor-h" { "Edit metadata" }
+            div.banner id="conflict-banner" role="alert" hidden {
+                span { "This file changed on disk. Your edits were not saved; reload to see the current version." }
+                button.btn.small type="button" id="conflict-reload" { "Reload" }
+            }
+            form id="meta-form" novalidate autocomplete="off"
+                data-api=(url("/api/meta", i.rel))
+                data-etag=[i.etag]
+                data-cover-base=(url("/cover", i.rel))
+            {
+                fieldset.plain id="meta-fields" {
+                    legend.sr-only { "Metadata fields" }
+                    (text_field(s, Field::Title, m.title.as_deref(), "text", "Untitled", ""))
+                    (chip_field(s, Field::Performers, &m.performers, "Add a performer", "Press Enter or comma to add. Pasting a list adds each entry."))
+                    (text_field(s, Field::Date, m.date.as_deref(), "text", "YYYY-MM-DD", "YYYY, YYYY-MM, YYYY-MM-DD or an RFC 3339 date-time."))
+                    (chip_field(s, Field::Tags, &m.tags, "Add a tag", "Lower-case, no commas. Press Enter or comma to add."))
+                    div.field data-field="description" {
+                        (field_head(s, Field::Description, "f-description"))
+                        textarea.control id="f-description" name="description" rows="5" aria-describedby=(described(Field::Description)) {
+                            (m.description.as_deref().unwrap_or(""))
+                        }
+                        (field_foot(Field::Description, ""))
+                    }
+                    (text_field(s, Field::Source, m.source.as_deref(), "url", "https://", "An http:// or https:// URL."))
+                    @if supports_cover { (cover_editor(i, s)) }
+                }
+                div.editor-actions {
+                    button.btn type="submit" id="save-btn" disabled { "Save" }
+                    button.btn.secondary type="button" id="revert-btn" disabled { "Revert" }
+                    span.hint id="save-status" { "No changes" }
+                }
+            }
+            div.toasts id="toasts" role="status" aria-live="polite" aria-atomic="false" {}
+            script type="module" src="/static/editor.js" defer {}
+        }
+    }
+}
+
+fn cover_editor(i: &Item, s: &Snapshot) -> Html {
+    let has = s.cover.is_some();
+    html! {
+        section.cover id="cover-section" data-supports-cover data-has-cover=(has) aria-labelledby="cover-h" {
+            div.fieldhead { h3.subhead id="cover-h" { "Cover" } }
+            div.cover-frame id="cover-frame" {
+                img id="cover-img" alt="Current cover" hidden[!has] src=[has.then(|| cover_url(i.rel, i.etag))];
+                div.cover-empty id="cover-empty" hidden[has] { "No cover" }
+                span.cover-badge id="cover-badge" hidden { "Not saved yet" }
+            }
+            p.cover-info id="cover-info" {
+                @if let Some(c) = &s.cover { (cover_info_line(c)) } @else { "No cover image" }
+            }
+            div.progress id="cover-progress" hidden {
+                progress max="100" aria-label="Upload progress" {}
+                span.hint id="cover-progress-text" {}
+            }
+            div.cover-actions {
+                button.btn.secondary.small type="button" id="cover-choose" { "Choose image…" }
+                button.btn.secondary.small type="button" id="cover-remove" disabled[!has] { "Remove cover" }
+                button.btn.secondary.small type="button" id="cover-undo" hidden { "Undo" }
+                input type="file" id="cover-file" accept="image/*" hidden aria-label="Cover image file";
+            }
+            p.hint { "Drop an image onto this section or paste one from the clipboard. An animated WebP is kept as is; PNG and JPEG images are converted to WebP." }
+            p.field-error id="e-cover" data-error-for="cover" role="alert" hidden {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::model::{CoverInfo, Field, Metadata, Snapshot, StreamInfo, StreamKind};
+
+    const HOSTILE: &str = "<script>alert(1)</script> \"q\" & 'a'";
+
+    fn hostile_snapshot(video: bool) -> Snapshot {
+        let mut s = Snapshot {
+            metadata: Metadata {
+                title: Some(format!("T {HOSTILE}")),
+                performers: vec![format!("P {HOSTILE}"), "Second".into()],
+                date: Some(format!("D {HOSTILE}")),
+                tags: vec![format!("tag {HOSTILE}"), "plain".into()],
+                description: Some(format!("Desc {HOSTILE}")),
+                source: Some(format!("javascript:{HOSTILE}")),
+            },
+            ..Snapshot::default()
+        };
+        s.info.container = format!("C {HOSTILE}");
+        s.info.size = 123_456_789;
+        s.info.duration_secs = Some(3725.4);
+        s.info.bit_rate = Some(4_200_000);
+        s.info.width = Some(1920);
+        s.info.height = Some(1080);
+        s.info.extra.insert(format!("K {HOSTILE}"), format!("V {HOSTILE}"));
+        s.info.streams = vec![
+            StreamInfo {
+                kind: Some(StreamKind::Video),
+                codec: format!("h264 {HOSTILE}"),
+                profile: Some("High".into()),
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(29.97),
+                bit_rate: Some(4_000_000),
+                ..StreamInfo::default()
+            },
+            StreamInfo {
+                kind: Some(StreamKind::Audio),
+                codec: "aac".into(),
+                channels: Some(2),
+                sample_rate: Some(48_000),
+                bit_rate: Some(128_000),
+                language: Some(format!("l {HOSTILE}")),
+                ..StreamInfo::default()
+            },
+        ];
+        for f in Field::ALL {
+            s.write_targets.insert(f, format!("W {HOSTILE}"));
+            s.provenance.insert(f, format!("R {HOSTILE}"));
+        }
+        if video {
+            s.cover = Some(CoverInfo {
+                mime: format!("image/webp {HOSTILE}"),
+                animated: true,
+                bytes: 2048,
+                width: Some(640),
+                height: Some(360),
+            });
+        }
+        s
+    }
+
+    fn render(kind: Kind, snap: Option<&Snapshot>, editable: bool) -> String {
+        let name = format!("n {HOSTILE}.mp4");
+        let rel = format!("pro/S/{name}");
+        let prev = FileEntry { name: format!("prev {HOSTILE}"), rel: "pro/S/p".into(), kind, size: 1 };
+        item(&Item {
+            rel: &rel,
+            name: &name,
+            kind,
+            size: 10,
+            prev: Some(&prev),
+            next: None,
+            snapshot: snap,
+            etag: Some("1\"2<x>-3"),
+            editable,
+        })
+        .into_string()
+    }
+
+    fn assert_safe(out: &str) {
+        assert!(!out.contains("<script>alert"), "raw script tag in output");
+        assert!(!out.contains("alert(1)</script>"), "raw closing script in output");
+        assert!(!out.contains("\"q\""), "unescaped quote in output");
+    }
+
+    #[test]
+    fn editor_escapes_everything() {
+        for kind in [Kind::Video, Kind::Photo] {
+            let snap = hostile_snapshot(kind == Kind::Video);
+            let out = render(kind, Some(&snap), true);
+            assert_safe(&out);
+            let esc = "&lt;script&gt;alert(1)&lt;/script&gt; &quot;q&quot; &amp; 'a'";
+            for prefix in ["T ", "P ", "D ", "tag ", "Desc ", "javascript:", "C ", "K ", "V ", "W ", "R "] {
+                assert!(out.contains(&format!("{prefix}{esc}")), "missing escaped {prefix:?}");
+            }
+            assert!(out.contains("id=\"meta-form\""));
+            assert!(out.contains("src=\"/static/editor.js\""));
+            assert!(out.contains("data-etag="));
+            assert!(out.contains("Remove P "));
+            assert_eq!(out.contains("data-supports-cover"), kind == Kind::Video);
+            assert_eq!(out.contains("id=\"cover-img\""), kind == Kind::Video);
+            assert!(out.contains("1:02:05"), "duration");
+            assert!(out.contains("4.2 Mb/s"), "bit rate");
+            assert!(out.contains("1920×1080"), "resolution");
+            assert!(out.contains("29.97 fps"), "fps");
+            assert!(out.contains("48 kHz"), "sample rate");
+            assert!(out.contains("117.7 MB"), "size");
+        }
+    }
+
+    #[test]
+    fn readonly_has_no_editor_and_escapes() {
+        let snap = hostile_snapshot(true);
+        let out = render(Kind::Video, Some(&snap), false);
+        assert_safe(&out);
+        assert!(!out.contains("meta-form"));
+        assert!(!out.contains("editor.js"));
+        assert!(out.contains("id=\"meta-summary\""));
+        assert!(out.contains("id=\"info-panel\""));
+        // A non-http(s) source is never turned into a link.
+        assert!(!out.contains("href=\"javascript:"));
+        assert!(out.contains("/cover/pro/S/n"));
+    }
+
+    #[test]
+    fn readonly_links_http_sources() {
+        let mut snap = hostile_snapshot(false);
+        snap.metadata.source = Some("https://example.com/a?b=1&c=\"2\"".into());
+        let out = render(Kind::Photo, Some(&snap), false);
+        assert!(out.contains("href=\"https://example.com/a?b=1&amp;c=&quot;2&quot;\""));
+        assert!(out.contains("noopener"));
+    }
+
+    #[test]
+    fn no_snapshot_renders_plain_viewer() {
+        let out = render(Kind::Video, None, true);
+        assert_safe(&out);
+        assert!(!out.contains("itemlayout"));
+        assert!(!out.contains("editor.js"));
+        assert!(!out.contains("info-panel"));
+        assert!(out.contains("class=\"viewer\""));
+        assert!(out.contains("Download"));
+    }
+
+    #[test]
+    fn provenance_hint_only_when_not_the_write_target() {
+        let mut snap = hostile_snapshot(false);
+        snap.provenance.insert(Field::Title, "same".into());
+        snap.write_targets.insert(Field::Title, "same".into());
+        assert!(fallback_key(&snap, Field::Title).is_none());
+        assert!(fallback_key(&snap, Field::Tags).is_some());
+        let out = render(Kind::Photo, Some(&snap), true);
+        assert!(out.contains("data-prov-for=\"title\" hidden"));
+        assert!(out.contains("(fallback)"));
+    }
+
+    #[test]
+    fn formatting_helpers() {
+        assert_eq!(duration_hms(0.0), "0:00:00");
+        assert_eq!(duration_hms(59.6), "0:01:00");
+        assert_eq!(duration_hms(36_000.0), "10:00:00");
+        assert_eq!(duration_hms(f64::NAN), "0:00:00");
+        assert_eq!(bit_rate(999), "999 b/s");
+        assert_eq!(bit_rate(128_000), "128 kb/s");
+        assert_eq!(trim_num(24.0, 3), "24");
+        assert_eq!(trim_num(23.976, 3), "23.976");
+        assert_eq!(trim_num(44.1, 1), "44.1");
+        assert_eq!(cover_info_line(&CoverInfo { mime: "image/webp".into(), animated: false, bytes: 500, width: None, height: None }), "image/webp · animated: no · 500 B");
+    }
 }

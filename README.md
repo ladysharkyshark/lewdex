@@ -29,6 +29,8 @@ cargo run --release
 | `CACHE_DIR`  | `./cache`        | Thumbnails live in `<CACHE_DIR>/thumbs`  |
 | `BIND`       | `127.0.0.1:3000` | Listen address                           |
 | `EMBEDDED_THUMBS` | `1`         | Use cover art embedded in videos as the thumbnail; `0`/`false`/`no`/`off` always generates a frame |
+| `EDITING`    | `auto`           | `on`, `off`, or `auto` (on only for a loopback `BIND`): whether metadata edits are accepted |
+| `REFLINK`    | `1`              | Try a reflink (instant copy-on-write clone) when staging an edit; `0`/`false`/`no`/`off` always copies |
 
 Logging uses `RUST_LOG` (default: `pornvault=info`). For detailed diagnostics,
 run `RUST_LOG=pornvault=debug cargo run`; use `pornvault=trace` for cache hits,
@@ -37,7 +39,9 @@ directives, e.g. `RUST_LOG=pornvault=debug,tower_http=warn`.
 Debug logs may include local media paths and filenames; keep logs private.
 
 It binds to localhost by default. There is **no authentication yet**; put it
-behind a reverse proxy with auth before exposing it.
+behind a reverse proxy with auth before exposing it. Metadata editing (below) is
+therefore only enabled automatically on loopback addresses: set `EDITING=on|off|auto`
+(default `auto`) to override.
 
 ## Routes
 
@@ -50,6 +54,66 @@ behind a reverse proxy with auth before exposing it.
 | `/file/<path>`             | Inline file (HTTP Range, so video seeks)                  |
 | `/download/<path>`         | Same file with `Content-Disposition: attachment`          |
 | `/thumb/<path>`            | 480px JPEG thumbnail, generated on first request and cached |
+
+## Metadata (info + editor)
+
+Every item page shows file info (container, duration, bit rate, per-stream codec,
+resolution, fps, channels, ...) and, when editing is enabled, an editor for
+**title, performers, release date, tags, description, source URL** and, for videos,
+a **cover**. Supported: MP4 and MKV videos, JPEG and PNG photos (WebP/AVIF photos are
+declared but `unimplemented!()`).
+
+Edits never modify the original. An edit stages a working copy as a hidden temp file
+next to it, patches that copy, re-parses and verifies it, fsyncs it and atomically
+renames it over the original; a crash at any point leaves the original untouched. There
+are no locks: readers keep the old inode until they are done, and the client sends the
+etag it last saw so an out-of-band or concurrent change is reported (409) instead of
+overwritten. Frames are never re-encoded and no existing tag, stream, chapter or
+attachment is dropped.
+
+**Drive wear.** The working copy is a *reflink* where the filesystem has them (btrfs,
+XFS with reflinks, bcachefs, ZFS with block cloning): an instant clone that shares all
+blocks with the original, so only the blocks that really change are written. Elsewhere
+it is a plain copy, after a free-space check (HTTP 507 when there is no room). Both
+video backends then patch the copy in place, and keep a `free` (MP4) / `Void` (MKV)
+element after the tags as padding: an edit that fits the padding moves nothing and
+touches one or two 4 KiB blocks. The first edit of a file whose tags have to grow past
+their old room writes the file out once (with 32 KiB / 16 KiB of padding added), and
+the edits after that fit. On a filesystem without reflinks every edit still writes a
+whole copy. Set `REFLINK=off` to skip the explicit clone (`std::fs::copy` may still
+clone on its own).
+
+Each format reads a field from a fixed, ordered list of keys (first non-empty wins) and
+always writes to the first key of that list, so a value you save can never be hidden by
+an older one, and older values in lower-priority keys are left alone. Clearing a field
+removes the whole chain. Tables live in `src/meta/video/*.rs` and `src/meta/photo/*.rs`.
+
+| field       | MP4                         | MKV (global tag, TargetTypeValue 50)           | JPEG / PNG (XMP)                 |
+|-------------|-----------------------------|------------------------------------------------|----------------------------------|
+| title       | `©nam`                      | `TITLE`, Segment title                         | `dc:title`                       |
+| performers  | `©ART`, `aART`              | `ACTOR`, `ARTIST`, `LEAD_PERFORMER`            | `dc:creator`                     |
+| date        | `©day`                      | `DATE_RELEASED`, `DATE_RECORDED`               | `dc:date`                        |
+| tags        | `keyw`, `©gen`              | `KEYWORDS` (comma list), `GENRE`               | `dc:subject`                     |
+| description | `desc`, `ldes`, `©cmt`      | `DESCRIPTION`, `SUMMARY`, `SYNOPSIS`, `COMMENT`| `dc:description`                 |
+| source      | `----:com.pornvault:source`, `purl`, `©url` | `URL`                          | `dc:source`                      |
+
+EXIF / PNG text values are read as fallbacks for photos but never written; a photo field that
+only has a value there cannot be cleared (the editor reports this).
+
+Covers are stored as **WebP** (static or animated; PNG/JPEG uploads are converted,
+WebP is kept untouched, no size cap). MKV: attachment `cover.webp`. MP4: the standard
+`covr` atom only allows JPEG/PNG/BMP, so a WebP cover is stored in a private freeform
+atom (`----:com.pornvault:cover`); other players do not display it, existing `covr`
+art is kept and shown if there is no WebP cover.
+
+JSON API (all under the same-origin guard, mutating calls need `X-PornVault-Request: 1`):
+`GET|PUT /api/meta/<path>`, `POST /api/cover-stage`, `GET /api/cover-stage/<token>`,
+`GET /cover/<path>`. See `src/meta/api.rs`. Authentication is not implemented, but all
+requests pass through `meta::auth::guard` and handlers ask the `Principal` for
+permission, so it can be added without touching them.
+
+Metadata snapshots are cached in memory and in `<CACHE_DIR>/meta/*.json`, validated by
+the file's `(mtime, size)` (one `stat`, no hashing).
 
 ## Notes
 

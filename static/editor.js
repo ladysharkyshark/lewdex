@@ -1,0 +1,739 @@
+// Metadata editor: progressive enhancement for the server-rendered form on the
+// item page. Vanilla ES2022, no dependencies. The server re-validates everything;
+// the client-side normalisation below is only a convenience.
+//
+// Server data is only ever written with textContent / DOM APIs, never innerHTML.
+
+// ---------------------------------------------------------------- pure helpers
+
+/** Split pasted/typed text on commas and newlines into trimmed, non-empty tokens. */
+export function splitTokens(text) {
+  return String(text ?? "")
+    .split(/[,\n\r]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** Collapse runs of whitespace and trim. */
+export function collapse(s) {
+  return String(s ?? "").split(/\s+/).filter(Boolean).join(" ");
+}
+
+export const normTag = (s) => collapse(s).toLowerCase();
+export const normPerformer = collapse;
+
+/**
+ * Append `tokens` (already split) to `list`, normalising each and skipping
+ * duplicates (case-insensitive). Existing entries are kept verbatim.
+ * Returns the same array when nothing was added.
+ */
+export function mergeUnique(list, tokens, norm) {
+  const seen = new Set(list.map((x) => norm(x).toLowerCase()));
+  let out = list;
+  for (const raw of tokens) {
+    const v = norm(raw);
+    const key = v.toLowerCase();
+    if (!v || seen.has(key)) continue;
+    seen.add(key);
+    if (out === list) out = list.slice();
+    out.push(v);
+  }
+  return out;
+}
+
+/** Same format as the server's `views::human`. */
+export function humanSize(bytes) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = Number(bytes) || 0;
+  if (v < 1024) return `${v} B`;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(1)} ${units[i]}`;
+}
+
+/** Same format as the server's `cover_info_line`. */
+export function coverInfoLine(c) {
+  if (!c) return "No cover image";
+  const parts = [c.mime, `animated: ${c.animated ? "yes" : "no"}`];
+  if (c.width && c.height) parts.push(`${c.width}\u00d7${c.height}`);
+  parts.push(humanSize(c.bytes));
+  return parts.join(" \u00b7 ");
+}
+
+/** A readable message for a failed API response. */
+export function describeError(status, body) {
+  const msg = body && typeof body.error === "string" ? body.error : "";
+  switch (status) {
+    case 400:
+      return msg || "The server rejected the request.";
+    case 403:
+      return "Editing is not allowed here.";
+    case 404:
+      return "That file no longer exists.";
+    case 409:
+      return "This file changed on disk.";
+    case 415:
+      return msg || "This file type cannot be edited.";
+    case 422:
+      return msg || "The file could not be read, so nothing was changed.";
+    default:
+      if (status >= 500) return msg ? `The server failed to save: ${msg}` : "The server failed to save. Try again.";
+      return msg || `Unexpected response (${status}).`;
+  }
+}
+
+const str = (v) => String(v ?? "").replace(/\r\n/g, "\n").trim();
+const orNull = (v) => (v === "" ? null : v);
+
+// ---------------------------------------------------------------- chip input
+
+class ChipField {
+  constructor(root, norm, onchange) {
+    this.root = root;
+    this.norm = norm;
+    this.onchange = onchange;
+    this.list = root.querySelector(".chiplist");
+    this.input = root.querySelector("input");
+    // Server-rendered values are kept verbatim so a clean form stays clean.
+    this.items = [...this.list.querySelectorAll("li[data-value]")].map((li) => li.dataset.value);
+    this.#bind();
+  }
+
+  #bind() {
+    const { root, input, list } = this;
+    root.addEventListener("click", (e) => {
+      const btn = e.target.closest?.(".pillx");
+      if (btn) {
+        const li = btn.closest("li");
+        const idx = [...list.children].indexOf(li);
+        if (idx >= 0) this.removeAt(idx);
+        input.focus();
+      } else if (e.target === root || e.target === list) {
+        input.focus();
+      }
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter" || e.key === ",") {
+        e.preventDefault();
+        this.commit();
+      } else if (e.key === "Backspace" && input.value === "" && this.items.length) {
+        e.preventDefault();
+        this.removeAt(this.items.length - 1);
+      }
+    });
+    // Mobile keyboards often do not report "," in keydown; split here as well.
+    input.addEventListener("input", (e) => {
+      if (e.isComposing) return;
+      if (/[,\n\r]/.test(input.value)) {
+        const parts = input.value.split(/[,\n\r]/);
+        const rest = parts.pop();
+        this.add(parts.join(","));
+        input.value = rest.trimStart();
+      }
+      this.onchange?.();
+    });
+    input.addEventListener("paste", (e) => {
+      const text = e.clipboardData?.getData("text");
+      if (text && /[,\n\r]/.test(text)) {
+        e.preventDefault();
+        this.add(input.value + text);
+        input.value = "";
+      }
+    });
+    input.addEventListener("blur", () => this.commit());
+  }
+
+  /** Items currently shown (pending text is not included until committed). */
+  get value() {
+    return this.items.slice();
+  }
+
+  get pending() {
+    return this.input.value.trim() !== "";
+  }
+
+  set(items) {
+    this.items = Array.isArray(items) ? items.map(String) : [];
+    this.input.value = "";
+    this.render();
+  }
+
+  add(text) {
+    const next = mergeUnique(this.items, splitTokens(text), this.norm);
+    if (next !== this.items) {
+      this.items = next;
+      this.render();
+      this.onchange?.();
+    }
+  }
+
+  commit() {
+    const text = this.input.value;
+    this.input.value = "";
+    if (text.trim()) this.add(text);
+    else if (text) this.onchange?.();
+  }
+
+  removeAt(i) {
+    this.items = this.items.filter((_, j) => j !== i);
+    this.render();
+    this.onchange?.();
+  }
+
+  render() {
+    const lis = this.items.map((v) => {
+      const li = document.createElement("li");
+      li.className = "pill";
+      li.dataset.value = v;
+      const text = document.createElement("span");
+      text.className = "pilltext";
+      text.textContent = v;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "pillx";
+      btn.setAttribute("aria-label", `Remove ${v}`);
+      btn.textContent = "\u00d7";
+      li.append(text, btn);
+      return li;
+    });
+    this.list.replaceChildren(...lis);
+  }
+}
+
+// ---------------------------------------------------------------- editor
+
+function init(form) {
+  const $ = (id) => document.getElementById(id);
+  const api = form.dataset.api;
+  const coverBase = form.dataset.coverBase;
+  const fieldset = $("meta-fields");
+  const saveBtn = $("save-btn");
+  const revertBtn = $("revert-btn");
+  const statusEl = $("save-status");
+  const toasts = $("toasts");
+  const banner = $("conflict-banner");
+  if (!api || !fieldset || !saveBtn || !revertBtn) return;
+
+  const title = $("f-title");
+  const date = $("f-date");
+  const description = $("f-description");
+  const source = $("f-source");
+  const perfRoot = form.querySelector('[data-chipfield="performers"]');
+  const tagRoot = form.querySelector('[data-chipfield="tags"]');
+  if (!title || !date || !description || !source || !perfRoot || !tagRoot) return;
+
+  const state = {
+    etag: form.dataset.etag || null,
+    saving: false,
+    conflict: false,
+    justSaved: false,
+    leaving: false,
+    baseline: null,
+    snapshotCover: null, // CoverInfo of the stored cover, or null
+    cover: { action: "keep" }, // keep | remove | set{token, previewUrl, info}
+    staging: false,
+  };
+
+  const performers = new ChipField(perfRoot, normPerformer, () => changed("performers"));
+  const tags = new ChipField(tagRoot, normTag, () => changed("tags"));
+
+  // ---- values
+
+  const read = () => ({
+    title: str(title.value),
+    performers: performers.value,
+    date: str(date.value),
+    tags: tags.value,
+    description: str(description.value),
+    source: str(source.value),
+  });
+
+  const sameValues = (a, b) =>
+    a.title === b.title &&
+    a.date === b.date &&
+    a.description === b.description &&
+    a.source === b.source &&
+    a.performers.length === b.performers.length &&
+    a.performers.every((v, i) => v === b.performers[i]) &&
+    a.tags.length === b.tags.length &&
+    a.tags.every((v, i) => v === b.tags[i]);
+
+  function write(m) {
+    title.value = m.title ?? "";
+    date.value = m.date ?? "";
+    description.value = m.description ?? "";
+    source.value = m.source ?? "";
+    performers.set(m.performers ?? []);
+    tags.set(m.tags ?? []);
+  }
+
+  function isDirty() {
+    return (
+      !sameValues(read(), state.baseline) ||
+      performers.pending ||
+      tags.pending ||
+      state.cover.action !== "keep"
+    );
+  }
+
+  // ---- UI state
+
+  function updateUi() {
+    const dirty = isDirty();
+    saveBtn.disabled = !dirty || state.saving || state.conflict || state.staging;
+    revertBtn.disabled = !dirty || state.saving;
+    form.setAttribute("aria-busy", state.saving ? "true" : "false");
+    let text = "No changes";
+    if (state.saving) text = "Saving\u2026";
+    else if (state.conflict) text = "Out of date";
+    else if (state.staging) text = "Uploading cover\u2026";
+    else if (dirty) text = "Unsaved changes";
+    else if (state.justSaved) text = "All changes saved";
+    statusEl.textContent = text;
+    statusEl.classList.toggle("is-dirty", dirty && !state.saving);
+  }
+
+  function changed(field) {
+    state.justSaved = false;
+    if (field) clearError(field);
+    updateUi();
+  }
+
+  // ---- errors
+
+  const errorEl = (f) => form.querySelector(`[data-error-for="${f}"]`);
+
+  function setError(field, message) {
+    const el = errorEl(field);
+    if (!el) return false;
+    el.textContent = message;
+    el.hidden = false;
+    const wrap = el.closest("[data-field]");
+    wrap?.classList.add("has-error");
+    const control = wrap?.querySelector("input, textarea");
+    control?.setAttribute("aria-invalid", "true");
+    return true;
+  }
+
+  function clearError(field) {
+    const el = errorEl(field);
+    if (!el) return;
+    el.textContent = "";
+    el.hidden = true;
+    const wrap = el.closest("[data-field]");
+    wrap?.classList.remove("has-error");
+    wrap?.querySelector("input, textarea")?.removeAttribute("aria-invalid");
+  }
+
+  const clearAllErrors = () => form.querySelectorAll("[data-error-for]").forEach((el) => clearError(el.dataset.errorFor));
+
+  // ---- toasts
+
+  function toast(message, kind = "info", ms) {
+    if (!toasts) return;
+    const el = document.createElement("div");
+    el.className = `toast ${kind}`;
+    el.textContent = message;
+    toasts.append(el);
+    while (toasts.children.length > 4) toasts.firstElementChild.remove();
+    const life = ms ?? (kind === "error" ? 9000 : 3500);
+    setTimeout(() => el.remove(), life);
+  }
+
+  // ---- provenance hints
+
+  function updateProvenance(snapshot) {
+    form.querySelectorAll("[data-prov-for]").forEach((el) => {
+      const f = el.dataset.provFor;
+      const from = snapshot?.provenance?.[f];
+      const to = snapshot?.write_targets?.[f];
+      if (from && to && from !== to) {
+        const code = document.createElement("code");
+        code.textContent = from;
+        el.replaceChildren("from ", code, " (fallback)");
+        el.hidden = false;
+      } else {
+        el.replaceChildren();
+        el.hidden = true;
+      }
+    });
+    form.querySelectorAll(".writes").forEach((el) => {
+      const f = el.closest("[data-field]")?.dataset.field;
+      const to = snapshot?.write_targets?.[f];
+      if (!to) return;
+      const code = document.createElement("code");
+      code.textContent = to;
+      el.replaceChildren("writes to ", code);
+    });
+  }
+
+  // ---- cover
+
+  const coverSection = form.querySelector("[data-supports-cover]");
+  const cover = coverSection && {
+    img: $("cover-img"),
+    empty: $("cover-empty"),
+    badge: $("cover-badge"),
+    info: $("cover-info"),
+    choose: $("cover-choose"),
+    remove: $("cover-remove"),
+    undo: $("cover-undo"),
+    file: $("cover-file"),
+    progress: $("cover-progress"),
+    bar: $("cover-progress")?.querySelector("progress"),
+    ptext: $("cover-progress-text"),
+  };
+  const coverOk = cover && cover.img && cover.empty && cover.badge && cover.info && cover.choose && cover.remove && cover.undo && cover.file;
+
+  function currentCoverUrl() {
+    const v = state.etag ? `?v=${encodeURIComponent(state.etag)}` : "";
+    return `${coverBase}${v}`;
+  }
+
+  function setImg(src) {
+    if (cover.img.getAttribute("src") !== src) cover.img.setAttribute("src", src);
+    cover.img.hidden = false;
+    cover.empty.hidden = true;
+  }
+
+  function renderCover() {
+    if (!coverOk) return;
+    const c = state.cover;
+    cover.badge.hidden = c.action === "keep";
+    cover.undo.hidden = c.action === "keep";
+    if (c.action === "set") {
+      setImg(c.previewUrl);
+      cover.badge.textContent = "Not saved yet";
+      cover.info.textContent = coverInfoLine(c.info);
+      cover.remove.disabled = false;
+    } else if (c.action === "remove") {
+      cover.img.hidden = true;
+      cover.empty.hidden = false;
+      cover.empty.textContent = "Cover will be removed";
+      cover.badge.textContent = "Removal not saved yet";
+      cover.info.textContent = "The cover is removed when you save.";
+      cover.remove.disabled = true;
+    } else if (state.snapshotCover) {
+      setImg(currentCoverUrl());
+      cover.info.textContent = state.snapshotCover.line ?? coverInfoLine(state.snapshotCover);
+      cover.remove.disabled = false;
+    } else {
+      cover.img.hidden = true;
+      cover.empty.hidden = false;
+      cover.empty.textContent = "No cover";
+      cover.info.textContent = "No cover image";
+      cover.remove.disabled = true;
+    }
+    cover.choose.disabled = state.saving || state.staging;
+    cover.undo.disabled = state.saving;
+    if (state.saving || state.staging) cover.remove.disabled = true;
+  }
+
+  const setProgress = (frac, text) => {
+    if (!cover?.progress) return;
+    cover.progress.hidden = frac === null;
+    if (frac === null) return;
+    if (cover.bar) {
+      if (frac < 0) cover.bar.removeAttribute("value");
+      else cover.bar.value = Math.round(frac * 100);
+    }
+    if (cover.ptext) cover.ptext.textContent = text ?? "";
+  };
+
+  function uploadCover(file) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/cover-stage");
+      xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+      xhr.setRequestHeader("X-PornVault-Request", "1");
+      xhr.upload.onprogress = (e) => {
+        if (!e.lengthComputable) return;
+        if (e.loaded >= e.total) setProgress(-1, "Processing image\u2026");
+        else setProgress(e.loaded / e.total, `Uploading ${Math.round((e.loaded / e.total) * 100)}%`);
+      };
+      xhr.onload = () => {
+        let body = null;
+        try {
+          body = JSON.parse(xhr.responseText);
+        } catch {
+          /* not JSON */
+        }
+        resolve({ status: xhr.status, body });
+      };
+      xhr.onerror = () => reject(new Error("network"));
+      xhr.onabort = () => reject(new Error("aborted"));
+      xhr.send(file);
+    });
+  }
+
+  async function stageCover(file) {
+    if (!coverOk || state.staging || state.saving) return;
+    clearError("cover");
+    if (file.type && !file.type.startsWith("image/")) {
+      setError("cover", "That file is not an image.");
+      return;
+    }
+    state.staging = true;
+    setProgress(0, "Uploading 0%");
+    renderCover();
+    updateUi();
+    try {
+      const { status, body } = await uploadCover(file);
+      if (status >= 200 && status < 300 && body?.token && body.preview_url) {
+        state.cover = { action: "set", token: body.token, previewUrl: body.preview_url, info: body.cover };
+        state.justSaved = false;
+      } else {
+        setError("cover", describeError(status, body));
+      }
+    } catch {
+      setError("cover", "The upload failed. Check your connection and try again.");
+    } finally {
+      state.staging = false;
+      setProgress(null);
+      renderCover();
+      updateUi();
+    }
+  }
+
+  const imageFrom = (files) => [...(files ?? [])].find((f) => f.type.startsWith("image/"));
+
+  if (coverOk) {
+    cover.choose.addEventListener("click", () => cover.file.click());
+    cover.file.addEventListener("change", () => {
+      const f = cover.file.files?.[0];
+      cover.file.value = "";
+      if (f) stageCover(f);
+    });
+    cover.remove.addEventListener("click", () => {
+      clearError("cover");
+      state.cover = { action: "remove" };
+      state.justSaved = false;
+      renderCover();
+      updateUi();
+      cover.undo.focus();
+    });
+    cover.undo.addEventListener("click", () => {
+      clearError("cover");
+      state.cover = { action: "keep" };
+      renderCover();
+      updateUi();
+      cover.choose.focus();
+    });
+    cover.img.addEventListener("error", () => {
+      if (state.cover.action === "keep") {
+        cover.img.hidden = true;
+        cover.empty.hidden = false;
+        cover.empty.textContent = "Cover could not be loaded";
+      }
+    });
+
+    const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes("Files");
+    coverSection.addEventListener("dragover", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      coverSection.classList.add("dragging");
+    });
+    coverSection.addEventListener("dragleave", (e) => {
+      if (!coverSection.contains(e.relatedTarget)) coverSection.classList.remove("dragging");
+    });
+    coverSection.addEventListener("drop", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      coverSection.classList.remove("dragging");
+      const f = imageFrom(e.dataTransfer.files);
+      if (f) stageCover(f);
+      else setError("cover", "Drop an image file.");
+    });
+    // A file dropped just outside the section would navigate away and lose edits.
+    for (const type of ["dragover", "drop"]) {
+      window.addEventListener(type, (e) => {
+        if (hasFiles(e) && !coverSection.contains(e.target)) e.preventDefault();
+      });
+    }
+    document.addEventListener("paste", (e) => {
+      const f = imageFrom(e.clipboardData?.files);
+      if (!f) return;
+      e.preventDefault();
+      stageCover(f);
+    });
+  }
+
+  // ---- server-rendered parts (info panel, heading) are refreshed from the page itself
+
+  async function refreshServerParts() {
+    try {
+      const r = await fetch(location.href, {
+        cache: "no-store",
+        credentials: "same-origin",
+        headers: { Accept: "text/html" },
+      });
+      if (!r.ok) return;
+      const doc = new DOMParser().parseFromString(await r.text(), "text/html");
+      for (const id of ["item-head", "info-panel", "file-line"]) {
+        const fresh = doc.getElementById(id);
+        const cur = document.getElementById(id);
+        if (fresh && cur) cur.replaceWith(document.importNode(fresh, true));
+      }
+    } catch {
+      /* the stale panel is harmless */
+    }
+  }
+
+  // ---- save / revert
+
+  function applyResponse(data) {
+    const snap = data.snapshot ?? {};
+    state.etag = data.etag ?? null;
+    if (state.etag) form.dataset.etag = state.etag;
+    else delete form.dataset.etag;
+    write(snap.metadata ?? {});
+    state.baseline = read();
+    state.snapshotCover = snap.cover ?? null;
+    state.cover = { action: "keep" };
+    updateProvenance(snap);
+    renderCover();
+  }
+
+  function focusFirstError() {
+    const bad = form.querySelector(".has-error");
+    bad?.querySelector("input, textarea")?.focus();
+  }
+
+  function setSaving(on) {
+    state.saving = on;
+    fieldset.disabled = on;
+    renderCover();
+    updateUi();
+  }
+
+  async function save() {
+    if (state.saving || state.staging || state.conflict) return;
+    performers.commit();
+    tags.commit();
+    if (!isDirty()) return;
+    clearAllErrors();
+    const v = read();
+    const body = {
+      expected_etag: state.etag,
+      metadata: {
+        title: orNull(v.title),
+        performers: v.performers,
+        date: orNull(v.date),
+        tags: v.tags,
+        description: orNull(v.description),
+        source: orNull(v.source),
+      },
+      cover:
+        state.cover.action === "set"
+          ? { action: "set", token: state.cover.token }
+          : { action: state.cover.action },
+    };
+    const active = document.activeElement;
+    setSaving(true);
+    let status = 0;
+    let data = null;
+    try {
+      const r = await fetch(api, {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-PornVault-Request": "1" },
+        body: JSON.stringify(body),
+      });
+      status = r.status;
+      try {
+        data = await r.json();
+      } catch {
+        /* non-JSON body */
+      }
+    } catch {
+      setSaving(false);
+      toast("Could not reach the server. Your edits are still here; try again.", "error");
+      return;
+    }
+    setSaving(false);
+    if (status >= 200 && status < 300 && data?.snapshot) {
+      applyResponse(data);
+      state.justSaved = true;
+      updateUi();
+      toast("Saved", "ok");
+      refreshServerParts();
+      if (data.editable === false) toast("Editing has been turned off; reload to see the read-only view.", "info", 8000);
+    } else if (status === 409) {
+      state.conflict = true;
+      banner.hidden = false;
+      updateUi();
+      $("conflict-reload")?.focus();
+      toast("This file changed on disk. Reload to continue.", "error");
+    } else {
+      const message = describeError(status, data);
+      const field = data && typeof data.field === "string" ? data.field : null;
+      if (field && setError(field, message)) {
+        toast("Fix the highlighted field and save again.", "error");
+        focusFirstError();
+        return;
+      }
+      if (/cover/i.test(message) && coverOk) setError("cover", message);
+      toast(message, "error");
+      active?.focus?.();
+    }
+    if (document.activeElement === document.body) active?.focus?.();
+  }
+
+  function revert() {
+    if (state.saving) return;
+    write(state.baseline);
+    state.cover = { action: "keep" };
+    state.justSaved = false;
+    clearAllErrors();
+    renderCover();
+    updateUi();
+    toast("Changes reverted", "info", 2000);
+  }
+
+  // ---- wiring
+
+  for (const [el, f] of [[title, "title"], [date, "date"], [description, "description"], [source, "source"]]) {
+    el.addEventListener("input", () => changed(f));
+  }
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    save();
+  });
+  revertBtn.addEventListener("click", revert);
+  $("conflict-reload")?.addEventListener("click", () => {
+    state.leaving = true;
+    location.reload();
+  });
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      save();
+    }
+  });
+  window.addEventListener("beforeunload", (e) => {
+    if (state.leaving) return;
+    if (isDirty() || state.saving || state.staging) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+
+  // ---- initial state from the server-rendered markup
+
+  state.baseline = read();
+  if (coverOk && !cover.img.hidden) {
+    // The server already rendered the info line for the stored cover; reuse its text.
+    state.snapshotCover = { line: cover.info.textContent };
+  }
+  updateUi();
+  form.dataset.ready = "true";
+}
+
+if (typeof document !== "undefined") {
+  const form = document.getElementById("meta-form");
+  if (form) init(form);
+}
