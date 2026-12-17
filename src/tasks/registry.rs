@@ -143,26 +143,24 @@ impl TaskRegistry {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        let mut busy = false;
         let tasks: Vec<TaskView> = self
             .entries
             .iter()
             .map(|entry| {
                 let task = entry.task();
+                let status = task.status();
+                busy |= status.is_running();
                 TaskView {
                     id: task.id().0,
                     label: task.label().into_owned(),
                     detail: task.detail(),
                     triggerable: matches!(entry, Entry::Triggerable(_)),
-                    state: task.status().into(),
+                    state: status.into(),
                 }
             })
             .collect();
-        Snapshot {
-            busy: tasks
-                .iter()
-                .any(|t| matches!(t.state, StateView::Running { .. })),
-            tasks,
-        }
+        Snapshot { busy, tasks }
     }
 
     pub fn trigger(&self, id: &str) -> Result<(), TriggerError> {

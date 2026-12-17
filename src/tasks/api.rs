@@ -1,0 +1,262 @@
+//! Status panel API, behind `auth::guard` like the metadata API.
+//!
+//! ```text
+//! GET  /api/status            -> Snapshot (JSON)
+//! GET  /api/status/events     -> text/event-stream, one Snapshot per change
+//! POST /api/tasks/{id}/run    -> 202 Snapshot | 404 | 409 { "error": "already running" }
+//! ```
+//!
+//! Where the principal may not manage tasks (the `EDITING` rule for now),
+//! every route answers 404, before the CSRF check, so a denied client can't
+//! tell the routes exist. `POST` needs the `X-PornVault-Request` header.
+
+use std::{convert::Infallible, sync::Arc, time::Duration};
+
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{get, post},
+};
+use serde_json::json;
+
+use crate::meta::auth::{self, Policy, Principal};
+
+use super::{TaskRegistry, registry::TriggerError};
+
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+#[derive(Clone)]
+pub struct TasksState {
+    pub registry: Arc<TaskRegistry>,
+    pub policy: Policy,
+}
+
+pub fn router(state: TasksState) -> Router {
+    Router::new()
+        .route("/api/status", get(status))
+        .route("/api/status/events", get(events))
+        .route("/api/tasks/{id}/run", post(run))
+        .layer(middleware::from_fn_with_state(
+            state.policy.clone(),
+            auth::guard,
+        ))
+        // Outermost, so it runs before the guard's CSRF check.
+        .layer(middleware::from_fn_with_state(
+            state.policy.clone(),
+            hidden_unless_allowed,
+        ))
+        .with_state(state)
+}
+
+/// 404 for everyone who may not manage tasks. There is no login yet, so the
+/// anonymous principal stands for every client.
+async fn hidden_unless_allowed(State(policy): State<Policy>, req: Request, next: Next) -> Response {
+    if Principal::Anonymous.can_manage_tasks(&policy) {
+        next.run(req).await
+    } else {
+        not_found()
+    }
+}
+
+fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response()
+}
+
+fn no_store(mut resp: Response) -> Response {
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn status(State(state): State<TasksState>, Extension(who): Extension<Principal>) -> Response {
+    if !who.can_manage_tasks(&state.policy) {
+        return not_found();
+    }
+    no_store(Json(state.registry.snapshot()).into_response())
+}
+
+async fn events(State(state): State<TasksState>, Extension(who): Extension<Principal>) -> Response {
+    if !who.can_manage_tasks(&state.policy) {
+        return not_found();
+    }
+    let rx = state.registry.subscribe();
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        // Ends the stream when the registry goes away (shutdown).
+        rx.changed().await.ok()?;
+        let snapshot = Arc::clone(&rx.borrow_and_update());
+        let event = Event::default()
+            .json_data(&*snapshot)
+            .unwrap_or_else(|_| Event::default().comment("unserializable status"));
+        Some((Ok::<_, Infallible>(event), rx))
+    });
+    no_store(
+        Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
+            .into_response(),
+    )
+}
+
+async fn run(
+    State(state): State<TasksState>,
+    Extension(who): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    if !who.can_manage_tasks(&state.policy) {
+        return not_found();
+    }
+    match state.registry.trigger(&id) {
+        Ok(()) => no_store((StatusCode::ACCEPTED, Json(state.registry.snapshot())).into_response()),
+        Err(TriggerError::NotTriggerable) => not_found(),
+        Err(TriggerError::AlreadyRunning) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "already running" })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request},
+    };
+    use futures_util::StreamExt;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::{
+        meta::auth::CSRF_HEADER,
+        tasks::{TaskStatus, registry::tests::registry},
+    };
+
+    fn app(editing: bool) -> (Router, Arc<TaskRegistry>) {
+        let (reg, _, _) = registry();
+        let reg = Arc::new(reg);
+        let router = super::router(TasksState {
+            registry: Arc::clone(&reg),
+            policy: Policy { editing },
+        });
+        (router, reg)
+    }
+
+    fn request(method: Method, uri: &str, csrf: bool) -> Request<Body> {
+        let mut b = Request::builder().method(method).uri(uri);
+        if csrf {
+            b = b.header(CSRF_HEADER, "1");
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    async fn send(app: &Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn everything_is_hidden_when_denied() {
+        let (app, reg) = app(false);
+        for (method, uri, csrf) in [
+            (Method::GET, "/api/status", false),
+            (Method::GET, "/api/status/events", false),
+            (Method::POST, "/api/tasks/trig/run", true),
+            (Method::POST, "/api/tasks/trig/run", false),
+        ] {
+            let (status, _) = send(&app, request(method.clone(), uri, csrf)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri} csrf={csrf}");
+        }
+        assert!(!reg.snapshot().busy, "nothing was triggered");
+    }
+
+    #[tokio::test]
+    async fn status_returns_the_snapshot() {
+        let (app, _) = app(true);
+        let resp = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/status", false))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        let (_, body) = send(&app, request(Method::GET, "/api/status", false)).await;
+        assert_eq!(body["busy"], false);
+        assert_eq!(body["tasks"][1]["id"], "trig");
+        assert_eq!(body["tasks"][1]["triggerable"], true);
+    }
+
+    #[tokio::test]
+    async fn run_needs_the_csrf_header() {
+        let (app, reg) = app(true);
+        let (status, _) = send(&app, request(Method::POST, "/api/tasks/trig/run", false)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!reg.snapshot().busy);
+    }
+
+    #[tokio::test]
+    async fn run_starts_once_and_rejects_the_rest() {
+        let (app, _) = app(true);
+        let (status, body) = send(&app, request(Method::POST, "/api/tasks/trig/run", true)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["busy"], true);
+        assert_eq!(body["tasks"][1]["state"], "running");
+
+        let (status, body) = send(&app, request(Method::POST, "/api/tasks/trig/run", true)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "already running");
+
+        for id in ["plain", "missing"] {
+            let uri = format!("/api/tasks/{id}/run");
+            let (status, _) = send(&app, request(Method::POST, &uri, true)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+        }
+        let (status, _) = send(&app, request(Method::GET, "/api/tasks/trig/run", true)).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    async fn next_event(body: &mut axum::body::BodyDataStream) -> serde_json::Value {
+        let mut buf = String::new();
+        loop {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+                .await
+                .expect("an event arrives")
+                .expect("stream still open")
+                .unwrap();
+            buf.push_str(std::str::from_utf8(&chunk).unwrap());
+            if let Some(frame) = buf.strip_suffix("\n\n") {
+                let data = frame
+                    .lines()
+                    .find_map(|l| l.strip_prefix("data: "))
+                    .expect("a data line");
+                return serde_json::from_str(data).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn events_stream_the_current_state_then_changes() {
+        let (app, reg) = app(true);
+        let resp = app
+            .oneshot(request(Method::GET, "/api/status/events", false))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/event-stream");
+        let mut body = resp.into_body().into_data_stream();
+
+        let first = next_event(&mut body).await;
+        assert_eq!(first["busy"], false);
+
+        reg.trigger("trig").unwrap();
+        let second = next_event(&mut body).await;
+        assert_eq!(second["busy"], true);
+        assert!(reg.snapshot().tasks[1].state != TaskStatus::Idle.into());
+    }
+}

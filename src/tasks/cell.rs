@@ -54,6 +54,13 @@ pub struct Run<'a> {
 }
 
 impl Run<'_> {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "for passes that know their size, like the metadata scan"
+        )
+    )]
     pub fn progress(&self, done: u64, total: u64) {
         *self.cell.lock() = TaskStatus::Running { done, total };
     }

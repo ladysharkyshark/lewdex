@@ -48,6 +48,9 @@ use tasks::{
 };
 use thumbs::{Thumbs, Variant};
 
+/// How often the status panel's event stream looks for changes.
+const STATUS_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[derive(Clone)]
 struct AppState {
     lib: Arc<Library>,
@@ -83,11 +86,16 @@ async fn main() -> std::io::Result<()> {
         policy: Policy::from_env(&bind),
     };
     let registry = Arc::new(task_registry(&state));
+    tokio::spawn(Arc::clone(&registry).publish_while_watched(STATUS_POLL));
     tracing::info!(editing = state.policy.editing, "metadata editing");
     tokio::spawn(prune_caches(state.clone()));
     let api = meta::api::router(ApiState {
         lib: Arc::clone(&state.lib),
         store: Arc::clone(&state.meta),
+        policy: state.policy.clone(),
+    });
+    let status_api = tasks::api::router(tasks::api::TasksState {
+        registry,
         policy: state.policy.clone(),
     });
 
@@ -108,6 +116,7 @@ async fn main() -> std::io::Result<()> {
         .fallback(|| async { not_found() })
         .with_state(state)
         .merge(api)
+        .merge(status_api)
         .layer(middleware::from_fn_with_state(
             security::AllowedHosts::from_env(),
             security::host_guard,

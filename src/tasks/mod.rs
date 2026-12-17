@@ -7,6 +7,7 @@
 //! implement [`Triggerable`]. The registry, [`api`] and the header icon only
 //! read [`BackgroundTask::status`]; they never reach into a task.
 
+pub mod api;
 mod cell;
 pub mod library;
 mod registry;
@@ -15,7 +16,7 @@ pub mod thumbs;
 use std::{borrow::Cow, fmt, time::SystemTime};
 
 pub use cell::StatusCell;
-pub use registry::{Snapshot, TaskRegistry, TaskView};
+pub use registry::TaskRegistry;
 
 /// Stable, URL-safe name of a task (`/api/tasks/{id}/run`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
