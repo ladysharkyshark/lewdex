@@ -3,6 +3,7 @@
 mod index;
 mod library;
 mod meta;
+mod security;
 mod thumbs;
 mod views;
 
@@ -16,6 +17,7 @@ use axum::{
     body::Body,
     extract::{Path, RawQuery, Request, State},
     http::{HeaderValue, StatusCode, header},
+    middleware,
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -84,7 +86,11 @@ async fn main() -> std::io::Result<()> {
         .route("/static/preview.js", get(preview_js))
         .fallback(|| async { not_found() })
         .with_state(state)
-        .merge(api);
+        .merge(api)
+        .layer(middleware::from_fn_with_state(
+            security::AllowedHosts::from_env(),
+            security::host_guard,
+        ));
 
     let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
         tracing::error!(address = %bind, error = %e, "failed to bind listener");
