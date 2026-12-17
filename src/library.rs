@@ -60,6 +60,9 @@ impl Kind {
 #[derive(Clone, Debug)]
 pub struct FileEntry {
     pub name: String,
+    /// Embedded title, trimmed; `None` while metadata is pending or when the
+    /// file has no title.
+    pub title: Option<String>,
     /// Path relative to the media root, `/`-separated.
     pub rel: String,
     pub kind: Kind,
@@ -67,6 +70,13 @@ pub struct FileEntry {
     /// mtime and size when the index last saw it; `None` if the filesystem
     /// gives no usable mtime.
     pub stamp: Option<Stamp>,
+}
+
+impl FileEntry {
+    /// What the UI calls the file: its title, else its file name.
+    pub fn display_name(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -16,7 +16,9 @@ use crate::index::{newest_first, ordered_i64};
 #[derive(Clone, Copy, Debug)]
 pub struct KeyParts<'a> {
     pub score: f32,
+    /// Title else file name: the name sort and every tiebreak.
     pub name_key: &'a [u8],
+    pub filename_key: &'a [u8],
     pub added: i64,
     pub size: u64,
     /// Start of the release period (`YYYYMMDD`).
@@ -60,6 +62,8 @@ pub fn position(sort: SortBy, dir: Direction, p: &KeyParts<'_>) -> Position {
         SortBy::Relevance => (0, directed(&p.score.max(0.0).to_bits().to_be_bytes())),
         SortBy::Name if desc => (0, descending(p.name_key)),
         SortBy::Name => (0, p.name_key.to_vec()),
+        SortBy::Filename if desc => (0, descending(p.filename_key)),
+        SortBy::Filename => (0, p.filename_key.to_vec()),
         SortBy::Added => (0, directed(&ordered_i64(p.added))),
         SortBy::Size => (0, directed(&p.size.to_be_bytes())),
         SortBy::Released => match p.released {

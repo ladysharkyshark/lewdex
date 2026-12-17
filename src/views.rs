@@ -155,7 +155,7 @@ pub fn home(pro: &Stats, amateur: &Stats) -> Html {
 fn crumbs(rel: &str, tail: Option<&str>) -> Html {
     let parts: Vec<&str> = rel.split('/').collect();
     html! {
-        nav.crumbs {
+        nav.crumbs id="crumbs" {
             a href="/" { "Home" }
             @for (i, part) in parts.iter().enumerate() {
                 span.sep { "/" }
@@ -277,7 +277,7 @@ fn item_card(item: &index::Item) -> Html {
         index::Item::File(f) => card(
             &url("/view", &f.rel),
             Some(&f.rel),
-            &f.name,
+            f.display_name(),
             &format!("{} · {}", f.kind.label(), human(f.size)),
             f.kind == Kind::Video,
         ),
@@ -460,17 +460,21 @@ pub fn item(i: &Item<'_>) -> Html {
         }
         div.pager {
             span {
-                @if let Some(p) = i.prev { a href=(url("/view", &p.rel)) { "← " (p.name) } }
+                @if let Some(p) = i.prev { a href=(url("/view", &p.rel)) { "← " (p.display_name()) } }
             }
             span {
-                @if let Some(n) = i.next { a href=(url("/view", &n.rel)) { (n.name) " →" } }
+                @if let Some(n) = i.next { a href=(url("/view", &n.rel)) { (n.display_name()) " →" } }
             }
         }
     };
+    let shown = i
+        .snapshot()
+        .and_then(|s| s.metadata.display_title())
+        .unwrap_or(i.name);
     page(
-        i.name,
+        shown,
         html! {
-            (crumbs(parent, Some(i.name)))
+            (crumbs(parent, Some(shown)))
             @match i.meta {
                 ItemMeta::Unsupported => { (viewer_column) }
                 ItemMeta::Ready { snapshot: snap, .. } => {
@@ -523,7 +527,7 @@ fn item_head(rel: &str, s: Option<&Snapshot>, name: &str) -> Html {
     let attrs = PathAttrs::of(rel);
     let empty = Metadata::default();
     let m = s.map_or(&empty, |s| &s.metadata);
-    let title = m.title.as_deref().filter(|t| !t.is_empty()).unwrap_or(name);
+    let title = m.display_title().unwrap_or(name);
     let mut sub = Vec::new();
     let performers = attrs.performers(m);
     if !performers.is_empty() {
@@ -1020,6 +1024,7 @@ mod tests {
         let rel = format!("pro/S/{name}");
         let prev = FileEntry {
             name: format!("prev {HOSTILE}"),
+            title: None,
             rel: "pro/S/p".into(),
             kind,
             size: 1,

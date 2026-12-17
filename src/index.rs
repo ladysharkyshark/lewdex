@@ -92,8 +92,10 @@ struct ScanNode {
 struct Node {
     /// Collation key of the folder's own name.
     name_key: SortKey,
-    /// Direct files, ascending by (name key, id), (added, id) and (size, id).
+    /// Direct files, ascending by (file name key, id), (display key, id),
+    /// (added, id) and (size, id).
     by_name: Vec<FileId>,
+    by_title: Vec<FileId>,
     by_added: Vec<FileId>,
     by_size: Vec<FileId>,
     /// Child folder paths, ascending by name key.
@@ -137,6 +139,7 @@ impl Node {
         Node {
             name_key: SortKey::new(name),
             by_name: Vec::new(),
+            by_title: Vec::new(),
             by_added: Vec::new(),
             by_size: Vec::new(),
             children,
@@ -185,7 +188,7 @@ impl Catalogue {
     fn files_in(&self, rel: &str) -> Option<Vec<FileEntry>> {
         let node = self.nodes.get(rel)?;
         Some(
-            node.by_name
+            node.by_title
                 .iter()
                 .filter_map(|id| Some(self.files.get(*id)?.entry()))
                 .collect(),
@@ -238,6 +241,7 @@ impl Catalogue {
                         let record = FileRecord {
                             added: source.added(&file),
                             name_key: SortKey::new(last_segment(&file.rel)),
+                            title_key: None,
                             rel: file.rel.into(),
                             kind: file.kind,
                             size: file.size,
@@ -282,6 +286,9 @@ impl Catalogue {
         let record = |id: &FileId| files.get(*id).expect("indexed id is live");
         node.by_name
             .sort_by(|a, b| (&record(a).name_key, a).cmp(&(&record(b).name_key, b)));
+        node.by_title.clone_from(&node.by_name);
+        node.by_title
+            .sort_by(|a, b| (record(a).display_key(), a).cmp(&(record(b).display_key(), b)));
         node.by_added.clone_from(&node.by_name);
         node.by_added.sort_by_key(|id| (record(id).added, *id));
         node.by_size.clone_from(&node.by_name);
@@ -302,7 +309,7 @@ impl Catalogue {
             return;
         };
         let mut count = node.by_name.len();
-        let mut cover = node.by_name.first().copied();
+        let mut cover = node.by_title.first().copied();
         let mut newest = node
             .by_added
             .last()
@@ -357,6 +364,11 @@ impl Catalogue {
             if let Some(meta) = update.meta
                 && !record.meta.same(&meta)
             {
+                let title_key = FileRecord::title_key_of(&meta);
+                if title_key != record.title_key {
+                    record.title_key = title_key;
+                    resort.insert(record.parent().to_owned());
+                }
                 record.meta = meta;
                 changed = true;
             }

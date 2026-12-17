@@ -573,7 +573,8 @@ function init(form) {
       });
       if (!r.ok) return;
       const doc = new DOMParser().parseFromString(await r.text(), "text/html");
-      for (const id of ["item-head", "info-panel", "file-line"]) {
+      document.title = doc.title;
+      for (const id of ["crumbs", "item-head", "info-panel", "file-line"]) {
         const fresh = doc.getElementById(id);
         const cur = document.getElementById(id);
         if (fresh && cur) cur.replaceWith(document.importNode(fresh, true));

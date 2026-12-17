@@ -292,7 +292,7 @@ pub fn marked(text: &str, spans: &[Range<usize>]) -> Html {
 }
 
 fn result_card(rel: &str, doc: &SearchDoc<'_>, hl: &Highlighter) -> Html {
-    let (field, name) = match doc.title {
+    let (field, name) = match doc.title.filter(|t| !t.trim().is_empty()) {
         Some(t) => (Field::Title, t),
         None => (Field::Filename, doc.filename),
     };
