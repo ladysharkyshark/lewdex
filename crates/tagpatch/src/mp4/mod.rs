@@ -126,7 +126,7 @@ pub struct BoxInfo {
 
 impl BoxInfo {
     pub fn end(&self) -> u64 {
-        self.start + self.size
+        self.start.saturating_add(self.size)
     }
 }
 

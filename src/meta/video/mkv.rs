@@ -299,7 +299,9 @@ fn parse_segment_info(body: &[u8]) -> SegmentInfo {
     let mut duration = None;
     let mut title = None;
     for e in ebml::scan_slice(body).unwrap_or_default() {
-        let b = ebml::body_of(body, &e);
+        let Ok(b) = ebml::body_of(body, &e) else {
+            continue;
+        };
         match e.id {
             id::TIMESTAMP_SCALE => scale = ebml::read_uint(b).max(1),
             id::DURATION => duration = ebml::read_float(b),
@@ -323,7 +325,10 @@ fn parse_tracks(body: &[u8], bps: &std::collections::HashMap<u64, u64>) -> Vec<S
             continue;
         }
         // An entry we cannot decode is skipped rather than failing the whole load.
-        let Ok(t) = TrackEntry::decode_body(&mut &ebml::body_of(body, &e)[..]) else {
+        let Ok(mut eb) = ebml::body_of(body, &e) else {
+            continue;
+        };
+        let Ok(t) = TrackEntry::decode_body(&mut eb) else {
             continue;
         };
         let kind = match *t.track_type {
@@ -660,7 +665,7 @@ mod tests {
                         .iter()
                         .filter(|s| s.id == id::SEEK)
                     {
-                        let sb = ebml::body_of(&b, s);
+                        let sb = ebml::body_of(&b, s).unwrap();
                         let sid =
                             ebml::read_uint(ebml::find_child(sb, id::SEEK_ID).unwrap()) as u32;
                         let pos = ebml::read_uint(ebml::find_child(sb, id::SEEK_POSITION).unwrap());
@@ -678,15 +683,18 @@ mod tests {
                         .iter()
                         .filter(|c| c.id == id::CUE_POINT)
                     {
-                        let cpb = ebml::body_of(inner, cp);
+                        let cpb = ebml::body_of(inner, cp).unwrap();
                         for tp in ebml::scan_slice(cpb)
                             .unwrap()
                             .iter()
                             .filter(|c| c.id == id::CUE_TRACK_POSITIONS)
                         {
                             let pos = ebml::read_uint(
-                                ebml::find_child(ebml::body_of(cpb, tp), id::CUE_CLUSTER_POSITION)
-                                    .unwrap(),
+                                ebml::find_child(
+                                    ebml::body_of(cpb, tp).unwrap(),
+                                    id::CUE_CLUSTER_POSITION,
+                                )
+                                .unwrap(),
                             );
                             let t = at(lay.data_start + pos).expect("cue points at no element");
                             assert_eq!(t.id, id::CLUSTER, "cue points at a non-cluster");
@@ -916,7 +924,7 @@ mod tests {
         for total in [
             2u64, 3, 9, 127, 128, 129, 130, 1000, 16_383, 16_384, 16_385, 20_000, 2_000_000,
         ] {
-            let v = ebml::void_bytes(total);
+            let v = ebml::void_bytes(total).unwrap();
             assert_eq!(v.len() as u64, total);
             let e = ebml::scan_slice(&v).unwrap();
             assert_eq!(e.len(), 1, "total {total}");

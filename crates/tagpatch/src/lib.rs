@@ -20,6 +20,22 @@
 //! * [`mp4`]: the iTunes-style `moov/udta/meta/ilst` item list.
 //! * [`mkv`]: global `Tags`, `Attachments` and the Segment title.
 
+// Nothing a file contains may make the library panic: every index, every
+// arithmetic operation on a size or offset and every conversion is checked, and
+// a value out of range is an `Error`. Tests may panic freely.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+    )
+)]
+
 use std::{fmt, io};
 
 pub mod mkv;
@@ -85,4 +101,36 @@ pub(crate) fn malformed(m: impl Into<String>) -> Error {
 
 pub(crate) fn unsupported(m: impl Into<String>) -> Error {
     Error::Unsupported(m.into())
+}
+
+/// An internal invariant does not hold: a bug in this crate, reported as an
+/// error instead of a panic or a corrupt output.
+pub(crate) fn internal(m: &str) -> Error {
+    Error::Unsupported(format!("internal error: {m}"))
+}
+
+/// A zero-filled buffer of `n` bytes for data read from a file. Allocated
+/// fallibly: a size the allocator cannot satisfy is an error, not a
+/// capacity-overflow panic or an abort.
+pub(crate) fn zeroed(n: usize) -> Result<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n)
+        .map_err(|_| unsupported(format!("cannot allocate {n} bytes")))?;
+    v.resize(n, 0);
+    Ok(v)
+}
+
+/// `a + b` for sizes and offsets read from a file.
+pub(crate) fn add(a: u64, b: u64) -> Result<u64> {
+    a.checked_add(b)
+        .ok_or_else(|| malformed("size or offset out of range"))
+}
+
+/// `buf[start..end]` for offsets that came from a file.
+pub(crate) fn range<T>(buf: &[T], start: u64, end: u64) -> Result<&[T]> {
+    let s = usize::try_from(start).ok();
+    let e = usize::try_from(end).ok();
+    s.zip(e)
+        .and_then(|(s, e)| buf.get(s..e))
+        .ok_or_else(|| malformed("offset outside its parent"))
 }

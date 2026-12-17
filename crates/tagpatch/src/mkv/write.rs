@@ -34,11 +34,12 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use super::attach::{self, encode_attached_file};
 use super::ebml::{
     self, Elem, assemble_master, bad, body_of, id, read_body, scan_slice, void_bytes, whole,
+    whole_of,
 };
 use super::tags;
 use super::{Edit, Options};
 use crate::plan::{Piece, Plan, pieces_len};
-use crate::{Error, Result as Res};
+use crate::{Error, Result as Res, add, internal};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -61,7 +62,7 @@ struct Item {
 }
 
 impl Item {
-    fn len(&self) -> u64 {
+    fn len(&self) -> Res<u64> {
         pieces_len(&self.pieces)
     }
     fn bytes(kind: Kind, b: Vec<u8>) -> Item {
@@ -73,7 +74,8 @@ impl Item {
     }
     /// Position in the source, relative to the Segment data start.
     fn old_rel(&self, data_start: u64) -> Option<u64> {
-        self.src.map(|e| e.start - data_start)
+        // Segment children start at or after `data_start`.
+        self.src.map(|e| e.start.saturating_sub(data_start))
     }
 }
 
@@ -86,29 +88,36 @@ fn is_void(it: &Item) -> bool {
 /// Voids directly behind it. Those Voids are folded in (their pieces cleared;
 /// the caller drops empty items). If the new content does not fit, `slack`
 /// bytes of padding are added instead, which moves what follows.
-fn fit(items: &mut [Item], idx: usize, mut pieces: Vec<Piece>, slack: u64) {
-    let mut foot = items[idx].src.map_or(0, |e| e.total());
-    let mut n = idx + 1;
-    while n < items.len()
-        && is_void(&items[n])
-        && items[n].src.is_some()
-        && !items[n].pieces.is_empty()
-    {
-        foot += items[n].len();
-        n += 1;
+fn fit(items: &mut [Item], idx: usize, mut pieces: Vec<Piece>, slack: u64) -> Res<()> {
+    let Some([target, after @ ..]) = items.get_mut(idx..) else {
+        return Err(internal("fit: no such item"));
+    };
+    let mut foot = target.src.map_or(0, |e| e.total());
+    let mut folded = 0usize;
+    for it in after.iter() {
+        if !(is_void(it) && it.src.is_some() && !it.pieces.is_empty()) {
+            break;
+        }
+        foot = add(foot, it.len()?)?;
+        folded = folded.saturating_add(1);
     }
-    let pad = match foot.checked_sub(pieces_len(&pieces)) {
+    let pad = match foot.checked_sub(pieces_len(&pieces)?) {
         Some(0) => 0,
         Some(r) if r >= 2 => r,
         _ => slack,
     };
     if pad > 0 {
-        pieces.push(Piece::Bytes(void_bytes(pad)));
+        pieces.push(Piece::Bytes(void_bytes(pad)?));
     }
-    for it in &mut items[idx + 1..n] {
+    for it in after.iter_mut().take(folded) {
         it.pieces.clear();
     }
-    items[idx].pieces = pieces;
+    target.pieces = pieces;
+    Ok(())
+}
+
+fn item_mut(items: &mut [Item], idx: usize) -> Res<&mut Item> {
+    items.get_mut(idx).ok_or_else(|| internal("no such item"))
 }
 
 /// Whether the element belongs in the new SeekHead without having been there before.
@@ -134,13 +143,13 @@ fn seek_id(item: &Item) -> u32 {
 }
 
 /// `SeekHead` with 8-byte positions.
-fn seekhead_bytes(entries: &[(u32, u64)]) -> Vec<u8> {
+fn seekhead_bytes(entries: &[(u32, u64)]) -> Res<Vec<u8>> {
     let mut body = Vec::new();
     for (eid, pos) in entries {
         let idb = ebml::id_bytes(*eid);
-        let mut seek = ebml::element_bytes(id::SEEK_ID, &idb);
+        let mut seek = ebml::element_bytes(id::SEEK_ID, &idb)?;
         seek.extend(ebml::uint8_element(id::SEEK_POSITION, *pos));
-        body.extend(ebml::element_bytes(id::SEEK, &seek));
+        body.extend(ebml::element_bytes(id::SEEK, &seek)?);
     }
     ebml::element_bytes(id::SEEKHEAD, &body)
 }
@@ -155,14 +164,14 @@ const CUE_PATH: [u32; 3] = [id::CUE_POINT, id::CUE_TRACK_POSITIONS, id::CUE_REFE
 /// million deep and overflow the stack, and anything elsewhere is copied as is.
 fn remap_children(body: &[u8], depth: usize, map: &dyn Fn(u64) -> u64) -> Res<(bool, Vec<u8>)> {
     let (crc, inner) = ebml::strip_crc(body);
-    let mut out = Vec::with_capacity(inner.len() + inner.len() / 4);
+    let mut out = Vec::with_capacity(inner.len().saturating_add(inner.len() / 4));
     for e in scan_slice(inner)? {
-        let b = body_of(inner, &e);
-        let raw = &inner[e.start as usize..e.end() as usize];
+        let b = body_of(inner, &e)?;
+        let raw = whole_of(inner, &e)?;
         match e.id {
             _ if CUE_PATH.get(depth) == Some(&e.id) => {
-                let (c, kids) = remap_children(b, depth + 1, map)?;
-                out.extend(ebml::master_bytes(e.id, &kids, c));
+                let (c, kids) = remap_children(b, depth.saturating_add(1), map)?;
+                out.extend(ebml::master_bytes(e.id, &kids, c)?);
             }
             id::CUE_CLUSTER_POSITION | id::CUE_REF_CLUSTER if depth >= 2 => {
                 out.extend(ebml::uint8_element(e.id, map(ebml::read_uint(b))));
@@ -180,7 +189,7 @@ fn remap_children(body: &[u8], depth: usize, map: &dyn Fn(u64) -> u64) -> Res<(b
 
 fn remap_cues(body: &[u8], map: &dyn Fn(u64) -> u64) -> Res<Vec<u8>> {
     let (crc, kids) = remap_children(body, 0, map)?;
-    Ok(ebml::master_bytes(id::CUES, &kids, crc))
+    ebml::master_bytes(id::CUES, &kids, crc)
 }
 
 /// Maps old Segment-relative positions inside Clusters to their new place.
@@ -192,8 +201,12 @@ struct ClusterMap {
 impl ClusterMap {
     fn map(&self, v: u64) -> u64 {
         let i = self.spans.partition_point(|s| s.0 <= v);
-        match i.checked_sub(1).map(|i| self.spans[i]) {
-            Some((old, len, new)) if v < old + len => new + (v - old),
+        match i.checked_sub(1).and_then(|i| self.spans.get(i)) {
+            // `old <= v < old + len`, and every new position is below 2^56
+            // (checked before the map is used), so nothing saturates.
+            Some(&(old, len, new)) if v < old.saturating_add(len) => {
+                new.saturating_add(v.saturating_sub(old))
+            }
             _ => v,
         }
     }
@@ -206,7 +219,7 @@ fn parse_seek_positions(body: &[u8]) -> Vec<u64> {
     kids.iter()
         .filter(|k| k.id == id::SEEK)
         .filter_map(|k| {
-            let sb = body_of(body, k);
+            let sb = body_of(body, k).ok()?;
             ebml::find_child(sb, id::SEEK_POSITION).map(ebml::read_uint)
         })
         .collect()
@@ -220,7 +233,7 @@ struct Budget(u64);
 impl Budget {
     fn read<R: Read + Seek>(&mut self, r: &mut R, e: &Elem) -> Res<Vec<u8>> {
         let body = read_body(r, e, self.0)?;
-        self.0 -= body.len() as u64;
+        self.0 = self.0.saturating_sub(body.len() as u64); // read_body kept it <= self.0
         Ok(body)
     }
 }
@@ -291,9 +304,9 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
                     if kids.iter().any(|k| k.id == id::TITLE) {
                         let mut kept = Vec::new();
                         for k in kids.iter().filter(|k| k.id != id::TITLE) {
-                            kept.extend_from_slice(&inner[k.start as usize..k.end() as usize]);
+                            kept.extend_from_slice(whole_of(inner, k)?);
                         }
-                        item.pieces = vec![Piece::Bytes(ebml::master_bytes(id::INFO, &kept, crc))];
+                        item.pieces = vec![Piece::Bytes(ebml::master_bytes(id::INFO, &kept, crc)?)];
                     }
                 }
             }
@@ -304,7 +317,7 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
                 item.kind = Kind::Cluster;
                 if e.unknown_size {
                     let mut head = ebml::id_bytes(id::CLUSTER);
-                    ebml::put_size(&mut head, e.size, 8);
+                    ebml::put_size(&mut head, e.size, 8)?;
                     item.pieces = vec![
                         Piece::Bytes(head),
                         Piece::Src {
@@ -347,15 +360,15 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
                 Some(home) => append_to = Some((home, new_tag)),
                 None => new_elements.push(Item::bytes(
                     Kind::Tags,
-                    ebml::element_bytes(id::TAGS, &new_tag),
+                    ebml::element_bytes(id::TAGS, &new_tag)?,
                 )),
             }
         }
-        for (i, body) in bodies.iter().enumerate() {
+        for ((i, body), (idx, _, _)) in bodies.iter().enumerate().zip(&tags_items) {
             let tgt = target.filter(|t| t.0 == i).map(|t| t.1);
             let app = append_to.as_ref().filter(|a| a.0 == i).map(|a| a.1.clone());
             if let Some(new) = tags::edit_tags_body(body, &edit.tags, tgt, app)? {
-                fit(&mut items, tags_items[i].0, vec![Piece::Bytes(new)], slack);
+                fit(&mut items, *idx, vec![Piece::Bytes(new)], slack)?;
             }
         }
     }
@@ -401,16 +414,17 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
             match att_item {
                 Some((idx, e)) if children.is_empty() => {
                     // Nothing left: keep the layout by turning the element into a Void.
-                    items[idx].kind = Kind::Other(id::VOID);
-                    items[idx].pieces = vec![Piece::Bytes(void_bytes(e.total()))];
+                    let it = item_mut(&mut items, idx)?;
+                    it.kind = Kind::Other(id::VOID);
+                    it.pieces = vec![Piece::Bytes(void_bytes(e.total())?)];
                 }
                 Some((idx, _)) => {
                     let pieces = assemble_master(&mut rd, id::ATTACHMENTS, children, has_crc)?;
-                    fit(&mut items, idx, pieces, slack);
+                    fit(&mut items, idx, pieces, slack)?;
                 }
                 None => {
                     let mut pieces = assemble_master(&mut rd, id::ATTACHMENTS, children, false)?;
-                    pieces.push(Piece::Bytes(void_bytes(slack)));
+                    pieces.push(Piece::Bytes(void_bytes(slack)?));
                     new_elements.insert(
                         0,
                         Item {
@@ -426,40 +440,41 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
     items.retain(|i| !i.pieces.is_empty() || i.kind == Kind::SeekHead);
     for it in &mut new_elements {
         if it.kind == Kind::Tags {
-            it.pieces.push(Piece::Bytes(void_bytes(slack)));
+            it.pieces.push(Piece::Bytes(void_bytes(slack)?));
         }
     }
     if !new_elements.is_empty() {
-        let at = items
-            .iter()
-            .position(|i| i.kind == Kind::Cluster)
-            .unwrap_or(items.len());
-        for (k, it) in new_elements.into_iter().enumerate() {
-            items.insert(at + k, it);
+        // in front of the first Cluster, or last when there is none
+        let mut pending = Some(new_elements);
+        let mut with_new = Vec::with_capacity(items.len());
+        for it in items {
+            if it.kind == Kind::Cluster
+                && let Some(n) = pending.take()
+            {
+                with_new.extend(n);
+            }
+            with_new.push(it);
         }
+        with_new.extend(pending.into_iter().flatten());
+        items = with_new;
     }
 
     // ---- 4. Cues: sizes do not depend on positions, so build once to size the layout
-    let mut cue_bodies: Vec<(usize, Vec<u8>)> = Vec::new();
-    for (i, it) in items.iter_mut().enumerate() {
-        if it.kind != Kind::Cues {
-            continue;
-        }
-        let e = it
-            .src
-            .ok_or_else(|| bad("internal: Cues without a source"))?;
+    let mut cue_bodies: Vec<Vec<u8>> = Vec::new();
+    for it in items.iter_mut().filter(|it| it.kind == Kind::Cues) {
+        let e = it.src.ok_or_else(|| internal("Cues without a source"))?;
         let body = budget.read(&mut rd, &e)?;
         it.pieces = vec![Piece::Bytes(remap_cues(&body, &|v| v)?)];
-        cue_bodies.push((i, body));
+        cue_bodies.push(body);
     }
 
     // ---- 5. SeekHead shape, then positions
     // The size of the SeekHead depends only on how many elements it lists, so fit it
     // (and fold the Voids behind it into its padding) before any position is known.
-    let indexed_of = |items: &[Item]| -> Vec<usize> {
-        (0..items.len())
-            .filter(|&i| {
-                let it = &items[i];
+    let indexed_of = |items: &[Item]| -> Vec<bool> {
+        items
+            .iter()
+            .map(|it| {
                 it.kind != Kind::SeekHead
                     && !is_void(it)
                     && (always_indexed(it.kind)
@@ -469,38 +484,43 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
             })
             .collect()
     };
+    let shape_of = |items: &[Item], flags: &[bool], starts: Option<&[u64]>| -> Vec<(u32, u64)> {
+        items
+            .iter()
+            .zip(flags)
+            .enumerate()
+            .filter(|(_, (_, f))| **f)
+            .map(|(i, (it, _))| {
+                (
+                    seek_id(it),
+                    starts.and_then(|s| s.get(i)).copied().unwrap_or(0),
+                )
+            })
+            .collect()
+    };
     let slot = items
         .iter()
         .position(|i| i.kind == Kind::SeekHead)
-        .ok_or_else(|| bad("internal: no SeekHead slot"))?;
-    let shape: Vec<(u32, u64)> = indexed_of(&items)
-        .iter()
-        .map(|&i| (seek_id(&items[i]), 0))
-        .collect();
-    fit(
-        &mut items,
-        slot,
-        vec![Piece::Bytes(seekhead_bytes(&shape))],
-        slack,
-    );
+        .ok_or_else(|| internal("no SeekHead slot"))?;
+    let shape = shape_of(&items, &indexed_of(&items), None);
+    let shape_bytes = seekhead_bytes(&shape)?;
+    let shape_len = shape_bytes.len();
+    fit(&mut items, slot, vec![Piece::Bytes(shape_bytes)], slack)?;
     items.retain(|i| !i.pieces.is_empty());
     let slot = items
         .iter()
         .position(|i| i.kind == Kind::SeekHead)
-        .ok_or_else(|| bad("internal: no SeekHead slot"))?;
+        .ok_or_else(|| internal("no SeekHead slot"))?;
     let indexed = indexed_of(&items);
-    debug_assert_eq!(indexed.len(), shape.len());
 
-    let starts: Vec<u64> = items
-        .iter()
-        .scan(0u64, |pos, it| {
-            let s = *pos;
-            *pos += it.len();
-            Some(s)
-        })
-        .collect();
-    let total: u64 = items.iter().map(Item::len).sum();
-    if total >= (1u64 << 56) - 1 {
+    let mut starts = Vec::with_capacity(items.len());
+    let mut total = 0u64;
+    for it in &items {
+        starts.push(total);
+        total = add(total, it.len()?)?;
+    }
+    // The largest size an 8-byte size field holds (2^56 - 2).
+    if total >= 0x00FF_FFFF_FFFF_FFFF {
         return Err(bad("Segment too large"));
     }
     let cmap = ClusterMap {
@@ -508,32 +528,46 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
             .iter()
             .zip(&starts)
             .filter(|(it, _)| it.kind == Kind::Cluster)
-            .filter_map(|(it, new)| it.src.map(|e| (e.start - lay.data_start, e.total(), *new)))
+            .filter_map(|(it, new)| {
+                it.src
+                    .map(|e| (e.start.saturating_sub(lay.data_start), e.total(), *new))
+            })
             .collect(),
     };
-    let cue_slots: Vec<usize> = (0..items.len())
-        .filter(|&i| items[i].kind == Kind::Cues)
+    let cue_items: Vec<&mut Item> = items
+        .iter_mut()
+        .filter(|it| it.kind == Kind::Cues)
         .collect();
-    if cue_slots.len() != cue_bodies.len() {
-        return Err(bad("internal: lost a Cues element"));
+    if cue_items.len() != cue_bodies.len() {
+        return Err(internal("lost a Cues element"));
     }
-    for (&i, (_, body)) in cue_slots.iter().zip(&cue_bodies) {
+    for (it, body) in cue_items.into_iter().zip(&cue_bodies) {
         let bytes = remap_cues(body, &|v| cmap.map(v))?;
-        debug_assert_eq!(bytes.len() as u64, items[i].len());
-        items[i].pieces = vec![Piece::Bytes(bytes)];
+        if bytes.len() as u64 != it.len()? {
+            return Err(internal("Cues changed size when re-pointed"));
+        }
+        it.pieces = vec![Piece::Bytes(bytes)];
     }
-    let entries: Vec<(u32, u64)> = indexed
-        .iter()
-        .map(|&i| (seek_id(&items[i]), starts[i]))
-        .collect();
-    let sk = seekhead_bytes(&entries);
-    debug_assert_eq!(sk.len() as u64, shape_len(&shape));
-    items[slot].pieces[0] = Piece::Bytes(sk);
-    debug_assert_eq!(items.iter().map(Item::len).sum::<u64>(), total);
+    let entries = shape_of(&items, &indexed, Some(&starts));
+    let sk = seekhead_bytes(&entries)?;
+    if entries.len() != shape.len() || sk.len() != shape_len {
+        return Err(internal("SeekHead changed shape"));
+    }
+    match item_mut(&mut items, slot)?.pieces.first_mut() {
+        Some(p) => *p = Piece::Bytes(sk),
+        None => return Err(internal("empty SeekHead item")),
+    }
+    let mut check = 0u64;
+    for it in &items {
+        check = add(check, it.len()?)?;
+    }
+    if check != total {
+        return Err(internal("layout changed size"));
+    }
 
     // ---- 6. the output as one run of pieces; does every unchanged piece stay where it was?
     let mut seg_head = ebml::id_bytes(id::SEGMENT);
-    ebml::put_size(&mut seg_head, total, 8);
+    ebml::put_size(&mut seg_head, total, 8)?;
     let mut flat: Vec<Piece> = vec![
         Piece::Src {
             start: 0,
@@ -547,7 +581,7 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
     if lay.data_end < lay.file_len {
         flat.push(Piece::Src {
             start: lay.data_end,
-            len: lay.file_len - lay.data_end,
+            len: lay.file_len.saturating_sub(lay.data_end),
         });
     }
     Plan::new(flat, lay.file_len)
@@ -556,9 +590,5 @@ pub(crate) fn plan<R: Read + Seek>(src: &mut R, edit: &Edit, opts: &Options) -> 
 /// The `FileUID` of an encoded `AttachedFile` element.
 fn new_uid(element: &[u8]) -> Option<u64> {
     let e = scan_slice(element).ok()?.into_iter().next()?;
-    ebml::find_child(body_of(element, &e), id::FILE_UID).map(ebml::read_uint)
-}
-
-fn shape_len(shape: &[(u32, u64)]) -> u64 {
-    seekhead_bytes(shape).len() as u64
+    ebml::find_child(body_of(element, &e).ok()?, id::FILE_UID).map(ebml::read_uint)
 }

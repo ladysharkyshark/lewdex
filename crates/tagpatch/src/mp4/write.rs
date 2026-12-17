@@ -22,36 +22,37 @@ use std::io::{Read, Seek, SeekFrom};
 
 use super::{BoxInfo, Data, Edit, Op, Options};
 use crate::plan::{Piece, Plan};
-use crate::{Error, MAX_CHILDREN, MAX_PADDING, Result, malformed as parse_err, unsupported};
+use crate::{
+    Error, MAX_CHILDREN, MAX_PADDING, Result, internal, malformed as parse_err, unsupported,
+};
 
 // ------------------------------------------------------------------ boxes
 
 pub(super) fn top_level<R: Read + Seek + ?Sized>(f: &mut R, len: u64) -> Result<Vec<BoxInfo>> {
     let mut out = Vec::new();
     let mut pos = 0u64;
-    while len - pos >= 8 {
+    // `pos <= len` throughout: it only advances to the end of a box that ends
+    // inside the file.
+    while len.saturating_sub(pos) >= 8 {
+        let left = len.saturating_sub(pos);
         f.seek(SeekFrom::Start(pos))?;
         let mut h = [0u8; 16];
-        let n = (len - pos).min(16) as usize;
-        f.read_exact(&mut h[..n])?;
-        let typ = [h[4], h[5], h[6], h[7]];
-        let (hdr, mut size) = match u32::from_be_bytes([h[0], h[1], h[2], h[3]]) {
-            0 => (8, len - pos),
-            1 if n >= 16 => (
-                16,
-                u64::from_be_bytes(h[8..16].try_into().expect("8 bytes")),
-            ),
+        let n = usize::try_from(left.min(16)).unwrap_or(16);
+        f.read_exact(h.get_mut(..n).unwrap_or_default())?;
+        let [s0, s1, s2, s3, t0, t1, t2, t3, large @ ..] = h;
+        let typ = [t0, t1, t2, t3];
+        let (hdr, mut size) = match u32::from_be_bytes([s0, s1, s2, s3]) {
+            0 => (8, left),
+            1 if n >= 16 => (16, u64::from_be_bytes(large)),
             1 => return Err(parse_err("truncated box header")),
             s => (8, u64::from(s)),
         };
         if size < hdr {
             return Err(parse_err("box smaller than its own header"));
         }
-        // `size` comes from the file: a 64-bit size near u64::MAX must not wrap
-        // around and send the walk backwards.
-        if pos.checked_add(size).is_none_or(|end| end > len) {
+        if size > left {
             if typ == *b"mdat" {
-                size = len - pos; // a truncated download: keep what is there
+                size = left; // a truncated download: keep what is there
             } else {
                 return Err(parse_err(format!(
                     "{} box runs past the end of the file",
@@ -68,9 +69,34 @@ pub(super) fn top_level<R: Read + Seek + ?Sized>(f: &mut R, len: u64) -> Result<
             size,
             typ,
         });
-        pos += size;
+        pos = pos.saturating_add(size);
     }
     Ok(out)
+}
+
+// ------------------------------------------------------------------ bytes
+
+/// `buf[from..to]`, or an error when the range is not inside `buf`.
+fn sl(buf: &[u8], from: usize, to: usize) -> Result<&[u8]> {
+    buf.get(from..to)
+        .ok_or_else(|| parse_err("box runs outside its parent"))
+}
+
+fn chunk<const N: usize>(buf: &[u8], at: usize) -> Result<[u8; N]> {
+    buf.get(at..)
+        .and_then(|b| b.first_chunk::<N>())
+        .copied()
+        .ok_or_else(|| parse_err("box runs outside its parent"))
+}
+
+fn chunk_mut<const N: usize>(buf: &mut [u8], at: usize) -> Result<&mut [u8; N]> {
+    buf.get_mut(at..)
+        .and_then(|b| b.first_chunk_mut::<N>())
+        .ok_or_else(|| parse_err("box runs outside its parent"))
+}
+
+fn be32(buf: &[u8], at: usize) -> Result<u32> {
+    chunk::<4>(buf, at).map(u32::from_be_bytes)
 }
 
 /// A child box inside an in-memory parent. `off` is relative to the buffer.
@@ -82,8 +108,14 @@ struct Kid {
 }
 
 impl Kid {
+    /// `kids` only makes boxes that end inside their parent, so this never
+    /// saturates.
     fn end(&self) -> usize {
-        self.off + self.size
+        self.off.saturating_add(self.size)
+    }
+    /// Where the payload starts (after the 8-byte header).
+    fn body(&self) -> usize {
+        self.off.saturating_add(8)
     }
 }
 
@@ -91,24 +123,23 @@ fn kids(buf: &[u8], from: usize, to: usize) -> Result<Vec<Kid>> {
     let mut out = Vec::new();
     let mut p = from;
     while to.saturating_sub(p) >= 8 {
-        let s = usize::try_from(u32::from_be_bytes(
-            buf[p..p + 4].try_into().expect("4 bytes"),
-        ))
-        .map_err(|_| unsupported("box too large for this platform"))?;
-        let typ = [buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7]];
+        let room = to.saturating_sub(p);
+        let s = usize::try_from(be32(buf, p)?)
+            .map_err(|_| unsupported("box too large for this platform"))?;
+        let typ = chunk::<4>(buf, p.saturating_add(4))?;
         let size = match s {
-            0 => to - p,
+            0 => room,
             1 => return Err(unsupported("64-bit box inside moov")),
             s => s,
         };
-        if size < 8 || size > to - p {
+        if size < 8 || size > room {
             return Err(parse_err("malformed box inside moov"));
         }
         if out.len() == MAX_CHILDREN {
             return Err(unsupported("too many boxes inside moov"));
         }
         out.push(Kid { off: p, size, typ });
-        p += size;
+        p = p.saturating_add(size);
     }
     Ok(out)
 }
@@ -118,8 +149,12 @@ fn first<'a>(ks: &'a [Kid], typ: &[u8; 4]) -> Option<&'a Kid> {
 }
 
 fn put_box(typ: &[u8; 4], body: &[u8]) -> Result<Vec<u8>> {
-    let size = u32::try_from(body.len() + 8).map_err(|_| unsupported("box larger than 4 GiB"))?;
-    let mut v = Vec::with_capacity(body.len() + 8);
+    let size = body
+        .len()
+        .checked_add(8)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| unsupported("box larger than 4 GiB"))?;
+    let mut v = Vec::with_capacity(body.len().saturating_add(8));
     v.extend_from_slice(&size.to_be_bytes());
     v.extend_from_slice(typ);
     v.extend_from_slice(body);
@@ -135,10 +170,10 @@ fn free_box(total: usize) -> Result<Vec<u8>> {
         .ok()
         .filter(|s| *s >= 8)
         .ok_or_else(|| Error::InvalidEdit(format!("cannot make a {total}-byte free box")))?;
-    let mut v = Vec::with_capacity(total);
-    v.extend_from_slice(&size.to_be_bytes());
-    v.extend_from_slice(b"free");
-    v.resize(total, 0);
+    let mut v = crate::zeroed(total)?;
+    let head = chunk_mut::<8>(&mut v, 0)?;
+    let [s0, s1, s2, s3] = size.to_be_bytes();
+    *head = [s0, s1, s2, s3, b'f', b'r', b'e', b'e'];
     Ok(v)
 }
 
@@ -157,10 +192,12 @@ fn item_key(ilst: &[u8], k: &Kid) -> Result<String> {
     if k.typ != *b"----" {
         return Ok(latin1(&k.typ));
     }
-    let parts = kids(ilst, k.off + 8, k.end())?;
+    let parts = kids(ilst, k.body(), k.end())?;
     let text = |t: &[u8; 4]| -> Option<String> {
         let p = first(&parts, t)?;
-        (p.size >= 12).then(|| String::from_utf8_lossy(&ilst[p.off + 12..p.end()]).into_owned())
+        // a full box: 8-byte header, 4 bytes of version/flags, then the text
+        let b = sl(ilst, p.off.checked_add(12)?, p.end()).ok()?;
+        Some(String::from_utf8_lossy(b).into_owned())
     };
     match (text(b"mean"), text(b"name")) {
         (Some(mean), Some(name)) => Ok(format!("----:{mean}:{name}")),
@@ -174,14 +211,14 @@ fn parse_items(ilst: &[u8], from: usize, to: usize) -> Result<Vec<Item>> {
         .map(|k| {
             Ok(Item {
                 key: item_key(ilst, k)?,
-                bytes: ilst[k.off..k.end()].to_vec(),
+                bytes: sl(ilst, k.off, k.end())?.to_vec(),
             })
         })
         .collect()
 }
 
 fn data_box(kind: u32, payload: &[u8]) -> Result<Vec<u8>> {
-    let mut body = Vec::with_capacity(8 + payload.len());
+    let mut body = Vec::with_capacity(payload.len().saturating_add(8));
     body.extend_from_slice(&kind.to_be_bytes());
     body.extend_from_slice(&[0; 4]); // locale
     body.extend_from_slice(payload);
@@ -220,8 +257,10 @@ fn set(items: &mut Vec<Item>, key: &str, new: Option<Vec<u8>>) {
     let at = items.iter().position(|i| i.key == key);
     items.retain(|i| i.key != key);
     if let Some(bytes) = new {
+        // Everything in front of the first match survives the `retain`, so
+        // `at <= items.len()`; `min` keeps `insert` in bounds regardless.
         items.insert(
-            at.unwrap_or(items.len()),
+            at.unwrap_or(items.len()).min(items.len()),
             Item {
                 key: key.to_owned(),
                 bytes,
@@ -270,7 +309,7 @@ fn shift_offsets(buf: &mut [u8], moov_end: u64, d: i64) -> Result<()> {
         for k in kids(buf, from, to)? {
             if let Some(next) = PATH.get(depth) {
                 if k.typ == **next {
-                    walk(buf, k.off + 8, k.end(), depth + 1, moov_end, d)?;
+                    walk(buf, k.body(), k.end(), depth.saturating_add(1), moov_end, d)?;
                 }
                 continue;
             }
@@ -286,25 +325,24 @@ fn shift_offsets(buf: &mut [u8], moov_end: u64, d: i64) -> Result<()> {
 
 fn shift_table(buf: &mut [u8], k: Kid, moov_end: u64, d: i64) -> Result<()> {
     let wide = k.typ == *b"co64";
-    let w = if wide { 8 } else { 4 };
+    let w: usize = if wide { 8 } else { 4 };
     if k.size < 16 {
         return Err(parse_err("short chunk offset table"));
     }
-    let n = usize::try_from(u32::from_be_bytes(
-        buf[k.off + 12..k.off + 16].try_into().expect("4 bytes"),
-    ))
-    .map_err(|_| unsupported("chunk offset table too large for this platform"))?;
-    if 16usize.saturating_add(n.saturating_mul(w)) > k.size {
-        return Err(parse_err("chunk offset table runs past its box"));
-    }
-    for i in 0..n {
-        let at = k.off + 16 + i * w;
-        let v = if wide {
-            u64::from_be_bytes(buf[at..at + 8].try_into().expect("8 bytes"))
-        } else {
-            u64::from(u32::from_be_bytes(
-                buf[at..at + 4].try_into().expect("4 bytes"),
-            ))
+    let n = usize::try_from(be32(buf, k.off.saturating_add(12))?)
+        .map_err(|_| unsupported("chunk offset table too large for this platform"))?;
+    let table_end = n
+        .checked_mul(w)
+        .and_then(|t| t.checked_add(16))
+        .filter(|e| *e <= k.size)
+        .ok_or_else(|| parse_err("chunk offset table runs past its box"))?;
+    let table = buf
+        .get_mut(k.off.saturating_add(16)..k.off.saturating_add(table_end))
+        .ok_or_else(|| parse_err("chunk offset table runs past its box"))?;
+    for entry in table.chunks_exact_mut(w) {
+        let v = match &*entry {
+            [a, b, c, e] => u64::from(u32::from_be_bytes([*a, *b, *c, *e])),
+            _ => u64::from_be_bytes(chunk::<8>(entry, 0)?),
         };
         if v < moov_end {
             continue;
@@ -313,11 +351,11 @@ fn shift_table(buf: &mut [u8], k: Kid, moov_end: u64, d: i64) -> Result<()> {
             .checked_add_signed(d)
             .ok_or_else(|| parse_err("chunk offset out of range"))?;
         if wide {
-            buf[at..at + 8].copy_from_slice(&nv.to_be_bytes());
+            entry.copy_from_slice(&nv.to_be_bytes());
         } else {
             let nv = u32::try_from(nv)
                 .map_err(|_| unsupported("the new chunk offsets need a co64 table"))?;
-            buf[at..at + 4].copy_from_slice(&nv.to_be_bytes());
+            entry.copy_from_slice(&nv.to_be_bytes());
         }
     }
     Ok(())
@@ -332,14 +370,23 @@ fn splice(
     insert: &[u8],
     ancestors: &[usize],
 ) -> Result<()> {
-    let delta = insert.len() as i64 - remove as i64;
-    buf.splice(at..at + remove, insert.iter().copied());
+    let delta = i64::try_from(insert.len())
+        .ok()
+        .zip(i64::try_from(remove).ok())
+        .and_then(|(i, r)| i.checked_sub(r))
+        .ok_or_else(|| unsupported("moov would exceed 4 GiB"))?;
+    let end = at
+        .checked_add(remove)
+        .filter(|e| *e <= buf.len())
+        .ok_or_else(|| internal("splice outside moov"))?;
+    buf.splice(at..end, insert.iter().copied());
     for &a in ancestors {
-        let old = i64::from(u32::from_be_bytes(
-            buf[a..a + 4].try_into().expect("4 bytes"),
-        ));
-        let new = u32::try_from(old + delta).map_err(|_| unsupported("moov would exceed 4 GiB"))?;
-        buf[a..a + 4].copy_from_slice(&new.to_be_bytes());
+        let field = chunk_mut::<4>(buf, a)?;
+        let new = i64::from(u32::from_be_bytes(*field))
+            .checked_add(delta)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| unsupported("moov would exceed 4 GiB"))?;
+        *field = new.to_be_bytes();
     }
     Ok(())
 }
@@ -363,11 +410,12 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
     let max_keep = usize::try_from(opts.max_padding).unwrap_or(usize::MAX);
     let len = f.seek(SeekFrom::End(0))?;
     let tops = top_level(f, len)?;
-    let moov_i = tops
+    let (moov_i, moov) = tops
         .iter()
-        .position(|b| b.typ == *b"moov")
+        .copied()
+        .enumerate()
+        .find(|(_, b)| b.typ == *b"moov")
         .ok_or_else(|| parse_err("no moov box"))?;
-    let moov = tops[moov_i];
     if moov.header_len != 8 {
         return Err(unsupported("moov with a 64-bit size"));
     }
@@ -378,7 +426,7 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
 
     let moov_len =
         usize::try_from(moov.size).map_err(|_| unsupported("moov box is too large to edit"))?;
-    let mut buf = vec![0u8; moov_len];
+    let mut buf = crate::zeroed(moov_len)?;
     f.seek(SeekFrom::Start(moov.start))?;
     f.read_exact(&mut buf)?;
 
@@ -386,7 +434,7 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
     let moov_kids = kids(&buf, 8, buf.len())?;
     let udta = first(&moov_kids, b"udta").copied();
     let udta_kids = match &udta {
-        Some(u) => kids(&buf, u.off + 8, u.end())?,
+        Some(u) => kids(&buf, u.body(), u.end())?,
         None => Vec::new(),
     };
     let meta = first(&udta_kids, b"meta").copied();
@@ -395,12 +443,12 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
             if m.size < 12 {
                 return Err(parse_err("meta box too short for its version/flags"));
             }
-            if buf.get(m.off + 8..m.off + 12) != Some(&[0, 0, 0, 0]) {
+            if chunk::<4>(&buf, m.body())? != [0, 0, 0, 0] {
                 return Err(unsupported(
                     "meta box without version/flags (QuickTime style)",
                 ));
             }
-            kids(&buf, m.off + 12, m.end())?
+            kids(&buf, m.body().saturating_add(4), m.end())?
         }
         None => Vec::new(),
     };
@@ -408,7 +456,7 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
 
     // ---- new items
     let mut items = match &ilst {
-        Some(i) => parse_items(&buf, i.off + 8, i.end())?,
+        Some(i) => parse_items(&buf, i.body(), i.end())?,
         None => Vec::new(),
     };
     apply(&mut items, edit)?;
@@ -416,9 +464,10 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
     let new_ilst = put_box(b"ilst", &ilst_body)?;
 
     // ---- how it fits: replace ilst (+ the padding behind it) in place when possible
+    // `meta` is only looked for inside `udta`, so a `meta` implies a `udta`.
     let (at, remove, wrap_in, ancestors): (usize, usize, Wrap, Vec<usize>) =
         match (&udta, &meta, &ilst) {
-            (_, Some(m), Some(i)) => {
+            (Some(u), Some(m), Some(i)) => {
                 let mut end = i.end();
                 for k in meta_kids.iter().filter(|k| k.off >= i.end()) {
                     if k.off == end && (k.typ == *b"free" || k.typ == *b"skip") {
@@ -429,28 +478,21 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
                 }
                 (
                     i.off,
-                    end - i.off,
+                    end.saturating_sub(i.off),
                     Wrap::None,
-                    vec![0, udta.expect("udta").off, m.off],
+                    vec![0, u.off, m.off],
                 )
             }
-            (_, Some(m), None) => (
-                m.end(),
-                0,
-                Wrap::None,
-                vec![0, udta.expect("udta").off, m.off],
-            ),
+            (Some(u), Some(m), None) => (m.end(), 0, Wrap::None, vec![0, u.off, m.off]),
             (Some(u), None, _) => (u.end(), 0, Wrap::Meta, vec![0, u.off]),
-            (None, _, _) => (moov.size as usize, 0, Wrap::Udta, vec![0]),
+            (None, _, _) => (moov_len, 0, Wrap::Udta, vec![0]),
         };
-    let neutral = remove as i64 - new_ilst.len() as i64;
-    let fits = remove > 0 && (neutral == 0 || neutral >= 8);
-    let pad = if fits && !(moov_last && neutral as usize > max_keep) {
-        neutral as usize
-    } else if moov_last {
-        0
-    } else {
-        slack
+    // Bytes left over when the new ilst replaces the old one (+ its padding).
+    let neutral = remove.checked_sub(new_ilst.len());
+    let pad = match neutral {
+        Some(n) if remove > 0 && (n == 0 || n >= 8) && !(moov_last && n > max_keep) => n,
+        _ if moov_last => 0,
+        _ => slack,
     };
     let mut region = new_ilst;
     region.extend(free_box(pad)?);
@@ -459,11 +501,16 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
         Wrap::Meta => wrap_meta(&region)?,
         Wrap::Udta => put_box(b"udta", &wrap_meta(&region)?)?,
     };
-    let d = insert.len() as i64 - remove as i64;
+    let d = i64::try_from(insert.len())
+        .ok()
+        .zip(i64::try_from(remove).ok())
+        .and_then(|(i, r)| i.checked_sub(r))
+        .ok_or_else(|| unsupported("moov would exceed 4 GiB"))?;
 
     // ---- moving the data behind moov: fix chunk offsets, refuse layouts we cannot fix
     if d != 0 && !moov_last {
-        if let Some(bad) = tops[moov_i + 1..].iter().find(|b| !movable(&b.typ)) {
+        let behind = tops.get(moov_i.saturating_add(1)..).unwrap_or_default();
+        if let Some(bad) = behind.iter().find(|b| !movable(&b.typ)) {
             return Err(unsupported(format!(
                 "cannot grow moov in a file with a {} box behind it",
                 String::from_utf8_lossy(&bad.typ)
@@ -472,7 +519,9 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
         shift_offsets(&mut buf, moov.end(), d)?;
     }
     splice(&mut buf, at, remove, &insert, &ancestors)?;
-    debug_assert_eq!(buf.len() as i64, moov.size as i64 + d);
+    if u32::try_from(buf.len()).ok() != chunk::<4>(&buf, 0).ok().map(u32::from_be_bytes) {
+        return Err(internal("moov size field does not match its contents"));
+    }
 
     // ---- the output: everything before moov, the new moov, everything after it
     Plan::new(
@@ -484,7 +533,7 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
             Piece::Bytes(buf),
             Piece::Src {
                 start: moov.end(),
-                len: len - moov.end(),
+                len: len.saturating_sub(moov.end()),
             },
         ],
         len,

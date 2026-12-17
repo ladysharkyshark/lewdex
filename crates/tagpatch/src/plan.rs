@@ -2,7 +2,7 @@
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-use crate::{Error, Result};
+use crate::{Error, Result, add};
 
 /// A run of output bytes: either literal, or copied verbatim from the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,8 +20,9 @@ impl Piece {
     }
 }
 
-pub(crate) fn pieces_len(p: &[Piece]) -> u64 {
-    p.iter().map(Piece::len).sum()
+/// Total length of `p`; fails if it does not fit in a u64.
+pub(crate) fn pieces_len(p: &[Piece]) -> Result<u64> {
+    p.iter().try_fold(0u64, |acc, x| add(acc, x.len()))
 }
 
 /// Buffer size for streaming source ranges.
@@ -43,9 +44,13 @@ pub(crate) fn for_each_chunk<R: Read + Seek + ?Sized>(
     let mut left = len;
     while left > 0 {
         let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        src.read_exact(&mut buf[..n])?;
-        f(&buf[..n])?;
-        left -= n as u64;
+        // `n <= buf.len()`, so this always finds the slice.
+        let chunk = buf
+            .get_mut(..n)
+            .ok_or_else(|| io::Error::other("chunk size"))?;
+        src.read_exact(chunk)?;
+        f(chunk)?;
+        left = left.saturating_sub(n as u64);
     }
     Ok(())
 }
@@ -68,6 +73,8 @@ impl Plan {
     /// `Src` pieces refer to. Fails with [`Error::InvalidEdit`] if a source
     /// range does not lie inside the source, or the output length overflows.
     pub fn new(pieces: Vec<Piece>, src_len: u64) -> Result<Plan> {
+        // From here on the output length fits in a u64, which is what lets
+        // `len`, `is_in_place` and `patches` use plain (saturating) sums.
         let mut total = 0u64;
         for p in &pieces {
             if let Piece::Src { start, len } = p
@@ -85,10 +92,11 @@ impl Plan {
         for p in pieces.into_iter().filter(|p| p.len() > 0) {
             match (out.last_mut(), p) {
                 (Some(Piece::Bytes(prev)), Piece::Bytes(b)) => prev.extend_from_slice(&b),
+                // Both ranges were checked to lie inside the source above.
                 (Some(Piece::Src { start, len }), Piece::Src { start: s, len: l })
-                    if *start + *len == s =>
+                    if start.saturating_add(*len) == s =>
                 {
-                    *len += l;
+                    *len = len.saturating_add(l);
                 }
                 (_, p) => out.push(p),
             }
@@ -105,7 +113,10 @@ impl Plan {
 
     /// Length of the output.
     pub fn len(&self) -> u64 {
-        pieces_len(&self.pieces)
+        // `new` checked that this sum fits.
+        self.pieces
+            .iter()
+            .fold(0u64, |a, p| a.saturating_add(p.len()))
     }
 
     /// Length of the source the plan was made from.
@@ -124,7 +135,7 @@ impl Plan {
             {
                 return false;
             }
-            at += p.len();
+            at = at.saturating_add(p.len());
         }
         true
     }
@@ -135,7 +146,7 @@ impl Plan {
             .iter()
             .scan(0u64, |at, p| {
                 let off = *at;
-                *at += p.len();
+                *at = at.saturating_add(p.len());
                 Some((off, p))
             })
             .filter_map(|(off, p)| match p {

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use mkv_element::io::blocking_impl::WriteTo;
 use mkv_element::prelude::*;
 
-use super::ebml::{self, bad, body_of, id, scan_slice};
+use super::ebml::{self, bad, body_of, id, scan_slice, whole_of};
 use crate::Result as Res;
 
 /// The `TargetTypeValue` we write to (ALBUM / MOVIE / EPISODE level).
@@ -38,13 +38,13 @@ impl Target {
 fn parse_target(tag_body: &[u8]) -> Option<Target> {
     let kids = scan_slice(tag_body).ok()?;
     let t = kids.iter().find(|e| e.id == id::TARGETS)?;
-    let tb = body_of(tag_body, t);
+    let tb = body_of(tag_body, t).ok()?;
     let mut out = Target {
         level: WRITE_LEVEL,
         ..Target::default()
     };
     for e in scan_slice(tb).ok()? {
-        let b = body_of(tb, &e);
+        let b = body_of(tb, &e).ok()?;
         match e.id {
             id::TARGET_TYPE_VALUE => out.level = ebml::read_uint(b),
             id::TAG_TRACK_UID => out.track_uids.push(ebml::read_uint(b)),
@@ -65,7 +65,7 @@ fn simple_tags(tag_body: &[u8]) -> Simple {
     kids.iter()
         .filter(|e| e.id == id::SIMPLE_TAG)
         .filter_map(|e| {
-            let sb = body_of(tag_body, e);
+            let sb = body_of(tag_body, e).ok()?;
             let name = ebml::read_text(ebml::find_child(sb, id::TAG_NAME)?);
             let value = ebml::find_child(sb, id::TAG_STRING).map(ebml::read_text);
             Some((name.to_uppercase(), value))
@@ -90,7 +90,7 @@ impl TagsRead {
         let (_, body) = ebml::strip_crc(body);
         let Ok(kids) = scan_slice(body) else { return };
         for k in kids.iter().filter(|k| k.id == id::TAG) {
-            let tb = body_of(body, k);
+            let Ok(tb) = body_of(body, k) else { continue };
             let (_, tb) = ebml::strip_crc(tb);
             let Some(target) = parse_target(tb) else {
                 continue;
@@ -151,25 +151,28 @@ struct Part {
 }
 
 fn split(body: &[u8]) -> Res<Vec<Part>> {
-    Ok(scan_slice(body)?
+    scan_slice(body)?
         .iter()
-        .map(|e| Part {
-            id: e.id,
-            bytes: body[e.start as usize..e.end() as usize].to_vec(),
+        .map(|e| {
+            Ok(Part {
+                id: e.id,
+                bytes: whole_of(body, e)?.to_vec(),
+            })
         })
-        .collect())
+        .collect()
 }
 
 fn join(parts: &[Part]) -> Vec<u8> {
     parts.iter().flat_map(|p| p.bytes.iter().copied()).collect()
 }
 
+/// The body of a part (empty if it does not parse, which `split` rules out).
 fn part_body(p: &Part) -> &[u8] {
-    let hdr = ebml::scan_slice(&p.bytes)
+    ebml::scan_slice(&p.bytes)
         .ok()
-        .and_then(|v| v.first().map(|e| e.hdr as usize))
-        .unwrap_or(0);
-    &p.bytes[hdr..]
+        .and_then(|v| v.first().copied())
+        .and_then(|e| body_of(&p.bytes, &e).ok())
+        .unwrap_or_default()
 }
 
 fn simple_name(p: &Part) -> Option<String> {
@@ -200,13 +203,10 @@ fn new_simple_tag(key: &str, value: &str) -> Res<Vec<u8>> {
 fn with_string(old: &Part, value: &str) -> Res<Part> {
     let (crc, body) = ebml::strip_crc(part_body(old));
     let kids = split(body)?;
-    let current = kids.iter().find(|k| k.id == id::TAG_STRING).map(|k| {
-        let hdr = ebml::scan_slice(&k.bytes)
-            .ok()
-            .and_then(|v| v.first().map(|e| e.hdr as usize))
-            .unwrap_or(0);
-        ebml::read_text(&k.bytes[hdr..])
-    });
+    let current = kids
+        .iter()
+        .find(|k| k.id == id::TAG_STRING)
+        .map(|k| ebml::read_text(part_body(k)));
     let has_binary = kids.iter().any(|k| k.id == id::TAG_BINARY);
     if current.as_deref() == Some(value) && !has_binary {
         return Ok(Part {
@@ -239,21 +239,30 @@ fn with_string(old: &Part, value: &str) -> Res<Part> {
     }
     Ok(Part {
         id: old.id,
-        bytes: ebml::master_bytes(id::SIMPLE_TAG, &out, crc),
+        bytes: ebml::master_bytes(id::SIMPLE_TAG, &out, crc)?,
     })
 }
 
 /// Sets `key` to `values` (replacing, in place, the existing top-level SimpleTags
 /// of that name) or removes it (`values == None`).
 fn set_key(parts: &mut Vec<Part>, key: &str, values: Option<&[String]>) -> Res<()> {
-    let existing: Vec<usize> = (0..parts.len())
-        .filter(|&i| simple_name(&parts[i]).as_deref() == Some(key))
+    let old = std::mem::take(parts);
+    // One pass to name every part: a tag made of a million SimpleTags of one
+    // name must not make this quadratic.
+    let matches: Vec<bool> = old
+        .iter()
+        .map(|p| simple_name(p).as_deref() == Some(key))
         .collect();
     let mut replacement: Vec<Part> = Vec::new();
     if let Some(values) = values {
-        for (i, v) in values.iter().enumerate() {
-            replacement.push(match existing.get(i) {
-                Some(&at) => with_string(&parts[at], v)?,
+        let mut existing = old
+            .iter()
+            .zip(&matches)
+            .filter(|(_, m)| **m)
+            .map(|(p, _)| p);
+        for v in values {
+            replacement.push(match existing.next() {
+                Some(p) => with_string(p, v)?,
                 None => Part {
                     id: id::SIMPLE_TAG,
                     bytes: new_simple_tag(key, v)?,
@@ -261,24 +270,14 @@ fn set_key(parts: &mut Vec<Part>, key: &str, values: Option<&[String]>) -> Res<(
             });
         }
     }
-    let insert_at = existing.first().copied();
-    // A lookup table, not `existing.contains`: a tag made of a million
-    // SimpleTags of one name would make that quadratic.
-    let mut is_existing = vec![false; parts.len()];
-    for &i in &existing {
-        is_existing[i] = true;
-    }
-    let mut out = Vec::with_capacity(parts.len() + replacement.len());
+    // The new SimpleTags take the place of the first old one (or go last).
     let mut replacement = Some(replacement);
-    for (i, p) in std::mem::take(parts).into_iter().enumerate() {
-        if is_existing[i] {
-            if Some(i) == insert_at
-                && let Some(r) = replacement.take()
-            {
-                out.extend(r);
-            }
-        } else {
+    let mut out = Vec::with_capacity(old.len());
+    for (p, m) in old.into_iter().zip(matches) {
+        if !m {
             out.push(p);
+        } else if let Some(r) = replacement.take() {
+            out.extend(r);
         }
     }
     if let Some(r) = replacement.take() {
@@ -366,7 +365,7 @@ impl TagEdit {
         if after == before {
             return Ok(None);
         }
-        Ok(Some(ebml::master_bytes(id::TAG, &after, crc)))
+        Ok(Some(ebml::master_bytes(id::TAG, &after, crc)?))
     }
 
     /// A brand new level-50 `Tag` holding the writes that set values.
@@ -401,7 +400,9 @@ pub(crate) fn find_target_tag(tags_body: &[u8]) -> Option<usize> {
     let kids = scan_slice(body).ok()?;
     kids.iter().position(|k| {
         k.id == id::TAG
-            && parse_target(ebml::strip_crc(body_of(body, k)).1)
+            && body_of(body, k)
+                .ok()
+                .and_then(|b| parse_target(ebml::strip_crc(b).1))
                 .is_some_and(|t| t.is_global() && t.level == WRITE_LEVEL)
     })
 }
@@ -416,12 +417,12 @@ pub(crate) fn edit_tags_body(
 ) -> Res<Option<Vec<u8>>> {
     let (crc, body) = ebml::strip_crc(tags_body);
     let kids = scan_slice(body)?;
-    let mut out = Vec::with_capacity(body.len() + 256);
+    let mut out = Vec::with_capacity(body.len().saturating_add(256));
     let mut changed = false;
     for (i, k) in kids.iter().enumerate() {
-        let whole = &body[k.start as usize..k.end() as usize];
+        let whole = whole_of(body, k)?;
         if k.id == id::TAG
-            && let Some(new) = edit.edit_tag(body_of(body, k), Some(i) == target)?
+            && let Some(new) = edit.edit_tag(body_of(body, k)?, Some(i) == target)?
         {
             out.extend_from_slice(&new);
             changed = true;
@@ -433,7 +434,10 @@ pub(crate) fn edit_tags_body(
         out.extend_from_slice(&a);
         changed = true;
     }
-    Ok(changed.then(|| ebml::master_bytes(id::TAGS, &out, crc)))
+    if !changed {
+        return Ok(None);
+    }
+    Ok(Some(ebml::master_bytes(id::TAGS, &out, crc)?))
 }
 
 #[cfg(test)]
@@ -498,7 +502,9 @@ mod tests {
             ..Tag::default()
         })
         .unwrap();
-        let body = ebml::body_of(&t, &scan_slice(&t).unwrap()[0]).to_vec();
+        let body = ebml::body_of(&t, &scan_slice(&t).unwrap()[0])
+            .unwrap()
+            .to_vec();
         let new = edit("TITLE", Some(vec!["new"]))
             .edit_tag(&body, true)
             .unwrap()
@@ -525,7 +531,9 @@ mod tests {
         let g30 = tag(30, &[("TITLE", "b")]);
         let edit = edit("TITLE", None);
         for t in [&g50, &g30] {
-            let body = ebml::body_of(t, &scan_slice(t).unwrap()[0]).to_vec();
+            let body = ebml::body_of(t, &scan_slice(t).unwrap()[0])
+                .unwrap()
+                .to_vec();
             let new = edit.edit_tag(&body, false).unwrap().unwrap();
             assert!(!String::from_utf8_lossy(&new).contains("TITLE"));
         }
@@ -534,7 +542,9 @@ mod tests {
     #[test]
     fn unchanged_tags_are_reported_as_unchanged() {
         let g = tag(50, &[("TITLE", "same")]);
-        let body = ebml::body_of(&g, &scan_slice(&g).unwrap()[0]).to_vec();
+        let body = ebml::body_of(&g, &scan_slice(&g).unwrap()[0])
+            .unwrap()
+            .to_vec();
         assert!(
             edit("TITLE", Some(vec!["same"]))
                 .edit_tag(&body, true)
@@ -546,7 +556,9 @@ mod tests {
     #[test]
     fn multi_values_become_repeated_simple_tags() {
         let g = tag(50, &[("ACTOR", "x")]);
-        let body = ebml::body_of(&g, &scan_slice(&g).unwrap()[0]).to_vec();
+        let body = ebml::body_of(&g, &scan_slice(&g).unwrap()[0])
+            .unwrap()
+            .to_vec();
         let new = edit("ACTOR", Some(vec!["a", "b", "c"]))
             .edit_tag(&body, true)
             .unwrap()

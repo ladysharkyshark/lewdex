@@ -25,24 +25,25 @@ pub fn header_boxes<R: Read + Seek + ?Sized>(
     let len = file.seek(SeekFrom::End(0))?;
     let mut ftyp = Vec::new();
     let mut pos = 0u64;
-    while len - pos >= 8 {
+    // `pos < len` after the first box: it only advances to an end inside the file.
+    while len.saturating_sub(pos) >= 8 {
         file.seek(SeekFrom::Start(pos))?;
-        let mut head = [0u8; 16];
-        file.read_exact(&mut head[..8])?;
-        let mut size = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
-        let name = [head[4], head[5], head[6], head[7]];
+        let mut head = [0u8; 8];
+        file.read_exact(&mut head)?;
+        let [s0, s1, s2, s3, n0, n1, n2, n3] = head;
+        let mut size = u64::from(u32::from_be_bytes([s0, s1, s2, s3]));
+        let name = [n0, n1, n2, n3];
         let mut header_len = 8u64;
         if size == 1 {
-            if len - pos < 16 {
+            if len.saturating_sub(pos) < 16 {
                 return Err(malformed(format!("truncated box header at offset {pos}")));
             }
-            file.read_exact(&mut head[8..16])?;
-            size = u64::from_be_bytes([
-                head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
-            ]);
+            let mut large = [0u8; 8];
+            file.read_exact(&mut large)?;
+            size = u64::from_be_bytes(large);
             header_len = 16;
         } else if size == 0 {
-            size = len - pos; // extends to the end of the file
+            size = len.saturating_sub(pos); // extends to the end of the file
         }
         if size < header_len {
             return Err(malformed(format!("corrupt box size at offset {pos}")));
@@ -73,7 +74,7 @@ pub fn header_boxes<R: Read + Seek + ?Sized>(
 fn read_range<R: Read + Seek + ?Sized>(file: &mut R, pos: u64, size: u64) -> Result<Vec<u8>> {
     let n = usize::try_from(size).map_err(|_| malformed("box too large for memory"))?;
     file.seek(SeekFrom::Start(pos))?;
-    let mut v = vec![0; n];
+    let mut v = crate::zeroed(n)?;
     file.read_exact(&mut v)?;
     Ok(v)
 }
@@ -86,24 +87,22 @@ pub fn children(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
         if rest.len() < 8 {
             return None;
         }
-        let size = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
-        let name = [rest[4], rest[5], rest[6], rest[7]];
-        let (hl, size) = match size {
+        let (head, after) = rest.split_first_chunk::<8>()?;
+        let [s0, s1, s2, s3, n0, n1, n2, n3] = *head;
+        let name = [n0, n1, n2, n3];
+        let (hl, size) = match u32::from_be_bytes([s0, s1, s2, s3]) {
             0 => (8, rest.len()),
-            1 if rest.len() >= 16 => {
-                let big = u64::from_be_bytes([
-                    rest[8], rest[9], rest[10], rest[11], rest[12], rest[13], rest[14], rest[15],
-                ]);
-                (16, usize::try_from(big).ok()?)
+            1 => {
+                let big = after.first_chunk::<8>()?;
+                (16, usize::try_from(u64::from_be_bytes(*big)).ok()?)
             }
-            1 => return None,
-            n => (8, n),
+            n => (8, usize::try_from(n).ok()?),
         };
-        if size < hl || size > rest.len() {
+        if size < hl {
             return None;
         }
-        let payload = &rest[hl..size];
-        rest = &rest[size..];
+        let payload = rest.get(hl..size)?;
+        rest = rest.get(size..)?;
         Some((name, payload))
     })
 }
