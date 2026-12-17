@@ -22,6 +22,7 @@ pub mod photo;
 pub mod stage;
 pub mod store;
 pub mod video;
+pub mod worker;
 
 use std::{fmt, io, path::Path};
 
