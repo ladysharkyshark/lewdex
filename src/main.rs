@@ -6,6 +6,8 @@ mod index;
 mod janitor;
 mod library;
 mod meta;
+#[expect(dead_code, reason = "the search route follows in the next commit")]
+mod search;
 mod security;
 mod tasks;
 #[cfg_attr(
