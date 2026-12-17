@@ -1,76 +1,81 @@
-// Hover playback for animated video previews. Vanilla ES2022, no dependencies.
+// Video grid thumbnails. Vanilla ES2022, no dependencies.
 //
-// Video cards carry `data-preview` pointing at /preview/<path>, an animated
-// WebP whose first frame is a poster. Browsers autoplay animated images in
-// <img>, so instead the file is decoded with WebCodecs' ImageDecoder and drawn
-// on a <canvas> over the static thumbnail: it plays from the start on every
-// hover or keyboard focus and stops when the pointer or focus leaves. Nothing
-// is fetched until a card is first hovered. Browsers without ImageDecoder get
-// an <img> that exists only while hovered.
+// A video card's `.thumb` carries `data-preview`, an animated WebP whose first
+// frame is the static thumbnail (the cover, else a frame from the middle),
+// followed by short clips. Browsers autoplay animated images in <img>, so the
+// file is decoded with WebCodecs' ImageDecoder instead and drawn on a <canvas>:
+// frame 0 as soon as its bytes arrive, the rest only while the card is
+// hovered or focused, restarting from frame 0 each time.
 //
-// /preview answers 404 while the server is still generating the file; the
-// card then keeps its static thumbnail and asks again on a later hover.
+// The download starts when the card nears the viewport and is streamed into
+// the decoder, so the still shows before the whole file is in and hovering
+// later needs no second request.
+//
+// Without ImageDecoder (or if the preview fails) the card falls back to the
+// static JPEG from `data-thumb`, with an <img> of the WebP shown only while
+// hovered.
 
-const RETRY_MS = 10_000;
-const DEFAULT_FRAME_US = 83_333; // 12 fps, the server's preview rate
-
+const FRAME_US = 83_333; // 12 fps, the server's preview rate; used if a frame has no duration
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const supported =
+  "ImageDecoder" in globalThis &&
+  ImageDecoder.isTypeSupported("image/webp").catch(() => false);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Per-thumbnail playback state. */
 class Preview {
   constructor(thumb) {
     this.thumb = thumb;
-    this.url = thumb.dataset.preview;
-    this.decoder = null; // Promise<ImageDecoder | null>
-    this.failedAt = -Infinity;
-    this.run = 0; // bumped on every start/stop; stale loops see it and exit
-    this.el = null; // the <canvas> or fallback <img>
+    this.decoder = null; // ImageDecoder once frame 0 is shown
+    this.ctx = null; // 2D context of the canvas showing the preview
+    this.poster = null; // ImageBitmap of frame 0, redrawn when playback stops
+    this.fallback = false;
+    this.run = 0; // bumped on every start/stop; a stale play loop sees it and exits
+    this.hoverImg = null;
   }
 
-  /** Puts `el` over the static image but under the VIDEO badge. */
+  /** Adds `el` above the placeholder but under the VIDEO badge. */
   mount(el) {
-    el.className = "preview";
-    el.hidden = true;
     this.thumb.insertBefore(el, this.thumb.querySelector(".badge"));
-    this.el = el;
   }
 
   async load() {
-    const res = await fetch(this.url);
-    if (!res.ok) return null;
-    const decoder = new ImageDecoder({ data: await res.arrayBuffer(), type: "image/webp" });
-    await decoder.tracks.ready;
-    if (!decoder.tracks.selectedTrack?.animated) {
-      decoder.close();
-      return null;
+    if (!(await supported)) return this.useFallback();
+    try {
+      const res = await fetch(this.thumb.dataset.preview);
+      if (!res.ok || !res.body) throw new Error(`preview: HTTP ${res.status}`);
+      this.decoder = new ImageDecoder({ data: res.body, type: "image/webp" });
+      const { image } = await this.decoder.decode({ frameIndex: 0 });
+      this.poster = await createImageBitmap(image);
+      image.close();
+      const canvas = document.createElement("canvas");
+      canvas.width = this.poster.width;
+      canvas.height = this.poster.height;
+      this.ctx = canvas.getContext("2d");
+      this.ctx.drawImage(this.poster, 0, 0);
+      this.mount(canvas);
+    } catch {
+      this.decoder?.close();
+      this.decoder = null;
+      this.useFallback();
     }
-    return decoder;
   }
 
-  getDecoder() {
-    if (this.decoder === null && performance.now() - this.failedAt >= RETRY_MS) {
-      this.decoder = this.load().catch(() => null).then((d) => {
-        if (d === null) {
-          this.decoder = null;
-          this.failedAt = performance.now();
-        }
-        return d;
-      });
-    }
-    return this.decoder ?? Promise.resolve(null);
+  useFallback() {
+    this.fallback = true;
+    const img = document.createElement("img");
+    img.alt = "";
+    img.src = this.thumb.dataset.thumb;
+    this.mount(img);
   }
 
   async start() {
     if (reducedMotion.matches) return;
     const run = ++this.run;
-    if (!("ImageDecoder" in globalThis)) return this.startImg();
-
-    const decoder = await this.getDecoder();
-    if (decoder === null || run !== this.run) return;
-    if (this.el === null) this.mount(document.createElement("canvas"));
-    const canvas = this.el;
-    const ctx = canvas.getContext("2d");
+    if (this.fallback) return this.startImg();
+    const decoder = this.decoder;
+    if (decoder === null) return; // frame 0 not shown yet
+    await decoder.completed; // whole file in, so frameCount is final
+    if (run !== this.run) return;
     const frames = decoder.tracks.selectedTrack.frameCount;
 
     let due = performance.now();
@@ -79,51 +84,56 @@ class Preview {
       try {
         ({ image } = await decoder.decode({ frameIndex: i }));
       } catch {
-        break; // corrupt frame: leave the static thumbnail showing
+        return; // corrupt frame: keep showing what is there
       }
       if (run !== this.run) {
         image.close();
-        break;
+        return;
       }
-      if (canvas.width !== image.displayWidth) canvas.width = image.displayWidth;
-      if (canvas.height !== image.displayHeight) canvas.height = image.displayHeight;
-      ctx.drawImage(image, 0, 0);
-      canvas.hidden = false;
-      due += (image.duration ?? DEFAULT_FRAME_US) / 1000;
+      this.ctx.drawImage(image, 0, 0);
+      due += (image.duration || FRAME_US) / 1000;
       image.close();
       await sleep(Math.max(0, due - performance.now()));
     }
   }
 
-  /** Fallback: the browser animates the <img> itself while it is shown. */
+  /** The browser animates this <img> itself; a fresh one restarts it. */
   startImg() {
-    this.el?.remove();
+    this.hoverImg?.remove();
     const img = document.createElement("img");
     img.alt = "";
-    img.addEventListener("load", () => {
-      if (img === this.el) img.hidden = false;
-    });
-    img.addEventListener("error", () => {
-      if (img === this.el) this.stop();
-    });
+    img.hidden = true;
+    img.addEventListener("load", () => (img.hidden = false));
+    img.addEventListener("error", () => img.remove());
+    img.src = this.thumb.dataset.preview;
     this.mount(img);
-    img.src = this.url;
+    this.hoverImg = img;
   }
 
   stop() {
     this.run++;
-    if (this.el === null) return;
-    if (this.el instanceof HTMLImageElement) {
-      this.el.remove(); // a fresh <img> next time restarts the animation
-      this.el = null;
-    } else {
-      this.el.hidden = true;
-    }
+    this.hoverImg?.remove();
+    this.hoverImg = null;
+    if (this.poster) this.ctx.drawImage(this.poster, 0, 0);
   }
 }
 
+const previews = new Map();
+const io = new IntersectionObserver(
+  (entries) => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      io.unobserve(e.target);
+      previews.get(e.target).load();
+    }
+  },
+  { rootMargin: "300px" },
+);
+
 for (const thumb of document.querySelectorAll(".thumb[data-preview]")) {
   const p = new Preview(thumb);
+  previews.set(thumb, p);
+  io.observe(thumb);
   const card = thumb.closest(".card") ?? thumb;
   card.addEventListener("pointerenter", () => p.start());
   card.addEventListener("pointerleave", () => p.stop());

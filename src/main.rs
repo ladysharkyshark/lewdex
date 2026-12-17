@@ -24,7 +24,7 @@ use tracing_subscriber::EnvFilter;
 
 use library::{AMATEUR, FileEntry, Kind, Library, PRO};
 use meta::{api::ApiState, auth::Policy, store::MetaStore};
-use thumbs::Thumbs;
+use thumbs::{Thumbs, Variant};
 
 #[derive(Clone)]
 struct AppState {
@@ -322,6 +322,15 @@ fn attachment(name: &str) -> Option<HeaderValue> {
 }
 
 async fn thumb(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
+    thumbnail(&app, rel, req, Variant::Still).await
+}
+
+/// Animated WebP grid thumbnail of a video; its first frame is the static image.
+async fn preview(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
+    thumbnail(&app, rel, req, Variant::Animated).await
+}
+
+async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) -> Response {
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
     let Some((path, kind)) = blocking(move || lib.media_file(&r)).await else {
@@ -329,41 +338,21 @@ async fn thumb(State(app): State<AppState>, Path(rel): Path<String>, req: Reques
         return not_found();
     };
     // A cover stored in the file (set through the editor) beats a generated frame.
-    let mut cached = None;
+    let mut cover = None;
     if kind == Kind::Video
         && let Ok((snapshot, _)) = app.meta.snapshot(rel.trim_matches('/'), &path).await
         && snapshot.cover.is_some()
-        && let Ok(Some((cover, _))) = app.meta.cover(rel.trim_matches('/'), &path).await
+        && let Ok(Some((c, _))) = app.meta.cover(rel.trim_matches('/'), &path).await
     {
-        cached = app.thumbs.from_cover(&path, kind, &cover.bytes).await;
+        cover = Some(c.bytes);
     }
-    let cached = match cached {
-        Some(c) => Some(c),
-        None => app.thumbs.get(&path, kind).await,
-    };
+    let mut cached = app.thumbs.get(&path, kind, variant, cover.as_deref()).await;
+    if cached.is_none() && cover.is_some() {
+        // An undecodable stored cover shouldn't leave the card empty.
+        cached = app.thumbs.get(&path, kind, variant, None).await;
+    }
     let Some(cached) = cached else {
-        tracing::debug!(path = %path.display(), "thumbnail unavailable");
-        return not_found();
-    };
-    let mut resp = serve_path(&cached, req).await;
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
-    );
-    resp
-}
-
-/// Animated WebP preview of a video (see `thumbs`). 404 until the background
-/// job has made it; the client then keeps showing the static thumbnail.
-async fn preview(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
-    let lib = Arc::clone(&app.lib);
-    let r = rel.clone();
-    let Some((path, Kind::Video)) = blocking(move || lib.media_file(&r)).await else {
-        tracing::debug!(path = %rel, "preview source unavailable");
-        return not_found();
-    };
-    let Some(cached) = app.thumbs.animated(&path).await else {
-        tracing::debug!(path = %path.display(), "animated preview not ready");
+        tracing::debug!(path = %path.display(), ?variant, "thumbnail unavailable");
         return not_found();
     };
     let mut resp = serve_path(&cached, req).await;

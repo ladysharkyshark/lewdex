@@ -130,13 +130,16 @@ fn crumbs(rel: &str, tail: Option<&str>) -> Html {
 fn card(href: &str, thumb_rel: Option<&str>, title: &str, sub: &str, video: bool) -> Html {
     html! {
         a.card href=(href) {
-            // Video cards play their animated preview on hover (static/preview.js).
-            div.thumb data-preview=[thumb_rel.filter(|_| video).map(|rel| url("/preview", rel))] {
-                @if let Some(rel) = thumb_rel {
-                    // A failed thumbnail just leaves the striped placeholder showing.
-                    img src=(url("/thumb", rel)) loading="lazy" alt="";
-                }
-                @if video { span.badge { "VIDEO" } }
+            @match thumb_rel {
+                // Video: static/preview.js draws the animated WebP's first
+                // frame and plays the rest on hover.
+                Some(rel) if video => div.thumb data-preview=(url("/preview", rel)) data-thumb=(url("/thumb", rel)) {
+                    noscript { img src=(url("/thumb", rel)) loading="lazy" alt=""; }
+                    span.badge { "VIDEO" }
+                },
+                // A failed thumbnail just leaves the striped placeholder showing.
+                Some(rel) => div.thumb { img src=(url("/thumb", rel)) loading="lazy" alt=""; },
+                None => div.thumb { @if video { span.badge { "VIDEO" } } },
             }
             div.meta {
                 div.title title=(title) { (title) }
@@ -891,8 +894,11 @@ mod tests {
             video.contains(r#"data-preview="/preview/pro/S/a%20b.mp4""#),
             "{video}"
         );
+        assert!(video.contains(r#"data-thumb="/thumb/pro/S/a%20b.mp4""#));
+        assert!(video.contains("<noscript>"), "JPEG without JavaScript");
         let photo = card("/view/p", Some("pro/S/p.jpg"), "p", "", false).into_string();
         assert!(!photo.contains("data-preview"), "{photo}");
+        assert!(photo.contains(r#"src="/thumb/pro/S/p.jpg""#), "{photo}");
         let empty = card("/view/v", None, "v", "", true).into_string();
         assert!(!empty.contains("data-preview"), "{empty}");
     }

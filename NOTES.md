@@ -63,7 +63,7 @@ media/                         MEDIA_ROOT (default ./media)
   pro/<Studio>/<Sub-studio>/…/<file>
   amateur/<Person>/<file>      (nested "collections" under a person also work)
 cache/thumbs/<hash>.jpg        CACHE_DIR (default ./cache)
-cache/thumbs/<hash>.webp       animated video previews (served at /preview)
+cache/thumbs/<hash>.webp       video grid thumbnails: animated WebP, frame 0 = still (/preview)
 ```
 
 - Photos: `jpg jpeg png webp gif avif bmp`. Videos: `mp4 m4v webm mkv mov avi wmv mpg mpeg`.
@@ -87,14 +87,14 @@ src/views.rs              maud templates + URL/size helpers
 
 ### main.rs
 - `AppState { lib: Arc<Library>, thumbs: Arc<Thumbs> }`.
-- Routes: `/`, `/static/style.css`, `/pro`, `/pro/{*path}`, `/amateur`, `/amateur/{*path}`, `/view/{*path}`, `/file/{*path}`, `/download/{*path}`, `/thumb/{*path}`, `/preview/{*path}` (animated WebP, 404 until generated; queues generation), `/static/preview.js`; fallback = 404 page.
+- Routes: `/`, `/static/style.css`, `/pro`, `/pro/{*path}`, `/amateur`, `/amateur/{*path}`, `/view/{*path}`, `/file/{*path}`, `/download/{*path}`, `/thumb/{*path}`, `/preview/{*path}` (video grid thumbnail, animated WebP), `/static/preview.js`; fallback = 404 page.
 - Handlers use `blocking()` (`spawn_blocking`) for synchronous file validation/metadata;
   catalogue reads are in-memory, while directory scans run on the dedicated index worker.
 - `browse()` shared by the four section routes; `?kind=video|photo` parsed manually from `RawQuery` (no serde dependency).
 - `view()` builds the item page incl. prev/next siblings from the cached directory
   files; the selected media file and its size are still checked on disk.
 - `/file` = inline; `/download` = same plus `Content-Disposition: attachment; filename="<ascii fallback>"; filename*=UTF-8''<pct-encoded>`.
-- `/thumb` sets `Cache-Control: public, max-age=86400`.
+- `/thumb` and `/preview` share one handler (`thumbnail`, differing only in `thumbs::Variant`); a stored cover from the editor is passed to both, retried without it if it fails to decode. Both set `Cache-Control: public, max-age=86400`.
 
 ### library.rs
 - `Library::new(root)` creates `pro/` and `amateur/`, canonicalizes root,
@@ -119,8 +119,10 @@ src/views.rs              maud templates + URL/size helpers
 - Photo thumbnails fit within 480×480; embedded video covers also fit within 480×480 without upscaling. Generated video frames use `scale=480:-2` (width fixed at 480, so portrait frames can be taller). Semaphore of 4 bounds concurrent work. Temp file + atomic rename; unique temp names via an atomic counter.
 - Source metadata and thumbnail-cache existence checks in `get()` run via `spawn_blocking` rather than directly on Tokio worker threads.
 - Video: one `ffprobe -of flat=s=_` call yields `format_duration` and any video stream with `disposition_attached_pic=1` (verified for both MP4 `covr` and MKV cover attachments; ffmpeg exposes both as video streams). Order: embedded cover (`-map 0:<idx>`, fit in 480×480, never upscaled, so portrait covers stay portrait) → frame at `duration/2` (`-ss` before `-i`) → frame at 0s. Unknown duration → old fixed 5s then 0s. ffmpeg 30s / ffprobe 10s timeouts, `kill_on_drop`.
-- Animated previews: every video `/thumb` request queues (background task, own semaphore of 2, in-flight set dedupes) an animated lossy WebP at `<hash>.webp`, keyed with `ANIM_KEY_TAG` (bump when `PREVIEW` or encoding changes). Frame 0 is a single still from `duration/2` (the poster / static thumbnail; clients can show just that frame and play on hover), then 12 evenly spaced 0.75 s clips at 12 fps over the middle 90%, 480 px wide (Stash's defaults). One ffmpeg process, one `-ss … -t … -i` input per clip, concat filter, `libwebp_anim -quality 70 -compression_level 4`. Short videos get one clip over the trimmed span; unknown duration or failed clips fall back to one 9 s clip from 0. ~3 s for a 10 min 1080p file. Served by `/preview`.
-- Client (`static/preview.js`, loaded on every page): video cards carry `data-preview`; on hover/focus the WebP is fetched once, decoded with WebCodecs `ImageDecoder` (Chrome 94+, Firefox 133+, Safari 27.3+) and drawn on a canvas over the static JPEG, restarting at frame 0 each hover; stops on leave. No ImageDecoder → a temporary `<img>` while hovered. Honours `prefers-reduced-motion`. 404 retried after 10 s. Static image is still the JPEG `/thumb` (so stored covers keep winning).
+- One entry point, `Thumbs::get(src, kind, Variant, cover)`: `Still` = JPEG (photos, the player's `poster`, the no-JS/no-ImageDecoder grid fallback); `Animated` = WebP, videos only, the grid thumbnail. Both share key derivation (`cache_path`; still keys unchanged so the existing cache survives), the semaphore of 4, temp file + rename.
+- Animated: frame 0 is the static image, chosen like the still (stored cover → embedded cover if `EMBEDDED_THUMBS` → frame at `duration/2`), held for two frame times; then 12 evenly spaced 0.75 s clips at 12 fps over the middle 90% (Stash's defaults). Every frame is scaled to fill and centre-cropped to 480x300 (16:10 = `.thumb`'s aspect ratio), so portrait covers/videos are cropped like the grid already did. One ffmpeg process: one `-ss … -t … -i` input per clip, `concat`, `libwebp_anim -quality 70 -compression_level 4`. Stored covers are decoded with `image` (ffmpeg can't read animated WebP) and written as a temp PNG. Fallback plan: one 9 s clip from 0 with no poster. Key includes `ANIM_KEY_TAG`, cover yes/no and the embedded setting. ~3 s for a 10 min 1080p file; ~0.5-0.7 MB.
+- `fps` emits nothing for a lone frame (attached pictures have no duration), hence the poster's `loop=loop=1:size=1,setpts=N/fps/TB`.
+- Client (`static/preview.js`, loaded on every page): video cards carry `data-preview` + `data-thumb` (and a `<noscript>` JPEG). When a card comes within 300 px of the viewport, the WebP is streamed (`fetch` body → WebCodecs `ImageDecoder`; Chrome 94+, Firefox 133+, Safari 27.3+), frame 0 drawn on a canvas as soon as it decodes; hover/focus plays from frame 0 after `decoder.completed`, leave redraws frame 0. No ImageDecoder or a failed preview → static JPEG + a temporary `<img>` of the WebP while hovered. Honours `prefers-reduced-motion`.
 - libwebp merges identical consecutive frames, so tests measure total delay rather than frame count. ffmpeg 6 cannot decode animated WebP; tests decode with `image::codecs::webp::WebPDecoder` + `AnimationDecoder`.
 - Photos have no embedded-thumbnail override on purpose: EXIF thumbnails are ~160px and worse than generating from the photo.
 - Tests (`cargo test`): `ffprobe` output parser, cache-key behaviour, and end-to-end mid-frame / embedded-cover tests that build synthetic clips with ffmpeg (skipped if ffmpeg is absent).
