@@ -111,17 +111,17 @@ async fn main() -> std::io::Result<()> {
         metadata,
         policy: Policy::from_env(&bind),
     };
-    let registry = Arc::new(task_registry(&state));
+    let search = Arc::new(search::live::SearchService::new(Arc::clone(&clock)));
+    tokio::spawn(search::live::keep_synced(
+        Arc::clone(&state.lib),
+        Arc::clone(&search),
+    ));
+    let registry = Arc::new(task_registry(&state, &search));
     tokio::spawn(Arc::clone(&registry).publish_while_watched(STATUS_POLL));
     tracing::info!(editing = state.policy.editing, "metadata editing");
     views::enable_status_panel(meta::auth::Principal::Anonymous.can_manage_tasks(&state.policy));
     tokio::spawn(prune_caches(state.clone()));
     tokio::spawn(follow_library(state.clone()));
-    let search = Arc::new(search::live::SearchService::default());
-    tokio::spawn(search::live::keep_synced(
-        Arc::clone(&state.lib),
-        Arc::clone(&search),
-    ));
     let api = meta::api::router(ApiState {
         lib: Arc::clone(&state.lib),
         store: Arc::clone(&state.meta),
@@ -167,7 +167,7 @@ async fn main() -> std::io::Result<()> {
 }
 
 /// Every background task, in the order the status panel lists them.
-fn task_registry(app: &AppState) -> TaskRegistry {
+fn task_registry(app: &AppState, search: &Arc<search::live::SearchService>) -> TaskRegistry {
     let index = app.lib.tasks();
     let mut registry = TaskRegistry::new();
     registry.register(Arc::<ScanTask>::clone(&index.scan));
@@ -175,6 +175,7 @@ fn task_registry(app: &AppState) -> TaskRegistry {
     registry.register(app.thumbs.queue());
     registry.register_triggerable(Arc::<RescanTask>::clone(&index.rescan));
     registry.register_triggerable(Arc::<MetadataWorker>::clone(&app.metadata));
+    registry.register(Arc::<search::live::SearchService>::clone(search));
     registry
 }
 

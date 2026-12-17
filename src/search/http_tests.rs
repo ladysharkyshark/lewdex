@@ -276,3 +276,24 @@ async fn rendered_fragment_snapshot() {
     let (_, _, frag) = get(&app, "/search?q=doe+city&partial=1").await;
     insta::assert_snapshot!(frag.replace("><", ">\n<"));
 }
+
+#[test]
+fn reports_sync_status() {
+    use crate::{
+        clock::ManualClock,
+        tasks::{BackgroundTask, Outcome, TaskStatus},
+    };
+    let search = SearchService::new(Arc::new(ManualClock::at_secs(100)));
+    assert_eq!(search.status(), TaskStatus::Idle);
+    assert_eq!(search.sync(library()), 136);
+    assert!(matches!(
+        search.status(),
+        TaskStatus::Finished {
+            outcome: Outcome::Ok,
+            ..
+        }
+    ));
+    // Nothing changed: no run is recorded.
+    assert_eq!(search.sync(library()), 0);
+    assert!(search.detail().unwrap().starts_with("136 files"));
+}

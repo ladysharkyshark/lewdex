@@ -8,6 +8,7 @@
 //! the metadata store's change feed. The index itself doesn't change.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, RwLock},
@@ -15,8 +16,10 @@ use std::{
 };
 
 use crate::{
+    clock::{Clock, SystemClock},
     library::{AMATEUR, FileEntry, Kind, Library, PRO},
     meta::model::Stamp,
+    tasks::{BackgroundTask, Outcome, StatusCell, TaskId, TaskStatus},
     text::SortKey,
 };
 
@@ -100,13 +103,36 @@ pub struct Searchable {
 }
 
 /// The index and its source behind one lock, so searches always see a
-/// consistent pair.
-#[derive(Debug, Default)]
+/// consistent pair. Also the "Search index" entry of the status panel.
 pub struct SearchService {
     inner: RwLock<Searchable>,
+    status: StatusCell,
+}
+
+pub const SEARCH_INDEX: TaskId = TaskId("search-index");
+
+impl Default for SearchService {
+    fn default() -> Self {
+        Self::new(Arc::new(SystemClock))
+    }
+}
+
+impl std::fmt::Debug for SearchService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchService")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SearchService {
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            inner: RwLock::default(),
+            status: StatusCell::new(clock),
+        }
+    }
+
     pub fn read(&self) -> std::sync::RwLockReadGuard<'_, Searchable> {
         self.inner.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -123,7 +149,23 @@ impl SearchService {
             .filter(|r| !present.contains(r.as_str()))
             .cloned()
             .collect();
-        let mut changed = gone.len();
+        let todo: Vec<FileEntry> = files
+            .into_iter()
+            .map(|(_, f)| f)
+            .filter(|f| {
+                source.by_rel.get(&f.rel).is_none_or(|&id| {
+                    !source.docs[id as usize]
+                        .as_ref()
+                        .is_some_and(|d| d.stamp == f.stamp && d.size == f.size)
+                })
+            })
+            .collect();
+        let changed = gone.len() + todo.len();
+        if changed == 0 {
+            return 0;
+        }
+        let total = u64::try_from(changed).unwrap_or(u64::MAX);
+        let run = self.status.start(total);
         for rel in gone {
             if let Some(id) = source.by_rel.remove(&rel) {
                 index.remove(id);
@@ -131,17 +173,10 @@ impl SearchService {
                 source.free.push(id);
             }
         }
-        for (_, f) in files {
+        let mut done = 0;
+        for f in todo {
             let id = match source.by_rel.get(&f.rel) {
-                Some(&id) => {
-                    let same = source.docs[id as usize]
-                        .as_ref()
-                        .is_some_and(|d| d.stamp == f.stamp && d.size == f.size);
-                    if same {
-                        continue;
-                    }
-                    id
-                }
+                Some(&id) => id,
                 None => {
                     let id = source.free.pop().unwrap_or_else(|| {
                         source.docs.push(None);
@@ -161,22 +196,48 @@ impl SearchService {
             if let Some(doc) = source.doc(id) {
                 index.upsert(id, &doc);
             }
-            changed += 1;
+            done += 1;
+            if done % 1024 == 0 {
+                run.progress(done, total);
+            }
         }
         // A big change is a rescan: start the next one from a compact fst.
-        if changed > 0 && changed * 4 >= source.by_rel.len().max(1) {
+        if changed * 4 >= source.by_rel.len().max(1) {
             index.merge();
         }
-        if changed > 0 {
-            tracing::debug!(
-                changed,
-                files = source.by_rel.len(),
-                delta_terms = index.delta_len(),
-                merges = index.merges(),
-                "search index synced"
-            );
-        }
+        tracing::debug!(
+            changed,
+            files = source.by_rel.len(),
+            delta_terms = index.delta_len(),
+            merges = index.merges(),
+            "search index synced"
+        );
+        run.finish(Outcome::Ok);
         changed
+    }
+}
+
+impl BackgroundTask for SearchService {
+    fn id(&self) -> TaskId {
+        SEARCH_INDEX
+    }
+
+    fn status(&self) -> TaskStatus {
+        self.status.get()
+    }
+
+    fn label(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Search index")
+    }
+
+    fn detail(&self) -> Option<String> {
+        let g = self.read();
+        Some(format!(
+            "{} files, {} new terms, {} merges",
+            g.source.by_rel.len(),
+            g.index.delta_len(),
+            g.index.merges()
+        ))
     }
 }
 
