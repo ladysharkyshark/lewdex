@@ -492,3 +492,62 @@ fn the_initial_scan_uses_remembered_dates_added() {
     assert_eq!(added("pro/old.mp4"), 42);
     assert!(added("pro/new.mp4") > to_ns(SystemTime::UNIX_EPOCH));
 }
+
+#[tokio::test]
+async fn cards_and_item_pages_show_titles_over_file_names() {
+    use crate::meta::model::{Snapshot, Stamp};
+
+    let files: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .map(|n| (format!("pro/S/{n}.mp4"), 1))
+        .collect();
+    let app = app(&files);
+    let cache = Arc::clone(app.state.meta.cache());
+    eventually("startup scan", || cache.len() == 3).await;
+    let worker = Arc::clone(&app.state.metadata);
+    tokio::task::spawn_blocking(move || worker.wait_idle())
+        .await
+        .unwrap();
+
+    // a: a real title; b: only whitespace; c: no title at all.
+    for (name, title) in [("a", Some("  Apple Tart ")), ("b", Some(" \t "))] {
+        let rel = format!("pro/S/{name}.mp4");
+        let stamp = cache.get(&rel).unwrap().stamp.unwrap_or(Stamp {
+            mtime_ns: 0,
+            size: 1,
+        });
+        let mut snapshot = Snapshot::default();
+        snapshot.metadata.title = title.map(str::to_owned);
+        cache.put(&rel, stamp, Arc::new(snapshot));
+    }
+    let index = app.state.lib.index();
+    eventually("titles in the catalogue", || {
+        index.with_files(|t| {
+            let id = t.id_of("pro/S/a.mp4").unwrap();
+            t.get(id).unwrap().meta.snapshot().is_some()
+        })
+    })
+    .await;
+
+    let (_, body, _) = get(&app, "/pro/S").await;
+    assert!(
+        body.contains(r#"title="Apple Tart">Apple Tart</div>"#),
+        "{body}"
+    );
+    assert!(body.contains(r#"title="b.mp4">b.mp4</div>"#), "{body}");
+    assert!(body.contains(r#"title="c.mp4">c.mp4</div>"#), "{body}");
+
+    let (_, body, _) = get(&app, &view("pro/S/a.mp4")).await;
+    assert!(
+        body.contains("<title>Apple Tart · PornVault</title>"),
+        "{body}"
+    );
+    assert!(
+        body.contains(r#"<span class="here">Apple Tart</span>"#),
+        "{body}"
+    );
+    assert!(body.contains("a.mp4"), "the file line keeps the file name");
+    let (_, body, _) = get(&app, &view("pro/S/b.mp4")).await;
+    assert!(body.contains("← Apple Tart"), "{body}");
+    assert!(body.contains("<title>b.mp4 · PornVault</title>"), "{body}");
+}

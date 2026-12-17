@@ -98,6 +98,11 @@ impl FileRecord {
     pub fn entry(&self) -> FileEntry {
         FileEntry {
             name: self.name().to_owned(),
+            title: self
+                .meta
+                .snapshot()
+                .and_then(|s| s.metadata.display_title())
+                .map(str::to_owned),
             rel: self.rel.to_string(),
             kind: self.kind,
             size: self.size,
