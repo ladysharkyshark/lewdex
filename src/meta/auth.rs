@@ -60,7 +60,9 @@ impl Policy {
             _ => loopback,
         };
         if editing && !loopback {
-            tracing::warn!("metadata editing is ON for a non-loopback address and there is no authentication");
+            tracing::warn!(
+                "metadata editing is ON for a non-loopback address and there is no authentication"
+            );
         }
         Policy { editing }
     }

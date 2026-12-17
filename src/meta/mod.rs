@@ -67,7 +67,9 @@ impl From<io::Error> for MetaError {
     fn from(e: io::Error) -> Self {
         match e.kind() {
             io::ErrorKind::NotFound => MetaError::NotFound,
-            io::ErrorKind::StorageFull => MetaError::NoSpace("the disk filled up while writing".into()),
+            io::ErrorKind::StorageFull => {
+                MetaError::NoSpace("the disk filled up while writing".into())
+            }
             _ => MetaError::Io(e),
         }
     }
@@ -132,7 +134,10 @@ pub fn format_for(path: &Path) -> Option<&'static dyn Format> {
 /// this instead of letting the `unimplemented!()` stubs panic.
 pub fn is_implemented(path: &Path) -> bool {
     matches!(
-        path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
         Some("mp4" | "m4v" | "mkv" | "jpg" | "jpeg" | "png")
     )
 }

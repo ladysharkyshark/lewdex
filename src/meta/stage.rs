@@ -81,7 +81,10 @@ impl Stager {
     /// Fails with `NoSpace` unless the filesystem holding `dst` has room for
     /// `needed` more bytes (plus a margin).
     pub fn ensure_space(&self, dst: &Path, needed: u64) -> Result<(), MetaError> {
-        let dir = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let dir = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         let Ok(st) = rustix::fs::statvfs(dir) else {
             return Ok(()); // cannot tell: let the write itself report ENOSPC
         };
@@ -158,7 +161,10 @@ mod tests {
             let dst = d.join(format!("b{i}.bin"));
             let how = st.stage_copy(&src, &dst).unwrap();
             assert_eq!(fs::read(&dst).unwrap(), b"hello");
-            assert_eq!(fs::metadata(&dst).unwrap().permissions(), fs::metadata(&src).unwrap().permissions());
+            assert_eq!(
+                fs::metadata(&dst).unwrap().permissions(),
+                fs::metadata(&src).unwrap().permissions()
+            );
             if !st.reflink {
                 assert_eq!(how, Staged::Copied);
             }
@@ -184,7 +190,10 @@ mod tests {
         let d = tmpdir("space");
         let f = d.join("x");
         assert!(Stager::new().ensure_space(&f, 1024).is_ok());
-        assert!(matches!(Stager::new().ensure_space(&f, u64::MAX / 2), Err(MetaError::NoSpace(_))));
+        assert!(matches!(
+            Stager::new().ensure_space(&f, u64::MAX / 2),
+            Err(MetaError::NoSpace(_))
+        ));
         let _ = fs::remove_dir_all(d);
     }
 
@@ -192,9 +201,15 @@ mod tests {
     fn patch_writes_only_the_windows_that_differ() {
         let d = tmpdir("patch");
         let p = d.join("f");
-        let orig: Vec<u8> = (0..5 * PATCH_BLOCK as usize).map(|i| (i % 251) as u8).collect();
+        let orig: Vec<u8> = (0..5 * PATCH_BLOCK as usize)
+            .map(|i| (i % 251) as u8)
+            .collect();
         fs::write(&p, &orig).unwrap();
-        let mut f = fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&p)
+            .unwrap();
 
         // identical bytes: nothing written
         assert_eq!(patch(&mut f, 100, &orig[100..3 * 4096]).unwrap(), 0);

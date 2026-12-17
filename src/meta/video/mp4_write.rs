@@ -74,7 +74,10 @@ fn top_level(f: &mut File, len: u64) -> Result<Vec<Bx>, MetaError> {
         let typ = [h[4], h[5], h[6], h[7]];
         let (hdr, mut size) = match u32::from_be_bytes([h[0], h[1], h[2], h[3]]) {
             0 => (8, len - pos),
-            1 if n >= 16 => (16, u64::from_be_bytes(h[8..16].try_into().expect("8 bytes"))),
+            1 if n >= 16 => (
+                16,
+                u64::from_be_bytes(h[8..16].try_into().expect("8 bytes")),
+            ),
             1 => return Err(parse_err("truncated box header")),
             s => (8, u64::from(s)),
         };
@@ -85,10 +88,18 @@ fn top_level(f: &mut File, len: u64) -> Result<Vec<Bx>, MetaError> {
             if typ == *b"mdat" {
                 size = len - pos; // a truncated download: keep what is there
             } else {
-                return Err(parse_err(format!("{} box runs past the end of the file", String::from_utf8_lossy(&typ))));
+                return Err(parse_err(format!(
+                    "{} box runs past the end of the file",
+                    String::from_utf8_lossy(&typ)
+                )));
             }
         }
-        out.push(Bx { start: pos, hdr, size, typ });
+        out.push(Bx {
+            start: pos,
+            hdr,
+            size,
+            typ,
+        });
         pos += size;
     }
     Ok(out)
@@ -183,7 +194,12 @@ fn item_key(ilst: &[u8], k: &Kid) -> Result<String, MetaError> {
 fn parse_items(ilst: &[u8], from: usize, to: usize) -> Result<Vec<Item>, MetaError> {
     kids(ilst, from, to)?
         .iter()
-        .map(|k| Ok(Item { key: item_key(ilst, k)?, bytes: ilst[k.off..k.end()].to_vec() }))
+        .map(|k| {
+            Ok(Item {
+                key: item_key(ilst, k)?,
+                bytes: ilst[k.off..k.end()].to_vec(),
+            })
+        })
         .collect()
 }
 
@@ -198,7 +214,9 @@ fn data_box(kind: u32, payload: &[u8]) -> Result<Vec<u8>, MetaError> {
 fn build_item(key: &str, datas: &[Vec<u8>]) -> Result<Vec<u8>, MetaError> {
     let mut body = Vec::new();
     let typ: [u8; 4] = if let Some(rest) = key.strip_prefix("----:") {
-        let (mean, name) = rest.split_once(':').ok_or_else(|| parse_err(format!("bad key {key}")))?;
+        let (mean, name) = rest
+            .split_once(':')
+            .ok_or_else(|| parse_err(format!("bad key {key}")))?;
         for (t, v) in [(b"mean", mean), (b"name", name)] {
             let mut b = vec![0u8; 4]; // version + flags
             b.extend_from_slice(v.as_bytes());
@@ -225,7 +243,13 @@ fn set(items: &mut Vec<Item>, key: &str, new: Option<Vec<u8>>) {
     let at = items.iter().position(|i| i.key == key);
     items.retain(|i| i.key != key);
     if let Some(bytes) = new {
-        items.insert(at.unwrap_or(items.len()), Item { key: key.to_owned(), bytes });
+        items.insert(
+            at.unwrap_or(items.len()),
+            Item {
+                key: key.to_owned(),
+                bytes,
+            },
+        );
     }
 }
 
@@ -233,7 +257,10 @@ fn apply(items: &mut Vec<Item>, writes: &[RawWrite], cover: &CoverEdit) -> Resul
     for w in writes {
         match &w.values {
             Some(values) if !values.is_empty() => {
-                let datas = values.iter().map(|v| data_box(1, v.as_bytes())).collect::<Result<Vec<_>, _>>()?;
+                let datas = values
+                    .iter()
+                    .map(|v| data_box(1, v.as_bytes()))
+                    .collect::<Result<Vec<_>, _>>()?;
                 set(items, w.key, Some(build_item(w.key, &datas)?));
             }
             _ => {
@@ -263,17 +290,27 @@ fn apply(items: &mut Vec<Item>, writes: &[RawWrite], cover: &CoverEdit) -> Resul
 /// Adds `d` to every chunk offset that points at or after `moov_end` (data that
 /// moves when `moov` changes size).
 fn shift_offsets(buf: &mut [u8], moov_end: u64, d: i64) -> Result<(), MetaError> {
-    fn walk(buf: &mut [u8], from: usize, to: usize, moov_end: u64, d: i64) -> Result<(), MetaError> {
+    fn walk(
+        buf: &mut [u8],
+        from: usize,
+        to: usize,
+        moov_end: u64,
+        d: i64,
+    ) -> Result<(), MetaError> {
         for k in kids(buf, from, to)? {
             match &k.typ {
-                b"trak" | b"mdia" | b"minf" | b"stbl" => walk(buf, k.off + 8, k.end(), moov_end, d)?,
+                b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                    walk(buf, k.off + 8, k.end(), moov_end, d)?
+                }
                 b"stco" | b"co64" => {
                     let wide = k.typ == *b"co64";
                     let w = if wide { 8 } else { 4 };
                     if k.size < 16 {
                         return Err(parse_err("short chunk offset table"));
                     }
-                    let n = u32::from_be_bytes(buf[k.off + 12..k.off + 16].try_into().expect("4 bytes")) as usize;
+                    let n = u32::from_be_bytes(
+                        buf[k.off + 12..k.off + 16].try_into().expect("4 bytes"),
+                    ) as usize;
                     if 16usize.saturating_add(n.saturating_mul(w)) > k.size {
                         return Err(parse_err("chunk offset table runs past its box"));
                     }
@@ -282,7 +319,9 @@ fn shift_offsets(buf: &mut [u8], moov_end: u64, d: i64) -> Result<(), MetaError>
                         let v = if wide {
                             u64::from_be_bytes(buf[at..at + 8].try_into().expect("8 bytes"))
                         } else {
-                            u64::from(u32::from_be_bytes(buf[at..at + 4].try_into().expect("4 bytes")))
+                            u64::from(u32::from_be_bytes(
+                                buf[at..at + 4].try_into().expect("4 bytes"),
+                            ))
                         };
                         if v < moov_end {
                             continue;
@@ -293,8 +332,9 @@ fn shift_offsets(buf: &mut [u8], moov_end: u64, d: i64) -> Result<(), MetaError>
                         if wide {
                             buf[at..at + 8].copy_from_slice(&nv.to_be_bytes());
                         } else {
-                            let nv = u32::try_from(nv)
-                                .map_err(|_| unsupported("the new chunk offsets need a co64 table"))?;
+                            let nv = u32::try_from(nv).map_err(|_| {
+                                unsupported("the new chunk offsets need a co64 table")
+                            })?;
                             buf[at..at + 4].copy_from_slice(&nv.to_be_bytes());
                         }
                     }
@@ -310,11 +350,19 @@ fn shift_offsets(buf: &mut [u8], moov_end: u64, d: i64) -> Result<(), MetaError>
 
 // ------------------------------------------------------------------ save
 
-fn splice(buf: &mut Vec<u8>, at: usize, remove: usize, insert: &[u8], ancestors: &[usize]) -> Result<(), MetaError> {
+fn splice(
+    buf: &mut Vec<u8>,
+    at: usize,
+    remove: usize,
+    insert: &[u8],
+    ancestors: &[usize],
+) -> Result<(), MetaError> {
     let delta = insert.len() as i64 - remove as i64;
     buf.splice(at..at + remove, insert.iter().copied());
     for &a in ancestors {
-        let old = i64::from(u32::from_be_bytes(buf[a..a + 4].try_into().expect("4 bytes")));
+        let old = i64::from(u32::from_be_bytes(
+            buf[a..a + 4].try_into().expect("4 bytes"),
+        ));
         let new = u32::try_from(old + delta).map_err(|_| unsupported("moov would exceed 4 GiB"))?;
         buf[a..a + 4].copy_from_slice(&new.to_be_bytes());
     }
@@ -342,7 +390,10 @@ pub fn save(
     let mut f = File::open(src)?;
     let len = f.metadata()?.len();
     let tops = top_level(&mut f, len)?;
-    let moov_i = tops.iter().position(|b| b.typ == *b"moov").ok_or_else(|| parse_err("no moov box"))?;
+    let moov_i = tops
+        .iter()
+        .position(|b| b.typ == *b"moov")
+        .ok_or_else(|| parse_err("no moov box"))?;
     let moov = tops[moov_i];
     if moov.hdr != 8 {
         return Err(unsupported("moov with a 64-bit size"));
@@ -367,7 +418,9 @@ pub fn save(
     let meta_kids = match &meta {
         Some(m) => {
             if buf.get(m.off + 8..m.off + 12) != Some(&[0, 0, 0, 0]) {
-                return Err(unsupported("meta box without version/flags (QuickTime style)"));
+                return Err(unsupported(
+                    "meta box without version/flags (QuickTime style)",
+                ));
             }
             kids(&buf, m.off + 12, m.end())?
         }
@@ -385,22 +438,33 @@ pub fn save(
     let new_ilst = put_box(b"ilst", &ilst_body)?;
 
     // ---- how it fits: replace ilst (+ the padding behind it) in place when possible
-    let (at, remove, wrap_in, ancestors): (usize, usize, Wrap, Vec<usize>) = match (&udta, &meta, &ilst) {
-        (_, Some(m), Some(i)) => {
-            let mut end = i.end();
-            for k in meta_kids.iter().filter(|k| k.off >= i.end()) {
-                if k.off == end && (k.typ == *b"free" || k.typ == *b"skip") {
-                    end = k.end();
-                } else {
-                    break;
+    let (at, remove, wrap_in, ancestors): (usize, usize, Wrap, Vec<usize>) =
+        match (&udta, &meta, &ilst) {
+            (_, Some(m), Some(i)) => {
+                let mut end = i.end();
+                for k in meta_kids.iter().filter(|k| k.off >= i.end()) {
+                    if k.off == end && (k.typ == *b"free" || k.typ == *b"skip") {
+                        end = k.end();
+                    } else {
+                        break;
+                    }
                 }
+                (
+                    i.off,
+                    end - i.off,
+                    Wrap::None,
+                    vec![0, udta.expect("udta").off, m.off],
+                )
             }
-            (i.off, end - i.off, Wrap::None, vec![0, udta.expect("udta").off, m.off])
-        }
-        (_, Some(m), None) => (m.end(), 0, Wrap::None, vec![0, udta.expect("udta").off, m.off]),
-        (Some(u), None, _) => (u.end(), 0, Wrap::Meta, vec![0, u.off]),
-        (None, _, _) => (moov.size as usize, 0, Wrap::Udta, vec![0]),
-    };
+            (_, Some(m), None) => (
+                m.end(),
+                0,
+                Wrap::None,
+                vec![0, udta.expect("udta").off, m.off],
+            ),
+            (Some(u), None, _) => (u.end(), 0, Wrap::Meta, vec![0, u.off]),
+            (None, _, _) => (moov.size as usize, 0, Wrap::Udta, vec![0]),
+        };
     let neutral = remove as i64 - new_ilst.len() as i64;
     let fits = remove > 0 && (neutral == 0 || neutral >= 8);
     let pad = if fits && !(moov_last && neutral as usize > MAX_KEEP) {
@@ -480,7 +544,10 @@ mod tests {
     use std::process::Command;
 
     fn have_ffmpeg() -> bool {
-        Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success())
+        Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success())
     }
 
     struct Dir(std::path::PathBuf);
@@ -504,14 +571,59 @@ mod tests {
     /// 6 s of noisy video so mdat is a few MB, with or without faststart and tags.
     fn clip(out: &Path, faststart: bool, tags: bool) {
         let mut c = Command::new("ffmpeg");
-        c.args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15,noise=alls=40:allf=t"])
-            .args(["-f", "lavfi", "-i", "sine=duration=6", "-t", "6", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "3M"])
-            .args(["-c:a", "aac", "-pix_fmt", "yuv420p"])
-            .args(["-movflags", if faststart { "+faststart" } else { "-faststart" }]);
+        c.args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=15,noise=alls=40:allf=t",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=6",
+            "-t",
+            "6",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-b:v",
+            "3M",
+        ])
+        .args(["-c:a", "aac", "-pix_fmt", "yuv420p"])
+        .args([
+            "-movflags",
+            if faststart {
+                "+faststart"
+            } else {
+                "-faststart"
+            },
+        ]);
         if tags {
-            c.args(["-metadata", "title=Old", "-metadata", "artist=Someone", "-metadata", "comment=old note"]);
+            c.args([
+                "-metadata",
+                "title=Old",
+                "-metadata",
+                "artist=Someone",
+                "-metadata",
+                "comment=old note",
+            ]);
         } else {
-            c.args(["-map_metadata", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact"]);
+            c.args([
+                "-map_metadata",
+                "-1",
+                "-fflags",
+                "+bitexact",
+                "-flags:v",
+                "+bitexact",
+                "-flags:a",
+                "+bitexact",
+            ]);
         }
         assert!(c.arg(out).status().unwrap().success());
     }
@@ -526,7 +638,12 @@ mod tests {
     }
 
     fn rw(key: &'static str, v: &[&str]) -> RawWrite {
-        RawWrite { field: crate::meta::model::Field::Title, key, values: Some(v.iter().map(|s| (*s).to_owned()).collect()), also_remove: &[] }
+        RawWrite {
+            field: crate::meta::model::Field::Title,
+            key,
+            values: Some(v.iter().map(|s| (*s).to_owned()).collect()),
+            also_remove: &[],
+        }
     }
 
     fn differing_blocks(a: &Path, b: &Path) -> usize {
@@ -534,7 +651,10 @@ mod tests {
         let n = x.len().max(y.len()).div_ceil(PATCH_BLOCK as usize);
         (0..n)
             .filter(|i| {
-                let r = |v: &Vec<u8>| v.get(i * PATCH_BLOCK as usize..((i + 1) * PATCH_BLOCK as usize).min(v.len())).map(<[u8]>::to_vec);
+                let r = |v: &Vec<u8>| {
+                    v.get(i * PATCH_BLOCK as usize..((i + 1) * PATCH_BLOCK as usize).min(v.len()))
+                        .map(<[u8]>::to_vec)
+                };
                 r(&x) != r(&y)
             })
             .count()
@@ -546,7 +666,10 @@ mod tests {
     }
 
     fn title(p: &Path) -> Option<String> {
-        mp4ameta::Tag::read_from_path(p).unwrap().title().map(str::to_owned)
+        mp4ameta::Tag::read_from_path(p)
+            .unwrap()
+            .title()
+            .map(str::to_owned)
     }
 
     #[test]
@@ -572,7 +695,11 @@ mod tests {
             edit(&b, &c, &[rw("©nam", &["Short"])], &CoverEdit::Keep, &st);
             assert!(decodes(&c));
             assert_eq!(title(&c).as_deref(), Some("Short"));
-            assert_eq!(fs::metadata(&b).unwrap().len(), fs::metadata(&c).unwrap().len(), "size must not change");
+            assert_eq!(
+                fs::metadata(&b).unwrap().len(),
+                fs::metadata(&c).unwrap().len(),
+                "size must not change"
+            );
             let n = differing_blocks(&b, &c);
             assert!((1..=3).contains(&n), "{n} blocks differ");
         }
@@ -586,14 +713,31 @@ mod tests {
         let d = Dir::new("tail");
         let (a, b) = (d.p("a.mp4"), d.p("b.mp4"));
         clip(&a, false, true);
-        let tops = top_level(&mut File::open(&a).unwrap(), fs::metadata(&a).unwrap().len()).unwrap();
-        assert_eq!(&tops.last().unwrap().typ, b"moov", "test needs moov at the end");
+        let tops = top_level(
+            &mut File::open(&a).unwrap(),
+            fs::metadata(&a).unwrap().len(),
+        )
+        .unwrap();
+        assert_eq!(
+            &tops.last().unwrap().typ,
+            b"moov",
+            "test needs moov at the end"
+        );
         let long = "x".repeat(3000);
-        edit(&a, &b, &[rw("©nam", &[&long])], &CoverEdit::Keep, &Stager::new());
+        edit(
+            &a,
+            &b,
+            &[rw("©nam", &[&long])],
+            &CoverEdit::Keep,
+            &Stager::new(),
+        );
         assert!(decodes(&b));
         assert_eq!(title(&b).as_deref(), Some(long.as_str()));
         let moov_blocks = (tops.last().unwrap().size / PATCH_BLOCK) as usize + 3;
-        assert!(differing_blocks(&a, &b) <= moov_blocks, "only moov may change");
+        assert!(
+            differing_blocks(&a, &b) <= moov_blocks,
+            "only moov may change"
+        );
     }
 
     #[test]
@@ -606,7 +750,13 @@ mod tests {
             let (a, b) = (d.p("a.mp4"), d.p("b.mp4"));
             clip(&a, fast, false);
             assert!(mp4ameta::Tag::read_from_path(&a).unwrap().title().is_none());
-            edit(&a, &b, &[rw("©nam", &["Brand new"]), rw("desc", &["d"])], &CoverEdit::Keep, &Stager::new());
+            edit(
+                &a,
+                &b,
+                &[rw("©nam", &["Brand new"]), rw("desc", &["d"])],
+                &CoverEdit::Keep,
+                &Stager::new(),
+            );
             assert!(decodes(&b));
             let t = mp4ameta::Tag::read_from_path(&b).unwrap();
             assert_eq!(t.title(), Some("Brand new"));
@@ -622,11 +772,17 @@ mod tests {
         let d = Dir::new("misc");
         let (a, b, c, e) = (d.p("a.mp4"), d.p("b.mp4"), d.p("c.mp4"), d.p("e.mp4"));
         clip(&a, true, true);
-        let cover = crate::meta::model::Cover { mime: "image/webp".into(), bytes: (0..60_000u32).map(|i| (i * 7) as u8).collect() };
+        let cover = crate::meta::model::Cover {
+            mime: "image/webp".into(),
+            bytes: (0..60_000u32).map(|i| (i * 7) as u8).collect(),
+        };
         edit(
             &a,
             &b,
-            &[rw("----:com.pornvault:source", &["https://example.com/a"]), rw("©ART", &["Ann", "Bo"])],
+            &[
+                rw("----:com.pornvault:source", &["https://example.com/a"]),
+                rw("©ART", &["Ann", "Bo"]),
+            ],
             &CoverEdit::Set(cover.clone()),
             &Stager::new(),
         );
@@ -634,12 +790,22 @@ mod tests {
         let t = mp4ameta::Tag::read_from_path(&b).unwrap();
         assert_eq!(t.artists().collect::<Vec<_>>(), ["Ann", "Bo"]);
         let ours = mp4ameta::DataIdent::freeform("com.pornvault", "source");
-        assert_eq!(t.strings_of(&ours).collect::<Vec<_>>(), ["https://example.com/a"]);
+        assert_eq!(
+            t.strings_of(&ours).collect::<Vec<_>>(),
+            ["https://example.com/a"]
+        );
         let cov = mp4ameta::DataIdent::freeform("com.pornvault", "cover");
-        assert!(matches!(t.data_of(&cov).next(), Some(mp4ameta::Data::Reserved(x)) if *x == cover.bytes));
+        assert!(
+            matches!(t.data_of(&cov).next(), Some(mp4ameta::Data::Reserved(x)) if *x == cover.bytes)
+        );
 
         // clear the comment with its fallbacks and drop the cover
-        let clear = RawWrite { field: crate::meta::model::Field::Description, key: "desc", values: None, also_remove: &["ldes", "©cmt"] };
+        let clear = RawWrite {
+            field: crate::meta::model::Field::Description,
+            key: "desc",
+            values: None,
+            also_remove: &["ldes", "©cmt"],
+        };
         edit(&b, &c, &[clear], &CoverEdit::Remove, &Stager::new());
         assert!(decodes(&c));
         let t = mp4ameta::Tag::read_from_path(&c).unwrap();
@@ -662,7 +828,14 @@ mod tests {
         v.extend(put_box(b"moof", &[0; 8]).unwrap());
         v.extend(put_box(b"mdat", &[1; 8]).unwrap());
         fs::write(&p, v).unwrap();
-        let err = save(&p, &d.p("y.mp4"), &[rw("©nam", &["t"])], &CoverEdit::Keep, &Stager::new()).unwrap_err();
+        let err = save(
+            &p,
+            &d.p("y.mp4"),
+            &[rw("©nam", &["t"])],
+            &CoverEdit::Keep,
+            &Stager::new(),
+        )
+        .unwrap_err();
         assert!(matches!(err, MetaError::Unsupported(_)), "{err}");
         assert!(!d.p("y.mp4").exists());
     }

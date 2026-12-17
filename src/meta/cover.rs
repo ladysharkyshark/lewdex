@@ -121,9 +121,11 @@ mod tests {
     use super::*;
 
     fn png() -> Vec<u8> {
-        let img = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 6, image::Rgb([200, 30, 90])));
+        let img =
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 6, image::Rgb([200, 30, 90])));
         let mut out = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png).unwrap();
+        img.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)
+            .unwrap();
         out
     }
 
@@ -132,7 +134,10 @@ mod tests {
         let c = ingest(png()).unwrap();
         assert_eq!(c.mime, "image/webp");
         let info = info_of(&c.bytes).unwrap();
-        assert_eq!((info.width, info.height, info.animated), (Some(8), Some(6), false));
+        assert_eq!(
+            (info.width, info.height, info.animated),
+            (Some(8), Some(6), false)
+        );
     }
 
     #[test]
@@ -143,6 +148,9 @@ mod tests {
 
     #[test]
     fn junk_is_rejected() {
-        assert!(matches!(ingest(b"hello".to_vec()), Err(MetaError::Invalid(_))));
+        assert!(matches!(
+            ingest(b"hello".to_vec()),
+            Err(MetaError::Invalid(_))
+        ));
     }
 }

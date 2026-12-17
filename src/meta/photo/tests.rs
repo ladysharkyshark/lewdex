@@ -20,7 +20,13 @@ fn snap(p: &Path) -> Snapshot {
 fn edit(src: &Path, dst: &Path, f: impl FnOnce(&mut Metadata)) -> Result<(), MetaError> {
     let mut want = snap(src).metadata;
     f(&mut want);
-    write_edited(src, dst, &want, &CoverEdit::Keep, &crate::meta::stage::Stager::new())
+    write_edited(
+        src,
+        dst,
+        &want,
+        &CoverEdit::Keep,
+        &crate::meta::stage::Stager::new(),
+    )
 }
 
 fn full() -> Metadata {
@@ -211,7 +217,14 @@ fn check_write_roundtrip(name: &str, src_bytes: Vec<u8>, jpeg: bool) {
     let dst = d.path(&format!("out-{name}"));
     let before = read(&src);
     let want = full();
-    write_edited(&src, &dst, &want, &CoverEdit::Keep, &crate::meta::stage::Stager::new()).unwrap();
+    write_edited(
+        &src,
+        &dst,
+        &want,
+        &CoverEdit::Keep,
+        &crate::meta::stage::Stager::new(),
+    )
+    .unwrap();
 
     same(&read(&src), &before, "src must not be touched");
     let s = snap(&dst);
@@ -382,7 +395,14 @@ fn unicode_and_xml_specials_survive() {
             description: Some("<p>line one</p>\n\tindented & \"quoted\"".into()),
             source: Some("https://example.com/?a=1&b=<2>#frag".into()),
         };
-        write_edited(&src, &dst, &want, &CoverEdit::Keep, &crate::meta::stage::Stager::new()).unwrap();
+        write_edited(
+            &src,
+            &dst,
+            &want,
+            &CoverEdit::Keep,
+            &crate::meta::stage::Stager::new(),
+        )
+        .unwrap();
         let got = snap(&dst).metadata;
         assert_eq!(got, want);
         // Valid UTF-8 / XML in the file, and a second pass reads the same.
@@ -634,7 +654,13 @@ fn photos_have_no_cover() {
             Err(MetaError::Invalid(_))
         ));
         assert!(matches!(
-            write_edited(&src, &dst, &Metadata::default(), &c, &crate::meta::stage::Stager::new()),
+            write_edited(
+                &src,
+                &dst,
+                &Metadata::default(),
+                &c,
+                &crate::meta::stage::Stager::new()
+            ),
             Err(MetaError::Invalid(_))
         ));
     }
@@ -655,7 +681,14 @@ fn metadata_less_images_load_and_save() {
         assert_eq!(pixels(&src), pixels(&dst));
         // Clearing in a file that has no XMP is a verbatim copy.
         let nop = d.path(&format!("n-{name}"));
-        write_edited(&src, &nop, &Metadata::default(), &CoverEdit::Keep, &crate::meta::stage::Stager::new()).unwrap();
+        write_edited(
+            &src,
+            &nop,
+            &Metadata::default(),
+            &CoverEdit::Keep,
+            &crate::meta::stage::Stager::new(),
+        )
+        .unwrap();
         same(&read(&src), &read(&nop), "verbatim copy");
     }
 }

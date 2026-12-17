@@ -53,7 +53,10 @@ impl Schema {
 
     /// Every canonical key — used by backends to know what they own.
     pub fn canonical_keys(&self) -> Vec<&'static str> {
-        self.rules.iter().filter_map(|r| r.read.first().copied()).collect()
+        self.rules
+            .iter()
+            .filter_map(|r| r.read.first().copied())
+            .collect()
     }
 
     /// Invariant checked by tests: each field appears once and has a key.
@@ -82,7 +85,9 @@ pub fn read(schema: &Schema, raw: &Raw) -> Normalised {
     let mut provenance = BTreeMap::new();
     for rule in schema.rules {
         for key in rule.read {
-            let Some(values) = raw.get(*key) else { continue };
+            let Some(values) = raw.get(*key) else {
+                continue;
+            };
             let values: Vec<String> = values
                 .iter()
                 .map(|v| v.trim().to_owned())
@@ -143,7 +148,9 @@ pub struct RawWrite {
 pub fn plan_writes(schema: &Schema, current: &Metadata, wanted: &Metadata) -> Vec<RawWrite> {
     let mut out = Vec::new();
     for rule in schema.rules {
-        let Some(key) = rule.read.first().copied() else { continue };
+        let Some(key) = rule.read.first().copied() else {
+            continue;
+        };
         let (old, new) = (project(current, rule.field), project(wanted, rule.field));
         if old == new {
             continue;
@@ -205,12 +212,36 @@ mod tests {
     const S: Schema = Schema {
         name: "test",
         rules: &[
-            Rule { field: Field::Title, read: &["T", "OLD_T"], codec: Codec::Text },
-            Rule { field: Field::Performers, read: &["P", "A"], codec: Codec::List },
-            Rule { field: Field::Date, read: &["D"], codec: Codec::Text },
-            Rule { field: Field::Tags, read: &["K", "G"], codec: Codec::CommaList },
-            Rule { field: Field::Description, read: &["DESC", "COMMENT"], codec: Codec::Text },
-            Rule { field: Field::Source, read: &["U"], codec: Codec::Text },
+            Rule {
+                field: Field::Title,
+                read: &["T", "OLD_T"],
+                codec: Codec::Text,
+            },
+            Rule {
+                field: Field::Performers,
+                read: &["P", "A"],
+                codec: Codec::List,
+            },
+            Rule {
+                field: Field::Date,
+                read: &["D"],
+                codec: Codec::Text,
+            },
+            Rule {
+                field: Field::Tags,
+                read: &["K", "G"],
+                codec: Codec::CommaList,
+            },
+            Rule {
+                field: Field::Description,
+                read: &["DESC", "COMMENT"],
+                codec: Codec::Text,
+            },
+            Rule {
+                field: Field::Source,
+                read: &["U"],
+                codec: Codec::Text,
+            },
         ],
     };
 
@@ -228,11 +259,19 @@ mod tests {
 
     #[test]
     fn first_key_with_a_value_wins_and_fallback_is_used() {
-        let r = raw(&[("COMMENT", &["fallback"]), ("OLD_T", &["old"]), ("T", &["  "])]);
+        let r = raw(&[
+            ("COMMENT", &["fallback"]),
+            ("OLD_T", &["old"]),
+            ("T", &["  "]),
+        ]);
         let n = read(&S, &r);
         assert_eq!(n.metadata.description.as_deref(), Some("fallback"));
         assert_eq!(n.provenance[&Field::Description], "COMMENT");
-        assert_eq!(n.metadata.title.as_deref(), Some("old"), "blank T is skipped");
+        assert_eq!(
+            n.metadata.title.as_deref(),
+            Some("old"),
+            "blank T is skipped"
+        );
     }
 
     #[test]
@@ -249,8 +288,14 @@ mod tests {
         want.tags = vec!["a".into(), "b".into()];
         let w = plan_writes(&S, &cur, &want);
         assert_eq!(w.len(), 2);
-        assert!(w.iter().any(|w| w.key == "DESC" && w.values == Some(vec!["new".into()])));
-        assert!(w.iter().any(|w| w.key == "K" && w.values == Some(vec!["a,b".into()])));
+        assert!(
+            w.iter()
+                .any(|w| w.key == "DESC" && w.values == Some(vec!["new".into()]))
+        );
+        assert!(
+            w.iter()
+                .any(|w| w.key == "K" && w.values == Some(vec!["a,b".into()]))
+        );
     }
 
     #[test]
@@ -259,6 +304,14 @@ mod tests {
         let mut want = cur.clone();
         want.source = None;
         let w = plan_writes(&S, &cur, &want);
-        assert_eq!(w, [RawWrite { field: Field::Source, key: "U", values: None, also_remove: &[] }]);
+        assert_eq!(
+            w,
+            [RawWrite {
+                field: Field::Source,
+                key: "U",
+                values: None,
+                also_remove: &[]
+            }]
+        );
     }
 }

@@ -219,7 +219,6 @@ pub fn browse(b: &Browse) -> Html {
     )
 }
 
-
 // ---------------------------------------------------------------- item page
 
 pub struct Item<'a> {
@@ -319,7 +318,11 @@ fn item_head(s: &Snapshot, name: &str) -> Html {
 // ---- info panel
 
 pub fn duration_hms(secs: f64) -> String {
-    let total = if secs.is_finite() && secs > 0.0 { secs.round() as u64 } else { 0 };
+    let total = if secs.is_finite() && secs > 0.0 {
+        secs.round() as u64
+    } else {
+        0
+    };
     format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
 }
 
@@ -335,7 +338,11 @@ pub fn bit_rate(bps: u64) -> String {
 
 fn trim_num(v: f64, decimals: usize) -> String {
     let s = format!("{v:.decimals$}");
-    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_owned() } else { s }
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        s
+    }
 }
 
 fn channels(n: u32) -> String {
@@ -377,13 +384,21 @@ fn stream_desc(s: &StreamInfo) -> String {
     if let Some(r) = s.sample_rate.filter(|r| *r > 0) {
         parts.push(format!("{} kHz", trim_num(f64::from(r) / 1000.0, 1)));
     }
-    if let Some(l) = s.language.as_deref().filter(|l| !l.is_empty() && *l != "und") {
+    if let Some(l) = s
+        .language
+        .as_deref()
+        .filter(|l| !l.is_empty() && *l != "und")
+    {
         parts.push(l.to_owned());
     }
     if let Some(b) = s.bit_rate.filter(|b| *b > 0) {
         parts.push(bit_rate(b));
     }
-    if parts.is_empty() { "unknown".into() } else { parts.join(" · ") }
+    if parts.is_empty() {
+        "unknown".into()
+    } else {
+        parts.join(" · ")
+    }
 }
 
 fn info_panel(info: &FileInfo, fallback_size: u64) -> Html {
@@ -466,7 +481,10 @@ fn prov_hint(s: &Snapshot, f: Field) -> Html {
 }
 
 fn cover_info_line(c: &CoverInfo) -> String {
-    let mut parts = vec![c.mime.clone(), format!("animated: {}", if c.animated { "yes" } else { "no" })];
+    let mut parts = vec![
+        c.mime.clone(),
+        format!("animated: {}", if c.animated { "yes" } else { "no" }),
+    ];
     if let (Some(w), Some(h)) = (c.width, c.height) {
         parts.push(format!("{w}×{h}"));
     }
@@ -589,7 +607,14 @@ fn chip_field(s: &Snapshot, f: Field, values: &[String], placeholder: &str, hint
     }
 }
 
-fn text_field(s: &Snapshot, f: Field, value: Option<&str>, kind: &str, placeholder: &str, hint: &str) -> Html {
+fn text_field(
+    s: &Snapshot,
+    f: Field,
+    value: Option<&str>,
+    kind: &str,
+    placeholder: &str,
+    hint: &str,
+) -> Html {
     let k = field_key(f);
     let id = format!("f-{k}");
     html! {
@@ -699,7 +724,9 @@ mod tests {
         s.info.bit_rate = Some(4_200_000);
         s.info.width = Some(1920);
         s.info.height = Some(1080);
-        s.info.extra.insert(format!("K {HOSTILE}"), format!("V {HOSTILE}"));
+        s.info
+            .extra
+            .insert(format!("K {HOSTILE}"), format!("V {HOSTILE}"));
         s.info.streams = vec![
             StreamInfo {
                 kind: Some(StreamKind::Video),
@@ -740,7 +767,12 @@ mod tests {
     fn render(kind: Kind, snap: Option<&Snapshot>, editable: bool) -> String {
         let name = format!("n {HOSTILE}.mp4");
         let rel = format!("pro/S/{name}");
-        let prev = FileEntry { name: format!("prev {HOSTILE}"), rel: "pro/S/p".into(), kind, size: 1 };
+        let prev = FileEntry {
+            name: format!("prev {HOSTILE}"),
+            rel: "pro/S/p".into(),
+            kind,
+            size: 1,
+        };
         item(&Item {
             rel: &rel,
             name: &name,
@@ -757,7 +789,10 @@ mod tests {
 
     fn assert_safe(out: &str) {
         assert!(!out.contains("<script>alert"), "raw script tag in output");
-        assert!(!out.contains("alert(1)</script>"), "raw closing script in output");
+        assert!(
+            !out.contains("alert(1)</script>"),
+            "raw closing script in output"
+        );
         assert!(!out.contains("\"q\""), "unescaped quote in output");
     }
 
@@ -768,8 +803,23 @@ mod tests {
             let out = render(kind, Some(&snap), true);
             assert_safe(&out);
             let esc = "&lt;script&gt;alert(1)&lt;/script&gt; &quot;q&quot; &amp; 'a'";
-            for prefix in ["T ", "P ", "D ", "tag ", "Desc ", "javascript:", "C ", "K ", "V ", "W ", "R "] {
-                assert!(out.contains(&format!("{prefix}{esc}")), "missing escaped {prefix:?}");
+            for prefix in [
+                "T ",
+                "P ",
+                "D ",
+                "tag ",
+                "Desc ",
+                "javascript:",
+                "C ",
+                "K ",
+                "V ",
+                "W ",
+                "R ",
+            ] {
+                assert!(
+                    out.contains(&format!("{prefix}{esc}")),
+                    "missing escaped {prefix:?}"
+                );
             }
             assert!(out.contains("id=\"meta-form\""));
             assert!(out.contains("src=\"/static/editor.js\""));
@@ -843,6 +893,15 @@ mod tests {
         assert_eq!(trim_num(24.0, 3), "24");
         assert_eq!(trim_num(23.976, 3), "23.976");
         assert_eq!(trim_num(44.1, 1), "44.1");
-        assert_eq!(cover_info_line(&CoverInfo { mime: "image/webp".into(), animated: false, bytes: 500, width: None, height: None }), "image/webp · animated: no · 500 B");
+        assert_eq!(
+            cover_info_line(&CoverInfo {
+                mime: "image/webp".into(),
+                animated: false,
+                bytes: 500,
+                width: None,
+                height: None
+            }),
+            "image/webp · animated: no · 500 B"
+        );
     }
 }

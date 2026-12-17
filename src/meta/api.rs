@@ -54,7 +54,10 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/cover-stage/{token}", get(get_staged))
         .route("/cover/{*path}", get(get_cover))
-        .layer(middleware::from_fn_with_state(state.policy.clone(), auth::guard));
+        .layer(middleware::from_fn_with_state(
+            state.policy.clone(),
+            auth::guard,
+        ));
     guarded.with_state(state)
 }
 
@@ -176,17 +179,21 @@ async fn put_meta(
     let cover = match req.cover {
         CoverAction::Keep => CoverEdit::Keep,
         CoverAction::Remove => CoverEdit::Remove,
-        CoverAction::Set { token } => CoverEdit::Set(
-            state
-                .store
-                .staged(&token)
-                .await
-                .ok_or_else(|| MetaError::Invalid("the uploaded cover expired; upload it again".into()))?,
-        ),
+        CoverAction::Set { token } => {
+            CoverEdit::Set(state.store.staged(&token).await.ok_or_else(|| {
+                MetaError::Invalid("the uploaded cover expired; upload it again".into())
+            })?)
+        }
     };
     let (snapshot, etag) = state
         .store
-        .edit(rel.trim_matches('/'), &path, req.expected_etag.as_deref(), metadata, cover)
+        .edit(
+            rel.trim_matches('/'),
+            &path,
+            req.expected_etag.as_deref(),
+            metadata,
+            cover,
+        )
         .await?;
     Ok(Json(MetaResponse {
         snapshot,
@@ -226,7 +233,11 @@ async fn get_staged(
     if !who.can_edit(&state.policy, "") {
         return Err(forbidden());
     }
-    let c = state.store.staged(&token).await.ok_or(MetaError::NotFound)?;
+    let c = state
+        .store
+        .staged(&token)
+        .await
+        .ok_or(MetaError::NotFound)?;
     Ok(image_response(c.mime, c.bytes, None, &HeaderMap::new()))
 }
 
@@ -245,7 +256,12 @@ async fn get_cover(
         .cover(rel.trim_matches('/'), &path)
         .await?
         .ok_or(MetaError::NotFound)?;
-    Ok(image_response(cover.mime, cover.bytes, Some(etag), &headers))
+    Ok(image_response(
+        cover.mime,
+        cover.bytes,
+        Some(etag),
+        &headers,
+    ))
 }
 
 fn image_response(mime: String, bytes: Vec<u8>, etag: Option<String>, req: &HeaderMap) -> Response {

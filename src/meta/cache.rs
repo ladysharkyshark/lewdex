@@ -14,8 +14,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    MetaError, read_snapshot,
+    MetaError,
     model::{Snapshot, Stamp},
+    read_snapshot,
 };
 
 /// Bump whenever `Snapshot` or any schema changes meaning.
@@ -43,7 +44,9 @@ pub struct MetaCache {
 /// FNV-1a: unlike `DefaultHasher` its output is stable across Rust versions, so
 /// the on-disk cache survives a toolchain upgrade.
 fn fnv1a(s: &str) -> u64 {
-    s.bytes().fold(0xcbf29ce484222325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
+    s.bytes().fold(0xcbf29ce484222325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
 }
 
 impl MetaCache {

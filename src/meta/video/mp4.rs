@@ -28,7 +28,7 @@ use super::super::{
     Format, Loaded, MetaError,
     cover::{info_of, sniff_mime},
     model::{Cover, CoverEdit, Field},
-    normalize::{Codec, RawWrite, Raw, Rule, Schema},
+    normalize::{Codec, Raw, RawWrite, Rule, Schema},
     stage::Stager,
 };
 
@@ -39,11 +39,31 @@ pub(super) const COVER_KEY: &str = "----:com.pornvault:cover";
 pub static SCHEMA: Schema = Schema {
     name: "mp4",
     rules: &[
-        Rule { field: Field::Title, read: &["©nam"], codec: Codec::Text },
-        Rule { field: Field::Performers, read: &["©ART", "aART"], codec: Codec::List },
-        Rule { field: Field::Date, read: &["©day"], codec: Codec::Text },
-        Rule { field: Field::Tags, read: &["keyw", "©gen"], codec: Codec::List },
-        Rule { field: Field::Description, read: &["desc", "ldes", "©cmt"], codec: Codec::Text },
+        Rule {
+            field: Field::Title,
+            read: &["©nam"],
+            codec: Codec::Text,
+        },
+        Rule {
+            field: Field::Performers,
+            read: &["©ART", "aART"],
+            codec: Codec::List,
+        },
+        Rule {
+            field: Field::Date,
+            read: &["©day"],
+            codec: Codec::Text,
+        },
+        Rule {
+            field: Field::Tags,
+            read: &["keyw", "©gen"],
+            codec: Codec::List,
+        },
+        Rule {
+            field: Field::Description,
+            read: &["desc", "ldes", "©cmt"],
+            codec: Codec::Text,
+        },
         Rule {
             field: Field::Source,
             read: &["----:com.pornvault:source", "purl", "©url"],
@@ -58,7 +78,10 @@ fn ident(key: &str) -> Option<DataIdent> {
         let (mean, name) = rest.split_once(':')?;
         return Some(DataIdent::freeform(mean.to_owned(), name.to_owned()));
     }
-    let bytes: Vec<u8> = key.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect::<Option<_>>()?;
+    let bytes: Vec<u8> = key
+        .chars()
+        .map(|c| u8::try_from(u32::from(c)).ok())
+        .collect::<Option<_>>()?;
     Some(DataIdent::Fourcc(Fourcc(<[u8; 4]>::try_from(bytes).ok()?)))
 }
 

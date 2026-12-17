@@ -66,7 +66,16 @@ pub mod id {
     pub fn is_segment_level(id: u32) -> bool {
         matches!(
             id,
-            SEEKHEAD | INFO | TRACKS | CLUSTER | CUES | ATTACHMENTS | CHAPTERS | TAGS | SEGMENT | EBML
+            SEEKHEAD
+                | INFO
+                | TRACKS
+                | CLUSTER
+                | CUES
+                | ATTACHMENTS
+                | CHAPTERS
+                | TAGS
+                | SEGMENT
+                | EBML
         )
     }
 }
@@ -121,7 +130,9 @@ fn read_byte<R: Read + ?Sized>(r: &mut R) -> io::Result<Option<u8>> {
 
 /// Reads an element header. `Ok(None)` is a clean end of input.
 pub fn read_header<R: Read + ?Sized>(r: &mut R) -> Res<Option<RawHeader>> {
-    let Some(first) = read_byte(r)? else { return Ok(None) };
+    let Some(first) = read_byte(r)? else {
+        return Ok(None);
+    };
     let id_len = first.leading_zeros() as usize + 1;
     if id_len > 4 {
         return Err(bad("invalid element ID"));
@@ -233,8 +244,16 @@ pub fn scan_known<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Res<Vec<El
     r.seek(SeekFrom::Start(pos))?;
     while pos < end {
         let h = read_header(r)?.ok_or_else(|| bad("unexpected end of data"))?;
-        let size = h.size.ok_or_else(|| bad("element of unknown size inside a known-size element"))?;
-        let e = Elem { id: h.id, start: pos, hdr: h.hdr_len, size, unknown_size: false };
+        let size = h
+            .size
+            .ok_or_else(|| bad("element of unknown size inside a known-size element"))?;
+        let e = Elem {
+            id: h.id,
+            start: pos,
+            hdr: h.hdr_len,
+            size,
+            unknown_size: false,
+        };
         if e.end() > end {
             return Err(bad("element overruns its parent"));
         }
@@ -264,7 +283,10 @@ pub fn find_child(body: &[u8], want: u32) -> Option<&[u8]> {
 /// Reads one element body from a file (refusing absurd sizes).
 pub fn read_body<R: Read + Seek>(r: &mut R, e: &Elem, limit: u64) -> Res<Vec<u8>> {
     if e.size > limit {
-        return Err(bad(format!("element 0x{:X} is too large ({} bytes)", e.id, e.size)));
+        return Err(bad(format!(
+            "element 0x{:X} is too large ({} bytes)",
+            e.id, e.size
+        )));
     }
     r.seek(SeekFrom::Start(e.body()))?;
     let mut buf = vec![0u8; e.size as usize];
@@ -287,7 +309,9 @@ fn unknown_cluster_end<R: Read + Seek>(r: &mut R, body_start: u64, limit: u64) -
         if id::is_segment_level(h.id) {
             return Ok(pos);
         }
-        let size = h.size.ok_or_else(|| bad("nested element of unknown size"))?;
+        let size = h
+            .size
+            .ok_or_else(|| bad("nested element of unknown size"))?;
         pos += h.hdr_len + size;
         if pos > limit {
             return Ok(limit);
@@ -326,7 +350,9 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
         if h.id == id::SEGMENT {
             break (pos, pos + h.hdr_len, h.size);
         }
-        let size = h.size.ok_or_else(|| bad("element of unknown size before the Segment"))?;
+        let size = h
+            .size
+            .ok_or_else(|| bad("element of unknown size before the Segment"))?;
         pos += h.hdr_len + size;
         if pos > file_len {
             return Err(bad("file is truncated before the Segment"));
@@ -363,9 +389,19 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
                 let body = p + h.hdr_len;
                 (unknown_cluster_end(r, body, data_end)? - body, true)
             }
-            None => return Err(bad("unsupported: element of unknown size inside the Segment")),
+            None => {
+                return Err(bad(
+                    "unsupported: element of unknown size inside the Segment",
+                ));
+            }
         };
-        let e = Elem { id: h.id, start: p, hdr: h.hdr_len, size, unknown_size: unknown };
+        let e = Elem {
+            id: h.id,
+            start: p,
+            hdr: h.hdr_len,
+            size,
+            unknown_size: unknown,
+        };
         if e.end() > data_end {
             damaged.get_or_insert_with(|| "an element runs past the end of the data".to_owned());
             break;
@@ -395,7 +431,14 @@ pub fn scan_file<R: Read + Seek>(r: &mut R, file_len: u64) -> Res<Layout> {
         }
     }
 
-    Ok(Layout { seg_start, data_start, data_end, children, damaged, file_len })
+    Ok(Layout {
+        seg_start,
+        data_start,
+        data_end,
+        children,
+        damaged,
+        file_len,
+    })
 }
 
 // ------------------------------------------------------------------ CRC-32
@@ -407,7 +450,11 @@ const fn crc_table() -> [u32; 256] {
         let mut c = i as u32;
         let mut k = 0;
         while k < 8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
             k += 1;
         }
         t[i] = c;
@@ -481,7 +528,10 @@ impl Piece {
         }
     }
     pub fn whole(e: &Elem) -> Piece {
-        Piece::Src { start: e.start, len: e.total() }
+        Piece::Src {
+            start: e.start,
+            len: e.total(),
+        }
     }
 }
 
@@ -513,7 +563,9 @@ pub fn write_pieces<W: Write>(src: &mut File, pieces: &[Piece], w: &mut W) -> io
     for p in pieces {
         match p {
             Piece::Bytes(b) => w.write_all(b)?,
-            Piece::Src { start, len } => for_each_chunk(src, *start, *len, &mut |c| w.write_all(c))?,
+            Piece::Src { start, len } => {
+                for_each_chunk(src, *start, *len, &mut |c| w.write_all(c))?
+            }
         }
     }
     Ok(())
@@ -566,7 +618,9 @@ mod tests {
             let h = read_header(&mut io::Cursor::new(hdr)).unwrap().unwrap();
             assert_eq!(h.size, Some(v), "value {v}");
         }
-        let h = read_header(&mut io::Cursor::new(vec![0xEC, 0xFF])).unwrap().unwrap();
+        let h = read_header(&mut io::Cursor::new(vec![0xEC, 0xFF]))
+            .unwrap()
+            .unwrap();
         assert_eq!(h.size, None);
     }
 

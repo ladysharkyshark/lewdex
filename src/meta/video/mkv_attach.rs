@@ -10,11 +10,7 @@ use mkv_element::io::blocking_impl::WriteTo;
 use mkv_element::prelude::*;
 
 use super::mkv_ebml::{self as ebml, Elem, Res, bad, id, read_body, scan_known};
-use crate::meta::{
-    MetaError,
-    cover::sniff_mime,
-    model::Cover,
-};
+use crate::meta::{MetaError, cover::sniff_mime, model::Cover};
 
 const SMALL: u64 = 64 * 1024;
 
@@ -37,7 +33,9 @@ pub struct Attachments {
 
 pub fn read_attachments<R: Read + Seek>(r: &mut R, elem: Elem) -> Res<Attachments> {
     let mut children = scan_known(r, elem.body(), elem.end())?;
-    let has_crc = children.first().is_some_and(|c| c.id == id::CRC32 && c.size == 4);
+    let has_crc = children
+        .first()
+        .is_some_and(|c| c.id == id::CRC32 && c.size == 4);
     if has_crc {
         children.remove(0);
     }
@@ -47,7 +45,12 @@ pub fn read_attachments<R: Read + Seek>(r: &mut R, elem: Elem) -> Res<Attachment
             files.push(None);
             continue;
         }
-        let mut f = AttFile { name: String::new(), mime: String::new(), uid: None, data: None };
+        let mut f = AttFile {
+            name: String::new(),
+            mime: String::new(),
+            uid: None,
+            data: None,
+        };
         for k in scan_known(r, c.body(), c.end())? {
             match k.id {
                 id::FILE_NAME => f.name = ebml::read_text(&read_body(r, &k, SMALL)?),
@@ -59,7 +62,11 @@ pub fn read_attachments<R: Read + Seek>(r: &mut R, elem: Elem) -> Res<Attachment
         }
         files.push(Some(f));
     }
-    Ok(Attachments { has_crc, children, files })
+    Ok(Attachments {
+        has_crc,
+        children,
+        files,
+    })
 }
 
 /// Any attachment named `cover.<something>` is "the cover" for editing purposes.
@@ -77,16 +84,21 @@ pub fn pick_cover(a: &Attachments) -> Option<&AttFile> {
         &|f| matches!(lower(f).as_str(), "cover.jpg" | "cover.jpeg" | "cover.png"),
         &|f| is_cover_name(&f.name) && f.mime.to_ascii_lowercase().starts_with("image/"),
     ];
-    tiers.iter().find_map(|t| files.iter().copied().find(|f| t(f)))
+    tiers
+        .iter()
+        .find_map(|t| files.iter().copied().find(|f| t(f)))
 }
 
 /// The cover bytes (`FileData` of the chosen attachment).
 pub fn read_cover<R: Read + Seek>(r: &mut R, f: &AttFile) -> Res<Option<Cover>> {
     let Some(data) = f.data else { return Ok(None) };
     let bytes = read_body(r, &data, 1 << 31)?;
-    let mime = sniff_mime(&bytes)
-        .map(str::to_owned)
-        .or_else(|| f.mime.to_ascii_lowercase().starts_with("image/").then(|| f.mime.clone()));
+    let mime = sniff_mime(&bytes).map(str::to_owned).or_else(|| {
+        f.mime
+            .to_ascii_lowercase()
+            .starts_with("image/")
+            .then(|| f.mime.clone())
+    });
     Ok(mime.map(|mime| Cover { mime, bytes }))
 }
 

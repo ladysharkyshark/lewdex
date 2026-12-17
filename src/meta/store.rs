@@ -71,17 +71,28 @@ impl MetaStore {
     }
 
     /// Snapshot + etag for a file.
-    pub async fn snapshot(&self, rel: &str, path: &Path) -> Result<(Arc<Snapshot>, String), MetaError> {
+    pub async fn snapshot(
+        &self,
+        rel: &str,
+        path: &Path,
+    ) -> Result<(Arc<Snapshot>, String), MetaError> {
         let (cache, rel, path) = (Arc::clone(&self.cache), rel.to_owned(), path.to_owned());
         blocking(move || cache.get(&rel, &path).map(|(s, stamp)| (s, stamp.etag()))).await
     }
 
     /// The stored cover, with an etag.
-    pub async fn cover(&self, rel: &str, path: &Path) -> Result<Option<(Cover, String)>, MetaError> {
+    pub async fn cover(
+        &self,
+        rel: &str,
+        path: &Path,
+    ) -> Result<Option<(Cover, String)>, MetaError> {
         let (rel, path) = (rel.to_owned(), path.to_owned());
         blocking(move || {
-            let Some(fmt) = super::format_for(&path).filter(|_| super::is_implemented(&path)) else {
-                return Err(MetaError::Unsupported("no metadata support for this file type".into()));
+            let Some(fmt) = super::format_for(&path).filter(|_| super::is_implemented(&path))
+            else {
+                return Err(MetaError::Unsupported(
+                    "no metadata support for this file type".into(),
+                ));
             };
             let etag = stamp_of(&path)?.etag();
             let _ = rel;
@@ -171,11 +182,16 @@ impl MetaStore {
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(f).await.expect("blocking task panicked")
+    tokio::task::spawn_blocking(f)
+        .await
+        .expect("blocking task panicked")
 }
 
 fn temp_path(target: &Path) -> PathBuf {
-    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     target.with_file_name(format!(".{name}.{}.{n}.pvtmp", std::process::id()))
 }
@@ -203,7 +219,9 @@ fn new_token() -> String {
 }
 
 fn sweep(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let old = e
             .metadata()
@@ -235,13 +253,22 @@ mod tests {
     fn temp_files_are_hidden_siblings() {
         let t = temp_path(Path::new("/media/pro/S/clip.mp4"));
         assert_eq!(t.parent(), Some(Path::new("/media/pro/S")));
-        assert!(t.file_name().unwrap().to_str().unwrap().starts_with(".clip.mp4."));
+        assert!(
+            t.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".clip.mp4.")
+        );
     }
 
     // ---- integration tests against real MP4 files (skipped without ffmpeg)
 
     fn have_ffmpeg() -> bool {
-        Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success())
+        Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success())
     }
 
     struct Sandbox {
@@ -250,7 +277,8 @@ mod tests {
 
     impl Sandbox {
         fn new(name: &str) -> Sandbox {
-            let dir = std::env::temp_dir().join(format!("pornvault-store-{}-{name}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("pornvault-store-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(dir.join("cache")).unwrap();
             Sandbox { dir }
@@ -261,9 +289,36 @@ mod tests {
         fn clip(&self) -> PathBuf {
             let out = self.dir.join("clip.mp4");
             let st = Command::new("ffmpeg")
-                .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=3:size=160x90:rate=10"])
-                .args(["-f", "lavfi", "-i", "sine=duration=3", "-c:v", "libx264", "-c:a", "aac", "-pix_fmt", "yuv420p"])
-                .args(["-metadata", "title=Old Title", "-metadata", "comment=old comment", "-metadata", "artist=Someone"])
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=duration=3:size=160x90:rate=10",
+                ])
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=duration=3",
+                    "-c:v",
+                    "libx264",
+                    "-c:a",
+                    "aac",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .args([
+                    "-metadata",
+                    "title=Old Title",
+                    "-metadata",
+                    "comment=old comment",
+                    "-metadata",
+                    "artist=Someone",
+                ])
                 .arg(&out)
                 .status()
                 .unwrap();
@@ -315,9 +370,16 @@ mod tests {
         let path = sb.clip();
         let store = sb.store();
         let (snap, etag) = store.snapshot("clip.mp4", &path).await.unwrap();
-        assert_eq!(snap.metadata.description.as_deref(), Some("old comment"), "falls back to the comment atom");
+        assert_eq!(
+            snap.metadata.description.as_deref(),
+            Some("old comment"),
+            "falls back to the comment atom"
+        );
 
-        let (snap, _) = store.edit("clip.mp4", &path, Some(&etag), md("New"), CoverEdit::Keep).await.unwrap();
+        let (snap, _) = store
+            .edit("clip.mp4", &path, Some(&etag), md("New"), CoverEdit::Keep)
+            .await
+            .unwrap();
         assert_eq!(snap.metadata, md("New"));
         assert_eq!(snap.provenance[&Field::Description], "desc");
         assert!(decodes(&path));
@@ -338,9 +400,17 @@ mod tests {
         let (_, etag) = store.snapshot("clip.mp4", &path).await.unwrap();
         let mut m = md("T");
         m.description = None; // "old comment" is the current effective description
-        let (snap, _) = store.edit("clip.mp4", &path, Some(&etag), m, CoverEdit::Keep).await.unwrap();
+        let (snap, _) = store
+            .edit("clip.mp4", &path, Some(&etag), m, CoverEdit::Keep)
+            .await
+            .unwrap();
         assert_eq!(snap.metadata.description, None);
-        assert!(mp4ameta::Tag::read_from_path(&path).unwrap().comment().is_none());
+        assert!(
+            mp4ameta::Tag::read_from_path(&path)
+                .unwrap()
+                .comment()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -351,20 +421,45 @@ mod tests {
         let sb = Sandbox::new("cover");
         let path = sb.clip();
         let store = sb.store();
-        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(40, 30, image::Rgb([9, 99, 199])));
-        let cover = Cover { mime: "image/webp".into(), bytes: crate::meta::cover::encode_webp(&img).unwrap() };
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            40,
+            30,
+            image::Rgb([9, 99, 199]),
+        ));
+        let cover = Cover {
+            mime: "image/webp".into(),
+            bytes: crate::meta::cover::encode_webp(&img).unwrap(),
+        };
 
-        let (s, _) = store.edit("clip.mp4", &path, None, md("T"), CoverEdit::Set(cover.clone())).await.unwrap();
+        let (s, _) = store
+            .edit(
+                "clip.mp4",
+                &path,
+                None,
+                md("T"),
+                CoverEdit::Set(cover.clone()),
+            )
+            .await
+            .unwrap();
         let info = s.cover.clone().expect("cover stored");
-        assert_eq!((info.mime.as_str(), info.width, info.height), ("image/webp", Some(40), Some(30)));
+        assert_eq!(
+            (info.mime.as_str(), info.width, info.height),
+            ("image/webp", Some(40), Some(30))
+        );
         let (got, _) = store.cover("clip.mp4", &path).await.unwrap().unwrap();
         assert_eq!(got.bytes, cover.bytes);
 
-        let (s, _) = store.edit("clip.mp4", &path, None, md("T2"), CoverEdit::Keep).await.unwrap();
+        let (s, _) = store
+            .edit("clip.mp4", &path, None, md("T2"), CoverEdit::Keep)
+            .await
+            .unwrap();
         assert_eq!(s.cover, Some(info));
         assert!(decodes(&path));
 
-        let (s, _) = store.edit("clip.mp4", &path, None, md("T2"), CoverEdit::Remove).await.unwrap();
+        let (s, _) = store
+            .edit("clip.mp4", &path, None, md("T2"), CoverEdit::Remove)
+            .await
+            .unwrap();
         assert!(s.cover.is_none());
         assert!(decodes(&path));
     }
@@ -378,7 +473,10 @@ mod tests {
         let path = sb.clip();
         let store = sb.store();
         let before = fs::read(&path).unwrap();
-        let err = store.edit("clip.mp4", &path, Some("1-1"), md("X"), CoverEdit::Keep).await.unwrap_err();
+        let err = store
+            .edit("clip.mp4", &path, Some("1-1"), md("X"), CoverEdit::Keep)
+            .await
+            .unwrap_err();
         assert!(matches!(err, MetaError::Conflict));
         assert_eq!(fs::read(&path).unwrap(), before);
         assert!(sb.leftovers().is_empty());
@@ -399,10 +497,21 @@ mod tests {
             let (writer, wpath, wtag) = (Arc::clone(&store), path.clone(), etag.clone());
             // Everyone saw the same file and edits it: at most one can win.
             writers.push(tokio::spawn(async move {
-                writer.edit("clip.mp4", &wpath, Some(&wtag), md(&format!("title {i}")), CoverEdit::Keep).await.map(|_| ())
+                writer
+                    .edit(
+                        "clip.mp4",
+                        &wpath,
+                        Some(&wtag),
+                        md(&format!("title {i}")),
+                        CoverEdit::Keep,
+                    )
+                    .await
+                    .map(|_| ())
             }));
             let (reader, rpath) = (Arc::clone(&store), path.clone());
-            readers.push(tokio::spawn(async move { reader.snapshot("clip.mp4", &rpath).await.map(|_| ()) }));
+            readers.push(tokio::spawn(async move {
+                reader.snapshot("clip.mp4", &rpath).await.map(|_| ())
+            }));
         }
         let mut won = 0;
         for w in writers {
@@ -418,10 +527,19 @@ mod tests {
         }
         // Normally exactly one; the stamp check before the rename is not atomic with
         // the rename, so in a freak race two can slip through (the later one wins).
-        assert!(won >= 1, "an edit based on the current etag must be able to win");
+        assert!(
+            won >= 1,
+            "an edit based on the current etag must be able to win"
+        );
         assert!(decodes(&path));
         let (snap, _) = store.snapshot("clip.mp4", &path).await.unwrap();
-        assert!(snap.metadata.title.as_deref().unwrap().starts_with("title "));
+        assert!(
+            snap.metadata
+                .title
+                .as_deref()
+                .unwrap()
+                .starts_with("title ")
+        );
         assert!(sb.leftovers().is_empty());
     }
 
@@ -437,7 +555,16 @@ mod tests {
         for i in 0..8 {
             let (writer, wpath) = (Arc::clone(&store), path.clone());
             tasks.push(tokio::spawn(async move {
-                writer.edit("clip.mp4", &wpath, None, md(&format!("title {i}")), CoverEdit::Keep).await.map(|_| ())
+                writer
+                    .edit(
+                        "clip.mp4",
+                        &wpath,
+                        None,
+                        md(&format!("title {i}")),
+                        CoverEdit::Keep,
+                    )
+                    .await
+                    .map(|_| ())
             }));
         }
         let mut won = 0;
@@ -463,7 +590,10 @@ mod tests {
         let path = sb.clip();
         let store = sb.store();
         let (a, _) = store.snapshot("clip.mp4", &path).await.unwrap();
-        assert!(fs::read_dir(sb.dir.join("cache/meta")).unwrap().count() == 1, "disk entry written");
+        assert!(
+            fs::read_dir(sb.dir.join("cache/meta")).unwrap().count() == 1,
+            "disk entry written"
+        );
 
         // A fresh store (new process) answers from the JSON file without parsing.
         // Prove it by making the file unparsable while keeping (mtime, size).
@@ -471,7 +601,12 @@ mod tests {
         let (mtime, len) = (meta.modified().unwrap(), meta.len());
         let original = fs::read(&path).unwrap();
         fs::write(&path, vec![0u8; len as usize]).unwrap();
-        fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
         let store2 = sb.store();
         let (b, _) = store2.snapshot("clip.mp4", &path).await.unwrap();
         assert_eq!(a, b);
@@ -486,13 +621,23 @@ mod tests {
     async fn staged_covers_are_transcoded_and_expire_by_token() {
         let sb = Sandbox::new("stage");
         let store = sb.store();
-        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(10, 10, image::Rgb([1, 2, 3])));
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            10,
+            10,
+            image::Rgb([1, 2, 3]),
+        ));
         let mut png = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
         let (token, info) = store.stage(png).await.unwrap();
         assert_eq!(info.mime, "image/webp");
         assert_eq!(store.staged(&token).await.unwrap().mime, "image/webp");
-        assert!(store.staged("0123456789abcdef0123456789abcdef").await.is_none());
+        assert!(
+            store
+                .staged("0123456789abcdef0123456789abcdef")
+                .await
+                .is_none()
+        );
         assert!(store.stage(b"not an image".to_vec()).await.is_err());
     }
 }

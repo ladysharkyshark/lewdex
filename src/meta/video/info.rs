@@ -13,9 +13,7 @@ use std::{
     path::Path,
 };
 
-use mp4parse::{
-    AudioCodecSpecific, CodecType, SampleEntry, Track, TrackType, VideoCodecSpecific,
-};
+use mp4parse::{AudioCodecSpecific, CodecType, SampleEntry, Track, TrackType, VideoCodecSpecific};
 
 use super::super::{
     MetaError,
@@ -82,7 +80,11 @@ pub fn mp4(path: &Path, tag: &mp4ameta::Tag) -> Result<FileInfo, MetaError> {
     let main = streams
         .iter()
         .find(|s| s.info.kind == Some(StreamKind::Video) && !s.still)
-        .or_else(|| streams.iter().find(|s| s.info.kind == Some(StreamKind::Video)));
+        .or_else(|| {
+            streams
+                .iter()
+                .find(|s| s.info.kind == Some(StreamKind::Video))
+        });
 
     let mut info = FileInfo {
         container: container_name(&brand).into(),
@@ -142,7 +144,9 @@ fn scan_top_level(file: &mut File, len: u64) -> Result<TopLevel, MetaError> {
             size = len - pos; // extends to the end of the file
         }
         if size < header_len {
-            return Err(MetaError::Parse(format!("corrupt box size at offset {pos}")));
+            return Err(MetaError::Parse(format!(
+                "corrupt box size at offset {pos}"
+            )));
         }
         let end = pos.saturating_add(size);
         match &name {
@@ -154,7 +158,9 @@ fn scan_top_level(file: &mut File, len: u64) -> Result<TopLevel, MetaError> {
             b"moov" => {
                 // A truncated moov is unusable; do not pretend otherwise.
                 if size > MAX_MOOV || end > len {
-                    return Err(MetaError::Parse("moov box is truncated or too large".into()));
+                    return Err(MetaError::Parse(
+                        "moov box is truncated or too large".into(),
+                    ));
                 }
                 file.seek(SeekFrom::Start(pos))?;
                 let mut moov = vec![0; size as usize];
@@ -469,7 +475,11 @@ fn stream_info(w: &Walked<'_>, p: Option<&Track>) -> Stream {
     {
         still = true;
     }
-    Stream { info: s, duration, still }
+    Stream {
+        info: s,
+        duration,
+        still,
+    }
 }
 
 /// MPEG-4 Systems object type of an `mp4v` entry's `esds`, as a codec name.
@@ -570,7 +580,13 @@ fn fourcc_name(f: &[u8; 4]) -> Option<&'static str> {
 
 fn fourcc_text(f: [u8; 4]) -> String {
     f.iter()
-        .map(|b| if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '?' })
+        .map(|b| {
+            if b.is_ascii_graphic() || *b == b' ' {
+                *b as char
+            } else {
+                '?'
+            }
+        })
         .collect::<String>()
         .trim_end()
         .to_owned()
@@ -633,7 +649,11 @@ fn hevc_profile(hvcc: &[u8]) -> Option<String> {
     };
     let tier = if hvcc[1] & 0x20 != 0 { "High" } else { "Main" };
     let level = u32::from(hvcc[12]);
-    Some(format!("{name}@L{}.{} ({tier} tier)", level / 30, (level % 30) / 3))
+    Some(format!(
+        "{name}@L{}.{} ({tier} tier)",
+        level / 30,
+        (level % 30) / 3
+    ))
 }
 
 #[cfg(test)]
@@ -660,7 +680,8 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pornvault-info-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("pornvault-info-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -691,9 +712,28 @@ mod tests {
         let dir = scratch("h264");
         let out = dir.join("a.mp4");
         ff(&[
-            "-f", "lavfi", "-i", V, "-f", "lavfi", "-i", A,
-            "-c:v", "libx264", "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-ac", "2", "-metadata:s:a:0", "language=eng",
+            "-f",
+            "lavfi",
+            "-i",
+            V,
+            "-f",
+            "lavfi",
+            "-i",
+            A,
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "high",
+            "-level",
+            "4.1",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-metadata:s:a:0",
+            "language=eng",
             out.to_str().unwrap(),
         ]);
         let i = info_of(&out);
@@ -733,7 +773,11 @@ mod tests {
         }
         let dir = scratch("modern");
         let cases = [
-            ("libx265", "H.265", Some(&["-tag:v", "hvc1", "-preset", "ultrafast"][..])),
+            (
+                "libx265",
+                "H.265",
+                Some(&["-tag:v", "hvc1", "-preset", "ultrafast"][..]),
+            ),
             ("libsvtav1", "AV1", None),
             ("libvpx-vp9", "VP9", None),
         ];
@@ -772,22 +816,55 @@ mod tests {
         let dir = scratch("twoaudio");
         let out = dir.join("two.mp4");
         ff(&[
-            "-f", "lavfi", "-i", V,
-            "-f", "lavfi", "-i", A,
-            "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=44100:duration=2",
-            "-map", "0", "-map", "1", "-map", "2",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
-            "-ac:a:1", "1",
-            "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=jpn",
+            "-f",
+            "lavfi",
+            "-i",
+            V,
+            "-f",
+            "lavfi",
+            "-i",
+            A,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=44100:duration=2",
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-map",
+            "2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac:a:1",
+            "1",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:1",
+            "language=jpn",
             out.to_str().unwrap(),
         ]);
         let i = info_of(&out);
-        let audio: Vec<_> = i.streams.iter().filter(|s| s.kind == Some(StreamKind::Audio)).collect();
+        let audio: Vec<_> = i
+            .streams
+            .iter()
+            .filter(|s| s.kind == Some(StreamKind::Audio))
+            .collect();
         assert_eq!(audio.len(), 2);
         assert_eq!(audio[0].language.as_deref(), Some("eng"));
-        assert_eq!((audio[0].channels, audio[0].sample_rate), (Some(1), Some(48_000)));
+        assert_eq!(
+            (audio[0].channels, audio[0].sample_rate),
+            (Some(1), Some(48_000))
+        );
         assert_eq!(audio[1].language.as_deref(), Some("jpn"));
-        assert_eq!((audio[1].channels, audio[1].sample_rate), (Some(1), Some(44_100)));
+        assert_eq!(
+            (audio[1].channels, audio[1].sample_rate),
+            (Some(1), Some(44_100))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -797,13 +874,27 @@ mod tests {
             return;
         }
         let dir = scratch("audio-codecs");
-        for (enc, name) in [("ac3", "AC-3"), ("eac3", "E-AC-3"), ("libopus", "Opus"), ("flac", "FLAC")] {
+        for (enc, name) in [
+            ("ac3", "AC-3"),
+            ("eac3", "E-AC-3"),
+            ("libopus", "Opus"),
+            ("flac", "FLAC"),
+        ] {
             if !have_encoder(enc) {
                 continue;
             }
             let out = dir.join(format!("{enc}.mp4"));
             ff(&[
-                "-f", "lavfi", "-i", A, "-c:a", enc, "-strict", "-2", "-ac", "2",
+                "-f",
+                "lavfi",
+                "-i",
+                A,
+                "-c:a",
+                enc,
+                "-strict",
+                "-2",
+                "-ac",
+                "2",
                 out.to_str().unwrap(),
             ]);
             let i = info_of(&out);
@@ -825,15 +916,38 @@ mod tests {
         }
         let dir = scratch("cover");
         let cover = dir.join("c.png");
-        ff(&["-f", "lavfi", "-i", "color=c=red:s=100x100", "-frames:v", "1", cover.to_str().unwrap()]);
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=100x100",
+            "-frames:v",
+            "1",
+            cover.to_str().unwrap(),
+        ]);
         let out = dir.join("covered.mp4");
         // A one-frame image track listed first, so a naive "first video
         // track" would pick it (ffmpeg's own attached_pic goes to `covr`, not
         // a track, so mux a plain still-image video track instead).
         ff(&[
-            "-i", cover.to_str().unwrap(), "-f", "lavfi", "-i", V,
-            "-map", "0", "-map", "1", "-c:v:0", "mjpeg", "-c:v:1", "libx264",
-            "-pix_fmt:v:1", "yuv420p", "-strict", "-2",
+            "-i",
+            cover.to_str().unwrap(),
+            "-f",
+            "lavfi",
+            "-i",
+            V,
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-c:v:0",
+            "mjpeg",
+            "-c:v:1",
+            "libx264",
+            "-pix_fmt:v:1",
+            "yuv420p",
+            "-strict",
+            "-2",
             out.to_str().unwrap(),
         ]);
         let i = info_of(&out);
@@ -850,10 +964,16 @@ mod tests {
             return;
         }
         let dir = scratch("layouts");
-        let base = ["-f", "lavfi", "-i", V, "-c:v", "libx264", "-pix_fmt", "yuv420p"];
+        let base = [
+            "-f", "lavfi", "-i", V, "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        ];
         let frag = dir.join("frag.mp4");
         let mut a = base.to_vec();
-        a.extend(["-movflags", "frag_keyframe+empty_moov", frag.to_str().unwrap()]);
+        a.extend([
+            "-movflags",
+            "frag_keyframe+empty_moov",
+            frag.to_str().unwrap(),
+        ]);
         ff(&a);
         let i = info_of(&frag);
         assert_eq!(i.streams.len(), 1);
@@ -880,9 +1000,16 @@ mod tests {
         let dir = scratch("garbage");
         let f = dir.join("junk.mp4");
         let tag = mp4ameta::Tag::default();
-        for bytes in [&b""[..], b"not an mp4 at all, just text........", &[0, 0, 0, 1, b'm', b'o', b'o', b'v']] {
+        for bytes in [
+            &b""[..],
+            b"not an mp4 at all, just text........",
+            &[0, 0, 0, 1, b'm', b'o', b'o', b'v'],
+        ] {
             std::fs::write(&f, bytes).unwrap();
-            assert!(matches!(mp4(&f, &tag), Err(MetaError::Parse(_))), "{bytes:?}");
+            assert!(
+                matches!(mp4(&f, &tag), Err(MetaError::Parse(_))),
+                "{bytes:?}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -890,12 +1017,18 @@ mod tests {
     #[test]
     fn avc_and_hevc_profile_tables() {
         assert_eq!(avc_profile(&[1, 100, 0, 41]).as_deref(), Some("High@L4.1"));
-        assert_eq!(avc_profile(&[1, 66, 0x40, 30]).as_deref(), Some("Constrained Baseline@L3.0"));
+        assert_eq!(
+            avc_profile(&[1, 66, 0x40, 30]).as_deref(),
+            Some("Constrained Baseline@L3.0")
+        );
         assert_eq!(avc_profile(&[1, 100]), None);
         let mut h = [0u8; 13];
         h[1] = 2;
         h[12] = 123;
-        assert_eq!(hevc_profile(&h).as_deref(), Some("Main 10@L4.1 (Main tier)"));
+        assert_eq!(
+            hevc_profile(&h).as_deref(),
+            Some("Main 10@L4.1 (Main tier)")
+        );
         assert_eq!(language(0x15c7).as_deref(), Some("eng"));
         assert_eq!(language(0x55c4), None); // und
     }

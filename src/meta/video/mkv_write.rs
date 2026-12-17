@@ -35,7 +35,8 @@ use std::path::Path;
 
 use super::mkv_attach::{self as attach, is_cover_name};
 use super::mkv_ebml::{
-    self as ebml, Elem, Piece, Res, bad, body_of, id, pieces_len, read_body, scan_slice, void_bytes, write_pieces,
+    self as ebml, Elem, Piece, Res, bad, body_of, id, pieces_len, read_body, scan_slice,
+    void_bytes, write_pieces,
 };
 use super::mkv_tags::{self as tags, TagEdit};
 use crate::meta::model::CoverEdit;
@@ -72,7 +73,11 @@ impl Item {
         pieces_len(&self.pieces)
     }
     fn bytes(kind: Kind, b: Vec<u8>) -> Item {
-        Item { kind, src: None, pieces: vec![Piece::Bytes(b)] }
+        Item {
+            kind,
+            src: None,
+            pieces: vec![Piece::Bytes(b)],
+        }
     }
     /// Position in the source, relative to the Segment data start.
     fn old_rel(&self, data_start: u64) -> Option<u64> {
@@ -92,7 +97,11 @@ fn is_void(it: &Item) -> bool {
 fn fit(items: &mut [Item], idx: usize, mut pieces: Vec<Piece>) {
     let mut foot = items[idx].src.map_or(0, |e| e.total());
     let mut n = idx + 1;
-    while n < items.len() && is_void(&items[n]) && items[n].src.is_some() && !items[n].pieces.is_empty() {
+    while n < items.len()
+        && is_void(&items[n])
+        && items[n].src.is_some()
+        && !items[n].pieces.is_empty()
+    {
         foot += items[n].len();
         n += 1;
     }
@@ -189,7 +198,9 @@ impl ClusterMap {
 }
 
 fn parse_seek_positions(body: &[u8]) -> Vec<u64> {
-    let Ok(kids) = scan_slice(body) else { return Vec::new() };
+    let Ok(kids) = scan_slice(body) else {
+        return Vec::new();
+    };
     kids.iter()
         .filter(|k| k.id == id::SEEK)
         .filter_map(|k| {
@@ -201,7 +212,13 @@ fn parse_seek_positions(body: &[u8]) -> Vec<u64> {
 
 /// Writes an edited copy of `src` to `dst`: patched in place on a staged copy when
 /// the layout does not move, otherwise written out whole.
-pub fn rewrite(src: &Path, dst: &Path, tag_edit: &TagEdit<'_>, cover: &CoverEdit, stage: &Stager) -> Res<()> {
+pub fn rewrite(
+    src: &Path,
+    dst: &Path,
+    tag_edit: &TagEdit<'_>,
+    cover: &CoverEdit,
+    stage: &Stager,
+) -> Res<()> {
     let file_len = std::fs::metadata(src)?.len();
     let mut rd = BufReader::new(File::open(src)?);
     let lay = ebml::scan_file(&mut rd, file_len)?;
@@ -218,13 +235,21 @@ pub fn rewrite(src: &Path, dst: &Path, tag_edit: &TagEdit<'_>, cover: &CoverEdit
     let mut items: Vec<Item> = Vec::new();
     let mut old_refs: HashSet<u64> = HashSet::new();
     if !lay.children.iter().any(|e| e.id == id::SEEKHEAD) {
-        items.push(Item { kind: Kind::SeekHead, src: None, pieces: Vec::new() });
+        items.push(Item {
+            kind: Kind::SeekHead,
+            src: None,
+            pieces: Vec::new(),
+        });
     }
     let mut have_seekhead = false;
     let mut tags_items: Vec<(usize, Elem, bool)> = Vec::new(); // (item index, element, before first cluster)
     let mut att_item: Option<(usize, Elem)> = None;
     for (n, e) in lay.children.iter().enumerate() {
-        let mut item = Item { kind: Kind::Other(e.id), src: Some(*e), pieces: vec![Piece::whole(e)] };
+        let mut item = Item {
+            kind: Kind::Other(e.id),
+            src: Some(*e),
+            pieces: vec![Piece::whole(e)],
+        };
         match e.id {
             id::SEEKHEAD => {
                 old_refs.extend(parse_seek_positions(&read_body(&mut rd, e, MEM_LIMIT)?));
@@ -232,7 +257,11 @@ pub fn rewrite(src: &Path, dst: &Path, tag_edit: &TagEdit<'_>, cover: &CoverEdit
                     continue;
                 }
                 have_seekhead = true;
-                item = Item { kind: Kind::SeekHead, src: Some(*e), pieces: Vec::new() };
+                item = Item {
+                    kind: Kind::SeekHead,
+                    src: Some(*e),
+                    pieces: Vec::new(),
+                };
             }
             id::CRC32 if n == 0 => continue, // a whole-Segment CRC cannot survive an edit
             id::INFO => {
@@ -258,7 +287,13 @@ pub fn rewrite(src: &Path, dst: &Path, tag_edit: &TagEdit<'_>, cover: &CoverEdit
                 if e.unknown_size {
                     let mut head = ebml::id_bytes(id::CLUSTER);
                     ebml::put_size(&mut head, e.size, 8);
-                    item.pieces = vec![Piece::Bytes(head), Piece::Src { start: e.body(), len: e.size }];
+                    item.pieces = vec![
+                        Piece::Bytes(head),
+                        Piece::Src {
+                            start: e.body(),
+                            len: e.size,
+                        },
+                    ];
                 }
             }
             id::TAGS => {
@@ -292,7 +327,10 @@ pub fn rewrite(src: &Path, dst: &Path, tag_edit: &TagEdit<'_>, cover: &CoverEdit
             let new_tag = tag_edit.new_target_tag()?;
             match tags_items.iter().position(|t| t.2) {
                 Some(home) => append_to = Some((home, new_tag)),
-                None => new_elements.push(Item::bytes(Kind::Tags, ebml::element_bytes(id::TAGS, &new_tag))),
+                None => new_elements.push(Item::bytes(
+                    Kind::Tags,
+                    ebml::element_bytes(id::TAGS, &new_tag),
+                )),
             }
         }
         for (i, body) in bodies.iter().enumerate() {
@@ -344,13 +382,22 @@ pub fn rewrite(src: &Path, dst: &Path, tag_edit: &TagEdit<'_>, cover: &CoverEdit
                     items[idx].pieces = vec![Piece::Bytes(void_bytes(e.total()))];
                 }
                 Some((idx, _)) => {
-                    let pieces = ebml::assemble_master(&mut cp, id::ATTACHMENTS, children, has_crc)?;
+                    let pieces =
+                        ebml::assemble_master(&mut cp, id::ATTACHMENTS, children, has_crc)?;
                     fit(&mut items, idx, pieces);
                 }
                 None => {
-                    let mut pieces = ebml::assemble_master(&mut cp, id::ATTACHMENTS, children, false)?;
+                    let mut pieces =
+                        ebml::assemble_master(&mut cp, id::ATTACHMENTS, children, false)?;
                     pieces.push(Piece::Bytes(void_bytes(SLACK)));
-                    new_elements.insert(0, Item { kind: Kind::Attachments, src: None, pieces });
+                    new_elements.insert(
+                        0,
+                        Item {
+                            kind: Kind::Attachments,
+                            src: None,
+                            pieces,
+                        },
+                    );
                 }
             }
         }
@@ -362,7 +409,10 @@ pub fn rewrite(src: &Path, dst: &Path, tag_edit: &TagEdit<'_>, cover: &CoverEdit
         }
     }
     if !new_elements.is_empty() {
-        let at = items.iter().position(|i| i.kind == Kind::Cluster).unwrap_or(items.len());
+        let at = items
+            .iter()
+            .position(|i| i.kind == Kind::Cluster)
+            .unwrap_or(items.len());
         for (k, it) in new_elements.into_iter().enumerate() {
             items.insert(at + k, it);
         }
@@ -374,7 +424,9 @@ pub fn rewrite(src: &Path, dst: &Path, tag_edit: &TagEdit<'_>, cover: &CoverEdit
         if it.kind != Kind::Cues {
             continue;
         }
-        let e = it.src.ok_or_else(|| bad("internal: Cues without a source"))?;
+        let e = it
+            .src
+            .ok_or_else(|| bad("internal: Cues without a source"))?;
         let body = read_body(&mut rd, &e, MEM_LIMIT)?;
         it.pieces = vec![Piece::Bytes(remap_cues(&body, &|v| v)?)];
         cue_bodies.push((i, body));
@@ -389,7 +441,10 @@ pub fn rewrite(src: &Path, dst: &Path, tag_edit: &TagEdit<'_>, cover: &CoverEdit
                 let it = &items[i];
                 it.kind != Kind::SeekHead
                     && !is_void(it)
-                    && (always_indexed(it.kind) || it.old_rel(lay.data_start).is_some_and(|r| old_refs.contains(&r)))
+                    && (always_indexed(it.kind)
+                        || it
+                            .old_rel(lay.data_start)
+                            .is_some_and(|r| old_refs.contains(&r)))
             })
             .collect()
     };
@@ -397,7 +452,10 @@ pub fn rewrite(src: &Path, dst: &Path, tag_edit: &TagEdit<'_>, cover: &CoverEdit
         .iter()
         .position(|i| i.kind == Kind::SeekHead)
         .ok_or_else(|| bad("internal: no SeekHead slot"))?;
-    let shape: Vec<(u32, u64)> = indexed_of(&items).iter().map(|&i| (seek_id(&items[i]), 0)).collect();
+    let shape: Vec<(u32, u64)> = indexed_of(&items)
+        .iter()
+        .map(|&i| (seek_id(&items[i]), 0))
+        .collect();
     fit(&mut items, slot, vec![Piece::Bytes(seekhead_bytes(&shape))]);
     items.retain(|i| !i.pieces.is_empty());
     let slot = items
@@ -427,7 +485,9 @@ pub fn rewrite(src: &Path, dst: &Path, tag_edit: &TagEdit<'_>, cover: &CoverEdit
             .filter_map(|(it, new)| it.src.map(|e| (e.start - lay.data_start, e.total(), *new)))
             .collect(),
     };
-    let cue_slots: Vec<usize> = (0..items.len()).filter(|&i| items[i].kind == Kind::Cues).collect();
+    let cue_slots: Vec<usize> = (0..items.len())
+        .filter(|&i| items[i].kind == Kind::Cues)
+        .collect();
     if cue_slots.len() != cue_bodies.len() {
         return Err(bad("internal: lost a Cues element"));
     }
@@ -436,7 +496,10 @@ pub fn rewrite(src: &Path, dst: &Path, tag_edit: &TagEdit<'_>, cover: &CoverEdit
         debug_assert_eq!(bytes.len() as u64, items[i].len());
         items[i].pieces = vec![Piece::Bytes(bytes)];
     }
-    let entries: Vec<(u32, u64)> = indexed.iter().map(|&i| (seek_id(&items[i]), starts[i])).collect();
+    let entries: Vec<(u32, u64)> = indexed
+        .iter()
+        .map(|&i| (seek_id(&items[i]), starts[i]))
+        .collect();
     let sk = seekhead_bytes(&entries);
     debug_assert_eq!(sk.len() as u64, shape_len(&shape));
     items[slot].pieces[0] = Piece::Bytes(sk);
@@ -445,12 +508,21 @@ pub fn rewrite(src: &Path, dst: &Path, tag_edit: &TagEdit<'_>, cover: &CoverEdit
     // ---- 6. the output as one run of pieces; does every unchanged piece stay where it was?
     let mut seg_head = ebml::id_bytes(id::SEGMENT);
     ebml::put_size(&mut seg_head, total, 8);
-    let mut flat: Vec<Piece> = vec![Piece::Src { start: 0, len: lay.seg_start }, Piece::Bytes(seg_head)];
+    let mut flat: Vec<Piece> = vec![
+        Piece::Src {
+            start: 0,
+            len: lay.seg_start,
+        },
+        Piece::Bytes(seg_head),
+    ];
     for it in items {
         flat.extend(it.pieces);
     }
     if lay.data_end < lay.file_len {
-        flat.push(Piece::Src { start: lay.data_end, len: lay.file_len - lay.data_end });
+        flat.push(Piece::Src {
+            start: lay.data_end,
+            len: lay.file_len - lay.data_end,
+        });
     }
     let mut offsets = Vec::with_capacity(flat.len());
     let mut at = 0u64;

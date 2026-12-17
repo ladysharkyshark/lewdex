@@ -51,16 +51,36 @@ pub struct Mkv;
 pub static SCHEMA: Schema = Schema {
     name: "mkv",
     rules: &[
-        Rule { field: Field::Title, read: &["TITLE", "SEGMENT_TITLE"], codec: Codec::Text },
-        Rule { field: Field::Performers, read: &["ACTOR", "ARTIST", "LEAD_PERFORMER"], codec: Codec::List },
-        Rule { field: Field::Date, read: &["DATE_RELEASED", "DATE_RECORDED"], codec: Codec::Text },
-        Rule { field: Field::Tags, read: &["KEYWORDS", "GENRE"], codec: Codec::CommaList },
+        Rule {
+            field: Field::Title,
+            read: &["TITLE", "SEGMENT_TITLE"],
+            codec: Codec::Text,
+        },
+        Rule {
+            field: Field::Performers,
+            read: &["ACTOR", "ARTIST", "LEAD_PERFORMER"],
+            codec: Codec::List,
+        },
+        Rule {
+            field: Field::Date,
+            read: &["DATE_RELEASED", "DATE_RECORDED"],
+            codec: Codec::Text,
+        },
+        Rule {
+            field: Field::Tags,
+            read: &["KEYWORDS", "GENRE"],
+            codec: Codec::CommaList,
+        },
         Rule {
             field: Field::Description,
             read: &["DESCRIPTION", "SUMMARY", "SYNOPSIS", "COMMENT"],
             codec: Codec::Text,
         },
-        Rule { field: Field::Source, read: &["URL"], codec: Codec::Text },
+        Rule {
+            field: Field::Source,
+            read: &["URL"],
+            codec: Codec::Text,
+        },
     ],
 };
 
@@ -117,12 +137,19 @@ impl Format for Mkv {
             Some(e) => Some(ebml::read_body(&mut o.rd, &e, MEM_LIMIT)?),
             None => None,
         };
-        let seg = info_body.as_deref().map(parse_segment_info).unwrap_or_default();
+        let seg = info_body
+            .as_deref()
+            .map(parse_segment_info)
+            .unwrap_or_default();
         if let Some(t) = seg.title.filter(|t| !t.trim().is_empty()) {
             raw.entry("SEGMENT_TITLE".to_owned()).or_default().push(t);
         }
 
-        let mut info = FileInfo { container: "Matroska".into(), size, ..FileInfo::default() };
+        let mut info = FileInfo {
+            container: "Matroska".into(),
+            size,
+            ..FileInfo::default()
+        };
         info.duration_secs = seg.duration_secs;
         info.bit_rate = seg
             .duration_secs
@@ -131,7 +158,11 @@ impl Format for Mkv {
         if let Some(e) = first(&o.lay, id::TRACKS) {
             let body = ebml::read_body(&mut o.rd, &e, MEM_LIMIT)?;
             info.streams = parse_tracks(&body, &track_bps);
-            if let Some(v) = info.streams.iter().find(|s| s.kind == Some(StreamKind::Video)) {
+            if let Some(v) = info
+                .streams
+                .iter()
+                .find(|s| s.kind == Some(StreamKind::Video))
+            {
                 (info.width, info.height) = (v.width, v.height);
             }
         }
@@ -180,7 +211,9 @@ fn parse_segment_info(body: &[u8]) -> SegmentInfo {
     }
     SegmentInfo {
         title,
-        duration_secs: duration.filter(|d| d.is_finite() && *d >= 0.0).map(|d| d * scale as f64 / 1e9),
+        duration_secs: duration
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .map(|d| d * scale as f64 / 1e9),
     }
 }
 
@@ -192,7 +225,9 @@ fn parse_tracks(body: &[u8], bps: &std::collections::HashMap<u64, u64>) -> Vec<S
             continue;
         }
         // An entry we cannot decode is skipped rather than failing the whole load.
-        let Ok(t) = TrackEntry::decode_body(&mut &ebml::body_of(body, &e)[..]) else { continue };
+        let Ok(t) = TrackEntry::decode_body(&mut &ebml::body_of(body, &e)[..]) else {
+            continue;
+        };
         let kind = match *t.track_type {
             1 => StreamKind::Video,
             2 => StreamKind::Audio,
@@ -276,7 +311,10 @@ mod tests {
     // ------------------------------------------------------------ helpers
 
     fn have(tool: &str) -> bool {
-        Command::new(tool).arg("-version").output().is_ok_and(|o| o.status.success())
+        Command::new(tool)
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success())
     }
 
     /// `None` (test is skipped) when ffmpeg / ffprobe are not installed.
@@ -289,8 +327,11 @@ mod tests {
     impl Dir {
         fn new() -> Dir {
             static N: AtomicU32 = AtomicU32::new(0);
-            let p = std::env::temp_dir()
-                .join(format!("pv-mkv-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            let p = std::env::temp_dir().join(format!(
+                "pv-mkv-test-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
             std::fs::create_dir_all(&p).unwrap();
             Dir(p)
         }
@@ -324,10 +365,20 @@ mod tests {
     fn make_source(dir: &Dir, extra: &[&str]) -> PathBuf {
         std::fs::write(
             dir.p("fake.ttf"),
-            (0..3000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect::<Vec<u8>>(),
+            (0..3000u32)
+                .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+                .collect::<Vec<u8>>(),
         )
         .unwrap();
-        ffmpeg_ok(&["-f", "lavfi", "-i", "color=c=red:s=16x16", "-frames:v", "1", dir.p("cover.png").to_str().unwrap()]);
+        ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=16x16",
+            "-frames:v",
+            "1",
+            dir.p("cover.png").to_str().unwrap(),
+        ]);
         std::fs::write(
             dir.p("meta.txt"),
             ";FFMETADATA1\ntitle=Old Title\nartist=Old Artist\ncomment=old comment\nCUSTOM_THING=hello\n\
@@ -338,16 +389,44 @@ mod tests {
         .unwrap();
         let out = dir.p("src.mkv");
         let mut args = vec![
-            "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=25",
-            "-f", "lavfi", "-i", "sine=duration=6",
-            "-i", dir.p("meta.txt").to_str().unwrap().to_owned().leak(),
-            "-map", "0:v", "-map", "1:a", "-map_metadata", "2", "-map_chapters", "2",
-            "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p", "-c:a", "aac",
-            "-metadata:s:a:0", "title=Audio track", "-metadata:s:a:0", "language=eng",
-            "-attach", dir.p("fake.ttf").to_str().unwrap().to_owned().leak(),
-            "-metadata:s:t:0", "mimetype=font/ttf",
-            "-attach", dir.p("cover.png").to_str().unwrap().to_owned().leak(),
-            "-metadata:s:t:1", "mimetype=image/png",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=6:size=320x240:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=6",
+            "-i",
+            dir.p("meta.txt").to_str().unwrap().to_owned().leak(),
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map_metadata",
+            "2",
+            "-map_chapters",
+            "2",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-metadata:s:a:0",
+            "title=Audio track",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-attach",
+            dir.p("fake.ttf").to_str().unwrap().to_owned().leak(),
+            "-metadata:s:t:0",
+            "mimetype=font/ttf",
+            "-attach",
+            dir.p("cover.png").to_str().unwrap().to_owned().leak(),
+            "-metadata:s:t:1",
+            "mimetype=image/png",
         ];
         args.extend_from_slice(extra);
         args.push(out.to_str().unwrap().to_owned().leak());
@@ -356,8 +435,15 @@ mod tests {
     }
 
     fn webp(w: u32, h: u32) -> Cover {
-        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(w, h, image::Rgb([20, 200, 90])));
-        Cover { mime: "image/webp".into(), bytes: crate::meta::cover::encode_webp(&img).unwrap() }
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            w,
+            h,
+            image::Rgb([20, 200, 90]),
+        ));
+        Cover {
+            mime: "image/webp".into(),
+            bytes: crate::meta::cover::encode_webp(&img).unwrap(),
+        }
     }
 
     fn wanted() -> Metadata {
@@ -372,7 +458,20 @@ mod tests {
     }
 
     fn frame_md5(path: &Path, map: &str) -> String {
-        let (ok, out, err) = run("ffmpeg", &["-v", "error", "-i", path.to_str().unwrap(), "-map", map, "-f", "framemd5", "-"]);
+        let (ok, out, err) = run(
+            "ffmpeg",
+            &[
+                "-v",
+                "error",
+                "-i",
+                path.to_str().unwrap(),
+                "-map",
+                map,
+                "-f",
+                "framemd5",
+                "-",
+            ],
+        );
         assert!(ok && err.trim().is_empty(), "framemd5 failed: {err}");
         let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with('#')).collect();
         assert!(lines.len() > 50, "suspiciously few frames");
@@ -383,7 +482,22 @@ mod tests {
         let p = path.to_str().unwrap();
         let (ok, _, err) = run("ffmpeg", &["-v", "error", "-i", p, "-f", "null", "-"]);
         assert!(ok && err.trim().is_empty(), "decode errors: {err}");
-        let (ok, _, err) = run("ffmpeg", &["-v", "error", "-ss", "4", "-i", p, "-frames:v", "1", "-f", "null", "-"]);
+        let (ok, _, err) = run(
+            "ffmpeg",
+            &[
+                "-v",
+                "error",
+                "-ss",
+                "4",
+                "-i",
+                p,
+                "-frames:v",
+                "1",
+                "-f",
+                "null",
+                "-",
+            ],
+        );
         assert!(ok && err.trim().is_empty(), "seek errors: {err}");
     }
 
@@ -418,7 +532,11 @@ mod tests {
         let mut cue_points = 0;
         let mut crcs = 0;
         for e in lay.children.clone() {
-            let body = if e.size < (64 << 20) { Some(ebml::read_body(&mut o.rd, &e, 64 << 20).unwrap()) } else { None };
+            let body = if e.size < (64 << 20) {
+                Some(ebml::read_body(&mut o.rd, &e, 64 << 20).unwrap())
+            } else {
+                None
+            };
             if let Some(b) = &body
                 && b.len() >= 6
                 && b[0] == 0xBF
@@ -427,28 +545,51 @@ mod tests {
             {
                 let mut c = ebml::Crc::new();
                 c.update(&b[6..]);
-                assert_eq!(c.finish().to_le_bytes(), b[2..6], "bad CRC in element 0x{:X}", e.id);
+                assert_eq!(
+                    c.finish().to_le_bytes(),
+                    b[2..6],
+                    "bad CRC in element 0x{:X}",
+                    e.id
+                );
                 crcs += 1;
             }
             match e.id {
                 id::CLUSTER => clusters += 1,
                 id::SEEKHEAD => {
                     let b = body.unwrap();
-                    for s in ebml::scan_slice(&b).unwrap().iter().filter(|s| s.id == id::SEEK) {
+                    for s in ebml::scan_slice(&b)
+                        .unwrap()
+                        .iter()
+                        .filter(|s| s.id == id::SEEK)
+                    {
                         let sb = ebml::body_of(&b, s);
-                        let sid = ebml::read_uint(ebml::find_child(sb, id::SEEK_ID).unwrap()) as u32;
+                        let sid =
+                            ebml::read_uint(ebml::find_child(sb, id::SEEK_ID).unwrap()) as u32;
                         let pos = ebml::read_uint(ebml::find_child(sb, id::SEEK_POSITION).unwrap());
-                        let target = at(lay.data_start + pos).unwrap_or_else(|| panic!("SeekHead entry {sid:X} -> {pos} hits no element"));
+                        let target = at(lay.data_start + pos).unwrap_or_else(|| {
+                            panic!("SeekHead entry {sid:X} -> {pos} hits no element")
+                        });
                         assert_eq!(target.id, sid, "SeekHead entry points at the wrong element");
                     }
                 }
                 id::CUES => {
                     let b = body.unwrap();
                     let (_, inner) = ebml::strip_crc(&b);
-                    for cp in ebml::scan_slice(inner).unwrap().iter().filter(|c| c.id == id::CUE_POINT) {
+                    for cp in ebml::scan_slice(inner)
+                        .unwrap()
+                        .iter()
+                        .filter(|c| c.id == id::CUE_POINT)
+                    {
                         let cpb = ebml::body_of(inner, cp);
-                        for tp in ebml::scan_slice(cpb).unwrap().iter().filter(|c| c.id == id::CUE_TRACK_POSITIONS) {
-                            let pos = ebml::read_uint(ebml::find_child(ebml::body_of(cpb, tp), id::CUE_CLUSTER_POSITION).unwrap());
+                        for tp in ebml::scan_slice(cpb)
+                            .unwrap()
+                            .iter()
+                            .filter(|c| c.id == id::CUE_TRACK_POSITIONS)
+                        {
+                            let pos = ebml::read_uint(
+                                ebml::find_child(ebml::body_of(cpb, tp), id::CUE_CLUSTER_POSITION)
+                                    .unwrap(),
+                            );
                             let t = at(lay.data_start + pos).expect("cue points at no element");
                             assert_eq!(t.id, id::CLUSTER, "cue points at a non-cluster");
                             cue_points += 1;
@@ -459,7 +600,10 @@ mod tests {
             }
         }
         let has_cues = lay.children.iter().any(|e| e.id == id::CUES);
-        assert!(clusters > 0 && (cue_points > 0 || !has_cues), "{clusters} clusters, {cue_points} cues");
+        assert!(
+            clusters > 0 && (cue_points > 0 || !has_cues),
+            "{clusters} clusters, {cue_points} cues"
+        );
         let _ = crcs;
         assert_eq!(lay.data_end, lay.file_len);
     }
@@ -491,17 +635,36 @@ mod tests {
         assert_eq!(snap.metadata.description.as_deref(), Some("old comment"));
         assert_eq!(snap.provenance[&Field::Description], "COMMENT");
         let c = snap.cover.expect("cover.png is the cover");
-        assert_eq!((c.mime.as_str(), c.width, c.height), ("image/png", Some(16), Some(16)));
+        assert_eq!(
+            (c.mime.as_str(), c.width, c.height),
+            ("image/png", Some(16), Some(16))
+        );
         let i = &snap.info;
-        assert_eq!((i.container.as_str(), i.width, i.height), ("Matroska", Some(320), Some(240)));
-        assert!((i.duration_secs.unwrap() - 6.0).abs() < 0.2, "{:?}", i.duration_secs);
+        assert_eq!(
+            (i.container.as_str(), i.width, i.height),
+            ("Matroska", Some(320), Some(240))
+        );
+        assert!(
+            (i.duration_secs.unwrap() - 6.0).abs() < 0.2,
+            "{:?}",
+            i.duration_secs
+        );
         assert!(i.bit_rate.unwrap() > 0 && i.size > 0);
         assert_eq!(i.streams.len(), 2);
-        assert_eq!((i.streams[0].codec.as_str(), i.streams[0].kind), ("H.264", Some(StreamKind::Video)));
+        assert_eq!(
+            (i.streams[0].codec.as_str(), i.streams[0].kind),
+            ("H.264", Some(StreamKind::Video))
+        );
         assert_eq!(i.streams[0].fps, Some(25.0));
         let a = &i.streams[1];
-        assert_eq!((a.codec.as_str(), a.kind, a.channels), ("AAC", Some(StreamKind::Audio), Some(1)));
-        assert_eq!((a.language.as_deref(), a.sample_rate), (Some("eng"), Some(44100)));
+        assert_eq!(
+            (a.codec.as_str(), a.kind, a.channels),
+            ("AAC", Some(StreamKind::Audio), Some(1))
+        );
+        assert_eq!(
+            (a.language.as_deref(), a.sample_rate),
+            (Some("eng"), Some(44100))
+        );
         check_structure(&src);
     }
 
@@ -516,7 +679,14 @@ mod tests {
 
         let out = d.p("out.mkv");
         let cover = webp(32, 24);
-        write_edited(&src, &out, &wanted(), &CoverEdit::Set(cover.clone()), &crate::meta::stage::Stager::new()).unwrap();
+        write_edited(
+            &src,
+            &out,
+            &wanted(),
+            &CoverEdit::Set(cover.clone()),
+            &crate::meta::stage::Stager::new(),
+        )
+        .unwrap();
 
         // (8) the source is untouched
         assert_eq!(std::fs::read(&src).unwrap(), before);
@@ -532,7 +702,10 @@ mod tests {
         assert_eq!(p[&Field::Description], "DESCRIPTION");
         assert_eq!(p[&Field::Source], "URL");
         let ci = snap.cover.unwrap();
-        assert_eq!((ci.mime.as_str(), ci.width, ci.height, ci.bytes), ("image/webp", Some(32), Some(24), cover.bytes.len() as u64));
+        assert_eq!(
+            (ci.mime.as_str(), ci.width, ci.height, ci.bytes),
+            ("image/webp", Some(32), Some(24), cover.bytes.len() as u64)
+        );
         let got = Mkv.cover(&out).unwrap().unwrap();
         assert_eq!((got.mime.as_str(), got.bytes), ("image/webp", cover.bytes));
 
@@ -546,13 +719,26 @@ mod tests {
         assert_eq!(probe(&out, &["-show_chapters"]), chapters0);
         let tags = global_tags(&out);
         assert_eq!(tags["format"]["tags"]["CUSTOM_THING"], "hello");
-        assert_eq!(tags["format"]["tags"]["ARTIST"], "Old Artist", "shadowed, not deleted");
+        assert_eq!(
+            tags["format"]["tags"]["ARTIST"], "Old Artist",
+            "shadowed, not deleted"
+        );
         assert_eq!(tags["format"]["tags"]["COMMENT"], "old comment");
         assert_eq!(tags["streams"][1]["tags"]["title"], "Audio track");
         let names = attachment_names(&out);
-        assert_eq!(names, ["cover.webp", "fake.ttf"], "cover first, cover.png replaced, font kept");
+        assert_eq!(
+            names,
+            ["cover.webp", "fake.ttf"],
+            "cover first, cover.png replaced, font kept"
+        );
         let font = probe(&out, &["-show_streams"]);
-        assert!(font["streams"].as_array().unwrap().iter().any(|s| s["tags"]["mimetype"] == "font/ttf"));
+        assert!(
+            font["streams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["tags"]["mimetype"] == "font/ttf")
+        );
         let info = &snap.info;
         assert_eq!(info.streams.len(), 2);
 
@@ -562,23 +748,51 @@ mod tests {
         w2.title = Some("Second Title".into());
         w2.performers = vec!["Cy".into()];
         w2.tags = vec!["one".into()];
-        write_edited(&out, &again, &w2, &CoverEdit::Keep, &crate::meta::stage::Stager::new()).unwrap();
+        write_edited(
+            &out,
+            &again,
+            &w2,
+            &CoverEdit::Keep,
+            &crate::meta::stage::Stager::new(),
+        )
+        .unwrap();
         assert_eq!(read_snapshot(&again).unwrap().metadata, w2);
-        assert_eq!(Mkv.cover(&again).unwrap().unwrap().bytes, Mkv.cover(&out).unwrap().unwrap().bytes);
+        assert_eq!(
+            Mkv.cover(&again).unwrap().unwrap().bytes,
+            Mkv.cover(&out).unwrap().unwrap().bytes
+        );
         assert_decodes_and_seeks(&again);
         check_structure(&again);
         assert_eq!(frame_md5(&again, "0:v:0"), v0);
 
         let noop = d.p("noop.mkv");
-        Mkv.save(&out, &noop, &[], &CoverEdit::Keep, &crate::meta::stage::Stager::new()).unwrap();
-        assert_eq!(std::fs::read(&noop).unwrap(), std::fs::read(&out).unwrap(), "no-op edit must be byte-identical");
+        Mkv.save(
+            &out,
+            &noop,
+            &[],
+            &CoverEdit::Keep,
+            &crate::meta::stage::Stager::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&noop).unwrap(),
+            std::fs::read(&out).unwrap(),
+            "no-op edit must be byte-identical"
+        );
         // and same-value writes are no-ops at the plan level too
         let cur = normalize::read(&SCHEMA, &Mkv.load(&out).unwrap().raw).metadata;
         assert!(normalize::plan_writes(&SCHEMA, &cur, &wanted()).is_empty());
 
         // (7) removing the cover removes cover.* only
         let nocover = d.p("nocover.mkv");
-        write_edited(&out, &nocover, &wanted(), &CoverEdit::Remove, &crate::meta::stage::Stager::new()).unwrap();
+        write_edited(
+            &out,
+            &nocover,
+            &wanted(),
+            &CoverEdit::Remove,
+            &crate::meta::stage::Stager::new(),
+        )
+        .unwrap();
         assert_eq!(attachment_names(&nocover), ["fake.ttf"]);
         assert!(read_snapshot(&nocover).unwrap().cover.is_none());
         assert_decodes_and_seeks(&nocover);
@@ -593,13 +807,17 @@ mod tests {
         const B: usize = crate::meta::stage::PATCH_BLOCK as usize;
         let (x, y) = (std::fs::read(a).unwrap(), std::fs::read(b).unwrap());
         (0..x.len().max(y.len()).div_ceil(B))
-            .filter(|i| x.get(i * B..((i + 1) * B).min(x.len())) != y.get(i * B..((i + 1) * B).min(y.len())))
+            .filter(|i| {
+                x.get(i * B..((i + 1) * B).min(x.len())) != y.get(i * B..((i + 1) * B).min(y.len()))
+            })
             .count()
     }
 
     #[test]
     fn void_elements_have_exactly_the_requested_size() {
-        for total in [2u64, 3, 9, 127, 128, 129, 130, 1000, 16_383, 16_384, 16_385, 20_000, 2_000_000] {
+        for total in [
+            2u64, 3, 9, 127, 128, 129, 130, 1000, 16_383, 16_384, 16_385, 20_000, 2_000_000,
+        ] {
             let v = ebml::void_bytes(total);
             assert_eq!(v.len() as u64, total);
             let e = ebml::scan_slice(&v).unwrap();
@@ -611,7 +829,10 @@ mod tests {
     #[test]
     fn once_padded_tag_edits_are_in_place_patches() {
         let Some(()) = tools() else { return };
-        for st in [crate::meta::stage::Stager::new(), crate::meta::stage::Stager::copy_only()] {
+        for st in [
+            crate::meta::stage::Stager::new(),
+            crate::meta::stage::Stager::copy_only(),
+        ] {
             let d = Dir::new();
             let src = make_source(&d, &[]);
             let (v0, a0) = (frame_md5(&src, "0:v:0"), frame_md5(&src, "0:a:0"));
@@ -623,22 +844,33 @@ mod tests {
 
             // Second edit: longer text, still fits the padding -> same length, a few blocks.
             let mut w = wanted();
-            w.title = Some("A much longer title than before, to make the Tags element grow a little".into());
+            w.title = Some(
+                "A much longer title than before, to make the Tags element grow a little".into(),
+            );
             w.description = Some("d ".repeat(200).trim_end().to_owned());
             let two = d.p("two.mkv");
             write_edited(&one, &two, &w, &CoverEdit::Keep, &st).unwrap();
-            assert_eq!(std::fs::metadata(&one).unwrap().len(), std::fs::metadata(&two).unwrap().len());
+            assert_eq!(
+                std::fs::metadata(&one).unwrap().len(),
+                std::fs::metadata(&two).unwrap().len()
+            );
             let n = differing_blocks(&one, &two);
             assert!((1..=4).contains(&n), "{n} blocks differ");
             assert_eq!(read_snapshot(&two).unwrap().metadata, w);
             check_structure(&two);
             assert_decodes_and_seeks(&two);
-            assert_eq!((frame_md5(&two, "0:v:0"), frame_md5(&two, "0:a:0")), (v0.clone(), a0.clone()));
+            assert_eq!(
+                (frame_md5(&two, "0:v:0"), frame_md5(&two, "0:a:0")),
+                (v0.clone(), a0.clone())
+            );
 
             // Third edit shrinks again: still in place.
             let three = d.p("three.mkv");
             write_edited(&two, &three, &wanted(), &CoverEdit::Keep, &st).unwrap();
-            assert_eq!(std::fs::metadata(&two).unwrap().len(), std::fs::metadata(&three).unwrap().len());
+            assert_eq!(
+                std::fs::metadata(&two).unwrap().len(),
+                std::fs::metadata(&three).unwrap().len()
+            );
             assert!(differing_blocks(&two, &three) <= 4);
             assert_eq!(read_snapshot(&three).unwrap().metadata, wanted());
             check_structure(&three);
@@ -646,7 +878,10 @@ mod tests {
             // A no-op edit changes nothing at all.
             let four = d.p("four.mkv");
             write_edited(&three, &four, &wanted(), &CoverEdit::Keep, &st).unwrap();
-            assert_eq!(std::fs::read(&three).unwrap(), std::fs::read(&four).unwrap());
+            assert_eq!(
+                std::fs::read(&three).unwrap(),
+                std::fs::read(&four).unwrap()
+            );
         }
     }
 
@@ -656,20 +891,43 @@ mod tests {
         let d = Dir::new();
         let src = d.p("plain.mkv");
         ffmpeg_ok(&[
-            "-f", "lavfi", "-i", "testsrc2=duration=4:size=320x180:rate=25,noise=alls=30:allf=t",
-            "-f", "lavfi", "-i", "sine=duration=4", "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", src.to_str().unwrap(),
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=4:size=320x180:rate=25,noise=alls=30:allf=t",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=4",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            src.to_str().unwrap(),
         ]);
         let st = crate::meta::stage::Stager::new();
         let one = d.p("one.mkv");
         write_edited(&src, &one, &wanted(), &CoverEdit::Set(webp(32, 24)), &st).unwrap();
         let two = d.p("two.mkv");
         let bigger = {
-            let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(96, 64, |x, y| image::Rgb([(x * 5) as u8, (y * 9) as u8, (x ^ y) as u8])));
-            Cover { mime: "image/webp".into(), bytes: crate::meta::cover::encode_webp(&img).unwrap() }
+            let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(96, 64, |x, y| {
+                image::Rgb([(x * 5) as u8, (y * 9) as u8, (x ^ y) as u8])
+            }));
+            Cover {
+                mime: "image/webp".into(),
+                bytes: crate::meta::cover::encode_webp(&img).unwrap(),
+            }
         };
         write_edited(&one, &two, &wanted(), &CoverEdit::Set(bigger.clone()), &st).unwrap();
-        assert_eq!(std::fs::metadata(&one).unwrap().len(), std::fs::metadata(&two).unwrap().len(), "fits the padding");
+        assert_eq!(
+            std::fs::metadata(&one).unwrap().len(),
+            std::fs::metadata(&two).unwrap().len(),
+            "fits the padding"
+        );
         assert!(differing_blocks(&one, &two) <= 6);
         assert_eq!(Mkv.cover(&two).unwrap().unwrap().bytes, bigger.bytes);
         check_structure(&two);
@@ -678,7 +936,10 @@ mod tests {
         // removing it leaves the layout alone too
         let three = d.p("three.mkv");
         write_edited(&two, &three, &wanted(), &CoverEdit::Remove, &st).unwrap();
-        assert_eq!(std::fs::metadata(&two).unwrap().len(), std::fs::metadata(&three).unwrap().len());
+        assert_eq!(
+            std::fs::metadata(&two).unwrap().len(),
+            std::fs::metadata(&three).unwrap().len()
+        );
         assert!(Mkv.cover(&three).unwrap().is_none());
         check_structure(&three);
         assert_decodes_and_seeks(&three);
@@ -690,7 +951,14 @@ mod tests {
         let d = Dir::new();
         let src = make_source(&d, &[]);
         let out = d.p("cleared.mkv");
-        write_edited(&src, &out, &Metadata::default(), &CoverEdit::Keep, &crate::meta::stage::Stager::new()).unwrap();
+        write_edited(
+            &src,
+            &out,
+            &Metadata::default(),
+            &CoverEdit::Keep,
+            &crate::meta::stage::Stager::new(),
+        )
+        .unwrap();
         let snap = read_snapshot(&out).unwrap();
         assert_eq!(snap.metadata, Metadata::default());
         // the Segment title is gone too, the unrelated tag is not
@@ -707,13 +975,30 @@ mod tests {
         let src = make_source(&d, &["-cues_to_front", "1"]);
         {
             let o = open(&src).unwrap();
-            let cues = o.lay.children.iter().position(|e| e.id == id::CUES).unwrap();
-            let cl = o.lay.children.iter().position(|e| e.id == id::CLUSTER).unwrap();
+            let cues = o
+                .lay
+                .children
+                .iter()
+                .position(|e| e.id == id::CUES)
+                .unwrap();
+            let cl = o
+                .lay
+                .children
+                .iter()
+                .position(|e| e.id == id::CLUSTER)
+                .unwrap();
             assert!(cues < cl, "ffmpeg did not put the cues first");
         }
         let v0 = frame_md5(&src, "0:v:0");
         let out = d.p("out.mkv");
-        write_edited(&src, &out, &wanted(), &CoverEdit::Set(webp(40, 40)), &crate::meta::stage::Stager::new()).unwrap();
+        write_edited(
+            &src,
+            &out,
+            &wanted(),
+            &CoverEdit::Set(webp(40, 40)),
+            &crate::meta::stage::Stager::new(),
+        )
+        .unwrap();
         assert_decodes_and_seeks(&out);
         assert_eq!(frame_md5(&out, "0:v:0"), v0);
         check_structure(&out);
@@ -728,7 +1013,10 @@ mod tests {
             let at = (e.start + 4) as usize;
             let len = (e.hdr - 4) as usize;
             bytes[at] = 0xFF >> (len - 1);
-            bytes[at..at + len].iter_mut().skip(1).for_each(|b| *b = 0xFF);
+            bytes[at..at + len]
+                .iter_mut()
+                .skip(1)
+                .for_each(|b| *b = 0xFF);
             n += 1;
         }
         std::fs::write(dst, bytes).unwrap();
@@ -739,23 +1027,42 @@ mod tests {
         let live = d.p("unknown.mkv");
         assert!(make_clusters_unknown(src, &live) > 3);
         let lay = open(&live).unwrap().lay;
-        assert!(lay.children.iter().filter(|e| e.id == id::CLUSTER).all(|e| e.unknown_size));
+        assert!(
+            lay.children
+                .iter()
+                .filter(|e| e.id == id::CLUSTER)
+                .all(|e| e.unknown_size)
+        );
         assert!(lay.damaged.is_none());
         let v0 = frame_md5(src, "0:v:0");
         if ffmpeg_reads_source {
             // (ffmpeg only accepts unknown-size clusters inside an unknown-size Segment)
-            assert_eq!(frame_md5(&live, "0:v:0"), v0, "ffmpeg reads the patched file the same");
+            assert_eq!(
+                frame_md5(&live, "0:v:0"),
+                v0,
+                "ffmpeg reads the patched file the same"
+            );
         }
 
         let out = d.p("out.mkv");
-        write_edited(&live, &out, &wanted(), &CoverEdit::Set(webp(20, 20)), &crate::meta::stage::Stager::new()).unwrap();
+        write_edited(
+            &live,
+            &out,
+            &wanted(),
+            &CoverEdit::Set(webp(20, 20)),
+            &crate::meta::stage::Stager::new(),
+        )
+        .unwrap();
         assert_eq!(read_snapshot(&out).unwrap().metadata, wanted());
         assert_eq!(frame_md5(&out, "0:v:0"), v0);
         assert_eq!(frame_md5(&out, "0:a:0"), frame_md5(src, "0:a:0"));
         assert_decodes_and_seeks(&out);
         check_structure(&out);
         let lay = open(&out).unwrap().lay;
-        assert!(lay.children.iter().all(|e| !e.unknown_size), "clusters now have explicit sizes");
+        assert!(
+            lay.children.iter().all(|e| !e.unknown_size),
+            "clusters now have explicit sizes"
+        );
     }
 
     #[test]
@@ -773,7 +1080,10 @@ mod tests {
         let src = make_source(&d, &["-live", "1"]);
         let lay = open(&src).unwrap().lay;
         assert_eq!(lay.data_end, lay.file_len);
-        assert!(!lay.children.iter().any(|e| e.id == id::CUES), "live files have no cues");
+        assert!(
+            !lay.children.iter().any(|e| e.id == id::CUES),
+            "live files have no cues"
+        );
         check_unknown_sized_roundtrip(&d, &src, true);
     }
 
@@ -783,11 +1093,29 @@ mod tests {
         let d = Dir::new();
         let src = make_source(&d, &[]);
         let anim = d.p("anim.webp");
-        ffmpeg_ok(&["-f", "lavfi", "-i", "testsrc=duration=1:size=64x48:rate=5", "-loop", "0", anim.to_str().unwrap()]);
+        ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=64x48:rate=5",
+            "-loop",
+            "0",
+            anim.to_str().unwrap(),
+        ]);
         let bytes = std::fs::read(&anim).unwrap();
-        let cover = Cover { mime: "image/webp".into(), bytes: bytes.clone() };
+        let cover = Cover {
+            mime: "image/webp".into(),
+            bytes: bytes.clone(),
+        };
         let out = d.p("out.mkv");
-        write_edited(&src, &out, &Metadata::default(), &CoverEdit::Set(cover), &crate::meta::stage::Stager::new()).unwrap();
+        write_edited(
+            &src,
+            &out,
+            &Metadata::default(),
+            &CoverEdit::Set(cover),
+            &crate::meta::stage::Stager::new(),
+        )
+        .unwrap();
         let snap = read_snapshot(&out).unwrap();
         assert!(snap.cover.unwrap().animated);
         assert_eq!(Mkv.cover(&out).unwrap().unwrap().bytes, bytes);
@@ -804,13 +1132,32 @@ mod tests {
         let cut = d.p("cut.mkv");
         std::fs::write(&cut, &bytes[..bytes.len() * 2 / 3]).unwrap();
         assert!(Mkv.load(&cut).is_ok(), "a truncated file can still be read");
-        let err = Mkv.save(&cut, &d.p("o1.mkv"), &[], &CoverEdit::Keep, &crate::meta::stage::Stager::new()).unwrap_err();
+        let err = Mkv
+            .save(
+                &cut,
+                &d.p("o1.mkv"),
+                &[],
+                &CoverEdit::Keep,
+                &crate::meta::stage::Stager::new(),
+            )
+            .unwrap_err();
         assert!(matches!(err, MetaError::Parse(m) if m.contains("damaged")));
 
         let two = d.p("two.mkv");
         std::fs::write(&two, [bytes.clone(), bytes].concat()).unwrap();
-        let err = Mkv.save(&two, &d.p("o2.mkv"), &[], &CoverEdit::Keep, &crate::meta::stage::Stager::new()).unwrap_err();
-        assert!(matches!(err, MetaError::Parse(ref m) if m.contains("more than one Segment")), "{err}");
+        let err = Mkv
+            .save(
+                &two,
+                &d.p("o2.mkv"),
+                &[],
+                &CoverEdit::Keep,
+                &crate::meta::stage::Stager::new(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, MetaError::Parse(ref m) if m.contains("more than one Segment")),
+            "{err}"
+        );
 
         let junk = d.p("junk.mkv");
         std::fs::write(&junk, b"not a matroska file at all").unwrap();
