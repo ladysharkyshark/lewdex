@@ -16,7 +16,8 @@ no media are hidden.
 
 ## Run
 
-Needs `ffmpeg` and `ffprobe` on `PATH` for video thumbnails.
+Needs `ffmpeg` and `ffprobe` on `PATH` for video and AVIF thumbnails
+(ffmpeg 8.1 or newer for rotated and tiled AVIFs).
 
 ```sh
 cargo run --release
