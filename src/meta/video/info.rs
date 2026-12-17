@@ -1,5 +1,5 @@
 //! Stream / bitrate / duration info for video files, from library parsers
-//! (`mp4parse`, `matroska`), never from external programs.
+//! (`mp4parse`, `mkv-element`), never from external programs.
 //!
 //! MP4: only the headers are read. A top-level box scan (seeking over `mdat`)
 //! pulls out `ftyp` and `moov`; those are handed to `mp4parse`, which is robust
