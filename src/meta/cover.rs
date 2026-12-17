@@ -152,4 +152,50 @@ mod tests {
             Err(MetaError::Invalid(_))
         ));
     }
+
+    #[test]
+    fn mime_sniffing() {
+        let webp = ingest(png()).unwrap().bytes;
+        assert_eq!(sniff_mime(&webp), Some("image/webp"));
+        assert_eq!(sniff_mime(&png()), Some("image/png"));
+        assert_eq!(sniff_mime(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
+        for junk in [
+            &b""[..],
+            b"RIFF",
+            b"RIFF\0\0\0\0WAVE",
+            b"GIF89a",
+            &[0xff, 0xd8],
+        ] {
+            assert_eq!(sniff_mime(junk), None, "{junk:?}");
+            assert!(info_of(junk).is_none());
+        }
+        let info = info_of(&webp).unwrap();
+        assert_eq!((info.mime.as_str(), info.animated), ("image/webp", false));
+        assert!(
+            !webp_is_animated(b"RIFF\0\0\0\0WEBPVP8X"),
+            "too short to tell"
+        );
+    }
+
+    #[test]
+    fn apng_detection_reads_chunks_safely() {
+        let mut apng = png()[..33].to_vec(); // signature + IHDR
+        apng.extend([0, 0, 0, 8]);
+        apng.extend(b"acTL");
+        apng.extend([0; 12]);
+        assert!(png_is_animated(&apng));
+        assert!(!png_is_animated(&png()));
+        // Truncated or absurd lengths end the walk instead of panicking.
+        for bytes in [
+            &png()[..20],
+            &[
+                0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xff, 0xff, 0xff, b'a', b'b',
+                b'c', b'd',
+            ][..],
+            &[0; 7][..],
+        ] {
+            assert!(!png_is_animated(bytes));
+        }
+        assert!(matches!(ingest(apng), Err(MetaError::Invalid(m)) if m.contains("animated PNG")));
+    }
 }

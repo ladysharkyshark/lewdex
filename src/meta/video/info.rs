@@ -568,14 +568,8 @@ fn hevc_profile(hvcc: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{path::PathBuf, process::Command};
-
-    fn have_ffmpeg() -> bool {
-        Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
+    use crate::testutil::{have_ffmpeg, scratch};
+    use std::process::Command;
 
     fn have_encoder(name: &str) -> bool {
         Command::new("ffmpeg")
@@ -586,14 +580,6 @@ mod tests {
                     .lines()
                     .any(|l| l.split_whitespace().nth(1) == Some(name))
             })
-    }
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("pornvault-info-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     fn ff(args: &[&str]) {
@@ -618,7 +604,8 @@ mod tests {
         if !have_ffmpeg() || !have_encoder("libx264") {
             return;
         }
-        let dir = scratch("h264");
+        let tmp = scratch();
+        let dir = tmp.path();
         let out = dir.join("a.mp4");
         ff(&[
             "-f",
@@ -672,7 +659,6 @@ mod tests {
         assert_eq!(a.language.as_deref(), Some("eng"));
         assert!(a.bit_rate.unwrap() > 1_000);
         assert_eq!(a.fps, None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -680,7 +666,8 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let dir = scratch("modern");
+        let tmp = scratch();
+        let dir = tmp.path();
         let cases = [
             (
                 "libx265",
@@ -714,7 +701,6 @@ mod tests {
                 assert!(v.profile.as_deref().unwrap().starts_with("Main@L"));
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -722,7 +708,8 @@ mod tests {
         if !have_ffmpeg() || !have_encoder("libx264") {
             return;
         }
-        let dir = scratch("twoaudio");
+        let tmp = scratch();
+        let dir = tmp.path();
         let out = dir.join("two.mp4");
         ff(&[
             "-f",
@@ -774,7 +761,6 @@ mod tests {
             (audio[1].channels, audio[1].sample_rate),
             (Some(1), Some(44_100))
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -782,7 +768,8 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let dir = scratch("audio-codecs");
+        let tmp = scratch();
+        let dir = tmp.path();
         for (enc, name) in [
             ("ac3", "AC-3"),
             ("eac3", "E-AC-3"),
@@ -815,7 +802,6 @@ mod tests {
             assert_eq!(a.sample_rate, Some(48_000), "{enc}");
             assert_eq!(i.width, None);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -823,7 +809,8 @@ mod tests {
         if !have_ffmpeg() || !have_encoder("libx264") {
             return;
         }
-        let dir = scratch("cover");
+        let tmp = scratch();
+        let dir = tmp.path();
         let cover = dir.join("c.png");
         ff(&[
             "-f",
@@ -864,7 +851,6 @@ mod tests {
         assert_eq!((i.width, i.height), (Some(320), Some(180)));
         assert_eq!(i.streams[0].codec, "MJPEG");
         assert_eq!(i.streams[0].fps, None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -872,7 +858,8 @@ mod tests {
         if !have_ffmpeg() || !have_encoder("libx264") {
             return;
         }
-        let dir = scratch("layouts");
+        let tmp = scratch();
+        let dir = tmp.path();
         let base = [
             "-f", "lavfi", "-i", V, "-c:v", "libx264", "-pix_fmt", "yuv420p",
         ];
@@ -894,7 +881,6 @@ mod tests {
         a.push(plain.to_str().unwrap());
         ff(&a);
         assert_eq!(info_of(&plain).streams[0].codec, "H.264");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -905,8 +891,71 @@ mod tests {
     }
 
     #[test]
+    fn damaged_videos_are_errors_not_panics() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let tmp = scratch();
+        let dir = tmp.path();
+        // Small files whose headers are a good share of the bytes.
+        let mut sources = Vec::new();
+        for (name, extra) in [
+            ("src.mp4", &["-movflags", "+faststart"][..]),
+            ("tail.mp4", &[][..]),
+            ("src.mkv", &[][..]),
+        ] {
+            let out = dir.join(name);
+            let mut args = vec!["-f", "lavfi", "-i", V, "-f", "lavfi", "-i", A];
+            args.extend(["-t", "0.5", "-c:v", "mpeg4", "-c:a", "aac"]);
+            args.extend(["-metadata", "title=T"]);
+            args.extend(extra);
+            args.push(out.to_str().unwrap());
+            ff(&args);
+            sources.push((name, std::fs::read(&out).unwrap()));
+        }
+        // xorshift64*: reproducible without a dependency.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move |n: usize| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize
+        };
+        for (name, src) in &sources {
+            let ext = name.rsplit('.').next().unwrap();
+            let f = dir.join(format!("damaged.{ext}"));
+            for round in 0..150 {
+                let mut bytes = src.clone();
+                // Mostly where the headers are: the start, and the tail (a
+                // moov written last).
+                let window = 4096.min(bytes.len());
+                for _ in 0..1 + next(4) {
+                    let at = if next(2) == 0 {
+                        next(window)
+                    } else {
+                        bytes.len() - 1 - next(window)
+                    };
+                    match next(4) {
+                        0 => bytes[at] = 0xFF,
+                        1 => bytes[at] ^= 1 << next(8),
+                        2 => bytes[at] = 0,
+                        _ => bytes.truncate(at.max(1)),
+                    }
+                    if bytes.len() <= window {
+                        break;
+                    }
+                }
+                std::fs::write(&f, &bytes).unwrap();
+                let read = std::panic::catch_unwind(|| crate::meta::read_snapshot(&f));
+                assert!(read.is_ok(), "{name}, round {round} panicked");
+            }
+        }
+    }
+
+    #[test]
     fn garbage_is_a_parse_error() {
-        let dir = scratch("garbage");
+        let tmp = scratch();
+        let dir = tmp.path();
         let f = dir.join("junk.mp4");
         let tag = mp4ameta::Tag::default();
         for bytes in [
@@ -920,7 +969,6 @@ mod tests {
                 "{bytes:?}"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -210,6 +210,7 @@ fn find_cover(tag: &Tag) -> Option<Cover> {
 mod tests {
     use super::*;
     use crate::meta::stage::PATCH_BLOCK;
+    use crate::testutil::{have_ffmpeg, scratch};
     use std::{fs, process::Command};
 
     /// A box with a 32-bit size.
@@ -220,28 +221,13 @@ mod tests {
         Some(v)
     }
 
-    fn have_ffmpeg() -> bool {
-        Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
-    struct Dir(std::path::PathBuf);
+    struct Dir(tempfile::TempDir);
     impl Dir {
-        fn new(name: &str) -> Dir {
-            let d = std::env::temp_dir().join(format!("pv-mp4w-{}-{name}", std::process::id()));
-            let _ = fs::remove_dir_all(&d);
-            fs::create_dir_all(&d).unwrap();
-            Dir(d)
+        fn new() -> Dir {
+            Dir(scratch())
         }
         fn p(&self, n: &str) -> std::path::PathBuf {
-            self.0.join(n)
-        }
-    }
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            self.0.path().join(n)
         }
     }
 
@@ -355,7 +341,7 @@ mod tests {
             return;
         }
         for st in [Stager::new(), Stager::copy_only()] {
-            let d = Dir::new("fast");
+            let d = Dir::new();
             let (a, b, c) = (d.p("a.mp4"), d.p("b.mp4"), d.p("c.mp4"));
             clip(&a, true, true);
             let long = "A rather longer title than the one before, so the tag atom has to grow";
@@ -387,7 +373,7 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let d = Dir::new("tail");
+        let d = Dir::new();
         let (a, b) = (d.p("a.mp4"), d.p("b.mp4"));
         clip(&a, false, true);
         let tops = tagpatch::mp4::top_level_boxes(&mut File::open(&a).unwrap()).unwrap();
@@ -419,7 +405,7 @@ mod tests {
             return;
         }
         for fast in [true, false] {
-            let d = Dir::new(if fast { "bare-fast" } else { "bare-tail" });
+            let d = Dir::new();
             let (a, b) = (d.p("a.mp4"), d.p("b.mp4"));
             clip(&a, fast, false);
             assert!(mp4ameta::Tag::read_from_path(&a).unwrap().title().is_none());
@@ -442,7 +428,7 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let d = Dir::new("misc");
+        let d = Dir::new();
         let (a, b, c, e) = (d.p("a.mp4"), d.p("b.mp4"), d.p("c.mp4"), d.p("e.mp4"));
         clip(&a, true, true);
         let cover = crate::meta::model::Cover {
@@ -493,7 +479,7 @@ mod tests {
 
     #[test]
     fn unsupported_layouts_are_refused_instead_of_corrupted() {
-        let d = Dir::new("refuse");
+        let d = Dir::new();
         let p = d.p("x.mp4");
         // ftyp, moov(empty), moof, mdat: growing moov would invalidate moof offsets
         let mut v = put_box(b"ftyp", b"isom\0\0\0\0isom").unwrap();

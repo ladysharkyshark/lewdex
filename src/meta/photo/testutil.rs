@@ -13,28 +13,19 @@ use image::{
 };
 
 /// A scratch directory that is removed on drop.
-pub struct Dir(pub PathBuf);
+pub struct Dir(tempfile::TempDir);
 
 impl Dir {
-    pub fn new(name: &str) -> Dir {
-        let p = std::env::temp_dir().join(format!("pv-photo-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        Dir(p)
+    pub fn new() -> Dir {
+        Dir(crate::testutil::scratch())
     }
     pub fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let p = self.0.join(name);
+        let p = self.path(name);
         std::fs::write(&p, bytes).unwrap();
         p
     }
     pub fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.path().join(name)
     }
 }
 

@@ -565,3 +565,74 @@ fn random_damage_never_panics() {
         let _ = mp4::read::header_boxes(&mut Cursor::new(&bad), 1 << 16, 1 << 20);
     }
 }
+
+#[test]
+fn header_boxes_reads_64_bit_and_open_ended_sizes() {
+    let (src, _) = build_mp4(&Mp4Spec {
+        faststart: false,
+        ..Mp4Spec::default()
+    });
+    let (at, moov) = find(&src, &[b"moov"]).unwrap();
+    let (ftyp_at, ftyp) = find(&src, &[b"ftyp"]).unwrap();
+    let read = |file: &[u8]| mp4::read::header_boxes(&mut Cursor::new(file), 1024, 1 << 20);
+
+    // Large boxes (a > 4 GiB `mdat` in real files) carry a 64-bit size.
+    let mut file = bx(b"ftyp", ftyp);
+    file.extend(bx64(b"mdat", &[7; 100]));
+    file.extend(bx64(b"free", &[]));
+    file.extend(bx64(b"moov", moov));
+    let h = read(&file).unwrap();
+    assert_eq!(&h.ftyp[..], &src[ftyp_at - 8..ftyp_at + ftyp.len()]);
+    assert_eq!(&h.moov[4..8], b"moov");
+    assert_eq!(
+        &h.moov[16..],
+        moov,
+        "the moov body, after its 16-byte header"
+    );
+
+    // Size 0: the box runs to the end of the file.
+    let mut open_ended = src[..at - 8].to_vec();
+    open_ended.extend(0u32.to_be_bytes());
+    open_ended.extend(b"moov");
+    open_ended.extend(moov);
+    assert_eq!(&read(&open_ended).unwrap().moov[8..], moov);
+    // An open-ended box before the moov hides it.
+    let mut hidden = bx(b"ftyp", ftyp);
+    hidden.extend([0, 0, 0, 0]);
+    hidden.extend(b"mdat");
+    hidden.extend(bx(b"moov", moov));
+    assert!(matches!(read(&hidden), Err(Error::Malformed(_))));
+
+    let largesize = |size: u64| {
+        let mut f = bx(b"ftyp", ftyp);
+        f.extend(1u32.to_be_bytes());
+        f.extend(b"mdat");
+        f.extend(size.to_be_bytes());
+        f.extend([0; 32]);
+        f.extend(bx(b"moov", moov));
+        f
+    };
+    // A 64-bit size smaller than its own header, or one past the end.
+    for size in [0, 1, 15] {
+        assert!(
+            matches!(read(&largesize(size)), Err(Error::Malformed(_))),
+            "{size}"
+        );
+    }
+    for size in [u64::MAX, u64::MAX / 2, 1 << 40] {
+        assert!(
+            matches!(read(&largesize(size)), Err(Error::Malformed(_))),
+            "{size}"
+        );
+    }
+    // A 64-bit header cut short.
+    let mut cut = bx(b"ftyp", ftyp);
+    cut.extend(1u32.to_be_bytes());
+    cut.extend(b"mdat");
+    cut.extend([0, 0, 0]);
+    assert!(matches!(read(&cut), Err(Error::Malformed(_))));
+
+    // Planning a file with 64-bit boxes is an answer, never a panic.
+    let _ = plan(&file, &title("t"));
+    let _ = plan(&largesize(u64::MAX), &title("t"));
+}
