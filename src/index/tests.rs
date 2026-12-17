@@ -693,29 +693,52 @@ fn metadata_and_date_added_updates_are_announced() {
     let first = index
         .with_files(|t| t.id_of("pro/Studio/first.mp4"))
         .unwrap();
+    let second = index
+        .with_files(|t| t.id_of("pro/Studio/second.png"))
+        .unwrap();
+    let update = |id, meta, added| RecordUpdate { id, meta, added };
+    let snapshot = Arc::new(crate::meta::model::Snapshot::default());
     // first.mp4 (added 20) is older than second.png (30); make it the newest.
-    assert!(index.set_added(first, 100));
-    assert!(
-        !index.set_added(first, 100),
-        "unchanged value is not announced"
+    assert_eq!(
+        index.update_records(vec![
+            update(first, None, Some(100)),
+            update(second, Some(MetaState::Ready(Arc::clone(&snapshot))), None),
+            update(FileId(999), Some(MetaState::Pending), Some(1)),
+        ]),
+        2
+    );
+    assert_eq!(
+        index.update_records(vec![
+            update(first, Some(MetaState::Pending), Some(100)),
+            update(
+                second,
+                Some(MetaState::Ready(Arc::new((*snapshot).clone()))),
+                None
+            ),
+        ]),
+        0,
+        "unchanged values are not announced"
     );
     {
         let cat = index.shared.read();
         assert_eq!(cat.nodes["pro/Studio"].newest, Some(100));
         assert_eq!(cat.nodes["pro"].newest, Some(100));
         assert_eq!(cat.nodes["pro/Studio"].by_added.last(), Some(&first));
+        assert!(cat.files.get(second).unwrap().meta.snapshot().is_some());
         assert_invariants(&cat);
     }
-    assert!(index.set_meta(first, MetaState::Pending));
-    assert!(!index.set_meta(FileId(999), MetaState::Pending));
+    assert_eq!(
+        index.update_records(vec![update(second, Some(MetaState::Pending), None)]),
+        1
+    );
     let generations: Vec<_> = std::iter::from_fn(|| sub.try_recv())
         .map(|b| (b.generation, b.changes.to_vec()))
         .collect();
     assert_eq!(
         generations,
         [
-            (2, vec![Change::Changed(first)]),
-            (3, vec![Change::Changed(first)])
+            (2, vec![Change::Changed(first), Change::Changed(second)]),
+            (3, vec![Change::Changed(second)])
         ]
     );
 }

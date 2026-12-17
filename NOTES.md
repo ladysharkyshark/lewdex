@@ -215,7 +215,9 @@ Metadata is never read on request (2026-12-17). Pages and the API look files up 
 record for its current stamp is "pending" (the item page says so and nudges the worker; `GET /api/meta` is 503),
 a read error is "unreadable" (shown on the item page, 422) and retried when the file changes or a scan is
 triggered by hand. Date added = birth time (else mtime) when first seen under that path, carried over by edits.
-Until the catalogue's change feed exists, `follow_library` in main.rs diffs the index against the store every 10 s.
+`Library::follow_metadata` connects the two: the catalogue's change feed sends `Seen`/`Gone` to the worker, and every
+store change updates the catalogue's `FileRecord.meta` and `added` (release-date and date-added sorting). The index
+seeds date added for new files from `MetaCache::added`.
 
 Decisions (owner-approved unless marked): MP4 + MKV only; photos via XMP (EXIF/PNG text are read-only fallbacks);
 the original is never modified (edits patch a staged copy, then rename); per-path locks were removed on request (the rename is the atomic step; etag + a stamp check right before it catch concurrent edits, with a microsecond window left between that check and the rename); libraries only (mp4ameta for MP4 *reading*, own MP4 `ilst` patcher for writing, mkv-element + own EBML layer, xmpkit, mp4parse, webp, kamadak-exif);

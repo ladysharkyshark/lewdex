@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::{
@@ -44,7 +44,7 @@ fn app(files: &[(String, usize)]) -> TestApp {
     }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let meta = Arc::new(MetaStore::new(&cache, Arc::clone(&clock)).unwrap());
-    let lib = Arc::new(Library::new(media.clone(), &clock).unwrap());
+    let lib = Arc::new(Library::with_metadata(media.clone(), &clock, meta.cache()).unwrap());
     let listing = Arc::clone(&lib);
     let files: FileList = Arc::new(move || {
         listing
@@ -56,6 +56,7 @@ fn app(files: &[(String, usize)]) -> TestApp {
     let metadata = Arc::new(
         MetadataWorker::start(Arc::clone(meta.cache()), Arc::new(FsReader), files).unwrap(),
     );
+    lib.follow_metadata(&metadata).unwrap();
     let state = AppState {
         lib,
         thumbs: Arc::new(Thumbs::new(cache.join("thumbs"), false).unwrap()),
@@ -300,4 +301,126 @@ async fn empty_folder_and_scripts() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(ctype.as_deref(), Some("text/javascript; charset=utf-8"));
     }
+}
+
+/// Waits up to ten seconds for `done`.
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn library_changes_reach_the_metadata_store() {
+    let app = app(&[("pro/S/a.mp4".to_owned(), 10)]);
+    let cache = Arc::clone(app.state.meta.cache());
+    // The worker's startup scan records the existing file (as unreadable:
+    // it is a placeholder, not a real video).
+    eventually("startup scan", || cache.get("pro/S/a.mp4").is_some()).await;
+
+    write(&app.media, "pro/S/b.mp4", 5);
+    app.state.lib.tasks().rescan.trigger().unwrap();
+    eventually("new file to be read", || cache.get("pro/S/b.mp4").is_some()).await;
+
+    std::fs::remove_file(app.media.join("pro/S/a.mp4")).unwrap();
+    app.state.lib.tasks().rescan.trigger().unwrap();
+    eventually("removed file to be dropped", || {
+        cache.get("pro/S/a.mp4").is_none()
+    })
+    .await;
+    assert!(cache.get("pro/S/b.mp4").is_some());
+}
+
+#[tokio::test]
+async fn stored_metadata_drives_release_and_added_sorting() {
+    use crate::meta::{cache::from_ns, model::Snapshot};
+
+    let files: Vec<_> = ["x", "y", "z"]
+        .iter()
+        .map(|n| (format!("pro/S/{n}.mp4"), 1))
+        .collect();
+    let app = app(&files);
+    let cache = Arc::clone(app.state.meta.cache());
+    eventually("startup scan", || cache.len() == 3).await;
+    // Let the pass finish reading the placeholders, so its results can't
+    // land on top of the records written below.
+    let worker = Arc::clone(&app.state.metadata);
+    tokio::task::spawn_blocking(move || worker.wait_idle())
+        .await
+        .unwrap();
+
+    let record = |rel: &str| {
+        let index = app.state.lib.index();
+        index.with_files(|t| t.get(t.id_of(rel).unwrap()).unwrap().clone())
+    };
+
+    // Release dates arrive from the pass (or the editor) after startup.
+    for (name, date) in [("x", "2001"), ("y", "2003")] {
+        let rel = format!("pro/S/{name}.mp4");
+        let stamp = cache
+            .get(&rel)
+            .unwrap()
+            .stamp
+            .unwrap_or(crate::meta::model::Stamp {
+                mtime_ns: 0,
+                size: 1,
+            });
+        let mut snapshot = Snapshot::default();
+        snapshot.metadata.date = Some(date.to_owned());
+        cache.put(&rel, stamp, Arc::new(snapshot));
+    }
+    eventually("release dates in the catalogue", || {
+        record("pro/S/y.mp4").released() == Some("2003")
+    })
+    .await;
+    // Dated first, newest first; undated last.
+    let (seen, _) = all_pages(&app, "/pro/S", "?sort=released&dir=desc").await;
+    assert_eq!(
+        seen,
+        [
+            view("pro/S/y.mp4"),
+            view("pro/S/x.mp4"),
+            view("pro/S/z.mp4")
+        ]
+    );
+
+    // A remembered date added replaces the file's own times.
+    let old = cache.get("pro/S/z.mp4").unwrap();
+    cache.update("pro/S/z.mp4", |_| crate::meta::cache::Record {
+        added: from_ns(1),
+        ..old.clone()
+    });
+    eventually("date added in the catalogue", || {
+        record("pro/S/z.mp4").added == 1
+    })
+    .await;
+    let (seen, _) = all_pages(&app, "/pro/S", "?sort=added&dir=asc").await;
+    assert_eq!(seen[0], view("pro/S/z.mp4"));
+}
+
+#[test]
+fn the_initial_scan_uses_remembered_dates_added() {
+    use crate::meta::cache::{MetaCache, MetaState, Record, from_ns, to_ns};
+
+    let dir = tempfile::tempdir().unwrap();
+    let media = dir.path().join("media");
+    write(&media, "pro/old.mp4", 1);
+    write(&media, "pro/new.mp4", 1);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let cache =
+        Arc::new(MetaCache::open(dir.path().join("meta.json"), Arc::clone(&clock)).unwrap());
+    cache.update("pro/old.mp4", |_| Record {
+        stamp: None,
+        added: from_ns(42),
+        state: MetaState::Pending,
+    });
+    let lib = Library::with_metadata(media, &clock, &cache).unwrap();
+    let added = |rel: &str| {
+        lib.index()
+            .with_files(|t| t.get(t.id_of(rel).unwrap()).unwrap().added)
+    };
+    assert_eq!(added("pro/old.mp4"), 42);
+    assert!(added("pro/new.mp4") > to_ns(SystemTime::UNIX_EPOCH));
 }

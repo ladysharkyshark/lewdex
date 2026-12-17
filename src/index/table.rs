@@ -34,17 +34,19 @@ pub enum MetaState {
     /// Not read yet (or not readable): shown as "pending".
     #[default]
     Pending,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "API for the metadata and search tracks, which land separately"
-        )
-    )]
     Ready(Arc<Snapshot>),
 }
 
 impl MetaState {
+    /// Same state, comparing snapshots by value.
+    pub fn same(&self, other: &MetaState) -> bool {
+        match (self, other) {
+            (MetaState::Pending, MetaState::Pending) => true,
+            (MetaState::Ready(a), MetaState::Ready(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        }
+    }
+
     pub fn snapshot(&self) -> Option<&Arc<Snapshot>> {
         match self {
             MetaState::Pending => None,
@@ -124,13 +126,7 @@ impl FileTable {
     }
 
     /// Number of live records.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "API for the metadata and search tracks, which land separately"
-        )
-    )]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests; cheap to keep"))]
     pub fn len(&self) -> usize {
         self.by_rel.len()
     }

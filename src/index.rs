@@ -30,15 +30,16 @@ mod table;
 
 #[expect(
     unused_imports,
-    reason = "API for the metadata and search tracks, which land separately"
+    reason = "for the search index, which lands separately"
 )]
-pub use feed::{Batch, Subscription};
+pub use feed::Batch;
+pub use feed::Subscription;
 pub use feed::{Change, ChangeFeed};
 #[cfg_attr(
     not(test),
     expect(
         unused_imports,
-        reason = "API for the metadata and search tracks, which land separately"
+        reason = "for the search index, which lands separately"
     )
 )]
 pub use page::Tie;
@@ -354,27 +355,52 @@ impl Catalogue {
         }
     }
 
-    /// Sets a file's date added, keeping orders and aggregates in step.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "API for the metadata and search tracks, which land separately"
-        )
-    )]
-    fn set_added(&mut self, id: FileId, added: i64) -> bool {
-        let Some(record) = self.files.get_mut(id) else {
-            return false;
-        };
-        if record.added == added {
-            return false;
+    /// Applies metadata and date-added updates; returns the files that
+    /// actually changed. Orders and aggregates are fixed once per folder.
+    fn update_records(&mut self, updates: Vec<RecordUpdate>) -> Vec<Change> {
+        let mut changes = Vec::new();
+        let mut resort = HashSet::new();
+        for update in updates {
+            let Some(record) = self.files.get_mut(update.id) else {
+                continue;
+            };
+            let mut changed = false;
+            if let Some(meta) = update.meta
+                && !record.meta.same(&meta)
+            {
+                record.meta = meta;
+                changed = true;
+            }
+            if let Some(added) = update.added
+                && record.added != added
+            {
+                record.added = added;
+                resort.insert(record.parent().to_owned());
+                changed = true;
+            }
+            if changed && !changes.contains(&Change::Changed(update.id)) {
+                changes.push(Change::Changed(update.id));
+            }
         }
-        record.added = added;
-        let parent = record.parent().to_owned();
-        self.sort_node(&parent);
-        self.recompute_ancestors(&parent);
-        true
+        let mut resort: Vec<_> = resort.into_iter().collect();
+        resort.sort_by_key(|p| std::cmp::Reverse(depth(p)));
+        for parent in &resort {
+            self.sort_node(parent);
+        }
+        for parent in &resort {
+            self.recompute_ancestors(parent);
+        }
+        changes
     }
+}
+
+/// New metadata and/or date added for one file (see [`LibraryIndex::update_records`]).
+#[derive(Clone, Debug)]
+pub struct RecordUpdate {
+    pub id: FileId,
+    pub meta: Option<MetaState>,
+    /// Nanoseconds since the Unix epoch.
+    pub added: Option<i64>,
 }
 
 /// The catalogue and the feed announcing its changes, shared with the worker.
@@ -408,21 +434,12 @@ impl Shared {
         }
     }
 
-    /// Edits one record under the write lock; publishes `Changed` if `edit` says so.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "API for the metadata and search tracks, which land separately"
-        )
-    )]
-    fn update(&self, id: FileId, edit: impl FnOnce(&mut Catalogue) -> bool) -> bool {
+    fn update_records(&self, updates: Vec<RecordUpdate>) -> usize {
         let mut cat = self.catalogue.write().unwrap_or_else(|e| e.into_inner());
-        let changed = edit(&mut cat);
-        if changed {
-            self.feed.publish(vec![Change::Changed(id)]);
-        }
-        changed
+        let changes = cat.update_records(updates);
+        let n = changes.len();
+        self.feed.publish(changes);
+        n
     }
 }
 
@@ -441,12 +458,9 @@ enum Message {
 }
 
 impl LibraryIndex {
-    pub fn start(root: PathBuf, clock: &Arc<dyn Clock>) -> io::Result<Self> {
-        Self::start_with(root, clock, Box::new(FirstSeen(Arc::clone(clock))))
-    }
-
-    /// Like [`LibraryIndex::start`], with dates added for new files coming
-    /// from `source` (for example a store that remembers when it first saw them).
+    /// Scans `root` and starts watching it. Dates added for files the index
+    /// hasn't seen come from `source` (for example a store that remembers
+    /// when it first saw them).
     pub fn start_with(
         root: PathBuf,
         clock: &Arc<dyn Clock>,
@@ -529,53 +543,34 @@ impl LibraryIndex {
 
     /// Runs `f` with read access to the file table. Keep it short: the
     /// index can't change while `f` runs.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "API for the metadata and search tracks, which land separately"
-        )
-    )]
     pub fn with_files<R>(&self, f: impl FnOnce(&FileTable) -> R) -> R {
         f(&self.shared.read().files)
     }
 
     #[cfg_attr(
         not(test),
-        expect(
-            dead_code,
-            reason = "API for the metadata and search tracks, which land separately"
-        )
+        expect(dead_code, reason = "for the search index, which lands separately")
     )]
     pub fn feed(&self) -> &ChangeFeed {
         &self.shared.feed
     }
 
-    /// Stores a file's metadata and announces it as `Changed`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "API for the metadata and search tracks, which land separately"
-        )
-    )]
-    pub fn set_meta(&self, id: FileId, meta: MetaState) -> bool {
-        self.shared.update(id, |cat| {
-            cat.files.get_mut(id).map(|r| r.meta = meta).is_some()
-        })
+    /// Stores metadata and dates added (in one batch) and announces the
+    /// files that changed. Returns how many did.
+    pub fn update_records(&self, updates: Vec<RecordUpdate>) -> usize {
+        self.shared.update_records(updates)
     }
 
-    /// Replaces a file's date added (nanoseconds since the Unix epoch) and
-    /// announces it as `Changed` if it differs.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "API for the metadata and search tracks, which land separately"
-        )
-    )]
-    pub fn set_added(&self, id: FileId, added: i64) -> bool {
-        self.shared.update(id, |cat| cat.set_added(id, added))
+    /// Subscribes to the change feed as a holder of [`FileId`]s (see
+    /// [`ChangeFeed::subscribe_holding_ids`]) and runs `f` on the file table
+    /// as it is at that moment: no batch can be published in between, so
+    /// `f`'s view plus the batches received are the whole story.
+    pub fn subscribe_with<R>(&self, f: impl FnOnce(&FileTable) -> R) -> (Subscription, R) {
+        // Batches are published under the write lock; holding the read lock
+        // makes subscribing and reading one step.
+        let cat = self.shared.read();
+        let sub = self.shared.feed.subscribe_holding_ids();
+        (sub, f(&cat.files))
     }
 }
 
@@ -944,7 +939,12 @@ mod task_tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("pro")).unwrap();
         let clock: Arc<dyn Clock> = Arc::new(crate::clock::SystemClock);
-        let index = LibraryIndex::start(tmp.path().to_owned(), &clock).unwrap();
+        let index = LibraryIndex::start_with(
+            tmp.path().to_owned(),
+            &clock,
+            Box::new(FirstSeen(Arc::clone(&clock))),
+        )
+        .unwrap();
         let tasks = index.tasks();
         assert!(matches!(
             tasks.scan.status(),

@@ -93,7 +93,7 @@ async fn main() -> std::io::Result<()> {
     // The metadata store loads before the library's first scan, so date
     // added is known as soon as there is anything to sort.
     let meta = Arc::new(MetaStore::new(&cache_dir, Arc::clone(&clock))?.with_stager(stager));
-    let lib = Arc::new(Library::new(media_root, &clock)?);
+    let lib = Arc::new(Library::with_metadata(media_root, &clock, meta.cache())?);
     let listing = Arc::clone(&lib);
     let files: FileList = Arc::new(move || {
         listing
@@ -107,6 +107,7 @@ async fn main() -> std::io::Result<()> {
         Arc::new(FsReader),
         files,
     )?);
+    lib.follow_metadata(&metadata)?;
     let state = AppState {
         lib,
         thumbs: Arc::new(Thumbs::new(cache_dir.join("thumbs"), embedded)?),
@@ -125,7 +126,6 @@ async fn main() -> std::io::Result<()> {
     tracing::info!(editing = state.policy.editing, "metadata editing");
     views::enable_status_panel(meta::auth::Principal::Anonymous.can_manage_tasks(&state.policy));
     tokio::spawn(prune_caches(state.clone()));
-    tokio::spawn(follow_library(state.clone()));
     let app = router(state, registry, search);
 
     let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
@@ -204,33 +204,6 @@ async fn prune_caches(app: AppState) {
             Arc::clone(&app.meta),
         );
         blocking(move || janitor::run(&lib, &thumbs, &meta)).await;
-    }
-}
-
-/// How often [`follow_library`] compares the library with the metadata store.
-const FOLLOW_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Feeds the metadata pass the library's changes: every few seconds, the
-/// files whose stamp the store doesn't describe yet, and the records of files
-/// that went away. A memory-only comparison; nothing is read here.
-///
-/// Stands in for the catalogue's change feed, which replaces it.
-async fn follow_library(app: AppState) {
-    let mut every = tokio::time::interval(FOLLOW_EVERY);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    every.tick().await; // the worker's startup scan covers the first round
-    loop {
-        every.tick().await;
-        let (lib, worker) = (Arc::clone(&app.lib), Arc::clone(&app.metadata));
-        blocking(move || {
-            let files: Vec<_> = lib
-                .files()
-                .into_iter()
-                .map(|(path, f)| (f.rel, path, f.stamp))
-                .collect();
-            worker.sync_with(&files);
-        })
-        .await;
     }
 }
 

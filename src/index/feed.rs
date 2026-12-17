@@ -10,10 +10,6 @@
 //! [`ChangeFeed::subscribe_holding_ids`] and [`Subscription::ack`] each
 //! generation once they have applied it. A removed id is only reused after
 //! every such subscriber has acknowledged the removal.
-#![expect(
-    dead_code,
-    reason = "API for the metadata and search tracks, which land separately"
-)]
 
 use std::sync::{
     Arc, Mutex,
@@ -62,6 +58,10 @@ impl ChangeFeed {
     }
 
     /// Receives every batch published from now on.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for the search index, which lands separately")
+    )]
     pub fn subscribe(&self) -> Subscription {
         self.add(false)
     }
@@ -128,6 +128,7 @@ pub struct Subscription {
 }
 
 impl Subscription {
+    #[expect(dead_code, reason = "for the search index, which lands separately")]
     pub async fn recv(&mut self) -> Option<Batch> {
         self.rx.recv().await
     }
@@ -137,6 +138,10 @@ impl Subscription {
         self.rx.blocking_recv()
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for the search index, which lands separately")
+    )]
     pub fn try_recv(&mut self) -> Option<Batch> {
         self.rx.try_recv().ok()
     }
