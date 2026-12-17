@@ -19,7 +19,9 @@
 pub mod analyze;
 pub mod dict;
 pub mod doc;
+pub mod http;
 pub mod index;
+pub mod live;
 pub mod matcher;
 pub mod query;
 pub mod score;

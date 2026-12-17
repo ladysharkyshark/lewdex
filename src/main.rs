@@ -6,7 +6,6 @@ mod index;
 mod janitor;
 mod library;
 mod meta;
-#[expect(dead_code, reason = "the search route follows in the next commit")]
 mod search;
 mod security;
 mod tasks;
@@ -14,7 +13,6 @@ mod tasks;
     not(test),
     expect(
         dead_code,
-        unused_imports,
         reason = "used by the catalogue and search work that follows"
     )
 )]
@@ -119,6 +117,11 @@ async fn main() -> std::io::Result<()> {
     views::enable_status_panel(meta::auth::Principal::Anonymous.can_manage_tasks(&state.policy));
     tokio::spawn(prune_caches(state.clone()));
     tokio::spawn(follow_library(state.clone()));
+    let search = Arc::new(search::live::SearchService::default());
+    tokio::spawn(search::live::keep_synced(
+        Arc::clone(&state.lib),
+        Arc::clone(&search),
+    ));
     let api = meta::api::router(ApiState {
         lib: Arc::clone(&state.lib),
         store: Arc::clone(&state.meta),
@@ -148,6 +151,7 @@ async fn main() -> std::io::Result<()> {
         .with_state(state)
         .merge(api)
         .merge(status_api)
+        .merge(search::http::router(search))
         .layer(middleware::from_fn_with_state(
             security::AllowedHosts::from_env(),
             security::host_guard,
