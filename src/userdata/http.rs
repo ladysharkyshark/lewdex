@@ -10,7 +10,7 @@
 use std::{sync::Arc, time::SystemTime};
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::State,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -19,6 +19,8 @@ use axum::{
 use maud::{Html, html};
 use serde::{Deserialize, Serialize};
 use vaultauth::Identity;
+
+use crate::meta::auth::Principal;
 
 use crate::{
     clock::Clock,
@@ -95,9 +97,14 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 }
 
 /// The ID of the video at `rel`, hashing it now if needed. `None` if there
-/// is no such video (or it can't be read).
-async fn video_id(state: &UserState, rel: &str) -> Option<MediaId> {
+/// is no such video, it is in a section `who` may not see (the path comes in
+/// the body, so the guard's per-path check doesn't cover it), or it can't be
+/// read.
+async fn video_id(state: &UserState, who: &Principal, rel: &str) -> Option<MediaId> {
     let rel = rel.trim_matches('/').to_owned();
+    if !who.can_view(&rel) {
+        return None;
+    }
     let (lib, ids) = (Arc::clone(&state.lib), Arc::clone(&state.ids));
     blocking(move || {
         let (path, kind) = lib.media_file(&rel)?;
@@ -136,6 +143,7 @@ fn vote_name(v: Option<Vote>) -> &'static str {
 
 async fn rate(
     State(state): State<UserState>,
+    Extension(who): Extension<Principal>,
     identity: Identity,
     Json(req): Json<RateRequest>,
 ) -> Response {
@@ -154,7 +162,7 @@ async fn rate(
                 .into_response();
         }
     };
-    let Some(id) = video_id(&state, &req.path).await else {
+    let Some(id) = video_id(&state, &who, &req.path).await else {
         return hidden();
     };
     let now = state.clock.now();
@@ -190,13 +198,14 @@ struct CameRequest {
 
 async fn came(
     State(state): State<UserState>,
+    Extension(who): Extension<Principal>,
     identity: Identity,
     Json(req): Json<CameRequest>,
 ) -> Response {
     let Some(user) = user_of(&identity) else {
         return hidden();
     };
-    let Some(id) = video_id(&state, &req.path).await else {
+    let Some(id) = video_id(&state, &who, &req.path).await else {
         return hidden();
     };
     let now = state.clock.now();
@@ -271,9 +280,13 @@ async fn clear_log(State(state): State<UserState>, identity: Identity) -> Respon
 
 // ------------------------------------------------------------------ pages
 
-/// Where a video with `id` is now: the first of its paths, if any.
-fn where_is(ids: &MediaIds, id: MediaId) -> Option<String> {
-    ids.store().rels_of(id).into_iter().next()
+/// Where a video with `id` is now: the first of its paths that `who` may
+/// see, if any.
+fn where_is(ids: &MediaIds, who: &Principal, id: MediaId) -> Option<String> {
+    ids.store()
+        .rels_of(id)
+        .into_iter()
+        .find(|rel| who.can_view(rel))
 }
 
 fn title_of(lib: &Library, rel: &str) -> String {
@@ -320,7 +333,11 @@ fn private(page: Html) -> Response {
     resp
 }
 
-async fn liked_page(State(state): State<UserState>, identity: Identity) -> Response {
+async fn liked_page(
+    State(state): State<UserState>,
+    Extension(who): Extension<Principal>,
+    identity: Identity,
+) -> Response {
     let Some(user) = user_of(&identity) else {
         return hidden();
     };
@@ -332,7 +349,7 @@ async fn liked_page(State(state): State<UserState>, identity: Identity) -> Respo
             .liked(&user)
             .into_iter()
             .map(|(id, _)| {
-                let rel = where_is(&state2.ids, id);
+                let rel = where_is(&state2.ids, &who, id);
                 let title = rel.as_deref().map(|r| title_of(&state2.lib, r));
                 (rel, title)
             })
@@ -356,7 +373,7 @@ async fn liked_page(State(state): State<UserState>, identity: Identity) -> Respo
                                 (views::card_marked(&views::url("/view", rel), Some(rel), title, html! { (title) }, html! {}, true))
                             }
                             _ => {
-                                div.card.gone { div.meta { div.title { "No longer in the library" } } }
+                                div.card.gone { div.meta { div.title { "Not available" } } }
                             }
                         }
                     }
@@ -366,7 +383,11 @@ async fn liked_page(State(state): State<UserState>, identity: Identity) -> Respo
     ))
 }
 
-async fn log_page(State(state): State<UserState>, identity: Identity) -> Response {
+async fn log_page(
+    State(state): State<UserState>,
+    Extension(who): Extension<Principal>,
+    identity: Identity,
+) -> Response {
     let Some(user) = user_of(&identity) else {
         return hidden();
     };
@@ -374,7 +395,7 @@ async fn log_page(State(state): State<UserState>, identity: Identity) -> Respons
     let Some(Ok((playlist, entries))) = blocking(move || {
         let s = &state2;
         let named = |id: MediaId| {
-            let rel = where_is(&s.ids, id);
+            let rel = where_is(&s.ids, &who, id);
             let title = rel.as_deref().map(|r| title_of(&s.lib, r));
             (rel, title)
         };
@@ -409,7 +430,7 @@ async fn log_page(State(state): State<UserState>, identity: Identity) -> Respons
                         @if let (Some(rel), Some(title)) = (rel, title) {
                             (views::card_marked(&views::url("/view", rel), Some(rel), title, html! { (title) }, html! { (l.count) "×" }, true))
                         } @else {
-                            div.card.gone { div.meta { div.title { "No longer in the library" } div.sub { (l.count) "×" } } }
+                            div.card.gone { div.meta { div.title { "Not available" } div.sub { (l.count) "×" } } }
                         }
                     }
                 }
@@ -422,7 +443,7 @@ async fn log_page(State(state): State<UserState>, identity: Identity) -> Respons
                             @if let (Some(rel), Some(title)) = (rel, title) {
                                 a.link href=(views::url("/view", rel)) { (title) }
                             } @else {
-                                "No longer in the library"
+                                "Not available"
                             }
                             " "
                             button.btn.secondary.small type="button" data-delete-id=(e.id) data-delete-at=(super::to_ns(e.at)) { "Delete" }
