@@ -369,6 +369,7 @@ function init(form) {
   const $ = (id) => document.getElementById(id);
   const api = form.dataset.api;
   const coverBase = form.dataset.coverBase;
+  const previewBase = form.dataset.previewBase;
   const fieldset = $("meta-fields");
   const saveBtn = $("save-btn");
   const revertBtn = $("revert-btn");
@@ -392,10 +393,11 @@ function init(form) {
     justSaved: false,
     leaving: false,
     baseline: null,
-    snapshotCover: null, // CoverInfo of the stored cover, or null
-    cover: { action: "keep" }, // keep | remove | set{token, previewUrl, info}
     staging: false,
   };
+  /** The picture slots (see "covers" below), by `data-cover-slot` and in page order. */
+  const slots = {};
+  const allSlots = [];
 
   const performers = new ChipField(perfRoot, normPerformer, () => changed("performers"));
   const tags = new ChipField(tagRoot, normTag, () => changed("tags"));
@@ -435,7 +437,7 @@ function init(form) {
       !sameValues(read(), state.baseline) ||
       performers.pending ||
       tags.pending ||
-      state.cover.action !== "keep"
+      allSlots.some((s) => s.edit.action !== "keep")
     );
   }
 
@@ -530,82 +532,96 @@ function init(form) {
     });
   }
 
-  // ---- cover
+  // ---- covers: the still ("cover") and the animated preview ("preview")
 
-  const coverSection = form.querySelector("[data-supports-cover]");
-  const cover = coverSection && {
-    img: $("cover-img"),
-    empty: $("cover-empty"),
-    badge: $("cover-badge"),
-    info: $("cover-info"),
-    choose: $("cover-choose"),
-    generate: [...form.querySelectorAll("[data-generate]")],
-    remove: $("cover-remove"),
-    undo: $("cover-undo"),
-    file: $("cover-file"),
-    progress: $("cover-progress"),
-    bar: $("cover-progress")?.querySelector("progress"),
-    ptext: $("cover-progress-text"),
-  };
-  const coverOk = cover && cover.img && cover.empty && cover.badge && cover.info && cover.choose && cover.remove && cover.undo && cover.file;
+  for (const section of form.querySelectorAll("[data-cover-slot]")) {
+    const name = section.dataset.coverSlot;
+    const el = (part) => $(`${name}-${part}`);
+    const slot = {
+      name,
+      section,
+      base: name === "preview" ? previewBase : coverBase,
+      word: name === "preview" ? "preview" : "cover",
+      none: section.querySelector(".cover-empty")?.textContent ?? "None",
+      img: el("img"),
+      empty: el("empty"),
+      badge: el("badge"),
+      info: el("info"),
+      choose: el("choose"),
+      gen: el("gen"),
+      remove: el("remove"),
+      undo: el("undo"),
+      file: el("file"),
+      progress: el("progress"),
+      bar: el("progress")?.querySelector("progress"),
+      ptext: el("progress-text"),
+      stored: null, // CoverInfo of the stored picture (or {line}), or null
+      edit: { action: "keep" }, // keep | remove | set{token, previewUrl, info}
+    };
+    if (slot.img && slot.empty && slot.badge && slot.info && slot.choose && slot.remove && slot.undo && slot.file) {
+      slots[name] = slot;
+      allSlots.push(slot);
+    }
+  }
+  const renderCovers = () => allSlots.forEach(renderSlot);
 
-  function currentCoverUrl() {
+  function storedUrl(slot) {
     const v = state.etag ? `?v=${encodeURIComponent(state.etag)}` : "";
-    return `${coverBase}${v}`;
+    return `${slot.base}${v}`;
   }
 
-  function setImg(src) {
-    if (cover.img.getAttribute("src") !== src) cover.img.setAttribute("src", src);
-    cover.img.hidden = false;
-    cover.empty.hidden = true;
+  function setImg(slot, src) {
+    if (slot.img.getAttribute("src") !== src) slot.img.setAttribute("src", src);
+    slot.img.hidden = false;
+    slot.empty.hidden = true;
   }
 
-  function renderCover() {
-    if (!coverOk) return;
-    const c = state.cover;
-    cover.badge.hidden = c.action === "keep";
-    cover.undo.hidden = c.action === "keep";
+  function renderSlot(slot) {
+    const c = slot.edit;
+    slot.badge.hidden = c.action === "keep";
+    slot.undo.hidden = c.action === "keep";
     if (c.action === "set") {
-      setImg(c.previewUrl);
-      cover.badge.textContent = "Not saved yet";
-      cover.info.textContent = coverInfoLine(c.info);
-      cover.remove.disabled = false;
+      setImg(slot, c.previewUrl);
+      slot.badge.textContent = "Not saved yet";
+      slot.info.textContent = coverInfoLine(c.info);
+      slot.remove.disabled = false;
     } else if (c.action === "remove") {
-      cover.img.hidden = true;
-      cover.empty.hidden = false;
-      cover.empty.textContent = "Cover will be removed";
-      cover.badge.textContent = "Removal not saved yet";
-      cover.info.textContent = "The cover is removed when you save.";
-      cover.remove.disabled = true;
-    } else if (state.snapshotCover) {
-      setImg(currentCoverUrl());
-      cover.info.textContent = state.snapshotCover.line ?? coverInfoLine(state.snapshotCover);
-      cover.remove.disabled = false;
+      slot.img.hidden = true;
+      slot.empty.hidden = false;
+      slot.empty.textContent = `The ${slot.word} will be removed`;
+      slot.badge.textContent = "Removal not saved yet";
+      slot.info.textContent = `The ${slot.word} is removed when you save.`;
+      slot.remove.disabled = true;
+    } else if (slot.stored) {
+      setImg(slot, storedUrl(slot));
+      slot.info.textContent = slot.stored.line ?? coverInfoLine(slot.stored);
+      slot.remove.disabled = false;
     } else {
-      cover.img.hidden = true;
-      cover.empty.hidden = false;
-      cover.empty.textContent = "No cover";
-      cover.info.textContent = "No cover image";
-      cover.remove.disabled = true;
+      slot.img.hidden = true;
+      slot.empty.hidden = false;
+      slot.empty.textContent = slot.none;
+      slot.info.textContent = slot.none;
+      slot.remove.disabled = true;
     }
-    cover.choose.disabled = state.saving || state.staging;
-    for (const b of cover.generate) b.disabled = state.saving || state.staging;
-    cover.undo.disabled = state.saving;
-    if (state.saving || state.staging) cover.remove.disabled = true;
+    const busy = state.saving || state.staging;
+    slot.choose.disabled = busy;
+    if (slot.gen) slot.gen.disabled = busy;
+    slot.undo.disabled = state.saving;
+    if (busy) slot.remove.disabled = true;
   }
 
-  const setProgress = (frac, text) => {
-    if (!cover?.progress) return;
-    cover.progress.hidden = frac === null;
+  const setProgress = (slot, frac, text) => {
+    if (!slot?.progress) return;
+    slot.progress.hidden = frac === null;
     if (frac === null) return;
-    if (cover.bar) {
-      if (frac < 0) cover.bar.removeAttribute("value");
-      else cover.bar.value = Math.round(frac * 100);
+    if (slot.bar) {
+      if (frac < 0) slot.bar.removeAttribute("value");
+      else slot.bar.value = Math.round(frac * 100);
     }
-    if (cover.ptext) cover.ptext.textContent = text ?? "";
+    if (slot.ptext) slot.ptext.textContent = text ?? "";
   };
 
-  function uploadCover(file) {
+  function uploadCover(slot, file) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", "/api/cover-stage");
@@ -613,8 +629,8 @@ function init(form) {
       xhr.setRequestHeader("X-PornVault-Request", "1");
       xhr.upload.onprogress = (e) => {
         if (!e.lengthComputable) return;
-        if (e.loaded >= e.total) setProgress(-1, "Processing image\u2026");
-        else setProgress(e.loaded / e.total, `Uploading ${Math.round((e.loaded / e.total) * 100)}%`);
+        if (e.loaded >= e.total) setProgress(slot, -1, "Processing image\u2026");
+        else setProgress(slot, e.loaded / e.total, `Uploading ${Math.round((e.loaded / e.total) * 100)}%`);
       };
       xhr.onload = () => {
         let body = null;
@@ -631,22 +647,23 @@ function init(form) {
     });
   }
 
-  async function stageCover(file) {
-    if (!coverOk || state.staging || state.saving) return;
-    clearError("cover");
+  /** Stages an uploaded image; it lands in the slot that fits it (see `staging`). */
+  async function stageCover(slot, file) {
+    if (!slot || state.staging || state.saving) return;
+    clearError(slot.name);
     if (file.type && !file.type.startsWith("image/")) {
-      setError("cover", "That file is not an image.");
+      setError(slot.name, "That file is not an image.");
       return;
     }
-    await staging(0, "Uploading 0%", () => uploadCover(file), "The upload failed. Check your connection and try again.");
+    await staging(slot, 0, "Uploading 0%", () => uploadCover(slot, file), "The upload failed. Check your connection and try again.");
   }
 
-  /** Stages the thumbnail the server generates from the video (`still` or `animated`). */
-  async function stageGenerated(variant) {
-    if (!coverOk || state.staging || state.saving) return;
-    clearError("cover");
+  /** Stages the picture the server generates from the video (`still` or `animated`). */
+  async function stageGenerated(slot, variant) {
+    if (!slot || state.staging || state.saving) return;
+    clearError(slot.name);
     const label = variant === "animated" ? "Generating preview\u2026 (this can take a minute)" : "Generating still\u2026";
-    await staging(-1, label, async () => {
+    await staging(slot, -1, label, async () => {
       const resp = await fetch(`/api/cover-generate/${variant}${coverBase.replace(/^\/cover/, "")}`, {
         method: "POST",
         headers: { "X-PornVault-Request": "1" },
@@ -658,94 +675,106 @@ function init(form) {
         /* not JSON */
       }
       return { status: resp.status, body };
-    }, "Generating the thumbnail failed. Check your connection and try again.");
+    }, "Generating the picture failed. Check your connection and try again.");
   }
 
-  /** Runs `request` (which stages a cover) with the progress bar showing, then applies its result. */
-  async function staging(frac, text, request, failure) {
+  /**
+   * Runs `request` (which stages a picture) with `slot`'s progress bar
+   * showing, then puts the result in the slot that fits it: an animated
+   * image is the preview, anything else the cover.
+   */
+  async function staging(slot, frac, text, request, failure) {
     state.staging = true;
-    setProgress(frac, text);
-    renderCover();
+    setProgress(slot, frac, text);
+    renderCovers();
     updateUi();
     try {
       const { status, body } = await request();
       if (status >= 200 && status < 300 && body?.token && body.preview_url) {
-        state.cover = { action: "set", token: body.token, previewUrl: body.preview_url, info: body.cover };
-        state.justSaved = false;
+        const target = body.cover?.animated ? slots.preview : slots.cover;
+        if (target) {
+          clearError(target.name);
+          target.edit = { action: "set", token: body.token, previewUrl: body.preview_url, info: body.cover };
+          state.justSaved = false;
+        } else {
+          setError(slot.name, body.cover?.animated ? "This file has no animated preview." : "This file has no cover.");
+        }
       } else {
-        setError("cover", describeError(status, body));
+        setError(slot.name, describeError(status, body));
       }
     } catch {
-      setError("cover", failure);
+      setError(slot.name, failure);
     } finally {
       state.staging = false;
-      setProgress(null);
-      renderCover();
+      setProgress(slot, null);
+      renderCovers();
       updateUi();
     }
   }
 
   const imageFrom = (files) => [...(files ?? [])].find((f) => f.type.startsWith("image/"));
+  const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes("Files");
 
-  if (coverOk) {
-    cover.choose.addEventListener("click", () => cover.file.click());
-    for (const b of cover.generate) b.addEventListener("click", () => stageGenerated(b.dataset.generate));
-    cover.file.addEventListener("change", () => {
-      const f = cover.file.files?.[0];
-      cover.file.value = "";
-      if (f) stageCover(f);
+  for (const slot of allSlots) {
+    slot.choose.addEventListener("click", () => slot.file.click());
+    slot.gen?.addEventListener("click", () => stageGenerated(slot, slot.gen.dataset.generate));
+    slot.file.addEventListener("change", () => {
+      const f = slot.file.files?.[0];
+      slot.file.value = "";
+      if (f) stageCover(slot, f);
     });
-    cover.remove.addEventListener("click", () => {
-      clearError("cover");
-      state.cover = { action: "remove" };
+    slot.remove.addEventListener("click", () => {
+      clearError(slot.name);
+      slot.edit = { action: "remove" };
       state.justSaved = false;
-      renderCover();
+      renderSlot(slot);
       updateUi();
-      cover.undo.focus();
+      slot.undo.focus();
     });
-    cover.undo.addEventListener("click", () => {
-      clearError("cover");
-      state.cover = { action: "keep" };
-      renderCover();
+    slot.undo.addEventListener("click", () => {
+      clearError(slot.name);
+      slot.edit = { action: "keep" };
+      renderSlot(slot);
       updateUi();
-      cover.choose.focus();
+      slot.choose.focus();
     });
-    cover.img.addEventListener("error", () => {
-      if (state.cover.action === "keep") {
-        cover.img.hidden = true;
-        cover.empty.hidden = false;
-        cover.empty.textContent = "Cover could not be loaded";
+    slot.img.addEventListener("error", () => {
+      if (slot.edit.action === "keep") {
+        slot.img.hidden = true;
+        slot.empty.hidden = false;
+        slot.empty.textContent = `The ${slot.word} could not be loaded`;
       }
     });
-
-    const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes("Files");
-    coverSection.addEventListener("dragover", (e) => {
+    const section = slot.section;
+    section.addEventListener("dragover", (e) => {
       if (!hasFiles(e)) return;
       e.preventDefault();
-      coverSection.classList.add("dragging");
+      section.classList.add("dragging");
     });
-    coverSection.addEventListener("dragleave", (e) => {
-      if (!coverSection.contains(e.relatedTarget)) coverSection.classList.remove("dragging");
+    section.addEventListener("dragleave", (e) => {
+      if (!section.contains(e.relatedTarget)) section.classList.remove("dragging");
     });
-    coverSection.addEventListener("drop", (e) => {
+    section.addEventListener("drop", (e) => {
       if (!hasFiles(e)) return;
       e.preventDefault();
-      coverSection.classList.remove("dragging");
+      section.classList.remove("dragging");
       const f = imageFrom(e.dataTransfer.files);
-      if (f) stageCover(f);
-      else setError("cover", "Drop an image file.");
+      if (f) stageCover(slot, f);
+      else setError(slot.name, "Drop an image file.");
     });
-    // A file dropped just outside the section would navigate away and lose edits.
+  }
+  if (allSlots.length) {
+    // A file dropped just outside a section would navigate away and lose edits.
     for (const type of ["dragover", "drop"]) {
       window.addEventListener(type, (e) => {
-        if (hasFiles(e) && !coverSection.contains(e.target)) e.preventDefault();
+        if (hasFiles(e) && !allSlots.some((s) => s.section.contains(e.target))) e.preventDefault();
       });
     }
     document.addEventListener("paste", (e) => {
       const f = imageFrom(e.clipboardData?.files);
       if (!f) return;
       e.preventDefault();
-      stageCover(f);
+      stageCover(allSlots[0], f);
     });
   }
 
@@ -780,10 +809,12 @@ function init(form) {
     else delete form.dataset.etag;
     write(snap.metadata ?? {});
     state.baseline = read();
-    state.snapshotCover = snap.cover ?? null;
-    state.cover = { action: "keep" };
+    for (const slot of allSlots) {
+      slot.stored = snap[slot.name] ?? null;
+      slot.edit = { action: "keep" };
+    }
     updateProvenance(snap);
-    renderCover();
+    renderCovers();
   }
 
   function focusFirstError() {
@@ -794,7 +825,7 @@ function init(form) {
   function setSaving(on) {
     state.saving = on;
     fieldset.disabled = on;
-    renderCover();
+    renderCovers();
     updateUi();
   }
 
@@ -815,11 +846,11 @@ function init(form) {
         description: orNull(v.description),
         source: orNull(v.source),
       },
-      cover:
-        state.cover.action === "set"
-          ? { action: "set", token: state.cover.token }
-          : { action: state.cover.action },
     };
+    for (const slot of allSlots) {
+      const c = slot.edit;
+      body[slot.name] = c.action === "set" ? { action: "set", token: c.token } : { action: c.action };
+    }
     const active = document.activeElement;
     setSaving(true);
     let status = 0;
@@ -864,7 +895,8 @@ function init(form) {
         focusFirstError();
         return;
       }
-      if (/cover/i.test(message) && coverOk) setError("cover", message);
+      if (/preview/i.test(message) && slots.preview) setError("preview", message);
+      else if (/cover|picture/i.test(message) && slots.cover) setError("cover", message);
       toast(message, "error");
       active?.focus?.();
     }
@@ -874,10 +906,10 @@ function init(form) {
   function revert() {
     if (state.saving) return;
     write(state.baseline);
-    state.cover = { action: "keep" };
+    for (const slot of allSlots) slot.edit = { action: "keep" };
     state.justSaved = false;
     clearAllErrors();
-    renderCover();
+    renderCovers();
     updateUi();
     toast("Changes reverted", "info", 2000);
   }
@@ -913,9 +945,9 @@ function init(form) {
   // ---- initial state from the server-rendered markup
 
   state.baseline = read();
-  if (coverOk && !cover.img.hidden) {
-    // The server already rendered the info line for the stored cover; reuse its text.
-    state.snapshotCover = { line: cover.info.textContent };
+  for (const slot of allSlots) {
+    // The server already rendered the info line for the stored picture; reuse its text.
+    if (!slot.img.hidden) slot.stored = { line: slot.info.textContent };
   }
   updateUi();
   form.dataset.ready = "true";

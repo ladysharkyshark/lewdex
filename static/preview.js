@@ -1,20 +1,22 @@
 // Video grid thumbnails. Vanilla ES2022, no dependencies.
 //
-// A video card's `.thumb` carries `data-preview`, an animated WebP whose first
-// frame is the static thumbnail (the cover, else a frame from the middle),
-// followed by short clips. Browsers autoplay animated images in <img>, so the
-// file is decoded with WebCodecs' ImageDecoder instead and drawn on a <canvas>:
-// frame 0 as soon as its bytes arrive, the rest only while the card is
-// hovered or focused, restarting from frame 0 each time.
+// A video card's `.thumb` carries `data-thumb`, the still (the cover, else a
+// frame from the middle), and `data-preview`, an animated WebP of short
+// clips. The still is shown at once: it is one frame, quick to make, so a
+// card never waits on its preview. The preview is downloaded meanwhile and,
+// once it is in, played over the still while the card is hovered or
+// focused, restarting from its first frame each time.
 //
-// The download starts when the card nears the viewport and is streamed into
-// the decoder, so the still shows before the whole file is in and hovering
-// later needs no second request. Once a card is far off-screen again its
-// decoder, bitmap and canvas are released, and it loads afresh on return.
+// Browsers autoplay animated images in <img>, so the preview is decoded
+// with WebCodecs' ImageDecoder instead and drawn on a <canvas>, shown only
+// while playing. The download starts when the card nears the viewport and
+// is streamed into the decoder, so hovering later needs no second request;
+// a card hovered before its preview is in starts playing when it arrives.
+// Once a card is far off-screen again its decoder and elements are
+// released, and it loads afresh on return.
 //
-// Without ImageDecoder (or if the preview fails) the card falls back to the
-// static JPEG from `data-thumb`, with an <img> of the WebP shown only while
-// hovered.
+// Without ImageDecoder (or if the preview fails) an <img> of the WebP is
+// shown over the still while hovered.
 //
 // Cards may be added or removed later (infinite scroll, re-sorting): a
 // MutationObserver picks new ones up and forgets removed ones, and hover and
@@ -35,11 +37,12 @@ class Preview {
     this.active = false; // load() has been called since the last release
     this.gen = 0; // bumped on release; a load() that sees it changed backs out
     this.abort = null; // AbortController of the preview download
-    this.el = null; // the mounted <canvas> or fallback <img>
-    this.decoder = null; // ImageDecoder once frame 0 is shown
-    this.ctx = null; // 2D context of the canvas showing the preview
-    this.poster = null; // ImageBitmap of frame 0, redrawn when playback stops
+    this.still = null; // the <img> of the still
+    this.canvas = null; // the <canvas> the preview plays on, once it is in
+    this.decoder = null; // ImageDecoder of the preview, once it is in
+    this.ctx = null; // 2D context of `canvas`
     this.fallback = false;
+    this.hovered = false; // between start() and stop()
     this.run = 0; // bumped on every start/stop; a stale play loop sees it and exits
     this.hoverImg = null;
   }
@@ -52,34 +55,41 @@ class Preview {
   async load() {
     this.active = true;
     const gen = this.gen;
+    const still = document.createElement("img");
+    still.alt = "";
+    // A failed still leaves the striped placeholder, as for photos.
+    still.addEventListener("error", () => still.remove());
+    still.src = this.thumb.dataset.thumb;
+    this.still = still;
+    this.mount(still);
+
     if (!(await supported)) return this.useFallback(gen);
     const abort = (this.abort = new AbortController());
     let decoder = null;
-    let poster = null;
     try {
       const res = await fetch(this.thumb.dataset.preview, { signal: abort.signal });
       if (!res.ok || !res.body) throw new Error(`preview: HTTP ${res.status}`);
       decoder = new ImageDecoder({ data: res.body, type: "image/webp" });
-      const { image } = await decoder.decode({ frameIndex: 0 });
-      try {
-        poster = await createImageBitmap(image);
-      } finally {
+      await decoder.completed; // whole file in, so frameCount is final
+      if (gen !== this.gen) throw new Error("preview: released");
+      const { width, height } = await decoder.decode({ frameIndex: 0 }).then(({ image }) => {
+        const size = { width: image.displayWidth, height: image.displayHeight };
         image.close();
-      }
+        return size;
+      });
       if (gen !== this.gen) throw new Error("preview: released");
       const canvas = document.createElement("canvas");
-      canvas.width = poster.width;
-      canvas.height = poster.height;
+      canvas.width = width;
+      canvas.height = height;
+      canvas.hidden = true;
       this.ctx = canvas.getContext("2d");
-      this.ctx.drawImage(poster, 0, 0);
       this.decoder = decoder;
-      this.poster = poster;
-      this.el = canvas;
+      this.canvas = canvas;
       this.mount(canvas);
+      if (this.hovered) this.start();
     } catch {
       // Whatever this attempt made is ours to close; nothing was committed.
       decoder?.close();
-      poster?.close();
       if (gen === this.gen) this.useFallback(gen);
     }
   }
@@ -87,27 +97,16 @@ class Preview {
   useFallback(gen) {
     if (gen !== this.gen) return; // released while waiting on `supported`
     this.fallback = true;
-    const img = document.createElement("img");
-    img.alt = "";
-    // A failed thumbnail leaves the striped placeholder, as for photos.
-    img.addEventListener("error", () => img.remove());
-    img.src = this.thumb.dataset.thumb;
-    this.el = img;
-    this.mount(img);
+    if (this.hovered) this.start();
   }
 
   async start() {
+    this.hovered = true;
     if (reducedMotion.matches) return;
     const run = ++this.run;
     if (this.fallback) return this.startImg();
-    const { decoder, ctx } = this;
-    if (decoder === null) return; // frame 0 not shown yet
-    try {
-      await decoder.completed; // whole file in, so frameCount is final
-    } catch {
-      return; // download failed or the decoder was released
-    }
-    if (run !== this.run) return;
+    const { decoder, ctx, canvas } = this;
+    if (decoder === null) return; // not in yet: load() starts it on arrival
     const frames = decoder.tracks.selectedTrack.frameCount;
 
     let due = performance.now();
@@ -123,6 +122,7 @@ class Preview {
         return;
       }
       ctx.drawImage(image, 0, 0);
+      canvas.hidden = false;
       due += (image.duration || FRAME_US) / 1000;
       image.close();
       await sleep(Math.max(0, due - performance.now()));
@@ -143,10 +143,11 @@ class Preview {
   }
 
   stop() {
+    this.hovered = false;
     this.run++;
     this.hoverImg?.remove();
     this.hoverImg = null;
-    if (this.poster) this.ctx.drawImage(this.poster, 0, 0);
+    if (this.canvas) this.canvas.hidden = true; // back to the still
   }
 
   /**
@@ -160,11 +161,11 @@ class Preview {
     this.gen++;
     this.abort?.abort();
     this.decoder?.close();
-    this.poster?.close();
-    this.el?.remove();
+    this.still?.remove();
+    this.canvas?.remove();
     this.hoverImg?.remove();
     this.active = false;
-    this.abort = this.el = this.decoder = this.ctx = this.poster = this.hoverImg = null;
+    this.abort = this.still = this.canvas = this.decoder = this.ctx = this.hoverImg = null;
     this.fallback = false;
   }
 }

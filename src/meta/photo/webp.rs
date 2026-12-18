@@ -9,7 +9,7 @@ use crate::meta::stage::Stager;
 use super::{
     super::{
         Format, Loaded, MetaError,
-        model::{Cover, CoverEdit},
+        model::{CoverEdits, Covers},
         normalize::{RawWrite, Schema},
     },
     schema,
@@ -26,7 +26,7 @@ impl Format for Webp {
         unimplemented!("webp metadata")
     }
 
-    fn cover(&self, _path: &Path) -> Result<Option<Cover>, MetaError> {
+    fn covers(&self, _path: &Path) -> Result<Covers, MetaError> {
         unimplemented!("webp metadata")
     }
 
@@ -35,7 +35,7 @@ impl Format for Webp {
         _src: &Path,
         _dst: &Path,
         _writes: &[RawWrite],
-        _cover: &CoverEdit,
+        _covers: &CoverEdits,
         _stage: &Stager,
     ) -> Result<(), MetaError> {
         unimplemented!("webp metadata")

@@ -25,9 +25,13 @@
 //! tag (and the Segment Info title for `SEGMENT_TITLE`), otherwise a lower
 //! priority copy would shine through and the field could never be emptied.
 //!
-//! Cover: attachment `cover.webp` (WebP, static or animated, any size), else
-//! `cover.jpg`/`cover.jpeg`/`cover.png`, else any `cover.*` image. Setting a cover
-//! replaces every `cover.*` attachment and puts the new one first.
+//! Covers: the still is attachment `cover.webp`, else `cover.jpg`/`cover.jpeg`/
+//! `cover.png`, else any `cover.*` image; the animated preview is
+//! `preview.webp`. Pictures are sorted by what they are (see
+//! [`Covers::sort`]): an animated `cover.webp`, as older versions wrote, is
+//! the preview. Changing either rewrites both: every `cover.*` and
+//! `preview.*` attachment is replaced by `cover.<ext>` and `preview.webp`,
+//! first in the list.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -38,7 +42,7 @@ use mkv_element::prelude::{Element, TrackEntry};
 use crate::meta::{
     Format, Loaded, MetaError,
     cover::{info_of, sniff_mime},
-    model::{Cover, CoverEdit, Field, FileInfo, StreamInfo, StreamKind},
+    model::{Cover, CoverEdits, CoverInfo, Covers, Field, FileInfo, StreamInfo, StreamKind},
     normalize::{Codec, Raw, RawWrite, Rule, Schema},
     stage::Stager,
 };
@@ -107,12 +111,24 @@ fn first(lay: &ebml::Layout, want: u32) -> Option<Elem> {
     lay.children.iter().find(|e| e.id == want).copied()
 }
 
-/// Cover attachment of the file, if any: `(attachment, bytes)`.
-fn find_cover(o: &mut Opened) -> Option<Cover> {
-    let e = first(&o.lay, id::ATTACHMENTS)?;
-    let atts = tp::read_attachments(&mut o.rd, e).ok()?;
-    let chosen = pick_cover(&atts)?;
-    read_cover(&mut o.rd, chosen).ok().flatten()
+/// The still and preview attachments of the file.
+fn find_covers(o: &mut Opened) -> Covers {
+    let Some(e) = first(&o.lay, id::ATTACHMENTS) else {
+        return Covers::default();
+    };
+    let Ok(atts) = tp::read_attachments(&mut o.rd, e) else {
+        return Covers::default();
+    };
+    let rd = &mut o.rd;
+    Covers::sort(
+        candidates(&atts)
+            .into_iter()
+            .filter_map(|f| read_cover(rd, f).ok().flatten()),
+    )
+}
+
+fn info(c: Option<&Cover>) -> Option<CoverInfo> {
+    c.and_then(|c| info_of(&c.bytes))
 }
 
 impl Format for Mkv {
@@ -170,12 +186,17 @@ impl Format for Mkv {
             }
         }
 
-        let cover = find_cover(&mut o).and_then(|c| info_of(&c.bytes));
-        Ok(Loaded { raw, info, cover })
+        let covers = find_covers(&mut o);
+        Ok(Loaded {
+            raw,
+            info,
+            cover: self::info(covers.still.as_ref()),
+            preview: self::info(covers.preview.as_ref()),
+        })
     }
 
-    fn cover(&self, path: &Path) -> Result<Option<Cover>, MetaError> {
-        Ok(find_cover(&mut open(path)?))
+    fn covers(&self, path: &Path) -> Result<Covers, MetaError> {
+        Ok(find_covers(&mut open(path)?))
     }
 
     fn save(
@@ -183,17 +204,23 @@ impl Format for Mkv {
         src: &Path,
         dst: &Path,
         writes: &[RawWrite],
-        cover: &CoverEdit,
+        covers: &CoverEdits,
         stage: &Stager,
     ) -> Result<(), MetaError> {
-        let edit = edit_for(writes, cover)?;
+        let after = if covers.is_keep() {
+            None
+        } else {
+            Some(self.covers(src)?.after(covers))
+        };
+        let edit = edit_for(writes, after.as_ref())?;
         let plan = tp::plan(&mut File::open(src)?, &edit, &tp::Options::default())?;
         stage.execute(&plan, src, dst)
     }
 }
 
-/// The `tagpatch` edit for planned writes and a cover change.
-fn edit_for(writes: &[RawWrite], cover: &CoverEdit) -> Res<tp::Edit> {
+/// The `tagpatch` edit for planned writes and, if they change, the pictures
+/// the file should hold.
+fn edit_for(writes: &[RawWrite], covers: Option<&Covers>) -> Res<tp::Edit> {
     let mut edit = tp::Edit::new();
     let clear = |edit: &mut tp::Edit, key: &str| {
         // `SEGMENT_TITLE` is the Segment Info title, not a SimpleTag; removing a
@@ -216,14 +243,13 @@ fn edit_for(writes: &[RawWrite], cover: &CoverEdit) -> Res<tp::Edit> {
             }
         }
     }
-    match cover {
-        CoverEdit::Keep => {}
-        CoverEdit::Remove => {
-            edit.remove_attachments(|f| is_cover_name(&f.name));
+    if let Some(covers) = covers {
+        edit.remove_attachments(|f| is_cover_name(&f.name) || is_preview_name(&f.name));
+        if let Some(c) = &covers.still {
+            edit.add_attachment(cover_attachment(c, "cover", "Cover")?);
         }
-        CoverEdit::Set(c) => {
-            edit.remove_attachments(|f| is_cover_name(&f.name));
-            edit.add_attachment(cover_attachment(c)?);
+        if let Some(c) = &covers.preview {
+            edit.add_attachment(cover_attachment(c, "preview", "Animated preview")?);
         }
     }
     Ok(edit)
@@ -236,19 +262,33 @@ fn is_cover_name(name: &str) -> bool {
     name.to_ascii_lowercase().starts_with("cover.")
 }
 
-/// The attachment shown as the cover: `cover.webp`, then `cover.jpg/.jpeg/.png`,
-/// then any other `cover.*` image. First match in file order within a tier.
-fn pick_cover(a: &Attachments) -> Option<&AttFile> {
+/// `preview.<something>`: the animated preview.
+fn is_preview_name(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("preview.")
+}
+
+/// The attachments that may hold a picture, best first: `preview.webp`,
+/// `cover.webp`, then `cover.jpg/.jpeg/.png`, then any other `cover.*`
+/// image, in file order within a tier. Which is the still and which the
+/// preview is up to their contents.
+fn candidates(a: &Attachments) -> Vec<&AttFile> {
     let files: Vec<&AttFile> = a.files.iter().flatten().collect();
     let lower = |f: &AttFile| f.name.to_ascii_lowercase();
-    let tiers: [&dyn Fn(&AttFile) -> bool; 3] = [
+    let tiers: [&dyn Fn(&AttFile) -> bool; 4] = [
+        &|f| lower(f) == "preview.webp",
         &|f| lower(f) == "cover.webp",
         &|f| matches!(lower(f).as_str(), "cover.jpg" | "cover.jpeg" | "cover.png"),
         &|f| is_cover_name(&f.name) && f.mime.to_ascii_lowercase().starts_with("image/"),
     ];
-    tiers
-        .iter()
-        .find_map(|t| files.iter().copied().find(|f| t(f)))
+    let mut out: Vec<&AttFile> = Vec::new();
+    for t in tiers {
+        for f in files.iter().copied().filter(|f| t(f)) {
+            if !out.iter().any(|o| std::ptr::eq(*o, f)) {
+                out.push(f);
+            }
+        }
+    }
+    out
 }
 
 /// Largest cover read from a file.
@@ -268,9 +308,9 @@ fn read_cover<R: std::io::Read + std::io::Seek>(r: &mut R, f: &AttFile) -> Res<O
     Ok(mime.map(|mime| Cover { mime, bytes }))
 }
 
-/// The cover as an attachment, first-class per the Matroska attachment
-/// guidelines (`cover.<ext>`), described as "Cover".
-fn cover_attachment(cover: &Cover) -> Res<NewAttachment> {
+/// A picture as an attachment named `<stem>.<ext>` (`cover.<ext>` is
+/// first-class per the Matroska attachment guidelines).
+fn cover_attachment(cover: &Cover, stem: &str, description: &str) -> Res<NewAttachment> {
     let ext = match cover.mime.as_str() {
         "image/webp" => "webp",
         "image/png" => "png",
@@ -278,9 +318,9 @@ fn cover_attachment(cover: &Cover) -> Res<NewAttachment> {
         other => return Err(MetaError::Invalid(format!("cannot store a {other} cover"))),
     };
     Ok(NewAttachment {
-        name: format!("cover.{ext}"),
+        name: format!("{stem}.{ext}"),
         media_type: cover.mime.clone(),
-        description: Some("Cover".to_owned()),
+        description: Some(description.to_owned()),
         data: cover.bytes.clone(),
     })
 }
@@ -402,6 +442,8 @@ fn codec_name(codec_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meta::MetaError;
+    use crate::meta::model::{CoverEdit, CoverSlot};
     use crate::testutil::{have_ffmpeg, scratch};
     use std::path::PathBuf;
     use std::process::Command;
@@ -769,7 +811,7 @@ mod tests {
             &src,
             &out,
             &wanted(),
-            &CoverEdit::Set(cover.clone()),
+            &CoverEdits::still(CoverEdit::Set(cover.clone())),
             &crate::meta::stage::Stager::new(),
         )
         .unwrap();
@@ -792,7 +834,7 @@ mod tests {
             (ci.mime.as_str(), ci.width, ci.height, ci.bytes),
             ("image/webp", Some(32), Some(24), cover.bytes.len() as u64)
         );
-        let got = Mkv.cover(&out).unwrap().unwrap();
+        let got = Mkv.cover(&out, CoverSlot::Still).unwrap().unwrap();
         assert_eq!((got.mime.as_str(), got.bytes), ("image/webp", cover.bytes));
 
         // (2) (3) (5) decodes, same frames, seeks, structure is valid
@@ -838,14 +880,14 @@ mod tests {
             &out,
             &again,
             &w2,
-            &CoverEdit::Keep,
+            &CoverEdits::KEEP,
             &crate::meta::stage::Stager::new(),
         )
         .unwrap();
         assert_eq!(read_snapshot(&again).unwrap().metadata, w2);
         assert_eq!(
-            Mkv.cover(&again).unwrap().unwrap().bytes,
-            Mkv.cover(&out).unwrap().unwrap().bytes
+            Mkv.cover(&again, CoverSlot::Still).unwrap().unwrap().bytes,
+            Mkv.cover(&out, CoverSlot::Still).unwrap().unwrap().bytes
         );
         assert_decodes_and_seeks(&again);
         check_structure(&again);
@@ -856,7 +898,7 @@ mod tests {
             &out,
             &noop,
             &[],
-            &CoverEdit::Keep,
+            &CoverEdits::KEEP,
             &crate::meta::stage::Stager::new(),
         )
         .unwrap();
@@ -875,7 +917,7 @@ mod tests {
             &out,
             &nocover,
             &wanted(),
-            &CoverEdit::Remove,
+            &CoverEdits::still(CoverEdit::Remove),
             &crate::meta::stage::Stager::new(),
         )
         .unwrap();
@@ -925,7 +967,7 @@ mod tests {
 
             // First edit: Tags grow past their footprint, so the file is written whole.
             let one = d.p("one.mkv");
-            write_edited(&src, &one, &wanted(), &CoverEdit::Keep, &st).unwrap();
+            write_edited(&src, &one, &wanted(), &CoverEdits::KEEP, &st).unwrap();
             check_structure(&one);
 
             // Second edit: longer text, still fits the padding -> same length, a few blocks.
@@ -935,7 +977,7 @@ mod tests {
             );
             w.description = Some("d ".repeat(200).trim_end().to_owned());
             let two = d.p("two.mkv");
-            write_edited(&one, &two, &w, &CoverEdit::Keep, &st).unwrap();
+            write_edited(&one, &two, &w, &CoverEdits::KEEP, &st).unwrap();
             assert_eq!(
                 std::fs::metadata(&one).unwrap().len(),
                 std::fs::metadata(&two).unwrap().len()
@@ -952,7 +994,7 @@ mod tests {
 
             // Third edit shrinks again: still in place.
             let three = d.p("three.mkv");
-            write_edited(&two, &three, &wanted(), &CoverEdit::Keep, &st).unwrap();
+            write_edited(&two, &three, &wanted(), &CoverEdits::KEEP, &st).unwrap();
             assert_eq!(
                 std::fs::metadata(&two).unwrap().len(),
                 std::fs::metadata(&three).unwrap().len()
@@ -963,7 +1005,7 @@ mod tests {
 
             // A no-op edit changes nothing at all.
             let four = d.p("four.mkv");
-            write_edited(&three, &four, &wanted(), &CoverEdit::Keep, &st).unwrap();
+            write_edited(&three, &four, &wanted(), &CoverEdits::KEEP, &st).unwrap();
             assert_eq!(
                 std::fs::read(&three).unwrap(),
                 std::fs::read(&four).unwrap()
@@ -997,7 +1039,14 @@ mod tests {
         ]);
         let st = crate::meta::stage::Stager::new();
         let one = d.p("one.mkv");
-        write_edited(&src, &one, &wanted(), &CoverEdit::Set(webp(32, 24)), &st).unwrap();
+        write_edited(
+            &src,
+            &one,
+            &wanted(),
+            &CoverEdits::still(CoverEdit::Set(webp(32, 24))),
+            &st,
+        )
+        .unwrap();
         let two = d.p("two.mkv");
         let bigger = {
             let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(96, 64, |x, y| {
@@ -1008,25 +1057,42 @@ mod tests {
                 bytes: crate::meta::cover::encode_webp(&img).unwrap(),
             }
         };
-        write_edited(&one, &two, &wanted(), &CoverEdit::Set(bigger.clone()), &st).unwrap();
+        write_edited(
+            &one,
+            &two,
+            &wanted(),
+            &CoverEdits::still(CoverEdit::Set(bigger.clone())),
+            &st,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::metadata(&one).unwrap().len(),
             std::fs::metadata(&two).unwrap().len(),
             "fits the padding"
         );
         assert!(differing_blocks(&one, &two) <= 6);
-        assert_eq!(Mkv.cover(&two).unwrap().unwrap().bytes, bigger.bytes);
+        assert_eq!(
+            Mkv.cover(&two, CoverSlot::Still).unwrap().unwrap().bytes,
+            bigger.bytes
+        );
         check_structure(&two);
         assert_decodes_and_seeks(&two);
 
         // removing it leaves the layout alone too
         let three = d.p("three.mkv");
-        write_edited(&two, &three, &wanted(), &CoverEdit::Remove, &st).unwrap();
+        write_edited(
+            &two,
+            &three,
+            &wanted(),
+            &CoverEdits::still(CoverEdit::Remove),
+            &st,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::metadata(&two).unwrap().len(),
             std::fs::metadata(&three).unwrap().len()
         );
-        assert!(Mkv.cover(&three).unwrap().is_none());
+        assert!(Mkv.cover(&three, CoverSlot::Still).unwrap().is_none());
         check_structure(&three);
         assert_decodes_and_seeks(&three);
     }
@@ -1041,7 +1107,7 @@ mod tests {
             &src,
             &out,
             &Metadata::default(),
-            &CoverEdit::Keep,
+            &CoverEdits::KEEP,
             &crate::meta::stage::Stager::new(),
         )
         .unwrap();
@@ -1081,7 +1147,7 @@ mod tests {
             &src,
             &out,
             &wanted(),
-            &CoverEdit::Set(webp(40, 40)),
+            &CoverEdits::still(CoverEdit::Set(webp(40, 40))),
             &crate::meta::stage::Stager::new(),
         )
         .unwrap();
@@ -1135,7 +1201,7 @@ mod tests {
             &live,
             &out,
             &wanted(),
-            &CoverEdit::Set(webp(20, 20)),
+            &CoverEdits::still(CoverEdit::Set(webp(20, 20))),
             &crate::meta::stage::Stager::new(),
         )
         .unwrap();
@@ -1193,19 +1259,103 @@ mod tests {
             mime: "image/webp".into(),
             bytes: bytes.clone(),
         };
+        let st = crate::meta::stage::Stager::new();
+        let edit = |from: &Path, to: &Path, covers: CoverEdits| {
+            write_edited(from, to, &Metadata::default(), &covers, &st)
+        };
+        // The source comes with a `cover.png`; start without it.
+        let bare = d.p("bare.mkv");
+        edit(&src, &bare, CoverEdits::still(CoverEdit::Remove)).unwrap();
+        let src = bare;
         let out = d.p("out.mkv");
-        write_edited(
+
+        // An animated WebP is a preview, not a still.
+        assert!(matches!(
+            edit(&src, &out, CoverEdits::still(CoverEdit::Set(cover.clone()))),
+            Err(MetaError::Invalid(_))
+        ));
+        assert!(matches!(
+            edit(&src, &out, CoverEdits::preview(CoverEdit::Set(webp(8, 8)))),
+            Err(MetaError::Invalid(_))
+        ));
+
+        edit(
             &src,
             &out,
-            &Metadata::default(),
-            &CoverEdit::Set(cover),
-            &crate::meta::stage::Stager::new(),
+            CoverEdits::preview(CoverEdit::Set(cover.clone())),
         )
         .unwrap();
         let snap = read_snapshot(&out).unwrap();
-        assert!(snap.cover.unwrap().animated);
-        assert_eq!(Mkv.cover(&out).unwrap().unwrap().bytes, bytes);
+        assert!(snap.preview.unwrap().animated);
+        assert!(snap.cover.is_none());
+        assert_eq!(
+            Mkv.cover(&out, CoverSlot::Preview).unwrap().unwrap().bytes,
+            bytes
+        );
         assert_decodes_and_seeks(&out);
+
+        // A still next to it; each slot changes on its own.
+        let still = webp(32, 24);
+        let both = d.p("both.mkv");
+        edit(
+            &out,
+            &both,
+            CoverEdits::still(CoverEdit::Set(still.clone())),
+        )
+        .unwrap();
+        let covers = Mkv.covers(&both).unwrap();
+        assert_eq!(covers.still.unwrap().bytes, still.bytes);
+        assert_eq!(covers.preview.unwrap().bytes, bytes);
+        let names = |p: &Path| {
+            let mut o = open(p).unwrap();
+            let e = first(&o.lay, id::ATTACHMENTS).unwrap();
+            tp::read_attachments(&mut o.rd, e)
+                .unwrap()
+                .files
+                .iter()
+                .flatten()
+                .map(|f| f.name.clone())
+                .filter(|n| is_cover_name(n) || is_preview_name(n))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&both), ["cover.webp", "preview.webp"]);
+        let still_only = d.p("still.mkv");
+        edit(&both, &still_only, CoverEdits::preview(CoverEdit::Remove)).unwrap();
+        let snap = read_snapshot(&still_only).unwrap();
+        assert!(snap.preview.is_none());
+        assert!(!snap.cover.unwrap().animated);
+        assert_decodes_and_seeks(&still_only);
+
+        // Older versions stored the preview as an animated `cover.webp`.
+        let mut legacy = tp::Edit::new();
+        legacy.add_attachment(cover_attachment(&cover, "cover", "Cover").unwrap());
+        let plan = tp::plan(
+            &mut File::open(&src).unwrap(),
+            &legacy,
+            &tp::Options::default(),
+        )
+        .unwrap();
+        let old = d.p("old.mkv");
+        st.execute(&plan, &src, &old).unwrap();
+        let snap = read_snapshot(&old).unwrap();
+        assert!(snap.cover.is_none());
+        assert!(snap.preview.unwrap().animated);
+        // Setting a still moves it to `preview.webp`.
+        let moved = d.p("moved.mkv");
+        edit(
+            &old,
+            &moved,
+            CoverEdits::still(CoverEdit::Set(still.clone())),
+        )
+        .unwrap();
+        assert_eq!(names(&moved), ["cover.webp", "preview.webp"]);
+        assert_eq!(
+            Mkv.cover(&moved, CoverSlot::Preview)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            bytes
+        );
     }
 
     #[test]
@@ -1223,7 +1373,7 @@ mod tests {
                 &cut,
                 &d.p("o1.mkv"),
                 &[],
-                &CoverEdit::Keep,
+                &CoverEdits::KEEP,
                 &crate::meta::stage::Stager::new(),
             )
             .unwrap_err();
@@ -1236,7 +1386,7 @@ mod tests {
                 &two,
                 &d.p("o2.mkv"),
                 &[],
-                &CoverEdit::Keep,
+                &CoverEdits::KEEP,
                 &crate::meta::stage::Stager::new(),
             )
             .unwrap_err();

@@ -10,7 +10,11 @@ use crate::{
     blocking,
     clock::Clock,
     library::{Kind, Library},
-    meta::{cache::MetaState, model::Stamp, store::MetaStore},
+    meta::{
+        cache::MetaState,
+        model::{CoverSlot, Stamp},
+        store::MetaStore,
+    },
     slots::Priority,
     tasks::thumbs::{BackfillRun, BackfillTask, Done},
     thumbs::{self, Lookup, Thumbs, Variant},
@@ -38,15 +42,19 @@ pub fn locate(
 ) -> Option<(Source, Lookup)> {
     let key = rel.trim_matches('/');
     let (path, kind, stamp) = lib.media_entry(key)?;
-    // A cover stored in the file (set through the editor) beats a generated
-    // frame. The metadata store says whether there is one (until the pass
-    // has read the file, a frame is used); its bytes are only read when a
-    // thumbnail has to be made.
+    // A picture stored in the file (set through the editor) beats a
+    // generated one: the still for the still, the animated preview for the
+    // preview. The metadata store says
+    // whether there is one (until the pass has read the file, a frame is
+    // used); its bytes are only read when a thumbnail has to be made.
     let has_cover = kind == Kind::Video
-        && meta
-            .cache()
-            .get(key)
-            .is_some_and(|r| matches!(&r.state, MetaState::Ready(s) if s.cover.is_some()));
+        && meta.cache().get(key).is_some_and(|r| match &r.state {
+            MetaState::Ready(s) => match variant {
+                Variant::Still => s.cover.is_some(),
+                Variant::Animated => s.preview.is_some(),
+            },
+            _ => false,
+        });
     let cached = thumbs.lookup(&path, stamp, kind, variant, has_cover);
     let source = Source {
         key: key.to_owned(),
@@ -70,9 +78,13 @@ pub async fn make(
 ) -> Option<PathBuf> {
     let loader: thumbs::CoverLoader = {
         let (store, key, path) = (Arc::clone(meta), src.key.clone(), src.path.clone());
+        let slot = match src.variant {
+            Variant::Still => CoverSlot::Still,
+            Variant::Animated => CoverSlot::Preview,
+        };
         Box::new(move || {
             Box::pin(async move {
-                match store.cover(&key, &path).await {
+                match store.cover(&key, &path, slot).await {
                     Ok(Some((c, _))) => Some(c.bytes),
                     _ => None,
                 }

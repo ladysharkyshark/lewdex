@@ -18,9 +18,14 @@
 //! | description | `desc`, `ldes`, `©cmt`                           |
 //! | source      | `----:com.pornvault:source`, `purl`, `©url`      |
 //!
-//! Cover: `----:com.pornvault:cover` (WebP, any size), then the standard `covr`.
-//! `covr` can only hold JPEG/PNG/BMP, so WebP covers live in our own freeform atom;
-//! other players will not show them. See the notes in the README.
+//! Covers: the still is `----:com.pornvault:cover` (WebP, any size), then the
+//! standard `covr`; the animated preview is `----:com.pornvault:preview`.
+//! `covr` can only hold JPEG/PNG/BMP, so WebP pictures live in our own
+//! freeform atoms; other players will not show them. See the notes in the
+//! README. Pictures are sorted by what they are (see [`Covers::sort`]): an
+//! animated WebP in the cover atom, as older versions wrote, is the preview.
+//! Changing either rewrites both freeform atoms; `covr` is only removed when
+//! the still is.
 
 use std::{fs::File, path::Path};
 
@@ -29,7 +34,7 @@ use mp4ameta::{Data, DataIdent, Fourcc, Tag};
 use super::super::{
     Format, Loaded, MetaError,
     cover::{info_of, sniff_mime},
-    model::{Cover, CoverEdit, Field},
+    model::{Cover, CoverEdit, CoverEdits, Covers, Field},
     normalize::{Codec, Raw, RawWrite, Rule, Schema},
     stage::Stager,
 };
@@ -37,6 +42,7 @@ use super::super::{
 pub struct Mp4;
 
 const COVER_KEY: &str = "----:com.pornvault:cover";
+const PREVIEW_KEY: &str = "----:com.pornvault:preview";
 
 pub static SCHEMA: Schema = Schema {
     name: "mp4",
@@ -117,13 +123,19 @@ impl Format for Mp4 {
             };
             raw.entry(key_of(id)).or_default().push(value);
         }
-        let cover = find_cover(&tag).and_then(|c| info_of(&c.bytes));
+        let covers = find_covers(&tag);
+        let info_of = |c: Option<&Cover>| c.and_then(|c| info_of(&c.bytes));
         let info = super::info::mp4(path, &tag)?;
-        Ok(Loaded { raw, info, cover })
+        Ok(Loaded {
+            raw,
+            info,
+            cover: info_of(covers.still.as_ref()),
+            preview: info_of(covers.preview.as_ref()),
+        })
     }
 
-    fn cover(&self, path: &Path) -> Result<Option<Cover>, MetaError> {
-        Ok(find_cover(&read_tag(path)?))
+    fn covers(&self, path: &Path) -> Result<Covers, MetaError> {
+        Ok(find_covers(&read_tag(path)?))
     }
 
     fn save(
@@ -131,15 +143,16 @@ impl Format for Mp4 {
         src: &Path,
         dst: &Path,
         writes: &[RawWrite],
-        cover: &CoverEdit,
+        covers: &CoverEdits,
         stage: &Stager,
     ) -> Result<(), MetaError> {
-        save(src, dst, writes, cover, stage)
+        save(src, dst, writes, covers, stage)
     }
 }
 
-/// The `tagpatch` edit for planned writes and a cover change.
-fn edit_for(writes: &[RawWrite], cover: &CoverEdit) -> tagpatch::mp4::Edit {
+/// The `tagpatch` edit for planned writes and a cover change. `ours` is what
+/// the file's freeform atoms hold now (not `covr`).
+fn edit_for(writes: &[RawWrite], covers: &CoverEdits, ours: Covers) -> tagpatch::mp4::Edit {
     let mut edit = tagpatch::mp4::Edit::new();
     for w in writes {
         match &w.values {
@@ -154,14 +167,18 @@ fn edit_for(writes: &[RawWrite], cover: &CoverEdit) -> tagpatch::mp4::Edit {
             }
         }
     }
-    match cover {
-        CoverEdit::Keep => {}
-        CoverEdit::Remove => {
-            edit.remove(COVER_KEY).remove("covr");
-        }
-        CoverEdit::Set(c) => {
-            edit.set_binary(COVER_KEY, c.bytes.clone());
-        }
+    if covers.is_keep() {
+        return edit;
+    }
+    if matches!(covers.still, CoverEdit::Remove) {
+        edit.remove("covr");
+    }
+    let after = ours.after(covers);
+    for (key, c) in [(COVER_KEY, after.still), (PREVIEW_KEY, after.preview)] {
+        match c {
+            Some(c) => edit.set_binary(key, c.bytes),
+            None => edit.remove(key),
+        };
     }
     edit
 }
@@ -170,10 +187,15 @@ fn save(
     src: &Path,
     dst: &Path,
     writes: &[RawWrite],
-    cover: &CoverEdit,
+    covers: &CoverEdits,
     stage: &Stager,
 ) -> Result<(), MetaError> {
-    let edit = edit_for(writes, cover);
+    let ours = if covers.is_keep() {
+        Covers::default()
+    } else {
+        freeform_covers(&read_tag(src)?)
+    };
+    let edit = edit_for(writes, covers, ours);
     let plan = tagpatch::mp4::plan(
         &mut File::open(src)?,
         &edit,
@@ -182,18 +204,36 @@ fn save(
     stage.execute(&plan, src, dst)
 }
 
-fn find_cover(tag: &Tag) -> Option<Cover> {
-    let ours = ident(COVER_KEY)?;
-    for d in tag.data_of(&ours) {
-        if let Data::Reserved(bytes) = d
-            && let Some(mime) = sniff_mime(bytes)
-        {
-            return Some(Cover {
-                mime: mime.to_owned(),
-                bytes: bytes.clone(),
-            });
-        }
+/// The pictures in our freeform atoms, the preview's first.
+fn freeform_covers(tag: &Tag) -> Covers {
+    let found = [PREVIEW_KEY, COVER_KEY]
+        .into_iter()
+        .filter_map(ident)
+        .flat_map(|id| {
+            tag.data_of(&id)
+                .filter_map(|d| match d {
+                    Data::Reserved(bytes) => sniff_mime(bytes).map(|mime| Cover {
+                        mime: mime.to_owned(),
+                        bytes: bytes.clone(),
+                    }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    Covers::sort(found)
+}
+
+/// The file's pictures: ours, with `covr` as the still if we have none.
+fn find_covers(tag: &Tag) -> Covers {
+    let mut covers = freeform_covers(tag);
+    if covers.still.is_none() {
+        covers.still = covr(tag);
     }
+    covers
+}
+
+fn covr(tag: &Tag) -> Option<Cover> {
     let art = tag.artwork()?;
     let mime = match art.fmt {
         mp4ameta::ImgFmt::Jpeg => "image/jpeg",
@@ -323,7 +363,7 @@ mod tests {
             .count()
     }
 
-    fn edit(from: &Path, to: &Path, writes: &[RawWrite], cover: &CoverEdit, st: &Stager) {
+    fn edit(from: &Path, to: &Path, writes: &[RawWrite], cover: &CoverEdits, st: &Stager) {
         let _ = fs::remove_file(to);
         save(from, to, writes, cover, st).unwrap();
     }
@@ -345,7 +385,7 @@ mod tests {
             let (a, b, c) = (d.p("a.mp4"), d.p("b.mp4"), d.p("c.mp4"));
             clip(&a, true, true);
             let long = "A rather longer title than the one before, so the tag atom has to grow";
-            edit(&a, &b, &[rw("©nam", &[long])], &CoverEdit::Keep, &st);
+            edit(&a, &b, &[rw("©nam", &[long])], &CoverEdits::KEEP, &st);
             assert!(decodes(&b), "chunk offsets must still point at the samples");
             assert_eq!(title(&b).as_deref(), Some(long));
             // the artist and comment that were there before are untouched
@@ -355,7 +395,7 @@ mod tests {
             assert!(fs::metadata(&b).unwrap().len() > fs::metadata(&a).unwrap().len());
 
             // second edit: different text, fits the padding -> same size, a block or two differ
-            edit(&b, &c, &[rw("©nam", &["Short"])], &CoverEdit::Keep, &st);
+            edit(&b, &c, &[rw("©nam", &["Short"])], &CoverEdits::KEEP, &st);
             assert!(decodes(&c));
             assert_eq!(title(&c).as_deref(), Some("Short"));
             assert_eq!(
@@ -387,7 +427,7 @@ mod tests {
             &a,
             &b,
             &[rw("©nam", &[&long])],
-            &CoverEdit::Keep,
+            &CoverEdits::KEEP,
             &Stager::new(),
         );
         assert!(decodes(&b));
@@ -413,7 +453,7 @@ mod tests {
                 &a,
                 &b,
                 &[rw("©nam", &["Brand new"]), rw("desc", &["d"])],
-                &CoverEdit::Keep,
+                &CoverEdits::KEEP,
                 &Stager::new(),
             );
             assert!(decodes(&b));
@@ -442,7 +482,7 @@ mod tests {
                 rw("----:com.pornvault:source", &["https://example.com/a"]),
                 rw("©ART", &["Ann", "Bo"]),
             ],
-            &CoverEdit::Set(cover.clone()),
+            &CoverEdits::still(CoverEdit::Set(cover.clone())),
             &Stager::new(),
         );
         assert!(decodes(&b));
@@ -465,7 +505,13 @@ mod tests {
             values: None,
             also_remove: &["ldes", "©cmt"],
         };
-        edit(&b, &c, &[clear], &CoverEdit::Remove, &Stager::new());
+        edit(
+            &b,
+            &c,
+            &[clear],
+            &CoverEdits::still(CoverEdit::Remove),
+            &Stager::new(),
+        );
         assert!(decodes(&c));
         let t = mp4ameta::Tag::read_from_path(&c).unwrap();
         assert!(t.comment().is_none());
@@ -473,8 +519,90 @@ mod tests {
         assert_eq!(t.title(), Some("Old"), "unrelated items survive");
 
         // a no-op edit leaves the bytes alone
-        edit(&c, &e, &[], &CoverEdit::Keep, &Stager::new());
+        edit(&c, &e, &[], &CoverEdits::KEEP, &Stager::new());
         assert_eq!(fs::read(&c).unwrap(), fs::read(&e).unwrap());
+    }
+
+    #[test]
+    fn still_and_preview_are_stored_side_by_side() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let d = Dir::new();
+        let src = d.p("a.mp4");
+        clip(&src, true, true);
+        let anim = d.p("anim.webp");
+        let made = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc=duration=1:size=64x48:rate=5")
+            .args(["-loop", "0"])
+            .arg(&anim)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let preview = Cover {
+            mime: "image/webp".into(),
+            bytes: fs::read(&anim).unwrap(),
+        };
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(8, 8));
+        let still = Cover {
+            mime: "image/webp".into(),
+            bytes: crate::meta::cover::encode_webp(&img).unwrap(),
+        };
+        let st = Stager::new();
+
+        let (b, c, e) = (d.p("b.mp4"), d.p("c.mp4"), d.p("e.mp4"));
+        edit(
+            &src,
+            &b,
+            &[],
+            &CoverEdits::preview(CoverEdit::Set(preview.clone())),
+            &st,
+        );
+        edit(
+            &b,
+            &c,
+            &[],
+            &CoverEdits::still(CoverEdit::Set(still.clone())),
+            &st,
+        );
+        assert!(decodes(&c));
+        let covers = Mp4.covers(&c).unwrap();
+        assert_eq!(covers.still.unwrap().bytes, still.bytes);
+        assert_eq!(covers.preview.unwrap().bytes, preview.bytes);
+        edit(&c, &e, &[], &CoverEdits::preview(CoverEdit::Remove), &st);
+        let covers = Mp4.covers(&e).unwrap();
+        assert_eq!(covers.still.unwrap().bytes, still.bytes);
+        assert!(covers.preview.is_none());
+
+        // Older versions stored the preview in the cover atom.
+        let (old, moved) = (d.p("old.mp4"), d.p("moved.mp4"));
+        let mut legacy = tagpatch::mp4::Edit::new();
+        legacy.set_binary(COVER_KEY, preview.bytes.clone());
+        let plan = tagpatch::mp4::plan(
+            &mut File::open(&src).unwrap(),
+            &legacy,
+            &tagpatch::mp4::Options::default(),
+        )
+        .unwrap();
+        st.execute(&plan, &src, &old).unwrap();
+        let loaded = Mp4.load(&old).unwrap();
+        assert!(loaded.cover.is_none());
+        assert!(loaded.preview.unwrap().animated);
+        edit(
+            &old,
+            &moved,
+            &[],
+            &CoverEdits::still(CoverEdit::Set(still.clone())),
+            &st,
+        );
+        let t = mp4ameta::Tag::read_from_path(&moved).unwrap();
+        let atom = |name: &'static str| {
+            let id = mp4ameta::DataIdent::freeform("com.pornvault", name);
+            t.data_of(&id).next().cloned()
+        };
+        assert!(matches!(atom("cover"), Some(mp4ameta::Data::Reserved(x)) if x == still.bytes));
+        assert!(matches!(atom("preview"), Some(mp4ameta::Data::Reserved(x)) if x == preview.bytes));
     }
 
     #[test]
@@ -491,7 +619,7 @@ mod tests {
             &p,
             &d.p("y.mp4"),
             &[rw("©nam", &["t"])],
-            &CoverEdit::Keep,
+            &CoverEdits::KEEP,
             &Stager::new(),
         )
         .unwrap_err();

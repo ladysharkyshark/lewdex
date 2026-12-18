@@ -8,7 +8,7 @@ use crate::meta::stage::Stager;
 use super::{
     super::{
         Format, Loaded, MetaError,
-        model::{Cover, CoverEdit},
+        model::{CoverEdits, Covers},
         normalize::{RawWrite, Schema},
     },
     common::{self, Kind},
@@ -26,8 +26,8 @@ impl Format for Png {
         common::load(Kind::Png, &schema::PNG, path)
     }
 
-    fn cover(&self, _path: &Path) -> Result<Option<Cover>, MetaError> {
-        Ok(None)
+    fn covers(&self, _path: &Path) -> Result<Covers, MetaError> {
+        Ok(Covers::default())
     }
 
     fn save(
@@ -35,11 +35,11 @@ impl Format for Png {
         src: &Path,
         dst: &Path,
         writes: &[RawWrite],
-        cover: &CoverEdit,
+        covers: &CoverEdits,
         stage: &Stager,
     ) -> Result<(), MetaError> {
         // These files are rewritten whole (small, and the XMP segment shifts the rest).
         stage.ensure_space_like(src, dst)?;
-        common::save(Kind::Png, &schema::PNG, src, dst, writes, cover)
+        common::save(Kind::Png, &schema::PNG, src, dst, writes, covers)
     }
 }
