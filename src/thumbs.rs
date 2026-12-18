@@ -159,6 +159,8 @@ struct Shared {
     /// previews never holds up the cheap stills.
     stills: Semaphore,
     previews: Semaphore,
+    /// How many permits each of them has.
+    slots: (usize, usize),
     /// Prefer a cover image embedded in a video over a generated frame.
     embedded: bool,
     /// What the status panel shows about generation.
@@ -241,6 +243,7 @@ impl Thumbs {
                 dir,
                 stills: Semaphore::new(stills),
                 previews: Semaphore::new(previews),
+                slots: (stills, previews),
                 embedded,
                 queue: Arc::new(ThumbQueue::new(Arc::new(SystemClock))),
                 refreshing: Mutex::new(HashSet::new()),
@@ -351,6 +354,11 @@ impl Thumbs {
             }
         }
         tracing::debug!(path = %video.display(), moved, same_cover, "thumbnails carried over an edit");
+    }
+
+    /// How many still and animated preview jobs run at once.
+    pub fn slots(&self) -> (usize, usize) {
+        self.shared.slots
     }
 
     /// The generation queue, for the status panel.

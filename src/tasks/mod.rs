@@ -3,7 +3,8 @@
 //!
 //! Anything long-running implements [`BackgroundTask`] and is registered in
 //! the [`TaskRegistry`] at startup. Tasks a user may start by hand (the
-//! metadata scan and the full library rescan, nothing per-file) also
+//! metadata scan, the full library rescan and generating every thumbnail,
+//! nothing per-file) also
 //! implement [`Triggerable`]. The registry, [`api`] and the header icon only
 //! read [`BackgroundTask::status`]; they never reach into a task.
 
