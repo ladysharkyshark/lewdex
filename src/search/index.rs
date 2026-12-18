@@ -642,6 +642,20 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
         }
     }
 
+    /// Every value of one facet in the library, most common first (ties
+    /// alphabetical), for clients that match on their own.
+    pub fn facet_values(&self, facet: Facet) -> Vec<FacetCount> {
+        let mut out: Vec<FacetCount> = self.facets[facet.slot()]
+            .values()
+            .map(|v| FacetCount {
+                value: v.label.to_string(),
+                count: v.ids.len(),
+            })
+            .collect();
+        out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
+        out
+    }
+
     /// Values of one facet among the files the query and filters match (all
     /// files when both are empty), most common first. `prefix` narrows to
     /// values with a word starting with it.

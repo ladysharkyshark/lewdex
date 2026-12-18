@@ -41,6 +41,40 @@ export function mergeUnique(list, tokens, norm) {
   return out;
 }
 
+/**
+ * Case- and accent-insensitive comparison key: drops combining marks (like
+ * the server's `TextFold`) and lower-cases.
+ */
+export function foldKey(s) {
+  return collapse(s).normalize("NFD").replace(/\p{Mn}/gu, "").normalize("NFC").toLowerCase();
+}
+
+/**
+ * Picks completion suggestions for `typed` from `known` ({value, count}
+ * entries, any order). Ranking, best first: the whole name starts with what
+ * was typed, then any word in it does, then it merely contains it; within a
+ * rank more common names come first, then alphabetical. Names whose key is in
+ * `exclude` (already added) are skipped. Nothing is suggested for blank input.
+ */
+export function rankSuggestions(known, typed, exclude = new Set(), limit = 8) {
+  const q = foldKey(typed);
+  if (!q) return [];
+  const hits = [];
+  for (const entry of known) {
+    const value = typeof entry?.value === "string" ? entry.value : "";
+    const key = foldKey(value);
+    if (!key || exclude.has(key)) continue;
+    let rank;
+    if (key.startsWith(q)) rank = 0;
+    else if (key.split(/[\s\-_.'’]+/).some((w) => w.startsWith(q))) rank = 1;
+    else if (key.includes(q)) rank = 2;
+    else continue;
+    hits.push({ value, count: Number(entry.count) || 0, rank });
+  }
+  hits.sort((a, b) => a.rank - b.rank || b.count - a.count || a.value.localeCompare(b.value));
+  return hits.slice(0, limit);
+}
+
 /** Same format as the server's `views::human`. */
 export function humanSize(bytes) {
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -100,6 +134,8 @@ class ChipField {
     // Server-rendered values are kept verbatim so a clean form stays clean.
     this.items = [...this.list.querySelectorAll("li[data-value]")].map((li) => li.dataset.value);
     this.#bind();
+    const box = root.querySelector(".suggestions");
+    if (box && root.dataset.suggest) this.suggester = new Suggester(this, box, root.dataset.suggest);
   }
 
   #bind() {
@@ -117,6 +153,7 @@ class ChipField {
     });
     input.addEventListener("keydown", (e) => {
       if (e.isComposing || e.keyCode === 229) return;
+      if (this.suggester?.key(e)) return;
       if (e.key === "Enter" || e.key === ",") {
         e.preventDefault();
         this.commit();
@@ -134,6 +171,7 @@ class ChipField {
         this.add(parts.join(","));
         input.value = rest.trimStart();
       }
+      this.suggester?.update();
       this.onchange?.();
     });
     input.addEventListener("paste", (e) => {
@@ -144,7 +182,10 @@ class ChipField {
         input.value = "";
       }
     });
-    input.addEventListener("blur", () => this.commit());
+    input.addEventListener("blur", () => {
+      this.suggester?.close();
+      this.commit();
+    });
   }
 
   /** Items currently shown (pending text is not included until committed). */
@@ -176,6 +217,7 @@ class ChipField {
     this.input.value = "";
     if (text.trim()) this.add(text);
     else if (text) this.onchange?.();
+    this.suggester?.update();
   }
 
   removeAt(i) {
@@ -201,6 +243,123 @@ class ChipField {
       return li;
     });
     this.list.replaceChildren(...lis);
+  }
+}
+
+/**
+ * Completion dropdown for a ChipField. The list of known values is fetched
+ * once, on first focus, and matched locally with `rankSuggestions`. Arrow keys
+ * move through the list, Enter or Tab takes the highlighted entry, Escape
+ * closes it; with nothing highlighted Enter adds the typed text as before.
+ */
+class Suggester {
+  #known = null; // [{ value, count }] once loaded
+  #loading = null;
+  #options = []; // [{ value, el }]
+  #active = -1;
+
+  constructor(field, box, url) {
+    this.field = field;
+    this.box = box;
+    this.url = url;
+    field.input.addEventListener("focus", () => this.#load(), { once: true });
+  }
+
+  #load() {
+    this.#loading ??= fetch(this.url, { headers: { Accept: "application/json" } })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then((body) => {
+        this.#known = Array.isArray(body?.values) ? body.values : [];
+        if (document.activeElement === this.field.input) this.update();
+      })
+      .catch((err) => {
+        console.warn("performer suggestions:", err);
+        this.#known = [];
+      });
+  }
+
+  /** Re-matches against what is typed now. */
+  update() {
+    if (!this.#known) return;
+    const { field, box } = this;
+    const have = new Set(field.items.map(foldKey));
+    const hits = rankSuggestions(this.#known, field.input.value, have);
+    this.#options = hits.map(({ value }, i) => {
+      const li = document.createElement("li");
+      li.id = `${box.id}-${i}`;
+      li.setAttribute("role", "option");
+      li.setAttribute("aria-selected", "false");
+      li.textContent = value;
+      li.addEventListener("mousedown", (e) => e.preventDefault()); // keep focus
+      li.addEventListener("click", () => this.#pick(i));
+      return { value, el: li };
+    });
+    box.replaceChildren(...this.#options.map((o) => o.el));
+    this.#active = -1;
+    field.input.removeAttribute("aria-activedescendant");
+    const open = this.#options.length > 0;
+    box.hidden = !open;
+    field.input.setAttribute("aria-expanded", String(open));
+  }
+
+  close() {
+    this.#options = [];
+    this.#active = -1;
+    this.box.hidden = true;
+    this.box.replaceChildren();
+    this.field.input.setAttribute("aria-expanded", "false");
+    this.field.input.removeAttribute("aria-activedescendant");
+  }
+
+  #highlight(i) {
+    this.#options[this.#active]?.el.setAttribute("aria-selected", "false");
+    this.#active = i;
+    const o = this.#options[i];
+    if (o) {
+      o.el.setAttribute("aria-selected", "true");
+      o.el.scrollIntoView({ block: "nearest" });
+      this.field.input.setAttribute("aria-activedescendant", o.el.id);
+    } else {
+      this.field.input.removeAttribute("aria-activedescendant");
+    }
+  }
+
+  #pick(i) {
+    const o = this.#options[i];
+    if (!o) return;
+    this.field.input.value = "";
+    this.close();
+    this.field.add(o.value);
+    this.field.input.focus();
+  }
+
+  /** Handles a keydown on the input; true when it was consumed. */
+  key(e) {
+    if (this.box.hidden) return false;
+    const n = this.#options.length;
+    switch (e.key) {
+      case "ArrowDown":
+        this.#highlight((this.#active + 1) % n);
+        break;
+      case "ArrowUp":
+        this.#highlight(this.#active <= 0 ? n - 1 : this.#active - 1);
+        break;
+      case "Enter":
+      case "Tab":
+        if (this.#active < 0) return false;
+        this.#pick(this.#active);
+        break;
+      case "Escape":
+        this.close();
+        break;
+      default:
+        return false;
+    }
+    e.preventDefault();
+    return true;
   }
 }
 
