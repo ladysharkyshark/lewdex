@@ -125,6 +125,46 @@ account's sessions). Setup links are stored only as SHA-256 hashes. No email
 or other personal data is kept, and per-user data elsewhere is keyed by the
 random ID only.
 
+## Request and bandwidth limits
+
+Guests and visitors who aren't signed in are limited; signed-in users are
+not. Requests straight from this machine (a loopback address, with no
+`X-Forwarded-For`, `Forwarded` or `X-Real-IP` header) skip the limits too,
+unless `RATE_LIMIT_LOCAL=limit`. A request through a proxy is never local,
+even one running on this machine.
+
+A client is its IP address, or its /64 for IPv6. Behind a reverse proxy such as
+Caddy, list the proxy in `TRUSTED_PROXIES`: `X-Forwarded-For` is believed only
+from those peers, read from the right, and the first address that isn't one of
+them is the client. Client addresses stay in memory, are forgotten once a
+client is idle, and are never logged.
+
+Over a request limit, the answer is `429 Too Many Requests` with
+`Retry-After`. Each file stream (`/file`, `/download`) of a limited client is
+sent at full speed for its first `GUEST_STREAM_BURST` of playback, so starting
+and seeking stay quick, then at `GUEST_STREAM_FACTOR` times the file's average
+bit rate. A client opening more than `GUEST_STREAMS` streams ends its oldest
+one (a player that seeks opens a new request before dropping the old one).
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `TRUSTED_PROXIES` | (none) | Comma-separated IPs or CIDRs (`127.0.0.1, 10.0.0.0/8, ::1`) whose `X-Forwarded-For` is believed |
+| `RATE_LIMIT_LOCAL` | `exempt` | `exempt` or `limit`: whether local, unforwarded requests are limited |
+| `GUEST_RPS` | `10` | Requests a second per client, sustained |
+| `GUEST_BURST` | `240` | Requests a client may make at once: about two browse pages of 60 cards with their thumbnails and hover previews |
+| `GLOBAL_RPS` | `50` | Requests a second across every limited client |
+| `GLOBAL_BURST` | `1000` | Burst across every limited client |
+| `GUEST_STREAM_FACTOR` | `2.0` | A stream's pace as a multiple of its file's average bit rate |
+| `GUEST_STREAM_BURST` | `20s` | Playback sent at full speed before pacing starts |
+| `GUEST_FALLBACK_RATE` | `20Mbit` | Bit rate assumed for photos and for videos the metadata pass hasn't read yet |
+| `GUEST_STREAMS` | `2` | Concurrent file streams per client |
+| `GUEST_BANDWIDTH_CEILING` | `20MiB` | Total for all limited clients' file streams together. The server can't measure its uplink, so set this to what yours can spare |
+
+Durations take a unit: `ms`, `s`, `m`, `h` or `d`. Rates take one too: bits
+(`bit`, `kbit`, `Mbit`, `Gbit`) or bytes (`B`, `kB`, `MB`, `GB`, `KiB`, `MiB`,
+`GiB`), optionally followed by `/s`. A value that can't be read stops the
+server at startup, naming the variable.
+
 ## Routes
 
 | Path                       | What it does                                              |

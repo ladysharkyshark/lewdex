@@ -22,6 +22,7 @@ mod access;
 mod api;
 mod files;
 mod guards;
+mod limits;
 mod media;
 mod sidecars;
 use crate::{
@@ -95,6 +96,10 @@ fn app(files: &[(String, usize)]) -> TestApp {
             Arc::new(views::page),
         )
         .unwrap(),
+        limiter: Arc::new(crate::limits::Limiter::new(
+            crate::limits::Config::default(),
+            Arc::new(crate::clock::TokioTicker::new()),
+        )),
         // As a fresh install: new sections are for admins only.
         sections: crate::sections::Sections::open(
             state_dir,

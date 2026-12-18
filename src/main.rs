@@ -5,6 +5,7 @@ mod clock;
 mod index;
 mod janitor;
 mod library;
+mod limits;
 mod meta;
 mod search;
 mod sections;
@@ -83,6 +84,8 @@ struct AppState {
     backfill: Arc<tasks::thumbs::BackfillTask>,
     /// Accounts, login and sessions.
     auth: vaultauth::Auth,
+    /// Request and bandwidth limits for guests.
+    limiter: Arc<limits::Limiter>,
     /// Who may see each section.
     sections: Arc<sections::Sections>,
 }
@@ -100,6 +103,10 @@ async fn main() -> std::io::Result<()> {
     let cache_dir = env_path("CACHE_DIR", "cache");
     let state_path = env_path("STATE_DIR", "state");
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
+    let limit_config = limits::Config::from_env().map_err(|e| {
+        tracing::error!(error = %e, "invalid limit setting");
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+    })?;
     let embedded = env_bool("EMBEDDED_THUMBS", true);
     let rules = ScanRules {
         video_stills: env_bool("SIDECAR_STILLS", true),
@@ -176,8 +183,14 @@ async fn main() -> std::io::Result<()> {
         policy: Policy::from_env(),
         hosts: security::AllowedHosts::from_env(),
         auth,
+        limiter: Arc::new(limits::Limiter::new(
+            limit_config,
+            Arc::new(clock::TokioTicker::new()),
+        )),
         sections,
     };
+    state.limiter.log();
+    tokio::spawn(Arc::clone(&state.limiter).prune_every(limits::PRUNE_EVERY));
     let search = Arc::new(search::live::SearchService::new(Arc::clone(&clock)));
     search.follow(&state.lib)?;
     let registry = Arc::new(task_registry(&state, &search));
@@ -282,6 +295,7 @@ fn router(
         links: auth.media_links().clone(),
         sections: Arc::clone(&state.sections),
     };
+    let limiter = Arc::clone(&state.limiter);
     let section_admin = sections::router(Arc::clone(&state.sections));
     let app = Router::new()
         .route("/", get(home))
@@ -311,8 +325,16 @@ fn router(
         .merge(section_admin)
         // Every route, the login pages included, is behind the guard; the
         // guard reads the identity, so the auth layers wrap it.
-        .layer(middleware::from_fn_with_state(guard, meta::auth::guard));
+        .layer(middleware::from_fn_with_state(guard, meta::auth::guard))
+        // Counted before the guard answers anything (a stranger's redirect to
+        // the login page too), after the auth layers know who is asking.
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&limiter),
+            limits::guard,
+        ));
     auth.wrap(app)
+        // The real client, for the limits and for vaultauth.
+        .layer(middleware::from_fn_with_state(limiter, limits::identify))
         .layer(middleware::from_fn_with_state(hosts, security::host_guard))
         .layer(middleware::from_fn(security::response_headers))
         // A handler that panics answers 500 instead of dropping the
@@ -713,24 +735,46 @@ async fn serve_path(path: &FsPath, req: Request) -> Response {
 async fn file(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
-    let Some((path, _)) = blocking(move || lib.media_file(&r)).await else {
+    let Some((path, kind)) = blocking(move || lib.media_file(&r)).await else {
         tracing::debug!(path = %rel, "requested media file unavailable");
         return not_found();
     };
+    let paced = limits::Paced::of(&req);
     let mut resp = serve_path(&path, req).await;
     resp.headers_mut().insert(header::CACHE_CONTROL, PRIVATE);
-    resp
+    pace(&app, paced, &rel, kind, resp)
+}
+
+/// Paces a file response for a limited client, at the file's own bit rate
+/// when the metadata pass knows it.
+fn pace(
+    app: &AppState,
+    paced: Option<limits::Paced>,
+    rel: &str,
+    kind: Kind,
+    resp: Response,
+) -> Response {
+    let Some(paced) = paced else {
+        return resp;
+    };
+    let bit_rate = match (kind, app.meta.lookup(rel.trim_matches('/'), None)) {
+        (Kind::Video, Lookup::Ready(snapshot, _)) => snapshot.info.average_bit_rate(),
+        _ => None,
+    };
+    paced.file(resp, bit_rate)
 }
 
 async fn download(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
-    let Some((path, _)) = blocking(move || lib.media_file(&r)).await else {
+    let Some((path, kind)) = blocking(move || lib.media_file(&r)).await else {
         tracing::debug!(path = %rel, "requested media file unavailable");
         return not_found();
     };
+    let paced = limits::Paced::of(&req);
     let mut resp = serve_path(&path, req).await;
     resp.headers_mut().insert(header::CACHE_CONTROL, PRIVATE);
+    let mut resp = pace(&app, paced, &rel, kind, resp);
     if let Some(name) = path.file_name().and_then(|n| n.to_str())
         && let Some(value) = attachment(name)
     {
