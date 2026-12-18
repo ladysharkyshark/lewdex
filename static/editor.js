@@ -796,7 +796,7 @@ function init(form) {
       if (!r.ok) return;
       const doc = new DOMParser().parseFromString(await r.text(), "text/html");
       document.title = doc.title;
-      for (const id of ["crumbs", "item-head", "info-panel", "file-line"]) {
+      for (const id of ["crumbs", "item-head", "meta-view", "info-panel"]) {
         const fresh = doc.getElementById(id);
         const cur = document.getElementById(id);
         if (fresh && cur) cur.replaceWith(document.importNode(fresh, true));
@@ -885,7 +885,7 @@ function init(form) {
       state.justSaved = true;
       updateUi();
       toast("Saved", "ok");
-      refreshServerParts();
+      refreshServerParts().then(() => setEditing(false));
       if (data.editable === false) toast("Editing has been turned off; reload to see the read-only view.", "info", 8000);
     } else if (status === 409) {
       state.conflict = true;
@@ -919,6 +919,21 @@ function init(form) {
     updateUi();
     toast("Changes reverted", "info", 2000);
   }
+
+  // ---- the pencil in the details panel opens and closes the editor
+
+  const details = $("details");
+  const toggle = $("edit-toggle");
+  function setEditing(on) {
+    if (!details || !toggle) return;
+    details.classList.toggle("editing", on);
+    toggle.setAttribute("aria-expanded", String(on));
+    const label = on ? "Close the editor" : "Edit metadata";
+    toggle.title = label;
+    toggle.setAttribute("aria-label", label);
+    if (on) title?.focus();
+  }
+  toggle?.addEventListener("click", () => setEditing(!details.classList.contains("editing")));
 
   // ---- wiring
 

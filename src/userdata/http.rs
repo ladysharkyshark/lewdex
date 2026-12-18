@@ -24,6 +24,7 @@ use crate::meta::auth::Principal;
 
 use crate::{
     clock::Clock,
+    icons::{self, icon},
     library::{Kind, Library},
     mediaid::{MediaId, worker::MediaIds},
     views,
@@ -476,21 +477,37 @@ pub fn bar(state: &UserState, identity: &Identity, rel: &str, id: Option<MediaId
         .zip(id)
         .and_then(|(u, id)| data.ratings.vote_of(u, id));
     let pressed = |v: Vote| if mine == Some(v) { "true" } else { "false" };
+    let min = data.ratings.min_votes();
+    // Below the minimum the counts stay empty and the tooltip says why.
+    let (likes, dislikes) = totals.map_or((String::new(), String::new()), |t| {
+        (t.likes.to_string(), t.dislikes.to_string())
+    });
+    let hidden_note = format!("Ratings show after {min} votes");
+    let tip = |what: &str| match totals {
+        Some(_) => what.to_owned(),
+        None => format!("{what} · {hidden_note}"),
+    };
     html! {
-        div.userbar data-path=(rel) data-min-votes=(data.ratings.min_votes()) {
-            span.totals data-totals {
-                @match totals {
-                    Some(t) => { "👍 " span data-likes { (t.likes) } " · 👎 " span data-dislikes { (t.dislikes) } }
-                    None => { "Ratings show after " (data.ratings.min_votes()) " votes" }
+        div.userbar data-path=(rel) data-min-votes=(min) {
+            div.ratepill role="group" aria-label="Rating" data-totals title=[totals.is_none().then_some(&hidden_note)] {
+                @if user.is_some() {
+                    button.rate type="button" data-vote="like" aria-pressed=(pressed(Vote::Like)) title=(tip("Like")) aria-label="Like" {
+                        (icon(icons::THUMBS_UP, 20)) span.count data-likes { (likes) }
+                    }
+                    span.ratesep aria-hidden="true" {}
+                    button.rate type="button" data-vote="dislike" aria-pressed=(pressed(Vote::Dislike)) title=(tip("Dislike")) aria-label="Dislike" {
+                        (icon(icons::THUMBS_DOWN, 20)) span.count data-dislikes { (dislikes) }
+                    }
+                } @else {
+                    span.rate title=(tip("Likes")) { (icon(icons::THUMBS_UP, 20)) span.count data-likes { (likes) } }
+                    span.ratesep aria-hidden="true" {}
+                    span.rate title=(tip("Dislikes")) { (icon(icons::THUMBS_DOWN, 20)) span.count data-dislikes { (dislikes) } }
                 }
             }
             @if user.is_some() {
-                button.btn.secondary.small type="button" data-vote="like" aria-pressed=(pressed(Vote::Like)) { "Like" }
-                button.btn.secondary.small type="button" data-vote="dislike" aria-pressed=(pressed(Vote::Dislike)) { "Dislike" }
-                button.btn.secondary.small type="button" data-came { "I came" }
-                a.link href="/liked" { "Liked" }
-                " · "
-                a.link href="/me/log" { "My log" }
+                button.pillbtn.came type="button" data-came title="I came (adds this video to your private log)" aria-label="I came" {
+                    (icon(icons::DROPLETS, 20)) span.count data-came-count {}
+                }
             }
         }
         @if user.is_some() { script type="module" src="/static/userdata.js" {} }

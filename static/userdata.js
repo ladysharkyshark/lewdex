@@ -13,14 +13,22 @@ const bar = document.querySelector(".userbar");
 if (bar) {
   const path = bar.dataset.path;
   const totals = bar.querySelector("[data-totals]");
+  const likes = bar.querySelector("[data-likes]");
+  const dislikes = bar.querySelector("[data-dislikes]");
   const show = (r) => {
     for (const b of bar.querySelectorAll("[data-vote]")) {
       b.setAttribute("aria-pressed", String(b.dataset.vote === r.vote));
     }
-    if (r.likes === null || r.dislikes === null) {
-      totals.textContent = `Ratings show after ${r.min_votes} votes`;
-    } else {
-      totals.textContent = `👍 ${r.likes} · 👎 ${r.dislikes}`;
+    const hidden = r.likes === null || r.dislikes === null;
+    // Below the minimum the counts stay empty; the tooltip says why.
+    likes.textContent = hidden ? "" : String(r.likes);
+    dislikes.textContent = hidden ? "" : String(r.dislikes);
+    const note = `Ratings show after ${r.min_votes} votes`;
+    if (hidden) totals.title = note;
+    else totals.removeAttribute("title");
+    for (const b of bar.querySelectorAll("[data-vote]")) {
+      const what = b.dataset.vote === "like" ? "Like" : "Dislike";
+      b.title = hidden ? `${what} · ${note}` : what;
     }
   };
   for (const b of bar.querySelectorAll("[data-vote]")) {
@@ -43,7 +51,11 @@ if (bar) {
       const r = await post("/api/came", { path });
       if (r.ok) {
         const { count } = await r.json();
-        came.textContent = `I came (${count})`;
+        came.querySelector("[data-came-count]").textContent = String(count);
+        came.title = `Logged ${count}× for this video (only you can see this)`;
+        came.classList.remove("pop");
+        void came.offsetWidth; // restart the animation
+        came.classList.add("pop");
       }
     } finally {
       came.disabled = false;

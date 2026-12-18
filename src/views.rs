@@ -4,6 +4,7 @@
 use maud::{DOCTYPE, Html, html};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
+use crate::icons::{self, icon};
 use crate::index::{self, Direction, FolderPlacement, Order, Page, SortBy};
 use crate::library::{AMATEUR, CardThumb, FileEntry, Kind, PRO, Stats};
 use crate::meta::{
@@ -102,6 +103,84 @@ fn status_panel() -> Html {
     }
 }
 
+/// The menu bar: brand and section icons on the left, the search box in
+/// the middle, the task icon and the account menu on the right. On narrow
+/// screens the search box folds into an icon (`static/header.js` opens it
+/// over the bar).
+fn top_bar(who: &Viewer) -> Html {
+    let browses = who.user || who.guest;
+    html! {
+        header.top #top {
+            div.top-start {
+                a.brand href="/" { "PornVault" }
+                @if browses {
+                    nav.sections aria-label="Sections" {
+                        @if who.sees(PRO) {
+                            a.iconbtn href="/pro" title="Pro" aria-label="Pro" { (icon(icons::CLAPPERBOARD, 22)) }
+                        }
+                        @if who.sees(AMATEUR) {
+                            a.iconbtn href="/amateur" title="Amateur" aria-label="Amateur" { (icon(icons::CAMERA, 22)) }
+                        }
+                    }
+                }
+            }
+            @if browses {
+                form.headsearch #headsearch action="/search" method="get" role="search" {
+                    button.iconbtn.search-close type="button" title="Close search" aria-label="Close search" data-search-close {
+                        (icon(icons::ARROW_LEFT, 22))
+                    }
+                    input type="search" name="q" maxlength="256" placeholder="Search" aria-label="Search";
+                    button.search-go type="submit" title="Search" aria-label="Search" { (icon(icons::SEARCH, 20)) }
+                }
+            }
+            div.top-end {
+                @if browses {
+                    button.iconbtn.search-open type="button" title="Search" aria-label="Search"
+                        aria-controls="headsearch" aria-expanded="false" data-search-open {
+                        (icon(icons::SEARCH, 22))
+                    }
+                }
+                @if who.admin { (status_panel()) }
+                @if who.user { (account_menu(who)) }
+            }
+        }
+    }
+}
+
+/// Everything about the account, behind one icon: the user's own lists,
+/// the admin pages and logging out.
+fn account_menu(who: &Viewer) -> Html {
+    let name = who.name.as_deref().unwrap_or("Account");
+    html! {
+        button.iconbtn.account-button type="button" popovertarget="account-menu"
+            aria-label="Account menu" title=(name) {
+            (icon(icons::CIRCLE_USER_ROUND, 26))
+        }
+        div #account-menu .menu popover {
+            div.menu-head {
+                (icon(icons::CIRCLE_USER_ROUND, 32))
+                div {
+                    div.menu-name { (name) }
+                    div.menu-role { @if who.admin { "Admin" } @else { "User" } }
+                }
+            }
+            a.menu-item href="/liked" { (icon(icons::THUMBS_UP, 20)) "Liked videos" }
+            a.menu-item href="/me/log" { (icon(icons::HISTORY, 20)) "My log" }
+            a.menu-item href="/account" { (icon(icons::CIRCLE_USER_ROUND, 20)) "Account" }
+            @if who.admin {
+                hr;
+                a.menu-item href="/admin/sections" { (icon(icons::LAYOUT_LIST, 20)) "Sections" }
+                a.menu-item href="/admin/users" { (icon(icons::USERS, 20)) "Accounts" }
+                a.menu-item href="/admin/passes" { (icon(icons::TICKET, 20)) "Guest passes" }
+            }
+            hr;
+            form.logout method="post" action="/logout" {
+                button.menu-item type="submit" { (icon(icons::LOG_OUT, 20)) "Log out" }
+            }
+        }
+    }
+}
+
 pub fn page(title: &str, body: Html) -> Html {
     page_with(title, html! {}, body)
 }
@@ -120,34 +199,11 @@ pub fn page_with(title: &str, head: Html, body: Html) -> Html {
                 title { (title) " · PornVault" }
                 link rel="stylesheet" href="/static/style.css";
                 script type="module" src="/static/preview.js" {}
+                @if who.user || who.guest { script type="module" src="/static/header.js" {} }
                 (head)
             }
             body {
-                header.top {
-                    a.brand href="/" { "PornVault" }
-                    @if who.user || who.guest {
-                        nav {
-                            @if who.sees(PRO) { a href="/pro" { "Pro" } }
-                            @if who.sees(AMATEUR) { a href="/amateur" { "Amateur" } }
-                        }
-                        form.headsearch action="/search" method="get" role="search" {
-                            input type="search" name="q" maxlength="256" placeholder="Search" aria-label="Search";
-                        }
-                    }
-                    @if who.admin { (status_panel()) }
-                    @if who.user {
-                        nav.account {
-                            @if who.admin {
-                                a href="/admin/sections" { "Sections" }
-                                a href="/admin/users" { "Accounts" }
-                            }
-                            a href="/account" title="Your account" { (who.name.as_deref().unwrap_or("Account")) }
-                            form.logout method="post" action="/logout" {
-                                button type="submit" { "Log out" }
-                            }
-                        }
-                    }
-                }
+                (top_bar(&who))
                 main { (body) }
             }
         }
@@ -508,80 +564,55 @@ impl<'a> Item<'a> {
 pub fn item(i: &Item<'_>) -> Html {
     let parent = i.rel.rsplit_once('/').map_or("", |(p, _)| p);
     let file_url = url("/file", i.rel);
-    let viewer_column = html! {
-        div.viewer {
-            @match i.kind {
-                Kind::Video => {
-                    video controls preload="metadata" poster=(url("/thumb", i.rel)) src=(file_url) {
-                        "This browser can't play this format."
-                        @if viewer().user { " Use the download button instead." }
-                    }
-                }
-                Kind::Photo => {
-                    a href=(file_url) { img src=(file_url) alt=(i.name); }
-                }
-            }
-        }
-        div.actions {
-            @if viewer().user {
-                a.btn href=(url("/download", i.rel)) { "Download" }
-                a.btn href=(url("/share", i.rel)) rel="nofollow" { "Share link" }
-            }
-            span.fileinfo id="file-line" {
-                (i.kind.label()) " · "
-                span data-info="size" { (human(i.snapshot().map_or(i.size, |s| size_or(s.info.size, i.size)))) }
-                " · " (i.name)
-            }
-        }
-        (i.user_bar)
-        div.pager {
-            span {
-                @if let Some(p) = i.prev { a href=(url("/view", &p.rel)) { "← " (p.display_name()) } }
-            }
-            span {
-                @if let Some(n) = i.next { a href=(url("/view", &n.rel)) { (n.display_name()) " →" } }
-            }
-        }
-    };
+    let user = viewer().user;
     let shown = i
         .snapshot()
         .and_then(|s| s.metadata.display_title())
         .unwrap_or(i.name);
+    let up_next = [(i.prev, "Previous"), (i.next, "Next")];
     page(
         shown,
         html! {
             (crumbs(parent, Some(shown)))
-            @match i.meta {
-                ItemMeta::Unsupported => { (viewer_column) }
-                ItemMeta::Ready { snapshot: snap, .. } => {
-                    div.itemlayout {
-                        div.viewcol { (viewer_column) }
-                        aside.side {
-                            (item_head(i.rel, Some(snap), i.name))
-                            (info_panel(&snap.info, i.size))
-                            @if i.editable {
-                                (editor_panel(i, snap))
-                            } @else {
-                                (summary_panel(i, snap))
+            div.watch {
+                div.watch-main {
+                    div.viewer {
+                        @match i.kind {
+                            Kind::Video => {
+                                video controls preload="metadata" poster=(url("/thumb", i.rel)) src=(file_url) {
+                                    "This browser can't play this format."
+                                    @if user { " Use the download button instead." }
+                                }
+                            }
+                            Kind::Photo => {
+                                a href=(file_url) { img src=(file_url) alt=(i.name); }
                             }
                         }
                     }
+                    (item_head(i.snapshot(), i.name))
+                    div.watch-bar {
+                        (origin(i.rel))
+                        div.watch-actions {
+                            (i.user_bar)
+                            @if user {
+                                a.pillbtn href=(url("/download", i.rel)) title="Download" aria-label="Download" {
+                                    (icon(icons::DOWNLOAD, 20))
+                                }
+                                a.pillbtn href=(url("/share", i.rel)) rel="nofollow" title="Share link" aria-label="Share link" {
+                                    (icon(icons::SHARE_2, 20))
+                                }
+                            }
+                        }
+                    }
+                    @if !matches!(i.meta, ItemMeta::Unsupported) { (details_panel(i)) }
                 }
-                ItemMeta::Pending | ItemMeta::Unreadable(_) => {
-                    div.itemlayout {
-                        div.viewcol { (viewer_column) }
-                        aside.side {
-                            (item_head(i.rel, None, i.name))
-                            section.panel id="meta-status" aria-labelledby="status-h" {
-                                h2 id="status-h" { "Metadata" }
-                                @if let ItemMeta::Unreadable(why) = i.meta {
-                                    p.empty data-meta="unreadable" {
-                                        "This file's metadata couldn't be read: " (why)
-                                    }
-                                } @else {
-                                    p.empty data-meta="pending" {
-                                        "Metadata pending. It's read in the background; reload in a moment."
-                                    }
+                @if i.prev.is_some() || i.next.is_some() {
+                    aside.watch-side aria-labelledby="upnext-h" {
+                        h2 #upnext-h { "In this folder" }
+                        div.upnext {
+                            @for (entry, label) in up_next {
+                                @if let Some(f) = entry {
+                                    (card(&url("/view", &f.rel), Some(&f.rel), f.display_name(), label, f.kind == Kind::Video))
                                 }
                             }
                         }
@@ -596,22 +627,21 @@ fn size_or(snap_size: u64, fallback: u64) -> u64 {
     if snap_size == 0 { fallback } else { snap_size }
 }
 
-/// Title, performers and date, plus where the file sits: its studios
-/// (`pro/`) or collections (`amateur/`), linked to their folders. The
-/// performers start with the folder's person.
-fn item_head(rel: &str, s: Option<&Snapshot>, name: &str) -> Html {
+/// The title under the player. `static/editor.js` swaps it for the
+/// server's fresh copy after a save.
+fn item_head(s: Option<&Snapshot>, name: &str) -> Html {
+    let title = s.and_then(|s| s.metadata.display_title()).unwrap_or(name);
+    html! {
+        div.itemhead id="item-head" data-fallback-title=(name) {
+            h1.itemtitle { (title) }
+        }
+    }
+}
+
+/// Where the file sits, like a channel name: its studios (`pro/`) or
+/// collections (`amateur/`), each linked to its folder.
+fn origin(rel: &str) -> Html {
     let attrs = PathAttrs::of(rel);
-    let empty = Metadata::default();
-    let m = s.map_or(&empty, |s| &s.metadata);
-    let title = m.display_title().unwrap_or(name);
-    let mut sub = Vec::new();
-    let performers = attrs.performers(m);
-    if !performers.is_empty() {
-        sub.push(performers.join(", "));
-    }
-    if let Some(d) = m.date.as_deref().filter(|d| !d.is_empty()) {
-        sub.push(d.to_owned());
-    }
     let (label, chain): (&str, Vec<(&str, String)>) = if attrs.studios.is_empty() {
         let chain = attrs
             .collections
@@ -630,17 +660,48 @@ fn item_head(rel: &str, s: Option<&Snapshot>, name: &str) -> Html {
         ("Studio", chain)
     };
     html! {
-        div.itemhead id="item-head" data-fallback-title=(name) {
-            h1.itemtitle { (title) }
-            @if !sub.is_empty() { p.subtitle { (sub.join(" · ")) } }
+        div.origin {
             @if !chain.is_empty() {
-                p.subtitle.origin {
-                    (label) ": "
-                    @for (n, (name, folder)) in chain.iter().enumerate() {
-                        @if n > 0 { " › " }
-                        a.link href=(url("", folder)) { (name) }
+                span.sr-only { (label) ": " }
+                @for (n, (name, folder)) in chain.iter().enumerate() {
+                    @if n > 0 { span.chainsep aria-hidden="true" { "›" } }
+                    a href=(url("", folder)) title=(label) { (name) }
+                }
+            }
+        }
+    }
+}
+
+/// `/search` with only one filter set: every file with that performer or tag.
+fn filter_href(facet: &str, value: &str) -> String {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair(facet, value)
+        .finish();
+    format!("/search?{query}")
+}
+
+/// One panel for everything about the file: what can be edited on top,
+/// then a separator and what the file itself says (format, streams). The
+/// pencil swaps the top part for the editor.
+fn details_panel(i: &Item<'_>) -> Html {
+    let snap = i.snapshot();
+    let editable = i.editable && snap.is_some();
+    html! {
+        section.panel.details id="details" aria-labelledby="details-h" {
+            div.details-head {
+                h2 id="details-h" { "Details" }
+                @if editable {
+                    button.iconbtn #edit-toggle type="button" title="Edit metadata" aria-label="Edit metadata"
+                        aria-expanded="false" aria-controls="editor" {
+                        (icon(icons::PENCIL, 20))
                     }
                 }
+            }
+            @if let (true, Some(s)) = (editable, snap) { (editor_panel(i, s)) }
+            (meta_view(i))
+            @if let Some(s) = snap {
+                hr.divider;
+                (info_panel(&s.info, i.size, i.name))
             }
         }
     }
@@ -732,12 +793,40 @@ fn stream_desc(s: &StreamInfo) -> String {
     }
 }
 
-fn info_panel(info: &FileInfo, fallback_size: u64) -> Html {
+/// The one-line summary of what the file is, shown while the full list
+/// is folded away.
+fn tech_line(info: &FileInfo, size: u64) -> String {
+    let mut parts = Vec::new();
+    if let (Some(w), Some(h)) = (info.width, info.height) {
+        parts.push(format!("{w}×{h}"));
+    }
+    if let Some(v) = info
+        .streams
+        .iter()
+        .find(|s| s.kind == Some(StreamKind::Video) && !s.codec.is_empty())
+    {
+        parts.push(v.codec.clone());
+    }
+    if let Some(d) = info.duration_secs {
+        parts.push(duration_hms(d));
+    }
+    parts.push(human(size));
+    if !info.container.is_empty() {
+        parts.push(info.container.clone());
+    }
+    parts.join(" · ")
+}
+
+fn info_panel(info: &FileInfo, fallback_size: u64, name: &str) -> Html {
     let size = size_or(info.size, fallback_size);
     html! {
-        section.panel id="info-panel" aria-labelledby="info-h" {
-            h2 id="info-h" { "Info" }
+        details.fileinfo id="info-panel" {
+            summary {
+                span.subhead { "File" }
+                span.techline { (tech_line(info, size)) }
+            }
             dl.kv {
+                dt { "Name" } dd { (name) }
                 @if !info.container.is_empty() {
                     dt { "Container" } dd { (info.container) }
                 }
@@ -837,58 +926,73 @@ fn linkable(s: &str) -> bool {
     s.starts_with("https://") || s.starts_with("http://")
 }
 
-// ---- read-only summary
+// ---- read-only view
 
-fn summary_panel(i: &Item<'_>, s: &Snapshot) -> Html {
-    let m = &s.metadata;
-    let none = html! { span.none { "Not set" } };
+/// The metadata for casual viewing: only what is set, performers and tags
+/// linked to every other file that has them. The folder's person counts
+/// as a performer even before the metadata pass has read the file.
+fn meta_view(i: &Item<'_>) -> Html {
+    let attrs = PathAttrs::of(i.rel);
+    let empty = Metadata::default();
+    let m = i.snapshot().map_or(&empty, |s| &s.metadata);
+    let performers = attrs.performers(m);
+    let date = m.date.as_deref().filter(|d| !d.is_empty());
+    let description = m.description.as_deref().filter(|d| !d.trim().is_empty());
+    let source = m.source.as_deref().filter(|d| !d.is_empty());
+    let nothing = performers.is_empty()
+        && date.is_none()
+        && m.tags.is_empty()
+        && description.is_none()
+        && source.is_none();
     html! {
-        section.panel id="meta-summary" aria-labelledby="summary-h" {
-            h2 id="summary-h" { "Metadata" }
-            dl.kv {
-                dt { "Title" }
-                dd { @if let Some(t) = &m.title { (t) } @else { (none) } (prov_hint(s, Field::Title)) }
-                dt { "Performers" }
-                dd {
-                    @if m.performers.is_empty() { (none) } @else {
-                        ul.pills role="list" { @for p in &m.performers { li.pill { span.pilltext { (p) } } } }
+        div.metaview id="meta-view" {
+            @if !performers.is_empty() || date.is_some() || !m.tags.is_empty() || source.is_some() {
+                dl.facts {
+                    @if !performers.is_empty() {
+                        dt { "Performers" }
+                        dd {
+                            ul.pills role="list" {
+                                @for p in &performers {
+                                    li { a.pill.linkpill href=(filter_href("performer", p)) title=(format!("Everything with {p}")) { (p) } }
+                                }
+                            }
+                        }
                     }
-                    (prov_hint(s, Field::Performers))
-                }
-                dt { "Release date" }
-                dd { @if let Some(d) = &m.date { (d) } @else { (none) } (prov_hint(s, Field::Date)) }
-                dt { "Tags" }
-                dd {
-                    @if m.tags.is_empty() { (none) } @else {
-                        ul.pills role="list" { @for t in &m.tags { li.pill { span.pilltext { (t) } } } }
+                    @if let Some(d) = date {
+                        dt { "Released" } dd { (d) }
                     }
-                    (prov_hint(s, Field::Tags))
-                }
-                dt { "Description" }
-                dd.prewrap { @if let Some(d) = &m.description { (d) } @else { (none) } (prov_hint(s, Field::Description)) }
-                dt { "Source" }
-                dd.wrapany {
-                    @match &m.source {
-                        Some(u) if linkable(u) => { a.link href=(u) rel="noopener noreferrer nofollow external" { (u) } }
-                        Some(u) => { (u) }
-                        None => { (none) }
+                    @if !m.tags.is_empty() {
+                        dt { "Tags" }
+                        dd {
+                            ul.pills role="list" {
+                                @for t in &m.tags {
+                                    li { a.pill.linkpill href=(filter_href("tag", t)) { (t) } }
+                                }
+                            }
+                        }
                     }
-                    (prov_hint(s, Field::Source))
+                    @if let Some(u) = source {
+                        dt { "Source" }
+                        dd.wrapany {
+                            @if linkable(u) {
+                                a.link href=(u) rel="noopener noreferrer nofollow external" { (u) }
+                            } @else { (u) }
+                        }
+                    }
                 }
             }
-            @if let Some(c) = &s.cover {
-                h3.subhead { "Cover" }
-                div.cover-frame {
-                    img src=(cover_url("/cover", i.rel, i.etag())) alt="Cover image";
+            @if let Some(d) = description { p.description.prewrap { (d) } }
+            @match i.meta {
+                ItemMeta::Pending => {
+                    p.none data-meta="pending" { "Metadata pending. It's read in the background; reload in a moment." }
                 }
-                p.cover-info { (cover_info_line(c)) }
-            }
-            @if let Some(c) = &s.preview {
-                h3.subhead { "Animated preview" }
-                div.cover-frame {
-                    img src=(cover_url("/cover-preview", i.rel, i.etag())) alt="Animated preview";
+                ItemMeta::Unreadable(why) => {
+                    p.none data-meta="unreadable" { "This file's metadata couldn't be read: " (why) }
                 }
-                p.cover-info { (cover_info_line(c)) }
+                _ if nothing => {
+                    p.none { "No details yet." @if i.editable { " Use the pencil to add some." } }
+                }
+                _ => {}
             }
         }
     }
@@ -988,8 +1092,7 @@ fn editor_panel(i: &Item<'_>, s: &Snapshot) -> Html {
     let m = &s.metadata;
     let supports_cover = i.kind == Kind::Video;
     html! {
-        section.panel.editor id="editor" aria-labelledby="editor-h" {
-            h2 id="editor-h" { "Edit metadata" }
+        div.editor id="editor" {
             div.banner id="conflict-banner" role="alert" hidden {
                 span { "This file changed on disk. Your edits were not saved; reload to see the current version." }
                 button.btn.small type="button" id="conflict-reload" { "Reload" }
@@ -1033,8 +1136,10 @@ fn editor_panel(i: &Item<'_>, s: &Snapshot) -> Html {
 /// slot that fits them, whichever section they were dropped on.
 fn cover_editor(i: &Item<'_>, s: &Snapshot) -> Html {
     html! {
-        (cover_slot(i, CoverSlot::Still, s.cover.as_ref()))
-        (cover_slot(i, CoverSlot::Preview, s.preview.as_ref()))
+        div.covers {
+            (cover_slot(i, CoverSlot::Still, s.cover.as_ref()))
+            (cover_slot(i, CoverSlot::Preview, s.preview.as_ref()))
+        }
         p.hint {
             "Drop an image onto either section or paste one from the clipboard: a still image becomes the cover (PNG and JPEG are converted to WebP), an animated WebP the preview, kept as it is. The generated ones are made from the video itself."
         }
@@ -1263,11 +1368,17 @@ mod tests {
         assert_safe(&out);
         assert!(!out.contains("meta-form"));
         assert!(!out.contains("editor.js"));
-        assert!(out.contains("id=\"meta-summary\""));
+        assert!(out.contains("id=\"meta-view\""));
         assert!(out.contains("id=\"info-panel\""));
+        assert!(!out.contains("edit-toggle"), "no pencil without editing");
         // A non-http(s) source is never turned into a link.
         assert!(!out.contains("href=\"javascript:"));
-        assert!(out.contains("/cover/pro/S/n"));
+        // Performers and tags link to a search filtered to just them.
+        assert!(
+            out.contains(r#"href="/search?performer=P+%3Cscript%3E"#),
+            "{out}"
+        );
+        assert!(out.contains(r#"href="/search?tag=plain""#), "{out}");
     }
 
     #[test]
@@ -1349,10 +1460,15 @@ mod tests {
     #[test]
     fn the_head_shows_path_derived_performer_studios_and_collections() {
         let out = render_meta("amateur/Jane Doe/Beach/Day 2/clip.mp4", ItemMeta::Pending);
-        assert!(out.contains("<p class=\"subtitle\">Jane Doe</p>"), "{out}");
+        assert!(
+            out.contains(r#"href="/search?performer=Jane+Doe""#),
+            "{out}"
+        );
         assert!(out.contains("Collection: "));
         assert!(
-            out.contains(r#"href="/amateur/Jane%20Doe/Beach/Day%202">Day 2</a>"#),
+            out.contains(
+                r#"href="/amateur/Jane%20Doe/Beach/Day%202" title="Collection">Day 2</a>"#
+            ),
             "{out}"
         );
 
@@ -1367,10 +1483,14 @@ mod tests {
         );
         assert!(out.contains("Studio: "));
         assert!(
-            out.contains(r#"href="/pro/Big%20Studio">Big Studio</a> › <a"#),
+            out.contains(r#"title="Studio">Big Studio</a><span class="chainsep" aria-hidden="true">›</span><a"#),
             "{out}"
         );
-        assert!(out.contains(r#"href="/pro/Big%20Studio/Sub">Sub</a>"#));
+        assert!(out.contains(r#"href="/pro/Big%20Studio/Sub" title="Studio">Sub</a>"#));
+        assert!(
+            out.contains(r#"id="edit-toggle""#),
+            "the pencil opens the editor"
+        );
         // Folder-derived values never reach the editor, which edits the file.
         assert!(!out.contains("value=\"Big Studio\""));
     }

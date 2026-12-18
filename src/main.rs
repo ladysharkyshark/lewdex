@@ -2,6 +2,7 @@
 
 mod cachekey;
 mod clock;
+mod icons;
 mod index;
 mod janitor;
 mod library;
@@ -355,6 +356,7 @@ fn router(
         .route("/static/preview.js", get(preview_js))
         .route("/static/status.js", get(status_js))
         .route("/static/browse.js", get(browse_js))
+        .route("/static/header.js", get(header_js))
         .fallback(|| async { not_found() })
         .with_state(state)
         .merge(api)
@@ -580,6 +582,13 @@ async fn browse_js() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         include_str!("../static/browse.js"),
+    )
+}
+
+async fn header_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../static/header.js"),
     )
 }
 
