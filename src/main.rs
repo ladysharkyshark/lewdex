@@ -473,18 +473,18 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
     let found = blocking(move || {
         let (path, kind) = lib.media_file(&r)?;
         let stat = std::fs::metadata(&path).ok()?;
-        let parent = r.rsplit_once('/').map_or("", |(p, _)| p);
-        let siblings = lib.siblings(parent)?;
+        // Not indexed yet (just added): no neighbours to link.
+        let around = lib.neighbours(&r).unwrap_or_default();
         Some((
             path,
             kind,
             stat.len(),
             meta::model::Stamp::of(&stat),
-            siblings,
+            around,
         ))
     })
     .await;
-    let Some((path, kind, size, stamp, siblings)) = found else {
+    let Some((path, kind, size, stamp, around)) = found else {
         tracing::debug!(path = %rel, "media view unavailable");
         return not_found();
     };
@@ -509,10 +509,8 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
         Lookup::Unsupported => views::ItemMeta::Unsupported,
     };
 
-    tracing::debug!(path = %rel, ?kind, size, siblings = siblings.len(), "media view resolved");
-    let idx = siblings.iter().position(|f| f.rel == rel);
-    let prev = idx.and_then(|i| i.checked_sub(1)).map(|i| &siblings[i]);
-    let next = idx.and_then(|i| siblings.get(i + 1));
+    tracing::debug!(path = %rel, ?kind, size, "media view resolved");
+    let (prev, next) = (around.prev.as_ref(), around.next.as_ref());
     let name = rel.rsplit('/').next().unwrap_or(&rel);
 
     views::item(&views::Item {

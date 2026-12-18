@@ -178,6 +178,19 @@ mod tests {
     }
 
     #[test]
+    fn each_refused_host_is_warned_about_once() {
+        let w = Warned::default();
+        assert!(w.first("evil.example"));
+        assert!(!w.first("evil.example"));
+        assert!(w.first("other.example"));
+        // A flood of distinct names stops warning past the cap.
+        for i in 0..WARN_HOSTS {
+            w.first(&format!("h{i}.example"));
+        }
+        assert!(!w.first("late.example"));
+    }
+
+    #[test]
     fn other_names_need_the_allowlist() {
         let a = AllowedHosts::default();
         for h in [

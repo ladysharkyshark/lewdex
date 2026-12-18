@@ -84,6 +84,13 @@ struct ScanTree {
     nodes: HashMap<String, ScanNode>,
 }
 
+/// A file's neighbours in its folder, by name.
+#[derive(Debug, Default)]
+pub struct Neighbours {
+    pub prev: Option<FileEntry>,
+    pub next: Option<FileEntry>,
+}
+
 #[derive(Default)]
 struct ScanNode {
     files: Vec<ScannedFile>,
@@ -186,7 +193,24 @@ impl Catalogue {
         }
     }
 
+    /// See [`LibraryIndex::neighbours`]. Only the two entries are built, not
+    /// the whole folder's.
+    fn neighbours(&self, rel: &str) -> Option<Neighbours> {
+        let id = self.files.id_of(rel)?;
+        let node = self.nodes.get(parent_of(rel))?;
+        let at = node.by_title.iter().position(|x| *x == id)?;
+        let entry = |i: Option<usize>| {
+            i.and_then(|i| node.by_title.get(i))
+                .and_then(|id| Some(self.files.get(*id)?.entry()))
+        };
+        Some(Neighbours {
+            prev: entry(at.checked_sub(1)),
+            next: entry(at.checked_add(1)),
+        })
+    }
+
     /// Direct files of a folder, by name.
+    #[cfg(test)]
     fn files_in(&self, rel: &str) -> Option<Vec<FileEntry>> {
         let node = self.nodes.get(rel)?;
         Some(
@@ -554,9 +578,10 @@ impl LibraryIndex {
             .collect()
     }
 
-    /// Direct files of a folder, by name.
-    pub fn siblings(&self, parent: &str) -> Option<Vec<FileEntry>> {
-        self.shared.read().files_in(parent)
+    /// The files before and after `rel` in its folder, by name; `None` if
+    /// the file isn't indexed.
+    pub fn neighbours(&self, rel: &str) -> Option<Neighbours> {
+        self.shared.read().neighbours(rel)
     }
 
     /// One page of a folder's contents.

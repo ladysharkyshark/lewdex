@@ -335,9 +335,10 @@ impl Library {
         &self.index
     }
 
-    pub fn siblings(&self, rel: &str) -> Option<Vec<FileEntry>> {
+    /// The files before and after `rel` in its folder, by name.
+    pub fn neighbours(&self, rel: &str) -> Option<crate::index::Neighbours> {
         self.safe_join(rel)?;
-        self.index.siblings(rel.trim_matches('/'))
+        self.index.neighbours(rel.trim_matches('/'))
     }
 
     /// The index's background work, for the status panel.

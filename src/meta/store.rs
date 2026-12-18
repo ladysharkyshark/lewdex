@@ -356,22 +356,7 @@ fn log_edit(
     cover_new: Option<&CoverInfo>,
     (etag_old, etag_new): (&str, &str),
 ) {
-    let as_map = |m: &Metadata| match serde_json::to_value(m) {
-        Ok(serde_json::Value::Object(map)) => map,
-        _ => serde_json::Map::new(),
-    };
-    let (old, new) = (as_map(old), as_map(new));
-    let null = serde_json::Value::Null;
-    let changes: serde_json::Map<String, serde_json::Value> = old
-        .keys()
-        .chain(new.keys())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .filter_map(|k| {
-            let (o, n) = (old.get(k).unwrap_or(&null), new.get(k).unwrap_or(&null));
-            (o != n).then(|| (k.clone(), serde_json::json!({ "old": o, "new": n })))
-        })
-        .collect();
+    let changes = changes(old, new);
     let describe = |c: Option<&CoverInfo>| match c {
         Some(c) => format!(
             "{} {}x{} {} bytes{}",
@@ -390,7 +375,7 @@ fn log_edit(
     };
     tracing::info!(
         path = rel,
-        changes = %serde_json::Value::Object(changes),
+        changes = %changes,
         cover = action,
         cover_old = %describe(cover_old),
         cover_new = %describe(cover_new),
@@ -398,6 +383,26 @@ fn log_edit(
         etag_new,
         "metadata edited"
     );
+}
+
+/// `{"field": {"old": .., "new": ..}}` for every field that differs.
+fn changes(old: &Metadata, new: &Metadata) -> serde_json::Value {
+    let as_map = |m: &Metadata| match serde_json::to_value(m) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    let (old, new) = (as_map(old), as_map(new));
+    let null = serde_json::Value::Null;
+    old.keys()
+        .chain(new.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|k| {
+            let (o, n) = (old.get(k).unwrap_or(&null), new.get(k).unwrap_or(&null));
+            (o != n).then(|| (k.clone(), serde_json::json!({ "old": o, "new": n })))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 /// What [`MetaStore::edit`] did.
@@ -473,6 +478,31 @@ mod tests {
         assert_ne!(a, b);
         assert!(valid_token(&a));
         assert!(!valid_token("../../etc/passwd"));
+    }
+
+    #[test]
+    fn the_edit_log_has_old_and_new_values_of_changed_fields_only() {
+        let old = Metadata {
+            title: Some("Old".into()),
+            tags: vec!["a".into(), "b".into()],
+            description: Some("same".into()),
+            ..Metadata::default()
+        };
+        let new = Metadata {
+            title: None,
+            tags: vec!["a".into()],
+            source: Some("https://example.com/x".into()),
+            ..old.clone()
+        };
+        assert_eq!(
+            changes(&old, &new),
+            serde_json::json!({
+                "title": { "old": "Old", "new": null },
+                "tags": { "old": ["a", "b"], "new": ["a"] },
+                "source": { "old": null, "new": "https://example.com/x" },
+            })
+        );
+        assert_eq!(changes(&old, &old), serde_json::json!({}));
     }
 
     #[test]
