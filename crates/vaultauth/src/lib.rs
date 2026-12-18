@@ -1,0 +1,246 @@
+//! Accounts, password login and sessions, kept apart from the rest of
+//! PornVault so the whole thing can be swapped for single sign-on later.
+//!
+//! The app sees three things:
+//!
+//! * [`Auth::routes`] (`/login`, `/logout`, `/setup/{token}`, `/account`,
+//!   `/admin/users`) and [`Auth::wrap`], the layers that put an
+//!   [`Identity`] (and a [`Client`]) into every request's extensions;
+//!   [`Auth::apply`] does both;
+//! * [`Identity`], also an extractor: `Stranger`, `Guest { pass }` or
+//!   `User { id, admin }`;
+//! * [`Auth::users`], for asking whether an account still exists and what
+//!   it is called.
+//!
+//! What it is built on: `tower-sessions` (cookie and in-memory session
+//! store), `axum-login` (sessions tied to accounts, ID rotation at login,
+//! sessions ended when the account's session key changes) and
+//! `password-auth` (Argon2id). Accounts live in `STATE_DIR/auth/users.json`
+//! (see [`users`]); sessions are in memory and end with the server (#50).
+//!
+//! The crate does not decide what anybody may see: that is the app's job,
+//! from the [`Identity`]. It only refuses its own admin pages to non-admins.
+
+#![forbid(unsafe_code)]
+
+mod config;
+mod identity;
+mod pages;
+mod routes;
+mod secret;
+mod sessions;
+mod throttle;
+pub mod users;
+
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Router,
+    extract::{ConnectInfo, Request, State},
+    middleware::{self, Next},
+    response::Response,
+};
+use axum_login::{AuthManagerLayerBuilder, AuthSession};
+use maud::Html;
+use statedir::StateDir;
+use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer, cookie::SameSite};
+
+pub use config::{Config, PasswordLogin, parse_duration};
+pub use identity::{Client, Identity, PassId, UserId};
+pub use routes::same_origin;
+pub use users::{Account, Role, Users};
+
+/// Name of the session cookie.
+pub const COOKIE: &str = "pornvault_session";
+
+/// Renders a page: a title and the body. The app passes its own, so these
+/// pages share its header and stylesheet.
+pub type PageFn = Arc<dyn Fn(&str, Html) -> Html + Send + Sync>;
+
+/// The auth service. Cheap to clone.
+#[derive(Clone)]
+pub struct Auth {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    config: Config,
+    users: Users,
+    logins: Arc<sessions::Logins>,
+    throttle: throttle::Throttle,
+    /// The first-admin link's secret, while there are no accounts.
+    bootstrap: Mutex<Option<String>>,
+    page: PageFn,
+    /// A hash to verify against when the username is unknown, so a wrong
+    /// name takes as long as a wrong password.
+    dummy_hash: String,
+    /// Session data. Owned here, not by the layer, so every router built
+    /// from this service shares the sessions.
+    store: MemoryStore,
+    /// Called with each removed account, after the removal is saved.
+    on_removed: Mutex<Vec<RemovedHook>>,
+}
+
+/// See [`Auth::on_account_removed`].
+pub type RemovedHook = Arc<dyn Fn(&UserId) + Send + Sync>;
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Auth")
+            .field("config", &self.inner.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Auth {
+    /// Opens the account store in `state/auth`. With no accounts yet, a
+    /// one-time first-admin link is logged; it only works from this machine
+    /// (see [`Client::local`]).
+    pub fn open(state: &StateDir, config: Config, page: PageFn) -> std::io::Result<Auth> {
+        let dir = state.subdir("auth")?;
+        let users = Users::open(dir, Arc::clone(&config.now))?;
+        // The caller shows the link ([`Auth::bootstrap_token`]): it knows
+        // the address and where its logs go.
+        let bootstrap = users.is_empty().then(secret::token);
+        tracing::info!(
+            password_login = ?config.password_login,
+            session_ttl_s = config.session_ttl.as_secs(),
+            setup_link_ttl_s = config.setup_link_ttl.as_secs(),
+            accounts = users.list().len(),
+            "authentication ready"
+        );
+        Ok(Auth {
+            inner: Arc::new(Inner {
+                users,
+                logins: Arc::default(),
+                throttle: throttle::Throttle::default(),
+                bootstrap: Mutex::new(bootstrap),
+                page,
+                dummy_hash: password_auth::generate_hash(secret::token()),
+                on_removed: Mutex::default(),
+                store: MemoryStore::default(),
+                config,
+            }),
+        })
+    }
+
+    /// The account store.
+    pub fn users(&self) -> &Users {
+        &self.inner.users
+    }
+
+    /// Runs `hook` whenever an account is removed, after the removal is
+    /// saved, so whatever is stored for that user can go with it. It runs on
+    /// a blocking thread: it may touch the disk.
+    pub fn on_account_removed(&self, hook: impl Fn(&UserId) + Send + Sync + 'static) {
+        self.inner
+            .on_removed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::new(hook));
+    }
+
+    /// Runs the removal hooks for `id`. Blocking.
+    fn removed(&self, id: &UserId) {
+        let hooks = self
+            .inner
+            .on_removed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for hook in hooks {
+            hook(id);
+        }
+    }
+
+    /// The first-admin link's token, while there are no accounts. For
+    /// tests and for printing it somewhere other than the log.
+    pub fn bootstrap_token(&self) -> Option<String> {
+        self.inner
+            .bootstrap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// `app` plus [`Auth::routes`], wrapped by [`Auth::wrap`].
+    pub fn apply(&self, app: Router) -> Router {
+        self.wrap(app.merge(self.routes()))
+    }
+
+    /// This crate's routes: `/login`, `/logout`, `/setup/{token}`,
+    /// `/account` and `/admin/users`. Their forms check `Origin`
+    /// themselves; strangers must be able to reach `/login` and `/setup`.
+    pub fn routes(&self) -> Router {
+        routes::router(self.clone())
+    }
+
+    /// Wraps `app` in the layers that give every request a [`Client`] and
+    /// an [`Identity`] (as request extensions). The app's own access guard
+    /// goes inside (it reads the identity); anything that sets [`Client`]
+    /// from trusted proxies goes outside.
+    pub fn wrap(&self, app: Router) -> Router {
+        let session_layer = SessionManagerLayer::new(self.inner.store.clone())
+            .with_name(COOKIE)
+            .with_http_only(true)
+            .with_same_site(SameSite::Lax)
+            .with_secure(self.inner.config.secure_cookie)
+            .with_path("/")
+            .with_always_save(true)
+            .with_expiry(Expiry::OnInactivity(
+                time::Duration::try_from(self.inner.config.session_ttl)
+                    .unwrap_or(time::Duration::days(30)),
+            ));
+        let backend = sessions::Backend {
+            users: self.inner.users.clone(),
+            logins: Arc::clone(&self.inner.logins),
+            now: Arc::clone(&self.inner.config.now),
+        };
+        app.layer(middleware::from_fn_with_state(self.clone(), identify))
+            .layer(AuthManagerLayerBuilder::new(backend, session_layer).build())
+    }
+
+    fn now(&self) -> std::time::SystemTime {
+        (self.inner.config.now)()
+    }
+}
+
+/// Test support (feature `test-support`, for the app's dev-dependency
+/// only): a request carrying this extension gets this identity instead of
+/// the one its session would give. Nothing outside the process can add an
+/// extension, and release builds don't have the type.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug)]
+pub struct AssumeIdentity(pub Identity);
+
+/// Fills in [`Client`] (unless an outer layer did) and [`Identity`].
+async fn identify(State(_auth): State<Auth>, mut req: Request, next: Next) -> Response {
+    if req.extensions().get::<Client>().is_none() {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip());
+        let client = Client::from_peer(peer, req.headers());
+        req.extensions_mut().insert(client);
+    }
+    #[cfg(feature = "test-support")]
+    if let Some(AssumeIdentity(identity)) = req.extensions().get::<AssumeIdentity>().cloned() {
+        req.extensions_mut().insert(identity);
+        return next.run(req).await;
+    }
+    let identity = match req.extensions().get::<AuthSession<sessions::Backend>>() {
+        Some(session) => match session.user().await {
+            Some(user) => Identity::User {
+                id: user.account.id.clone(),
+                admin: user.account.is_admin(),
+            },
+            None => Identity::Stranger,
+        },
+        None => Identity::Stranger,
+    };
+    req.extensions_mut().insert(identity);
+    next.run(req).await
+}

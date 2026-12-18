@@ -344,3 +344,32 @@ button.btn.secondary { border: 1px solid var(--border); }
   .kv { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .kv dd { margin-bottom: .55rem; }
 }
+
+/* accounts: header links, login, setup, account and admin pages */
+.top nav.account { align-items: center; gap: .9rem; }
+form.logout { display: inline; margin: 0; }
+form.logout button {
+  background: none; border: 0; padding: 0; font: inherit; color: var(--muted); cursor: pointer;
+}
+form.logout button:hover, form.logout button:focus-visible { color: var(--text); }
+.auth { max-width: 34rem; }
+.auth form { display: grid; gap: .8rem; margin: 1rem 0; }
+.auth label { display: grid; gap: .3rem; color: var(--muted); }
+.auth input, .auth select {
+  font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--border);
+  border-radius: 8px; padding: .5rem .7rem;
+}
+.auth input:focus-visible, .auth select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.auth button {
+  justify-self: start; font: inherit; font-weight: 600; cursor: pointer; border: 0; border-radius: 8px;
+  padding: .5rem 1rem; background: var(--accent); color: var(--accent-ink);
+}
+.auth-error { color: var(--accent); font-weight: 600; }
+.auth-notice { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: .7rem 1rem; }
+.auth-notice .setup-link { display: block; margin-top: .4rem; word-break: break-all; font-family: monospace; }
+.auth.account, .auth.admin-users { max-width: 56rem; }
+.auth table { border-collapse: collapse; width: 100%; margin: .5rem 0 1rem; }
+.auth th, .auth td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.auth td form { display: inline-block; margin: 0 .3rem 0 0; }
+.auth td.row-actions { white-space: nowrap; }
+.auth td button { padding: .3rem .7rem; font-weight: 500; background: var(--panel2); color: var(--text); border: 1px solid var(--border); }

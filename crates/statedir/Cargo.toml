@@ -1,0 +1,14 @@
+[package]
+name = "statedir"
+version = "0.1.0"
+description = "A private directory for state that must last: 0700 directories, atomic 0600 writes, one process at a time"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tempfile = "3.27.0"
+tracing = "0.1.44"
+
+[lints]
+workspace = true

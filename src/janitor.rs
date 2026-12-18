@@ -245,6 +245,35 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_never_touches_the_state_dir() {
+        let c = caches(&["pro/S/here.mp4"]);
+        let left = add_orphans(&c);
+        // Beside the cache, where the default `./state` sits next to `./cache`.
+        let state = statedir::StateDir::open(c.cache.with_file_name("state")).unwrap();
+        let auth = state.subdir("auth").unwrap();
+        auth.write("users.json", b"[]").unwrap();
+        state.write("sections.json", b"{}").unwrap();
+        // Old enough to be pruned, were it a cache entry.
+        fs::File::options()
+            .write(true)
+            .open(auth.path().join("users.json"))
+            .unwrap()
+            .set_modified(SystemTime::now() - ORPHAN_GRACE * 10)
+            .unwrap();
+
+        run(&c.lib, &c.thumbs, &c.meta);
+        assert_eq!(left(), [false; 3], "the pass did run");
+        assert_eq!(
+            auth.read("users.json").unwrap().as_deref(),
+            Some(&b"[]"[..])
+        );
+        assert_eq!(
+            state.read("sections.json").unwrap().as_deref(),
+            Some(&b"{}"[..])
+        );
+    }
+
+    #[test]
     fn missing_directories_are_not_an_error() {
         let tmp = crate::testutil::scratch();
         assert_eq!(

@@ -50,6 +50,7 @@ impl RecordSource for LiveSource {
         let meta = r.meta.snapshot().map(|s| &s.metadata);
         Some(SearchDoc {
             kind: r.kind,
+            section: crate::sections::section_of(&r.rel).unwrap_or(""),
             filename: r.name(),
             title: meta.and_then(|m| m.title.as_deref()),
             performers: match meta {

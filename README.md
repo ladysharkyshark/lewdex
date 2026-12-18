@@ -28,12 +28,17 @@ cargo run --release
 |--------------|------------------|------------------------------------------|
 | `MEDIA_ROOT` | `./media`        | Library root (`pro/` and `amateur/` are created if missing) |
 | `CACHE_DIR`  | `./cache`        | Thumbnails live in `<CACHE_DIR>/thumbs`, metadata snapshots in `<CACHE_DIR>/meta`; both are pruned hourly to what the library still holds |
+| `STATE_DIR`  | `./state`        | What can't be rebuilt from the media (accounts, guest passes, section visibility, ratings). Created with mode `0700`, files `0600`, written atomically; locked while the server runs. Must not be inside `CACHE_DIR` or `MEDIA_ROOT` (or contain them): the server refuses to start. Back it up |
 | `BIND`       | `127.0.0.1:3000` | Listen address                           |
 | `ALLOWED_HOSTS` | (none)        | Comma-separated host names the server answers to, besides IP addresses and `localhost` (e.g. `vault.home.arpa`) |
 | `THUMB_SIZE` | `480`             | Still thumbnails, in pixels: photos and covers fit within a square this size (never upscaled), frames from videos are this wide. 16 to 4096 |
 | `PREVIEW_SIZE` | `480x300`       | Animated video previews, `WIDTHxHEIGHT` (both even, 16 to 4096); a bare width gives the grid's 16:10. Frames are scaled to fill and centre-cropped. A preview embedded in a file is served as it is |
 | `EMBEDDED_THUMBS` | `1`         | Use cover art embedded in videos as the thumbnail; `0`/`false`/`no`/`off` always generates a frame |
-| `EDITING`    | `auto`           | `on`, `off`, or `auto` (on only for a loopback `BIND`): whether metadata edits are accepted |
+| `EDITING`    | `on`             | `off` turns metadata editing off for everyone; when on, only admins edit |
+| `SESSION_TTL` | `30d`           | A login ends after this long without a request (`90m`, `48h`, `30d`, or seconds) |
+| `SETUP_LINK_TTL` | `48h`        | How long a one-time setup link (new account or password reset) works |
+| `PASSWORD_LOGIN` | `all`        | Who may log in with a password: `all`, `admins` or `off` |
+| `NEW_SECTION_VISIBILITY` | `admins` | Who may see a section the first time the server sees it: `guests`, `users` or `admins` |
 | `REFLINK`    | `1`              | Try a reflink (instant copy-on-write clone) when staging an edit; `0`/`false`/`no`/`off` always copies |
 | `SIDECAR_STILLS` | `1`          | Treat an image with a video's file name (`clip.jpg` beside `clip.mp4`) as that video's still, hidden from the library; `0`/`false`/`no`/`off` lists it as a photo |
 
@@ -41,16 +46,13 @@ Changing `THUMB_SIZE` or `PREVIEW_SIZE` makes new thumbnails as they are next
 viewed (or all at once with "Generate all thumbnails" in the status panel); the
 old ones are shown until then, and the hourly cache cleanup removes them.
 
-Logging uses `RUST_LOG` (default: `pornvault=info`). For detailed diagnostics,
+Logging uses `RUST_LOG` (default: `pornvault=info,vaultauth=info,statedir=info`). For detailed diagnostics,
 run `RUST_LOG=pornvault=debug cargo run`; use `pornvault=trace` for cache hits,
 or `pornvault=warn` for warnings and errors only. You can add crate-specific
 directives, e.g. `RUST_LOG=pornvault=debug,tower_http=warn`.
 Debug logs may include local media paths and filenames; keep logs private.
 
-It binds to localhost by default. There is **no authentication yet**; put it
-behind a reverse proxy with auth before exposing it. Metadata editing (below) is
-therefore only enabled automatically on loopback addresses: set `EDITING=on|off|auto`
-(default `auto`) to override.
+It binds to localhost by default.
 
 Requests for any host name other than an IP address, `localhost`, `*.localhost`
 or a name in `ALLOWED_HOSTS` are refused with 421. That stops DNS rebinding: a
@@ -59,6 +61,51 @@ browser. If you reach the server by a name (a LAN hostname, a reverse proxy
 that passes `Host` through), list that name in `ALLOWED_HOSTS`. Every response
 also carries `X-Content-Type-Options: nosniff` and
 `Content-Security-Policy: frame-ancestors 'none'` (no framing by other sites).
+
+## Accounts
+
+Everything but the login page needs a login. Accounts are made by an admin;
+there is no sign-up. Two roles: **admins** edit metadata, run background tasks
+and manage accounts; **users** browse and watch.
+
+* **First admin.** With no accounts, the server logs a one-time link,
+  `/setup/<token>`. Open it on the server's own machine (a request from
+  loopback with no `X-Forwarded-For`/`Forwarded`/`X-Real-IP`, so not through a
+  reverse proxy) and choose a username and password. The link is new on every
+  start and stops working once an account exists.
+* **More accounts** (`/admin/users`): an admin picks a username and a role and
+  gets a one-time setup link (valid for `SETUP_LINK_TTL`) to send to the
+  person, who chooses their own password. "New setup link" does the same for a
+  forgotten password; the old password works until the link is used. Admins
+  can also promote, demote and remove accounts; the last admin can't be
+  removed or demoted.
+* **Your account** (`/account`): every session with its device ("Firefox on
+  Linux"), when it logged in and when it was last seen, each with a log-out
+  button, plus "Log out everywhere" and a password change (which logs out the
+  other sessions).
+
+**Sections.** Each top-level section (`pro`, `amateur`) is visible to
+`guests` (guest passes and accounts), `users` (accounts) or `admins`, set at
+`/admin/sections` and kept in `STATE_DIR/sections.json`. A section the server
+sees for the first time gets `NEW_SECTION_VISIBILITY` (default `admins`), so on
+a fresh install, or after upgrading, only admins see anything until a section
+is opened up. Anything in a section someone may not see answers 404, never 403,
+and is left out of every listing: the home page, the header, search results,
+facet counts and the performer list.
+
+Passwords are hashed with Argon2id (`password-auth`). Failed logins are
+slowed down per account and per client address (no delay for the first
+three, then 1 s, doubling, up to 15 minutes; never a lockout), and an
+unknown username looks exactly like a wrong password. The session cookie is
+`HttpOnly`, `SameSite=Lax` and `Secure` (browsers still accept it on
+`http://localhost`), its ID changes at every login, and sessions live in
+memory: restarting the server logs everyone out.
+
+`STATE_DIR/auth/users.json` holds, per account, a random ID, the username,
+the role, the password hash and a session key (changing it ends all of the
+account's sessions). Setup links are stored only as SHA-256 hashes. No email
+or other personal data is kept, and per-user data elsewhere is keyed by the
+random ID only.
 
 ## Routes
 
@@ -71,10 +118,15 @@ also carries `X-Content-Type-Options: nosniff` and
 | `/file/<path>`             | Inline file (HTTP Range, so video seeks)                  |
 | `/download/<path>`         | Same file with `Content-Disposition: attachment`          |
 | `/thumb/<path>`            | 480px JPEG thumbnail, generated on first request and cached |
+| `/login`, `/logout`        | Log in (the only page a stranger sees; everything else redirects here, `/api` answers 401) and out |
+| `/setup/<token>`           | One-time link: choose a password (or create the first admin) |
+| `/account`                 | Your sessions and password                                |
+| `/admin/users`             | Accounts (admins only; 404 for everyone else)             |
+| `/admin/sections`          | Who may see each section (admins only)                    |
 
 ## Background tasks
 
-Where editing is allowed (the `EDITING` rule, until there are users), the header
+For admins, the header
 has an icon top right that spins while background work runs and opens a list of
 every task: the library scan (initial scan, updates after file changes, hourly
 reconciliation), the file watcher, the thumbnail queue (active, queued, failed)
@@ -183,4 +235,4 @@ mtime) when the library first sees it, and edits keep it.
 
 ## Not in the MVP
 
-Auth/age gate.
+Age gate.

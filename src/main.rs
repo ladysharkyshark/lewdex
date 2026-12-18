@@ -7,6 +7,7 @@ mod janitor;
 mod library;
 mod meta;
 mod search;
+mod sections;
 mod security;
 mod server;
 mod slots;
@@ -34,7 +35,7 @@ use std::{
 };
 
 use axum::{
-    Router,
+    Extension, Router,
     body::Body,
     extract::{Path, RawQuery, Request, State},
     http::{HeaderValue, StatusCode, header},
@@ -62,6 +63,9 @@ use tasks::{
 };
 use thumbs::{Thumbs, Variant};
 
+/// `RUST_LOG` when unset: this app and its own crates.
+const DEFAULT_LOG: &str = "pornvault=info,vaultauth=info,statedir=info";
+
 /// How often the status panel's event stream looks for changes.
 const STATUS_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -77,19 +81,24 @@ struct AppState {
     hosts: security::AllowedHosts,
     /// "Generate all thumbnails" in the status panel.
     backfill: Arc<tasks::thumbs::BackfillTask>,
+    /// Accounts, login and sessions.
+    auth: vaultauth::Auth,
+    /// Who may see each section.
+    sections: Arc<sections::Sections>,
 }
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("pornvault=info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG)),
         )
         .init();
     log_panics();
 
     let media_root = env_path("MEDIA_ROOT", "media");
     let cache_dir = env_path("CACHE_DIR", "cache");
+    let state_path = env_path("STATE_DIR", "state");
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
     let embedded = env_bool("EMBEDDED_THUMBS", true);
     let rules = ScanRules {
@@ -101,7 +110,7 @@ async fn main() -> std::io::Result<()> {
         meta::stage::Stager::copy_only()
     };
 
-    tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), embedded_thumbs = embedded, sidecar_stills = rules.video_stills, "starting PornVault");
+    tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), state_dir = %state_path.display(), embedded_thumbs = embedded, sidecar_stills = rules.video_stills, "starting PornVault");
     thumbs::log_tools();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     // The metadata store loads before the library's first scan, so date
@@ -113,11 +122,27 @@ async fn main() -> std::io::Result<()> {
         media_root.join(AMATEUR),
     ]);
     let lib = Arc::new(Library::with_metadata(
-        media_root,
+        media_root.clone(),
         &clock,
         meta.cache(),
         rules,
     )?);
+    // Held for the whole run: its lock stops a second server from using the
+    // same directory. Opened once the cache and media directories exist, so
+    // the overlap check sees them.
+    let state_dir = open_state_dir(&state_path, &[&cache_dir, &media_root])?;
+    let auth = vaultauth::Auth::open(
+        &state_dir,
+        vaultauth::Config::from_env(),
+        Arc::new(views::page),
+    )
+    .inspect_err(|error| tracing::error!(%error, "cannot open the account store"))?;
+    let sections = sections::Sections::open(
+        state_dir.clone(),
+        sections::Sections::default_from_env(),
+        &[PRO, AMATEUR],
+    )
+    .inspect_err(|error| tracing::error!(%error, "cannot open the section settings"))?;
     let listing = Arc::clone(&lib);
     let files: FileList = Arc::new(move || {
         listing
@@ -148,17 +173,22 @@ async fn main() -> std::io::Result<()> {
         thumbs,
         meta,
         metadata,
-        policy: Policy::from_env(&bind),
+        policy: Policy::from_env(),
         hosts: security::AllowedHosts::from_env(),
+        auth,
+        sections,
     };
     let search = Arc::new(search::live::SearchService::new(Arc::clone(&clock)));
     search.follow(&state.lib)?;
     let registry = Arc::new(task_registry(&state, &search));
     tokio::spawn(Arc::clone(&registry).publish_while_watched(STATUS_POLL));
-    tracing::info!(editing = state.policy.editing, "metadata editing");
-    views::enable_status_panel(meta::auth::Principal::Anonymous.can_manage_tasks(&state.policy));
+    tracing::info!(
+        editing = state.policy.editing,
+        "metadata editing (admins only)"
+    );
     tokio::spawn(prune_caches(state.clone()));
     let meta_for_shutdown = Arc::clone(&state.meta);
+    let state_auth = state.auth.clone();
     let app = router(state, registry, search);
 
     let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
@@ -166,6 +196,13 @@ async fn main() -> std::io::Result<()> {
         e
     })?;
     tracing::info!("listening on http://{bind}");
+    if let Some(token) = state_auth.bootstrap_token() {
+        // Logged at `error` so no RUST_LOG setting short of `off` hides it.
+        tracing::error!(
+            "no accounts yet: to create the first admin, open http://{}/setup/{token} on this machine (not through a proxy)",
+            local_address(&bind)
+        );
+    }
     server::serve(listener, app, server::signal(), server::Limits::default()).await;
     // Whatever the background pass read since its last write.
     let store = Arc::clone(&meta_for_shutdown);
@@ -176,6 +213,15 @@ async fn main() -> std::io::Result<()> {
     }
     tracing::info!("stopped");
     Ok(())
+}
+
+/// `BIND` as a browser on this machine would reach it: a wildcard address
+/// becomes `localhost`.
+fn local_address(bind: &str) -> String {
+    match bind.parse::<std::net::SocketAddr>() {
+        Ok(a) if a.ip().is_unspecified() => format!("localhost:{}", a.port()),
+        _ => bind.to_owned(),
+    }
 }
 
 /// Also sends every panic, on any thread, through tracing. The hook that was
@@ -228,12 +274,15 @@ fn router(
         policy: state.policy.clone(),
         thumbs: Arc::clone(&state.thumbs),
     });
-    let status_api = tasks::api::router(tasks::api::TasksState {
-        registry,
-        policy: state.policy.clone(),
-    });
+    let status_api = tasks::api::router(tasks::api::TasksState { registry });
     let hosts = state.hosts.clone();
-    Router::new()
+    let auth = state.auth.clone();
+    let guard = meta::auth::Guard {
+        users: auth.users().clone(),
+        sections: Arc::clone(&state.sections),
+    };
+    let section_admin = sections::router(Arc::clone(&state.sections));
+    let app = Router::new()
         .route("/", get(home))
         .route("/static/style.css", get(css))
         .route("/pro", get(pro_root))
@@ -254,6 +303,12 @@ fn router(
         .merge(api)
         .merge(status_api)
         .merge(search::http::router(search))
+        .merge(auth.routes())
+        .merge(section_admin)
+        // Every route, the login pages included, is behind the guard; the
+        // guard reads the identity, so the auth layers wrap it.
+        .layer(middleware::from_fn_with_state(guard, meta::auth::guard));
+    auth.wrap(app)
         .layer(middleware::from_fn_with_state(hosts, security::host_guard))
         .layer(middleware::from_fn(security::response_headers))
         // A handler that panics answers 500 instead of dropping the
@@ -313,6 +368,36 @@ async fn prune_caches(app: AppState) {
     }
 }
 
+/// Opens `STATE_DIR`, refusing one that is, contains or sits inside any of
+/// `others` (`CACHE_DIR`, `MEDIA_ROOT`): the janitor deletes whatever in the
+/// cache isn't derived from the library, and the library scans what is under
+/// the media root.
+fn open_state_dir(path: &FsPath, others: &[&FsPath]) -> std::io::Result<statedir::StateDir> {
+    let state = statedir::StateDir::open(path).inspect_err(|error| {
+        tracing::error!(path = %path.display(), %error, "cannot open STATE_DIR");
+    })?;
+    let own = std::fs::canonicalize(path)?;
+    for other in others {
+        // Not created yet: it can't contain anything.
+        let Ok(other) = std::fs::canonicalize(other) else {
+            continue;
+        };
+        if own.starts_with(&other) || other.starts_with(&own) {
+            let message = format!(
+                "STATE_DIR {} overlaps {}; it must be a directory of its own",
+                own.display(),
+                other.display()
+            );
+            tracing::error!("{message}");
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                message,
+            ));
+        }
+    }
+    Ok(state)
+}
+
 /// A positive count from the environment; unset or unparsable gives `default`.
 fn env_count(var: &str, default: usize) -> usize {
     match std::env::var(var) {
@@ -352,10 +437,15 @@ fn not_found() -> Response {
 
 // ---------------------------------------------------------------- pages
 
-async fn home(State(app): State<AppState>) -> Response {
+async fn home(
+    State(app): State<AppState>,
+    Extension(who): Extension<meta::auth::Principal>,
+) -> Response {
     let lib = Arc::clone(&app.lib);
     let (pro, amateur) = blocking(move || (lib.stats(PRO), lib.stats(AMATEUR))).await;
-    views::home(&pro, &amateur).into_response()
+    let pro = who.can_view(PRO).then_some(&pro);
+    let amateur = who.can_view(AMATEUR).then_some(&amateur);
+    views::home(pro, amateur).into_response()
 }
 
 async fn css() -> impl IntoResponse {
@@ -485,7 +575,11 @@ async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
     }
 }
 
-async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response {
+async fn view(
+    State(app): State<AppState>,
+    Extension(who): Extension<meta::auth::Principal>,
+    Path(rel): Path<String>,
+) -> Response {
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
     let found = blocking(move || {
@@ -538,7 +632,7 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
         size,
         prev,
         next,
-        editable: app.policy.editing && matches!(looked_up, Lookup::Ready(..)),
+        editable: who.can_edit(&app.policy, &rel) && matches!(looked_up, Lookup::Ready(..)),
         sidecar: kind == Kind::Video && app.lib.index().still_of(&rel).is_some(),
         meta: item_meta,
     })
@@ -689,6 +783,53 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
         HeaderValue::from_static("private, max-age=0, stale-while-revalidate=604800"),
     );
     resp
+}
+
+#[cfg(test)]
+mod local_address_tests {
+    #[test]
+    fn wildcards_become_localhost() {
+        assert_eq!(super::local_address("0.0.0.0:3000"), "localhost:3000");
+        assert_eq!(super::local_address("[::]:80"), "localhost:80");
+        assert_eq!(super::local_address("127.0.0.1:3000"), "127.0.0.1:3000");
+        assert_eq!(super::local_address("vault:3000"), "vault:3000");
+    }
+}
+
+#[cfg(test)]
+mod state_dir_tests {
+    use super::open_state_dir;
+
+    #[test]
+    fn state_dir_must_not_overlap_the_cache_or_the_media() {
+        let tmp = crate::testutil::scratch();
+        let (cache, media) = (tmp.path().join("cache"), tmp.path().join("media"));
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&media).unwrap();
+        let others = [cache.as_path(), media.as_path()];
+        for bad in [
+            cache.join("state"),
+            cache.join("thumbs/state"),
+            media.join("pro/state"),
+            cache.clone(),
+        ] {
+            let err = open_state_dir(&bad, &others).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{}",
+                bad.display()
+            );
+        }
+        // A STATE_DIR around the cache would put the cache inside it.
+        let err = open_state_dir(tmp.path(), &others).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let state = open_state_dir(&tmp.path().join("state"), &others).unwrap();
+        state.write("ok", b"1").unwrap();
+        // A second server on the same STATE_DIR is refused.
+        assert!(open_state_dir(&tmp.path().join("state"), &others).is_err());
+    }
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@ use crate::testutil::have_ffmpeg;
 use super::{AppState, Library, MetaStore, Policy, Thumbs, router, task_registry, views};
 use crate::security::AllowedHosts;
 
+mod access;
 mod api;
 mod files;
 mod guards;
@@ -35,6 +36,10 @@ struct TestApp {
     state: AppState,
     registry: Arc<TaskRegistry>,
     search: Arc<SearchService>,
+    /// Who every request comes from, unless it carries its own
+    /// `AssumeIdentity`. An admin by default; `None` sends requests as they
+    /// are, so their session cookie decides.
+    identity: Option<vaultauth::Identity>,
 }
 
 fn write(root: &Path, rel: &str, len: usize) {
@@ -74,6 +79,7 @@ fn app(files: &[(String, usize)]) -> TestApp {
     );
     lib.follow_metadata(&metadata).unwrap();
     let thumbs = Arc::new(Thumbs::new(cache.join("thumbs"), false).unwrap());
+    let state_dir = statedir::StateDir::open(dir.path().join("state")).unwrap();
     let state = AppState {
         backfill: crate::thumb_jobs::backfill(Arc::clone(&clock), &lib, &meta, &thumbs),
         lib,
@@ -82,6 +88,19 @@ fn app(files: &[(String, usize)]) -> TestApp {
         metadata,
         policy: Policy { editing: false },
         hosts: AllowedHosts::parse("vault.example"),
+        auth: vaultauth::Auth::open(
+            &state_dir,
+            vaultauth::Config::default(),
+            Arc::new(views::page),
+        )
+        .unwrap(),
+        // As a fresh install: new sections are for admins only.
+        sections: crate::sections::Sections::open(
+            state_dir,
+            crate::sections::Visibility::Admins,
+            &[crate::library::PRO, crate::library::AMATEUR],
+        )
+        .unwrap(),
     };
     let search = Arc::new(SearchService::new(clock));
     search.follow(&state.lib).unwrap();
@@ -92,11 +111,21 @@ fn app(files: &[(String, usize)]) -> TestApp {
         state,
         registry,
         search,
+        identity: Some(crate::testutil::member(true)),
     }
 }
 
 /// Sends `req` through the whole router, security layers included.
-async fn call(app: &TestApp, req: Request<Body>) -> axum::response::Response {
+async fn call(app: &TestApp, mut req: Request<Body>) -> axum::response::Response {
+    if let Some(identity) = &app.identity
+        && req
+            .extensions()
+            .get::<vaultauth::AssumeIdentity>()
+            .is_none()
+    {
+        req.extensions_mut()
+            .insert(vaultauth::AssumeIdentity(identity.clone()));
+    }
     router(
         app.state.clone(),
         Arc::clone(&app.registry),

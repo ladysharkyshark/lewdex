@@ -105,6 +105,10 @@ pub struct Filters {
     pub to: Option<u32>,
     /// Facet values as shown; matched after folding.
     pub facets: Vec<(Facet, String)>,
+    /// The sections the searcher may see; `None` for all. Not a filter the
+    /// panel sets, so it doesn't count for [`Filters::is_empty`]: it only
+    /// narrows what the others find.
+    pub sections: Option<Vec<String>>,
 }
 
 impl Filters {
@@ -117,6 +121,13 @@ impl Filters {
 
     pub fn is_empty(&self) -> bool {
         self.kind.is_none() && self.from.is_none() && self.to.is_none() && self.facets.is_empty()
+    }
+
+    /// Whether a file in `section` may be shown.
+    fn section_ok(&self, section: &str) -> bool {
+        self.sections
+            .as_ref()
+            .is_none_or(|s| s.iter().any(|v| v == section))
     }
 
     fn dates_set(&self) -> bool {
@@ -166,6 +177,7 @@ pub struct FacetCount {
 struct DocEntry {
     terms: Vec<TermId>,
     kind: Kind,
+    section: Box<str>,
     date: Option<(u32, u32)>,
     facets: Vec<(Facet, Box<str>)>,
 }
@@ -275,6 +287,7 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
             DocEntry {
                 terms,
                 kind: doc.kind,
+                section: doc.section.into(),
                 date: doc.date.and_then(date_period),
                 facets,
             },
@@ -436,7 +449,9 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
         let passes = |id: &Id| -> bool {
             allowed.as_ref().is_none_or(|a| a.contains(id))
                 && self.docs.get(id).is_some_and(|e| {
-                    filters.kind.is_none_or(|k| e.kind == k) && filters.date_ok(e.date)
+                    filters.kind.is_none_or(|k| e.kind == k)
+                        && filters.date_ok(e.date)
+                        && filters.section_ok(&e.section)
                 })
         };
 
@@ -642,15 +657,24 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
         }
     }
 
-    /// Every value of one facet in the library, most common first (ties
-    /// alphabetical), for clients that match on their own.
-    pub fn facet_values(&self, facet: Facet) -> Vec<FacetCount> {
+    /// Every value of one facet in the library (in the `sections` given,
+    /// `None` for all), most common first (ties alphabetical), for clients
+    /// that match on their own.
+    pub fn facet_values(&self, facet: Facet, sections: Option<&[String]>) -> Vec<FacetCount> {
+        let visible = |id: &Id| {
+            sections.is_none_or(|s| {
+                self.docs
+                    .get(id)
+                    .is_some_and(|e| s.iter().any(|v| **v == *e.section))
+            })
+        };
         let mut out: Vec<FacetCount> = self.facets[facet.slot()]
             .values()
             .map(|v| FacetCount {
                 value: v.label.to_string(),
-                count: v.ids.len(),
+                count: v.ids.iter().filter(|id| visible(id)).count(),
             })
+            .filter(|c| c.count > 0)
             .collect();
         out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
         out
@@ -680,7 +704,18 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
         if query.is_empty() && filters.is_empty() {
             for (key, v) in &self.facets[facet.slot()] {
                 if wanted(key) {
-                    counts.insert(key, v.ids.len());
+                    let n = v
+                        .ids
+                        .iter()
+                        .filter(|id| {
+                            self.docs
+                                .get(id)
+                                .is_some_and(|e| filters.section_ok(&e.section))
+                        })
+                        .count();
+                    if n > 0 {
+                        counts.insert(key, n);
+                    }
                 }
             }
         } else {

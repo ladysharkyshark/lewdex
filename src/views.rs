@@ -51,17 +51,35 @@ fn section_label(s: &str) -> &str {
     }
 }
 
-/// Whether pages carry the background task icon; set once at startup from
-/// the policy (the same rule that hides `/api/status`).
-static STATUS_PANEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-pub fn enable_status_panel(enabled: bool) {
-    // Only startup calls this; a second call would change nothing.
-    let _ = STATUS_PANEL.set(enabled);
+/// Who a page is rendered for: what the header shows. The access guard
+/// sets it for the whole request ([`VIEWER`]); a page rendered outside one
+/// (tests) is rendered for a stranger.
+#[derive(Clone, Debug, Default)]
+pub struct Viewer {
+    /// Logged in.
+    pub user: bool,
+    /// The account's username, when logged in.
+    pub name: Option<String>,
+    pub admin: bool,
+    pub guest: bool,
+    /// The sections the viewer may see; `None` for all of them.
+    pub sections: Option<Vec<String>>,
 }
 
-fn status_panel_enabled() -> bool {
-    STATUS_PANEL.get().copied().unwrap_or(false)
+impl Viewer {
+    fn sees(&self, section: &str) -> bool {
+        self.sections
+            .as_ref()
+            .is_none_or(|s| s.iter().any(|v| v == section))
+    }
+}
+
+tokio::task_local! {
+    pub static VIEWER: Viewer;
+}
+
+fn viewer() -> Viewer {
+    VIEWER.try_with(Clone::clone).unwrap_or_default()
 }
 
 /// The header icon and its popover. `static/status.js` fills the list from
@@ -90,6 +108,7 @@ pub fn page(title: &str, body: Html) -> Html {
 
 /// [`page`] with extra `<head>` content (stylesheets, scripts).
 pub fn page_with(title: &str, head: Html, body: Html) -> Html {
+    let who = viewer();
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -106,14 +125,28 @@ pub fn page_with(title: &str, head: Html, body: Html) -> Html {
             body {
                 header.top {
                     a.brand href="/" { "PornVault" }
-                    nav {
-                        a href="/pro" { "Pro" }
-                        a href="/amateur" { "Amateur" }
+                    @if who.user || who.guest {
+                        nav {
+                            @if who.sees(PRO) { a href="/pro" { "Pro" } }
+                            @if who.sees(AMATEUR) { a href="/amateur" { "Amateur" } }
+                        }
+                        form.headsearch action="/search" method="get" role="search" {
+                            input type="search" name="q" maxlength="256" placeholder="Search" aria-label="Search";
+                        }
                     }
-                    form.headsearch action="/search" method="get" role="search" {
-                        input type="search" name="q" maxlength="256" placeholder="Search" aria-label="Search";
+                    @if who.admin { (status_panel()) }
+                    @if who.user {
+                        nav.account {
+                            @if who.admin {
+                                a href="/admin/sections" { "Sections" }
+                                a href="/admin/users" { "Accounts" }
+                            }
+                            a href="/account" title="Your account" { (who.name.as_deref().unwrap_or("Account")) }
+                            form.logout method="post" action="/logout" {
+                                button type="submit" { "Log out" }
+                            }
+                        }
                     }
-                    @if status_panel_enabled() { (status_panel()) }
                 }
                 main { (body) }
             }
@@ -131,20 +164,29 @@ pub fn not_found() -> Html {
     )
 }
 
-pub fn home(pro: &Stats, amateur: &Stats) -> Html {
+/// The section tiles; a section the viewer may not see is `None` and left
+/// out.
+pub fn home(pro: Option<&Stats>, amateur: Option<&Stats>) -> Html {
     page(
         "Home",
         html! {
             div.tiles {
-                a.tile href="/pro" {
-                    h2 { "Pro" }
-                    p { "Browse studio releases by studio and sub-studio." }
-                    span.stat { (pro.items) " items · " (pro.groups) " studios" }
+                @if let Some(pro) = pro {
+                    a.tile href="/pro" {
+                        h2 { "Pro" }
+                        p { "Browse studio releases by studio and sub-studio." }
+                        span.stat { (pro.items) " items · " (pro.groups) " studios" }
+                    }
                 }
-                a.tile href="/amateur" {
-                    h2 { "Amateur" }
-                    p { "Photos and videos grouped by the person featured." }
-                    span.stat { (amateur.items) " items · " (amateur.groups) " people" }
+                @if let Some(amateur) = amateur {
+                    a.tile href="/amateur" {
+                        h2 { "Amateur" }
+                        p { "Photos and videos grouped by the person featured." }
+                        span.stat { (amateur.items) " items · " (amateur.groups) " people" }
+                    }
+                }
+                @if pro.is_none() && amateur.is_none() {
+                    p.empty { "Nothing here is open to you yet." }
                 }
             }
         },
@@ -1120,7 +1162,7 @@ mod tests {
 
     #[test]
     fn status_panel_is_off_unless_enabled() {
-        // Tests never call enable_status_panel, so pages leave it out.
+        // Outside the guard, pages are rendered for a stranger.
         let html = page("t", html! {}).into_string();
         assert!(!html.contains("status-button"));
         assert!(!html.contains("status.js"));
