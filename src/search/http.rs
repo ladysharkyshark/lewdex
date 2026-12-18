@@ -1,5 +1,9 @@
-//! `GET /search`, `GET /search/facets` and the search page's static files
-//! (plan step 7).
+//! `GET /search`, `GET /search/facets`, `GET /api/performers` and the search
+//! page's static files (plan step 7).
+//!
+//! `GET /api/performers` returns every performer in the library as
+//! `{"values": [{"value", "count"}]}`, most common first. The metadata
+//! editor fetches it once and suggests names client side.
 //!
 //! Everything is a GET so result pages can be bookmarked and the back
 //! button works. Without JavaScript the form submits normally and the
@@ -48,6 +52,7 @@ pub fn router(search: Arc<SearchService>) -> Router {
     Router::new()
         .route("/search", get(search_page))
         .route("/search/facets", get(facets))
+        .route("/api/performers", get(performers))
         .route(
             "/static/search.js",
             get(|| asset(JS, include_str!("../../static/search.js"))),
@@ -465,6 +470,35 @@ fn form(p: &Params) -> Html {
                     a.clear href=(format!("/search?{}", p.to_query(None, false))) { "Clear filters" }
                 }
             }
+        }
+    }
+}
+
+async fn performers(State(search): State<Arc<SearchService>>) -> Response {
+    let worker = Arc::clone(&search);
+    let listed =
+        tokio::task::spawn_blocking(move || worker.read().index.facet_values(Facet::Performer))
+            .await;
+    match listed {
+        Ok(listed) => {
+            let values: Vec<_> = listed
+                .into_iter()
+                .map(|c| json!({ "value": c.value, "count": c.count }))
+                .collect();
+            (
+                // Names change as files are edited; let the browser revalidate.
+                [(header::CACHE_CONTROL, "no-cache")],
+                Json(json!({ "values": values })),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            tracing::error!(%error, "listing performers failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "values": [] })),
+            )
+                .into_response()
         }
     }
 }
