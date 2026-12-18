@@ -90,6 +90,7 @@ async fn main() -> std::io::Result<()> {
 
     let media_root = env_path("MEDIA_ROOT", "media");
     let cache_dir = env_path("CACHE_DIR", "cache");
+    let state_path = env_path("STATE_DIR", "state");
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
     let embedded = env_bool("EMBEDDED_THUMBS", true);
     let rules = ScanRules {
@@ -101,7 +102,7 @@ async fn main() -> std::io::Result<()> {
         meta::stage::Stager::copy_only()
     };
 
-    tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), embedded_thumbs = embedded, sidecar_stills = rules.video_stills, "starting PornVault");
+    tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), state_dir = %state_path.display(), embedded_thumbs = embedded, sidecar_stills = rules.video_stills, "starting PornVault");
     thumbs::log_tools();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     // The metadata store loads before the library's first scan, so date
@@ -113,11 +114,15 @@ async fn main() -> std::io::Result<()> {
         media_root.join(AMATEUR),
     ]);
     let lib = Arc::new(Library::with_metadata(
-        media_root,
+        media_root.clone(),
         &clock,
         meta.cache(),
         rules,
     )?);
+    // Held for the whole run: its lock stops a second server from using the
+    // same directory. Opened once the cache and media directories exist, so
+    // the overlap check sees them.
+    let _state_dir = open_state_dir(&state_path, &[&cache_dir, &media_root])?;
     let listing = Arc::clone(&lib);
     let files: FileList = Arc::new(move || {
         listing
@@ -311,6 +316,36 @@ async fn prune_caches(app: AppState) {
         );
         blocking(move || janitor::run(&lib, &thumbs, &meta)).await;
     }
+}
+
+/// Opens `STATE_DIR`, refusing one that is, contains or sits inside any of
+/// `others` (`CACHE_DIR`, `MEDIA_ROOT`): the janitor deletes whatever in the
+/// cache isn't derived from the library, and the library scans what is under
+/// the media root.
+fn open_state_dir(path: &FsPath, others: &[&FsPath]) -> std::io::Result<statedir::StateDir> {
+    let state = statedir::StateDir::open(path).inspect_err(|error| {
+        tracing::error!(path = %path.display(), %error, "cannot open STATE_DIR");
+    })?;
+    let own = std::fs::canonicalize(path)?;
+    for other in others {
+        // Not created yet: it can't contain anything.
+        let Ok(other) = std::fs::canonicalize(other) else {
+            continue;
+        };
+        if own.starts_with(&other) || other.starts_with(&own) {
+            let message = format!(
+                "STATE_DIR {} overlaps {}; it must be a directory of its own",
+                own.display(),
+                other.display()
+            );
+            tracing::error!("{message}");
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                message,
+            ));
+        }
+    }
+    Ok(state)
 }
 
 /// A positive count from the environment; unset or unparsable gives `default`.
@@ -689,6 +724,42 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
         HeaderValue::from_static("private, max-age=0, stale-while-revalidate=604800"),
     );
     resp
+}
+
+#[cfg(test)]
+mod state_dir_tests {
+    use super::open_state_dir;
+
+    #[test]
+    fn state_dir_must_not_overlap_the_cache_or_the_media() {
+        let tmp = crate::testutil::scratch();
+        let (cache, media) = (tmp.path().join("cache"), tmp.path().join("media"));
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&media).unwrap();
+        let others = [cache.as_path(), media.as_path()];
+        for bad in [
+            cache.join("state"),
+            cache.join("thumbs/state"),
+            media.join("pro/state"),
+            cache.clone(),
+        ] {
+            let err = open_state_dir(&bad, &others).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{}",
+                bad.display()
+            );
+        }
+        // A STATE_DIR around the cache would put the cache inside it.
+        let err = open_state_dir(tmp.path(), &others).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let state = open_state_dir(&tmp.path().join("state"), &others).unwrap();
+        state.write("ok", b"1").unwrap();
+        // A second server on the same STATE_DIR is refused.
+        assert!(open_state_dir(&tmp.path().join("state"), &others).is_err());
+    }
 }
 
 #[cfg(test)]

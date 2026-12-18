@@ -28,6 +28,7 @@ cargo run --release
 |--------------|------------------|------------------------------------------|
 | `MEDIA_ROOT` | `./media`        | Library root (`pro/` and `amateur/` are created if missing) |
 | `CACHE_DIR`  | `./cache`        | Thumbnails live in `<CACHE_DIR>/thumbs`, metadata snapshots in `<CACHE_DIR>/meta`; both are pruned hourly to what the library still holds |
+| `STATE_DIR`  | `./state`        | What can't be rebuilt from the media (accounts, guest passes, section visibility, ratings). Created with mode `0700`, files `0600`, written atomically; locked while the server runs. Must not be inside `CACHE_DIR` or `MEDIA_ROOT` (or contain them): the server refuses to start. Back it up |
 | `BIND`       | `127.0.0.1:3000` | Listen address                           |
 | `ALLOWED_HOSTS` | (none)        | Comma-separated host names the server answers to, besides IP addresses and `localhost` (e.g. `vault.home.arpa`) |
 | `THUMB_SIZE` | `480`             | Still thumbnails, in pixels: photos and covers fit within a square this size (never upscaled), frames from videos are this wide. 16 to 4096 |
