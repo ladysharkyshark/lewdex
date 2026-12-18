@@ -158,10 +158,6 @@ impl IdStore {
     }
 
     /// Every file with this ID, sorted. More than one only for duplicates.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by ratings and the log (#48, #49)")
-    )]
     pub fn rels_of(&self, id: MediaId) -> Vec<String> {
         self.read()
             .by_id

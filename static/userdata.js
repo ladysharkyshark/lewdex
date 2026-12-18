@@ -1,0 +1,76 @@
+// Likes, dislikes and the private orgasm log: the buttons under a video
+// (views: userdata::http::bar) and the delete buttons on /me/log.
+// The video travels in the request body, never the URL.
+
+const post = (url, body) =>
+  fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-PornVault-Request": "1" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+const bar = document.querySelector(".userbar");
+if (bar) {
+  const path = bar.dataset.path;
+  const totals = bar.querySelector("[data-totals]");
+  const show = (r) => {
+    for (const b of bar.querySelectorAll("[data-vote]")) {
+      b.setAttribute("aria-pressed", String(b.dataset.vote === r.vote));
+    }
+    if (r.likes === null || r.dislikes === null) {
+      totals.textContent = `Ratings show after ${r.min_votes} votes`;
+    } else {
+      totals.textContent = `👍 ${r.likes} · 👎 ${r.dislikes}`;
+    }
+  };
+  for (const b of bar.querySelectorAll("[data-vote]")) {
+    b.addEventListener("click", async () => {
+      // Pressing the pressed button takes the vote back.
+      const vote = b.getAttribute("aria-pressed") === "true" ? "none" : b.dataset.vote;
+      b.disabled = true;
+      try {
+        const r = await post("/api/rating", { path, vote });
+        if (r.ok) show(await r.json());
+      } finally {
+        b.disabled = false;
+      }
+    });
+  }
+  const came = bar.querySelector("[data-came]");
+  came?.addEventListener("click", async () => {
+    came.disabled = true;
+    try {
+      const r = await post("/api/came", { path });
+      if (r.ok) {
+        const { count } = await r.json();
+        came.textContent = `I came (${count})`;
+      }
+    } finally {
+      came.disabled = false;
+    }
+  });
+}
+
+for (const t of document.querySelectorAll(".orgasmlog time[datetime]")) {
+  t.textContent = new Date(t.dateTime).toLocaleString();
+}
+
+for (const b of document.querySelectorAll("[data-delete-id]")) {
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    const r = await post("/api/came/delete", { id: b.dataset.deleteId, at: b.dataset.deleteAt });
+    if (r.ok) b.closest("li").remove();
+    else b.disabled = false;
+  });
+}
+
+document.querySelector("[data-clear-log]")?.addEventListener("click", async (e) => {
+  if (!e.currentTarget.dataset.armed) {
+    // Two clicks, no dialog: the second one deletes.
+    e.currentTarget.dataset.armed = "1";
+    e.currentTarget.textContent = "Click again to delete everything";
+    return;
+  }
+  const r = await post("/api/came/clear");
+  if (r.ok) location.reload();
+});
