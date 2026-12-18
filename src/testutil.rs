@@ -42,11 +42,18 @@ pub fn guarded(
 ) -> (axum::Router, tempfile::TempDir) {
     let dir = scratch();
     let state = statedir::StateDir::open(dir.path()).unwrap();
-    let users =
-        vaultauth::Users::open(state, std::sync::Arc::new(std::time::SystemTime::now)).unwrap();
+    let now: vaultauth::Now = std::sync::Arc::new(std::time::SystemTime::now);
+    let users = vaultauth::Users::open(state.clone(), std::sync::Arc::clone(&now)).unwrap();
+    let links = vaultauth::MediaLinks::open(
+        &state,
+        users.clone(),
+        std::time::Duration::from_secs(3600),
+        now,
+    )
+    .unwrap();
     let router = router
         .layer(axum::middleware::from_fn_with_state(
-            crate::meta::auth::Guard { users },
+            crate::meta::auth::Guard { users, links },
             crate::meta::auth::guard,
         ))
         .layer(axum::Extension(identity));

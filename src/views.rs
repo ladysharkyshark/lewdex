@@ -141,6 +141,31 @@ pub fn page_with(title: &str, head: Html, body: Html) -> Html {
     }
 }
 
+/// The page that hands a user a signed link to one file.
+pub fn share(rel: &str, name: &str, link: &str, days: u64) -> Html {
+    let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
+    page_with(
+        &format!("Share {name}"),
+        html! { script type="module" src="/static/share.js" {} },
+        html! {
+            (crumbs(parent, Some(name)))
+            section.share {
+                h1 { "Share " (name) }
+                p {
+                    "Anyone with this link can watch or view this file without logging in, for "
+                    (days) @if days == 1 { " day" } @else { " days" }
+                    ". It stops working sooner if your account is removed or the file's section is hidden from you. It doesn't allow downloading the rest of the library."
+                }
+                p { a.share-link href=(link) rel="noreferrer" { (link) } }
+                p {
+                    button.btn type="button" data-copy=(link) hidden { "Copy link" }
+                    a.btn href=(url("/view", rel)) { "Back" }
+                }
+            }
+        },
+    )
+}
+
 pub fn not_found() -> Html {
     page(
         "Not found",
@@ -466,7 +491,8 @@ pub fn item(i: &Item<'_>) -> Html {
             @match i.kind {
                 Kind::Video => {
                     video controls preload="metadata" poster=(url("/thumb", i.rel)) src=(file_url) {
-                        "This browser can't play this format. Use the download button instead."
+                        "This browser can't play this format."
+                        @if viewer().user { " Use the download button instead." }
                     }
                 }
                 Kind::Photo => {
@@ -475,7 +501,10 @@ pub fn item(i: &Item<'_>) -> Html {
             }
         }
         div.actions {
-            a.btn href=(url("/download", i.rel)) { "Download" }
+            @if viewer().user {
+                a.btn href=(url("/download", i.rel)) { "Download" }
+                a.btn href=(url("/share", i.rel)) rel="nofollow" { "Share link" }
+            }
             span.fileinfo id="file-line" {
                 (i.kind.label()) " · "
                 span data-info="size" { (human(i.snapshot().map_or(i.size, |s| size_or(s.info.size, i.size)))) }
@@ -1236,7 +1265,29 @@ mod tests {
         assert!(!out.contains("editor.js"));
         assert!(!out.contains("info-panel"));
         assert!(out.contains("class=\"viewer\""));
-        assert!(out.contains("Download"));
+        assert!(!out.contains("Download"), "not for guests or strangers");
+        assert!(!out.contains("Share link"));
+        let user = Viewer {
+            user: true,
+            ..Viewer::default()
+        };
+        let out = VIEWER.sync_scope(user, || render(Kind::Video, None, true));
+        assert!(out.contains(r#"href="/download/pro/S/n%20"#), "{out}");
+        assert!(out.contains(r#"href="/share/pro/S/n%20"#));
+    }
+
+    #[test]
+    fn the_share_page_shows_the_link_and_escapes() {
+        let out = share("pro/S/<x>.mp4", "<x>.mp4", "/file/a?exp=1&u=2&sig=3", 7).into_string();
+        assert_safe(&out);
+        assert!(
+            out.contains(r#"href="/file/a?exp=1&amp;u=2&amp;sig=3""#),
+            "{out}"
+        );
+        assert!(out.contains("for 7 days"));
+        assert!(out.contains("/static/share.js"));
+        let one = share("a.mp4", "a.mp4", "/file/a", 1).into_string();
+        assert!(one.contains("for 1 day."), "{one}");
     }
 
     fn render_meta(rel: &str, meta: ItemMeta<'_>) -> String {

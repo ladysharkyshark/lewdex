@@ -27,6 +27,7 @@ mod api;
 mod files;
 mod guards;
 mod limits;
+mod media;
 mod media_ids;
 mod sidecars;
 mod user_data;
