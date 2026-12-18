@@ -73,6 +73,8 @@ pub struct FileRecord {
     /// Collation key of the title, when the metadata has a non-blank one.
     /// Kept in step with `meta` by the catalogue.
     pub title_key: Option<SortKey>,
+    /// A video's still image beside it, if the scanner found one.
+    pub still: Option<super::Sidecar>,
     pub meta: MetaState,
 }
 
@@ -212,6 +214,7 @@ mod tests {
             added: 0,
             name_key: SortKey::new(rel),
             title_key: None,
+            still: None,
             meta: MetaState::Pending,
         }
     }

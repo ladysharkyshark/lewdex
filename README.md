@@ -33,6 +33,7 @@ cargo run --release
 | `EMBEDDED_THUMBS` | `1`         | Use cover art embedded in videos as the thumbnail; `0`/`false`/`no`/`off` always generates a frame |
 | `EDITING`    | `auto`           | `on`, `off`, or `auto` (on only for a loopback `BIND`): whether metadata edits are accepted |
 | `REFLINK`    | `1`              | Try a reflink (instant copy-on-write clone) when staging an edit; `0`/`false`/`no`/`off` always copies |
+| `SIDECAR_STILLS` | `1`          | Treat an image with a video's file name (`clip.jpg` beside `clip.mp4`) as that video's still, hidden from the library; `0`/`false`/`no`/`off` lists it as a photo |
 
 Logging uses `RUST_LOG` (default: `pornvault=info`). For detailed diagnostics,
 run `RUST_LOG=pornvault=debug cargo run`; use `pornvault=trace` for cache hits,
@@ -153,6 +154,13 @@ mtime) when the library first sees it, and edits keep it.
   attachment; disable with `EMBEDDED_THUMBS=0`), else a frame from the middle of
   the video (duration from `ffprobe`), else the first frame. The cache key
   includes mtime and size, so replacing a file refreshes its thumbnail.
+- Sidecar images are not library items: they are left out of listings, search and
+  every file route. A folder's `cover.jpg` / `.png` / `.webp` (any image type, any
+  case; Jellyfin/Kodi style) is its card picture, before its first file; a folder
+  with no files of its own still takes its first child's picture. An image with a
+  video's file name, extension aside (`clip.jpg` beside `clip.mp4`, matched
+  case-sensitively), is that video's still (see `SIDECAR_STILLS`). When several
+  fit, jpg, jpeg, png, webp, avif, gif, bmp is the order of preference.
 - Path handling: every segment is validated (no empty, dot-prefixed, `\` or NUL
   segments) and only files under `pro/` or `amateur/` with a known extension are
   served. Symlinks inside the library are followed deliberately.

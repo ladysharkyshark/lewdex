@@ -10,6 +10,7 @@ fn scanned(rel: &str, size: u64) -> ScannedFile {
         size,
         stamp: None,
         btime_ns: None,
+        still: None,
     }
 }
 
@@ -27,6 +28,7 @@ fn tree(entries: &[Entry<'_>]) -> ScanTree {
                     .map(|(rel, size)| scanned(rel, *size))
                     .collect(),
                 children: children.iter().map(|s| s.to_string()).collect(),
+                cover: None,
             },
         );
     }
@@ -84,8 +86,15 @@ impl TestExt for Catalogue {
 }
 
 fn cover(cat: &Catalogue, rel: &str) -> Option<String> {
-    let id = cat.nodes.get(rel)?.cover?;
-    Some(cat.files.get(id)?.rel.to_string())
+    cover_rel(cat, cat.nodes.get(rel)?.cover.as_ref()?)
+}
+
+/// A file cover's path, or `<folder>/cover` for a folder's own image.
+fn cover_rel(cat: &Catalogue, cover: &Cover) -> Option<String> {
+    match cover {
+        Cover::File(id) => Some(cat.files.get(*id)?.rel.to_string()),
+        Cover::Folder(rel) => Some(format!("{rel}/cover")),
+    }
 }
 
 const SAMPLE: &[Entry<'static>] = &[
@@ -130,14 +139,18 @@ fn assert_invariants(cat: &Catalogue) {
         });
         by(&n.by_size, &|id| record(id).size.to_be_bytes().to_vec());
         let mut expected = n.by_name.len();
-        let mut cover = n.by_name.first().copied();
+        let mut cover = if n.own_cover.is_some() {
+            Some(Cover::Folder(path.as_str().into()))
+        } else {
+            n.by_name.first().copied().map(Cover::File)
+        };
         let mut newest = n.by_name.iter().map(|id| record(id).added).max();
         let mut total: u64 = n.by_name.iter().map(|id| record(id).size).sum();
         for child in &n.children {
             let sub = cat.nodes.get(child).expect("referenced child exists");
             expected += sub.count;
             if cover.is_none() {
-                cover = sub.cover;
+                cover.clone_from(&sub.cover);
             }
             newest = newest.max(sub.newest);
             total += sub.total;
@@ -288,7 +301,10 @@ fn listing_directory_metadata_matches_summary() {
         .find(|d| d.name == "Studio")
         .unwrap();
     assert_eq!(studio.count, 3);
-    assert_eq!(studio.cover.as_deref(), Some("pro/Studio/first.mp4"));
+    assert_eq!(
+        studio.cover,
+        Some(CardThumb::File("pro/Studio/first.mp4".into()))
+    );
 }
 
 #[test]
@@ -301,11 +317,14 @@ fn missing_child_is_not_exposed_by_listing() {
 #[test]
 fn recompute_is_idempotent() {
     let mut cat = sample();
-    let before = (cat.nodes["pro"].count, cat.nodes["pro"].cover);
+    let before = (cat.nodes["pro"].count, cat.nodes["pro"].cover.clone());
     for _ in 0..10 {
         cat.recompute("pro");
     }
-    assert_eq!((cat.nodes["pro"].count, cat.nodes["pro"].cover), before);
+    assert_eq!(
+        (cat.nodes["pro"].count, cat.nodes["pro"].cover.clone()),
+        before
+    );
     assert_invariants(&cat);
 }
 
@@ -898,8 +917,14 @@ mod model {
                 .filter(|(f, _)| parent_of(f) == *dir)
                 .map(|(f, size)| scanned(f, *size))
                 .collect();
-            tree.nodes
-                .insert((*dir).to_owned(), ScanNode { files, children });
+            tree.nodes.insert(
+                (*dir).to_owned(),
+                ScanNode {
+                    files,
+                    children,
+                    cover: None,
+                },
+            );
         }
         tree
     }
@@ -931,7 +956,7 @@ mod model {
                         n.by_added.iter().map(|id| rec(id).added).collect(),
                         n.by_size.iter().map(|id| rec(id).size).collect(),
                         n.count,
-                        n.cover.as_ref().map(rel),
+                        n.cover.as_ref().and_then(|c| cover_rel(cat, c)),
                         n.newest,
                         n.total,
                     ),
@@ -1309,6 +1334,7 @@ mod paging {
                         t.nodes.insert(sub.into(), ScanNode {
                             files: cat.files_in(sub).unwrap().iter().map(|f| scanned(&f.rel, f.size)).collect(),
                             children: Vec::new(),
+                            cover: None,
                         });
                     }
                     cat.replace("pro", t);

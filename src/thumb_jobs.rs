@@ -28,7 +28,8 @@ pub struct Source {
 }
 
 /// Resolves `rel` and looks its `variant` up in the cache. `None` if it is
-/// not a media file of the library. Blocking: a few `stat`s.
+/// not a media file of the library, or (for a still) a folder with a
+/// `cover.*` image. Blocking: a few `stat`s.
 pub fn locate(
     lib: &Library,
     meta: &MetaStore,
@@ -37,7 +38,15 @@ pub fn locate(
     variant: Variant,
 ) -> Option<(Source, Lookup)> {
     let key = rel.trim_matches('/');
-    let (path, kind, stamp) = lib.media_entry(key)?;
+    let (path, kind, stamp) = match lib.media_entry(key) {
+        Some(found) => found,
+        // A folder card's picture is the still of its cover image.
+        None if variant == Variant::Still => {
+            let (path, stamp) = lib.folder_cover(key)?;
+            (path, Kind::Photo, stamp)
+        }
+        None => return None,
+    };
     // A cover stored in the file (set through the editor) beats a generated
     // frame. The metadata store says whether there is one (until the pass
     // has read the file, a frame is used); its bytes are only read when a
@@ -156,8 +165,10 @@ impl Backfill {
     async fn run(&self, run: &BackfillRun<'_>) {
         let lib = Arc::clone(&self.lib);
         let (stills, previews): (Vec<_>, Vec<_>) = blocking(move || {
+            let covers = lib.folder_covers().into_iter();
             lib.files()
                 .into_iter()
+                .chain(covers)
                 .flat_map(|(_, f)| {
                     let animated =
                         (f.kind == Kind::Video).then(|| (f.rel.clone(), Variant::Animated));

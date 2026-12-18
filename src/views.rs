@@ -5,7 +5,7 @@ use maud::{DOCTYPE, Html, html};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::index::{self, Direction, FolderPlacement, Order, Page, SortBy};
-use crate::library::{AMATEUR, FileEntry, Kind, PRO, Stats};
+use crate::library::{AMATEUR, CardThumb, FileEntry, Kind, PRO, Stats};
 use crate::meta::{
     derived::PathAttrs,
     model::{CoverInfo, Field, FileInfo, Metadata, Snapshot, StreamInfo, StreamKind},
@@ -269,7 +269,7 @@ fn item_card(item: &index::Item) -> Html {
     match item {
         index::Item::Dir(d) => card(
             &url("", &d.rel),
-            d.cover.as_deref(),
+            d.cover.as_ref().map(CardThumb::rel),
             &d.name,
             &format!("{} items · {}", d.count, human(d.total)),
             false,
