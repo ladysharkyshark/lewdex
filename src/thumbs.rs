@@ -57,6 +57,7 @@ use crate::{
     tasks::thumbs::ThumbQueue,
 };
 
+/// Default bound of a still thumbnail; see [`Sizes::still`].
 const THUMB_PX: u32 = 480;
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(30);
 const FFPROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,7 +67,7 @@ const VIDEO_CACHE_VERSION: u32 = 2;
 /// Cache-key component for thumbnails made from a stored cover image.
 const COVER_KEY_TAG: &str = "cover-v1";
 /// Cache-key component for animated previews. Bump when [`PREVIEW`] or the
-/// encoding changes.
+/// encoding changes. (The size is keyed separately; see [`Sizes`].)
 const ANIM_KEY_TAG: &str = "anim-v3";
 /// Animated previews decode many short clips, so they get a longer budget.
 const ANIM_TIMEOUT: Duration = Duration::from_secs(120);
@@ -99,6 +100,98 @@ const PREVIEW: Preview = Preview {
     quality: 70,
 };
 
+/// How large generated thumbnails are made, from `THUMB_SIZE` and
+/// `PREVIEW_SIZE`. A size other than the default is part of the cache key, so
+/// changing it regenerates thumbnails as they are next wanted (and the
+/// janitor prunes the old ones), while the defaults keep the keys they always
+/// had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sizes {
+    /// Stills: photos and covers fit within `still` x `still`, without
+    /// upscaling; frames taken from a video are scaled to `still` wide.
+    pub still: u32,
+    /// Animated previews: every frame is scaled to fill and centre-cropped
+    /// to `(width, height)`. Both even, as the preview is encoded as 4:2:0.
+    pub preview: (u32, u32),
+}
+
+impl Default for Sizes {
+    fn default() -> Self {
+        Sizes {
+            still: THUMB_PX,
+            preview: (PREVIEW.width, PREVIEW.height),
+        }
+    }
+}
+
+/// Smallest and largest edge accepted from the environment.
+const MIN_EDGE: u32 = 16;
+const MAX_EDGE: u32 = 4096;
+
+impl Sizes {
+    /// `THUMB_SIZE` and `PREVIEW_SIZE` over the defaults; an unset variable
+    /// keeps its default, an invalid one keeps it with a warning.
+    pub fn from_env() -> Sizes {
+        let mut sizes = Sizes::default();
+        if let Ok(v) = std::env::var("THUMB_SIZE") {
+            match parse_edge(&v) {
+                Some(n) => sizes.still = n,
+                None => tracing::warn!(
+                    var = "THUMB_SIZE",
+                    value = %v,
+                    default = sizes.still,
+                    "ignoring invalid size: want a whole number of pixels from {MIN_EDGE} to {MAX_EDGE}"
+                ),
+            }
+        }
+        if let Ok(v) = std::env::var("PREVIEW_SIZE") {
+            match parse_preview(&v) {
+                Some(wh) => sizes.preview = wh,
+                None => tracing::warn!(
+                    var = "PREVIEW_SIZE",
+                    value = %v,
+                    default = %format_args!("{}x{}", sizes.preview.0, sizes.preview.1),
+                    "ignoring invalid size: want WIDTHxHEIGHT (or WIDTH for 16:10), even, from {MIN_EDGE} to {MAX_EDGE}"
+                ),
+            }
+        }
+        sizes
+    }
+
+    fn preview(self) -> Preview {
+        let (width, height) = self.preview;
+        Preview {
+            width,
+            height,
+            ..PREVIEW
+        }
+    }
+}
+
+/// One edge in pixels, within [`MIN_EDGE`]..=[`MAX_EDGE`].
+fn parse_edge(s: &str) -> Option<u32> {
+    s.trim()
+        .parse()
+        .ok()
+        .filter(|n| (MIN_EDGE..=MAX_EDGE).contains(n))
+}
+
+/// `WIDTHxHEIGHT`, or a bare `WIDTH` for the grid's 16:10 (height rounded to
+/// even). Both must be even.
+fn parse_preview(s: &str) -> Option<(u32, u32)> {
+    let s = s.trim().to_ascii_lowercase();
+    let (w, h) = match s.split_once('x') {
+        Some((w, h)) => (parse_edge(w)?, parse_edge(h)?),
+        None => {
+            let w = parse_edge(&s)?;
+            // Nearest even height to w * 10 / 16.
+            let h = (w * 5 + 8) / 16 * 2;
+            (w, parse_edge(&h.to_string())?)
+        }
+    };
+    (w % 2 == 0 && h % 2 == 0).then_some((w, h))
+}
+
 /// Encoder options of JPEG stills.
 const JPEG_ARGS: [&str; 2] = ["-q:v", "4"];
 
@@ -110,7 +203,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Variant {
-    /// JPEG fitted within 480x480.
+    /// JPEG fitted within [`Sizes::still`] (480x480 by default).
     Still,
     /// Animated WebP, videos only; see the module docs.
     Animated,
@@ -167,6 +260,7 @@ struct Shared {
     slots: (usize, usize),
     /// Prefer a cover image embedded in a video over a generated frame.
     embedded: bool,
+    sizes: Sizes,
     /// What the status panel shows about generation.
     queue: Arc<ThumbQueue>,
     /// Thumbnails being made in the background while a stale one is served.
@@ -205,7 +299,7 @@ struct Spec {
 }
 
 impl Spec {
-    fn out(&self, dir: &Path) -> PathBuf {
+    fn out(&self, dir: &Path, sizes: Sizes) -> PathBuf {
         dir.join(file_name(
             &self.src,
             self.stamp,
@@ -213,6 +307,7 @@ impl Spec {
             self.variant,
             self.has_cover,
             self.embedded,
+            sizes,
         ))
     }
 }
@@ -228,20 +323,29 @@ impl Thumbs {
     #[cfg(test)]
     pub fn new(dir: PathBuf, embedded: bool) -> std::io::Result<Self> {
         let (stills, previews) = default_jobs();
-        Self::with_jobs(dir, embedded, stills, previews)
+        Self::with_jobs(dir, embedded, stills, previews, Sizes::default())
     }
 
     /// [`Thumbs::new`] with explicit limits on concurrent still and animated
-    /// preview jobs (at least one each).
+    /// preview jobs (at least one each), making thumbnails at `sizes`.
     pub fn with_jobs(
         dir: PathBuf,
         embedded: bool,
         stills: usize,
         previews: usize,
+        sizes: Sizes,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let (stills, previews) = (stills.max(1), previews.max(1));
-        tracing::info!(path = %dir.display(), embedded, stills, previews, "thumbnail cache initialized");
+        tracing::info!(
+            path = %dir.display(),
+            embedded,
+            stills,
+            previews,
+            still_size = sizes.still,
+            preview_size = %format_args!("{}x{}", sizes.preview.0, sizes.preview.1),
+            "thumbnail cache initialized"
+        );
         Ok(Self {
             shared: Arc::new(Shared {
                 dir,
@@ -249,6 +353,7 @@ impl Thumbs {
                 previews: Slots::new(previews),
                 slots: (stills, previews),
                 embedded,
+                sizes,
                 queue: Arc::new(ThumbQueue::new(Arc::new(SystemClock))),
                 refreshing: Mutex::new(HashSet::new()),
                 jobs: Mutex::new(HashMap::new()),
@@ -289,7 +394,7 @@ impl Thumbs {
             embedded: self.shared.embedded,
             has_cover,
         };
-        let out = spec.out(&self.shared.dir);
+        let out = spec.out(&self.shared.dir, self.shared.sizes);
         match Cached::of(&out) {
             Cached::Hit => Lookup::Hit(out),
             Cached::Failed => Lookup::Failed,
@@ -330,7 +435,7 @@ impl Thumbs {
         if before == after {
             return;
         }
-        let embedded = self.shared.embedded;
+        let (embedded, sizes) = (self.shared.embedded, self.shared.sizes);
         let mut names = vec![(Variant::Animated, false, false)];
         if same_cover {
             names.extend([
@@ -344,7 +449,8 @@ impl Thumbs {
         }
         let mut moved = 0;
         for (variant, cover, embedded) in names {
-            let name = |stamp| file_name(video, stamp, Kind::Video, variant, cover, embedded);
+            let name =
+                |stamp| file_name(video, stamp, Kind::Video, variant, cover, embedded, sizes);
             let dir = &self.shared.dir;
             let (from, to) = (dir.join(name(before)), dir.join(name(after)));
             if from == to || !from.is_file() || to.exists() {
@@ -381,18 +487,21 @@ impl Thumbs {
             variant,
             cover,
             self.shared.embedded,
+            self.shared.sizes,
         )))
     }
 
     /// Deletes every cache file that none of `files` maps to (see
     /// [`crate::janitor`]), expired failure markers, and abandoned temp files.
     pub fn prune(&self, files: &[(PathBuf, FileEntry)]) -> Swept {
-        let embedded = self.shared.embedded;
+        let (embedded, sizes) = (self.shared.embedded, self.shared.sizes);
         let mut current = HashSet::new();
         for (path, f) in files {
             let Some(stamp) = f.stamp else { continue };
             let mut add = |variant, cover| {
-                current.insert(file_name(path, stamp, f.kind, variant, cover, embedded));
+                current.insert(file_name(
+                    path, stamp, f.kind, variant, cover, embedded, sizes,
+                ));
             };
             add(Variant::Still, false);
             if f.kind == Kind::Video {
@@ -518,7 +627,9 @@ impl Thumbs {
                 let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
                 let tmp = shared.dir.join(format!("embed.{n}.tmp.webp"));
                 let started = Instant::now();
-                if video_thumb(video, &tmp, false, &WEBP_STILL_ARGS).await != Outcome::Done {
+                if video_thumb(video, &tmp, false, &WEBP_STILL_ARGS, shared.sizes.still).await
+                    != Outcome::Done
+                {
                     working.fail();
                     remove_temp_async(tmp).await;
                     return None;
@@ -584,7 +695,7 @@ impl Shared {
         load_cover: CoverLoader,
         priority: Priority,
     ) -> Option<PathBuf> {
-        let out = spec.out(&self.dir);
+        let out = spec.out(&self.dir, self.sizes);
         let viewing = priority == Priority::Viewing;
         let mut rx = {
             let mut jobs = lock(&self.jobs);
@@ -696,19 +807,22 @@ impl Shared {
             None
         };
         let (kind, variant, embedded) = (spec.kind, spec.variant, spec.embedded);
+        let px = self.sizes.still;
         let outcome = match (variant, kind, cover) {
-            (Variant::Animated, _, cover) => animated(src, &tmp, cover.as_deref()).await,
+            (Variant::Animated, _, cover) => {
+                animated(src, &tmp, cover.as_deref(), self.sizes.preview()).await
+            }
             (Variant::Still, _, Some(bytes)) => {
                 let t = tmp.clone();
-                image_job(src, "cover thumbnail", move || cover_thumb(&bytes, &t)).await
+                image_job(src, "cover thumbnail", move || cover_thumb(&bytes, &t, px)).await
             }
-            (Variant::Still, Kind::Photo, None) if is_avif(src) => avif_thumb(src, &tmp).await,
+            (Variant::Still, Kind::Photo, None) if is_avif(src) => avif_thumb(src, &tmp, px).await,
             (Variant::Still, Kind::Photo, None) => {
                 let (s, t) = (src.to_owned(), tmp.clone());
-                image_job(src, "photo thumbnail", move || photo_thumb(&s, &t)).await
+                image_job(src, "photo thumbnail", move || photo_thumb(&s, &t, px)).await
             }
             (Variant::Still, Kind::Video, None) => {
-                video_thumb(src, &tmp, embedded, &JPEG_ARGS).await
+                video_thumb(src, &tmp, embedded, &JPEG_ARGS, px).await
             }
         };
 
@@ -897,11 +1011,25 @@ pub fn file_name(
     variant: Variant,
     cover: bool,
     embedded: bool,
+    sizes: Sizes,
 ) -> String {
     let key = Key::new("thumb")
         .os_str(src.as_os_str())
         .i64(stamp.mtime_ns)
         .u64(stamp.size);
+    // Only a size other than the default is keyed, so the default keeps the
+    // names thumbnails had before sizes were configurable.
+    let default = Sizes::default();
+    let key = match variant {
+        Variant::Still if sizes.still != default.still => {
+            key.str("still-px").u64(sizes.still.into())
+        }
+        Variant::Animated if sizes.preview != default.preview => key
+            .str("preview-px")
+            .u64(sizes.preview.0.into())
+            .u64(sizes.preview.1.into()),
+        Variant::Still | Variant::Animated => key,
+    };
     let (key, ext) = match (variant, cover) {
         (Variant::Still, true) => (key.str(COVER_KEY_TAG), "jpg"),
         (Variant::Still, false) if kind == Kind::Video => (
@@ -917,14 +1045,14 @@ pub fn file_name(
     format!("{}.{ext}", key.finish())
 }
 
-fn photo_thumb(src: &Path, dst: &Path) -> image::ImageResult<()> {
+fn photo_thumb(src: &Path, dst: &Path, px: u32) -> image::ImageResult<()> {
     let mut decoder = image::ImageReader::open(src)?
         .with_guessed_format()?
         .into_decoder()?;
     let orientation = decoder.orientation()?; // honour EXIF rotation
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
-    image::DynamicImage::ImageRgb8(img.thumbnail(THUMB_PX, THUMB_PX).into_rgb8())
+    image::DynamicImage::ImageRgb8(img.thumbnail(px, px).into_rgb8())
         .save_with_format(dst, image::ImageFormat::Jpeg)
 }
 
@@ -938,17 +1066,15 @@ fn is_avif(src: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("avif"))
 }
 
-/// Fits inside `THUMB_PX` x `THUMB_PX` without upscaling.
-fn fit_filter() -> String {
-    format!(
-        "scale=w='min({THUMB_PX},iw)':h='min({THUMB_PX},ih)':force_original_aspect_ratio=decrease"
-    )
+/// Fits inside `px` x `px` without upscaling.
+fn fit_filter(px: u32) -> String {
+    format!("scale=w='min({px},iw)':h='min({px},ih)':force_original_aspect_ratio=decrease")
 }
 
 /// AVIF photo thumbnail: the first frame (animated AVIFs have several), fitted
 /// like a cover. ffmpeg applies the image's rotation itself.
-async fn avif_thumb(src: &Path, dst: &Path) -> Outcome {
-    let filter = fit_filter();
+async fn avif_thumb(src: &Path, dst: &Path, px: u32) -> Outcome {
+    let filter = fit_filter(px);
     match ffmpeg(
         src,
         dst,
@@ -966,10 +1092,10 @@ async fn avif_thumb(src: &Path, dst: &Path) -> Outcome {
     }
 }
 
-fn cover_thumb(bytes: &[u8], dst: &Path) -> image::ImageResult<()> {
+fn cover_thumb(bytes: &[u8], dst: &Path, px: u32) -> image::ImageResult<()> {
     let img = image::load_from_memory(bytes)?;
     // JPEG has no alpha channel; drop it.
-    image::DynamicImage::ImageRgb8(img.thumbnail(THUMB_PX, THUMB_PX).into_rgb8())
+    image::DynamicImage::ImageRgb8(img.thumbnail(px, px).into_rgb8())
         .save_with_format(dst, image::ImageFormat::Jpeg)
 }
 
@@ -1159,13 +1285,19 @@ pub fn log_tools() {
 /// frame) a frame from the start.
 ///
 /// `encode` are the output's encoder options ([`JPEG_ARGS`] or
-/// [`WEBP_STILL_ARGS`]).
-async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool, encode: &[&str]) -> Outcome {
+/// [`WEBP_STILL_ARGS`]); `px` is [`Sizes::still`].
+async fn video_thumb(
+    src: &Path,
+    dst: &Path,
+    use_embedded: bool,
+    encode: &[&str],
+    px: u32,
+) -> Outcome {
     let probe = probe(src).await;
 
     if use_embedded && let Some(idx) = probe.cover_stream {
         // Covers are often portrait, so fit rather than scale to a width.
-        let filter = fit_filter();
+        let filter = fit_filter(px);
         let map = format!("0:{idx}");
         match ffmpeg(
             src,
@@ -1189,7 +1321,7 @@ async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool, encode: &[&str]
         }
     }
 
-    let scale = format!("scale={THUMB_PX}:-2");
+    let scale = format!("scale={px}:-2");
     // `-ss` before `-i` seeks on the container index, so this is cheap even
     // for long files. Without a known duration, keep the old fixed offset.
     let mut seeks: Vec<String> = Vec::with_capacity(2);
@@ -1315,8 +1447,8 @@ fn is_animated_webp(bytes: &[u8]) -> bool {
 /// Animated preview of `src` at `dst`; see the module docs. A `cover` that
 /// is an animated WebP is the preview; any other is no business of it. If
 /// the planned clips fail (e.g. a broken index), falls back to one clip from
-/// the start.
-async fn animated(src: &Path, dst: &Path, cover: Option<&[u8]>) -> Outcome {
+/// the start. `p` is [`PREVIEW`] at the configured size.
+async fn animated(src: &Path, dst: &Path, cover: Option<&[u8]>, p: Preview) -> Outcome {
     if let Some(bytes) = cover.filter(|b| is_animated_webp(b)) {
         // Already a preview (the editor embeds them): nothing to make.
         let (bytes, out) = (bytes.to_vec(), dst.to_owned());
@@ -1332,15 +1464,15 @@ async fn animated(src: &Path, dst: &Path, cover: Option<&[u8]>) -> Outcome {
     let probe = probe(src).await;
     let plans = [
         Plan {
-            clips: plan_clips(probe.duration, PREVIEW),
+            clips: plan_clips(probe.duration, p),
         },
         Plan {
-            clips: plan_clips(None, PREVIEW),
+            clips: plan_clips(None, p),
         },
     ];
     let mut outcome = Outcome::Failed;
     for plan in &plans {
-        let args = preview_args(src, probe.video_stream, plan, PREVIEW);
+        let args = preview_args(src, probe.video_stream, plan, p);
         match run_ffmpeg(&args, src, dst, ANIM_TIMEOUT).await {
             Run::Done => {
                 outcome = Outcome::Done;
@@ -1524,6 +1656,123 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn parses_sizes() {
+        assert_eq!(parse_edge(" 640 "), Some(640));
+        for bad in ["", "0", "15", "4097", "-480", "4.5", "big"] {
+            assert_eq!(parse_edge(bad), None, "{bad}");
+        }
+        assert_eq!(parse_preview("640x400"), Some((640, 400)));
+        assert_eq!(parse_preview(" 1280X720 "), Some((1280, 720)));
+        // A bare width is 16:10, the height rounded to even.
+        assert_eq!(parse_preview("480"), Some(Sizes::default().preview));
+        assert_eq!(parse_preview("640"), Some((640, 400)));
+        assert_eq!(parse_preview("500"), Some((500, 312)));
+        for bad in [
+            "641x400",
+            "640x401",
+            "640x",
+            "x400",
+            "640x400x2",
+            "8x8",
+            "16",
+        ] {
+            assert_eq!(parse_preview(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_non_default_size_changes_the_key() {
+        let src = Path::new("/m/a.mp4");
+        let stamp = Stamp {
+            mtime_ns: 1,
+            size: 2,
+        };
+        let name = |variant, sizes| file_name(src, stamp, Kind::Video, variant, false, true, sizes);
+        let default = Sizes::default();
+        let big_still = Sizes {
+            still: 720,
+            ..default
+        };
+        let big_preview = Sizes {
+            preview: (640, 400),
+            ..default
+        };
+        // The default is keyed as before sizes were configurable.
+        assert_eq!(
+            name(Variant::Still, default),
+            format!(
+                "{}.jpg",
+                Key::new("thumb")
+                    .os_str(src.as_os_str())
+                    .i64(1)
+                    .u64(2)
+                    .str("video")
+                    .u64(VIDEO_CACHE_VERSION.into())
+                    .u64(1)
+                    .finish()
+            )
+        );
+        assert_ne!(
+            name(Variant::Still, big_still),
+            name(Variant::Still, default)
+        );
+        assert_ne!(
+            name(Variant::Animated, big_preview),
+            name(Variant::Animated, default)
+        );
+        // Each size keys only its own variant.
+        assert_eq!(
+            name(Variant::Animated, big_still),
+            name(Variant::Animated, default)
+        );
+        assert_eq!(
+            name(Variant::Still, big_preview),
+            name(Variant::Still, default)
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_sizes_are_used() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let tmp = scratch();
+        let dir = tmp.path();
+        let clip = make_clip(dir);
+        let sizes = Sizes {
+            still: 200,
+            preview: (320, 180),
+        };
+        let thumbs = Thumbs::with_jobs(dir.join("cache"), true, 2, 1, sizes).unwrap();
+
+        let still = thumbs
+            .get(&clip, Kind::Video, Variant::Still, None)
+            .await
+            .expect("still");
+        assert_eq!(image::open(&still).unwrap().width(), 200);
+        let generated = thumbs.generated(&clip, Variant::Still).await.unwrap();
+        let generated = image::load_from_memory(&generated).unwrap();
+        assert_eq!(generated.width(), 200);
+
+        let anim = thumbs
+            .get(&clip, Kind::Video, Variant::Animated, None)
+            .await
+            .expect("preview");
+        let (first, _) = &webp_frames(&anim)[0];
+        assert_eq!((first.width(), first.height()), (320, 180));
+
+        // Photos and covers fit within the box.
+        let photo = dir.join("p.png");
+        image::RgbImage::new(800, 400).save(&photo).unwrap();
+        let thumb = thumbs
+            .get(&photo, Kind::Photo, Variant::Still, None)
+            .await
+            .expect("photo");
+        let img = image::open(&thumb).unwrap();
+        assert_eq!((img.width(), img.height()), (200, 100));
     }
 
     #[tokio::test]
@@ -1789,7 +2038,15 @@ mod tests {
             stamp: Some(stamp),
         };
         let name = |variant, cover, embedded| {
-            file_name(&src, stamp, Kind::Video, variant, cover, embedded)
+            file_name(
+                &src,
+                stamp,
+                Kind::Video,
+                variant,
+                cover,
+                embedded,
+                Sizes::default(),
+            )
         };
         let old = Duration::from_secs(3 * 24 * 60 * 60);
         let fresh = Duration::from_secs(60);
@@ -1947,7 +2204,8 @@ mod tests {
         image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]))
             .save(&photo)
             .unwrap();
-        let thumbs = Arc::new(Thumbs::with_jobs(dir.join("cache"), true, 1, 1).unwrap());
+        let thumbs =
+            Arc::new(Thumbs::with_jobs(dir.join("cache"), true, 1, 1, Sizes::default()).unwrap());
         // Every still slot is taken, so the request queues...
         let busy = thumbs.shared.stills.acquire(Priority::Viewing).await;
         let waiting = {
@@ -1991,7 +2249,8 @@ mod tests {
                 p
             })
             .collect();
-        let thumbs = Arc::new(Thumbs::with_jobs(dir.join("cache"), true, 1, 1).unwrap());
+        let thumbs =
+            Arc::new(Thumbs::with_jobs(dir.join("cache"), true, 1, 1, Sizes::default()).unwrap());
         let busy = thumbs.shared.stills.acquire(Priority::Viewing).await;
         let request = |photo: &PathBuf, priority| {
             let (thumbs, photo) = (Arc::clone(&thumbs), photo.clone());

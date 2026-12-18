@@ -30,10 +30,16 @@ cargo run --release
 | `CACHE_DIR`  | `./cache`        | Thumbnails live in `<CACHE_DIR>/thumbs`, metadata snapshots in `<CACHE_DIR>/meta`; both are pruned hourly to what the library still holds |
 | `BIND`       | `127.0.0.1:3000` | Listen address                           |
 | `ALLOWED_HOSTS` | (none)        | Comma-separated host names the server answers to, besides IP addresses and `localhost` (e.g. `vault.home.arpa`) |
+| `THUMB_SIZE` | `480`             | Still thumbnails, in pixels: photos and covers fit within a square this size (never upscaled), frames from videos are this wide. 16 to 4096 |
+| `PREVIEW_SIZE` | `480x300`       | Animated video previews, `WIDTHxHEIGHT` (both even, 16 to 4096); a bare width gives the grid's 16:10. Frames are scaled to fill and centre-cropped. A preview embedded in a file is served as it is |
 | `EMBEDDED_THUMBS` | `1`         | Use cover art embedded in videos as the thumbnail; `0`/`false`/`no`/`off` always generates a frame |
 | `EDITING`    | `auto`           | `on`, `off`, or `auto` (on only for a loopback `BIND`): whether metadata edits are accepted |
 | `REFLINK`    | `1`              | Try a reflink (instant copy-on-write clone) when staging an edit; `0`/`false`/`no`/`off` always copies |
 | `SIDECAR_STILLS` | `1`          | Treat an image with a video's file name (`clip.jpg` beside `clip.mp4`) as that video's still, hidden from the library; `0`/`false`/`no`/`off` lists it as a photo |
+
+Changing `THUMB_SIZE` or `PREVIEW_SIZE` makes new thumbnails as they are next
+viewed (or all at once with "Generate all thumbnails" in the status panel); the
+old ones are shown until then, and the hourly cache cleanup removes them.
 
 Logging uses `RUST_LOG` (default: `pornvault=info`). For detailed diagnostics,
 run `RUST_LOG=pornvault=debug cargo run`; use `pornvault=trace` for cache hits,
