@@ -24,6 +24,7 @@ mod tasks;
 mod text;
 mod thumb_jobs;
 mod thumbs;
+mod userdata;
 mod views;
 
 #[cfg(test)]
