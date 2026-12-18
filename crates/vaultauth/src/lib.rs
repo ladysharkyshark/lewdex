@@ -56,6 +56,7 @@ pub use config::{Config, Now, PassLifetimes, PasswordLogin, parse_duration};
 pub use identity::{Client, Identity, PassId, UserId};
 pub use links::{MediaLinks, Minted};
 pub use passes::{Pass, Passes};
+pub use routes::same_origin;
 pub use users::{Account, Role, Users};
 
 /// Name of the session cookie.

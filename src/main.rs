@@ -9,6 +9,7 @@ mod limits;
 mod mediaid;
 mod meta;
 mod search;
+mod sections;
 mod security;
 mod server;
 mod slots;
@@ -93,6 +94,8 @@ struct AppState {
     auth: vaultauth::Auth,
     /// Request and bandwidth limits for guests.
     limiter: Arc<limits::Limiter>,
+    /// Who may see each section.
+    sections: Arc<sections::Sections>,
 }
 
 #[tokio::main]
@@ -149,6 +152,12 @@ async fn main() -> std::io::Result<()> {
         Arc::new(views::page),
     )
     .inspect_err(|error| tracing::error!(%error, "cannot open the account store"))?;
+    let sections = sections::Sections::open(
+        state_dir.clone(),
+        sections::Sections::default_from_env(),
+        &[PRO, AMATEUR],
+    )
+    .inspect_err(|error| tracing::error!(%error, "cannot open the section settings"))?;
     let listing = Arc::clone(&lib);
     let files: FileList = Arc::new(move || {
         listing
@@ -202,6 +211,7 @@ async fn main() -> std::io::Result<()> {
             limit_config,
             Arc::new(clock::TokioTicker::new()),
         )),
+        sections,
     };
     state.limiter.log();
     tokio::spawn(Arc::clone(&state.limiter).prune_every(limits::PRUNE_EVERY));
@@ -296,6 +306,7 @@ fn router(
     let guard = meta::auth::Guard {
         users: auth.users().clone(),
         links: auth.media_links().clone(),
+        sections: Arc::clone(&state.sections),
     };
     let limiter = Arc::clone(&state.limiter);
     let user_routes = userdata::http::router(userdata::http::UserState {
@@ -304,6 +315,7 @@ fn router(
         data: Arc::clone(&state.user_data),
         clock: Arc::clone(&state.clock),
     });
+    let section_admin = sections::router(Arc::clone(&state.sections));
     let app = Router::new()
         .route("/", get(home))
         .route("/static/style.css", get(css))
@@ -330,6 +342,7 @@ fn router(
         .merge(user_routes)
         .merge(search::http::router(search))
         .merge(auth.routes())
+        .merge(section_admin)
         // Every route, the login pages included, is behind the guard; the
         // guard reads the identity, so the auth layers wrap it.
         .layer(middleware::from_fn_with_state(guard, meta::auth::guard))
@@ -497,10 +510,15 @@ fn not_found() -> Response {
 
 // ---------------------------------------------------------------- pages
 
-async fn home(State(app): State<AppState>) -> Response {
+async fn home(
+    State(app): State<AppState>,
+    Extension(who): Extension<meta::auth::Principal>,
+) -> Response {
     let lib = Arc::clone(&app.lib);
     let (pro, amateur) = blocking(move || (lib.stats(PRO), lib.stats(AMATEUR))).await;
-    views::home(&pro, &amateur).into_response()
+    let pro = who.can_view(PRO).then_some(&pro);
+    let amateur = who.can_view(AMATEUR).then_some(&amateur);
+    views::home(pro, amateur).into_response()
 }
 
 async fn robots_txt() -> impl IntoResponse {

@@ -24,6 +24,7 @@ use super::{
 #[derive(Clone, Debug)]
 struct TestDoc {
     kind: Kind,
+    section: String,
     filename: String,
     title: Option<String>,
     performers: Vec<String>,
@@ -43,6 +44,7 @@ impl TestDoc {
     fn new(filename: &str) -> Self {
         TestDoc {
             kind: Kind::Video,
+            section: "pro".to_owned(),
             filename: filename.into(),
             title: None,
             performers: vec![],
@@ -104,6 +106,7 @@ impl TestDoc {
         }
         SearchDoc {
             kind: self.kind,
+            section: &self.section,
             filename: &self.filename,
             title: self.title.as_deref(),
             performers: v(&self.performers),

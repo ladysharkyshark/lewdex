@@ -14,7 +14,11 @@ use tower::ServiceExt;
 use crate::{
     index::{Direction, FileId, FileRecord, MetaState, SortBy},
     library::Kind,
-    meta::model::{Metadata, Snapshot},
+    meta::{
+        auth::Principal,
+        model::{Metadata, Snapshot},
+    },
+    sections::{Sections, Visibility},
     text::SortKey,
 };
 
@@ -102,9 +106,58 @@ fn meta() -> Meta {
 }
 
 fn app() -> (Router, Arc<SearchService>) {
+    app_as(crate::testutil::member(true), Visibility::Users)
+}
+
+/// The search routes as `who`, with `pro` visible to `pro` and `amateur`
+/// to users.
+fn app_as(who: vaultauth::Identity, pro: Visibility) -> (Router, Arc<SearchService>) {
     let search = Arc::new(SearchService::default());
     search.apply(meta().load());
-    (router(Arc::clone(&search)), search)
+    let tmp = crate::testutil::scratch();
+    let sections = Sections::open(
+        statedir::StateDir::open(tmp.path()).unwrap(),
+        Visibility::Users,
+        &["pro", "amateur"],
+    )
+    .unwrap();
+    sections.set("pro", pro).unwrap();
+    let principal = Principal::new(who, sections);
+    (
+        router(Arc::clone(&search)).layer(axum::Extension(principal)),
+        search,
+    )
+}
+
+#[tokio::test]
+async fn hidden_sections_are_never_found_listed_or_counted() {
+    let (app, _) = app_as(crate::testutil::member(false), Visibility::Admins);
+    let (_, _, body) = get(&app, "/search?q=jane").await;
+    assert!(cards(&body).is_empty(), "{body}");
+    // An amateur file is still found.
+    let (_, _, body) = get(&app, "/search?q=img").await;
+    assert_eq!(cards(&body).len(), 2, "{body}");
+    assert!(cards(&body).iter().all(|c| c.contains("amateur")));
+    // Filters alone don't reach it either.
+    let (_, _, body) = get(&app, "/search?kind=video").await;
+    assert!(cards(&body).is_empty(), "{body}");
+
+    let (_, _, body) = get(&app, "/search/facets?field=studio").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(v["values"].as_array().unwrap().is_empty(), "{body}");
+    let (_, _, body) = get(&app, "/api/performers").await;
+    assert!(!body.contains("Jane") && !body.contains("John"), "{body}");
+    assert!(body.contains("Ana"), "{body}");
+
+    // A guest sees only what is open to guests.
+    let guest = vaultauth::Identity::Guest {
+        pass: vaultauth::PassId::test("p"),
+    };
+    let (app, _) = app_as(guest, Visibility::Guests);
+    let (_, _, body) = get(&app, "/search?q=img").await;
+    assert!(cards(&body).is_empty(), "amateur is for users: {body}");
+    let (_, _, body) = get(&app, "/search?q=jane").await;
+    assert_eq!(cards(&body).len(), 2, "{body}");
 }
 
 async fn get(app: &Router, uri: &str) -> (StatusCode, String, String) {

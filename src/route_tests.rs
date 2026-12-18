@@ -126,6 +126,13 @@ fn app(files: &[(String, usize)]) -> TestApp {
             crate::limits::Config::default(),
             Arc::new(crate::clock::TokioTicker::new()),
         )),
+        // As a fresh install: new sections are for admins only.
+        sections: crate::sections::Sections::open(
+            state_dir.clone(),
+            crate::sections::Visibility::Admins,
+            &[crate::library::PRO, crate::library::AMATEUR],
+        )
+        .unwrap(),
     };
     let search = Arc::new(SearchService::new(clock));
     search.follow(&state.lib).unwrap();
