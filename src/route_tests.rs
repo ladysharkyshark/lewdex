@@ -691,11 +691,17 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     // browser keeps it but asks each time, and is told it still holds it.
     let (status, headers, made) = get_bytes(&app, preview).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(
+        headers[header::CACHE_CONTROL],
+        "max-age=0, stale-while-revalidate=604800"
+    );
     let etag = headers[header::ETAG].clone();
     let (status, headers, body) = get_if(&app, preview, Some(&etag)).await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
-    assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(
+        headers[header::CACHE_CONTROL],
+        "max-age=0, stale-while-revalidate=604800"
+    );
     assert!(body.is_empty());
 
     // Embedding a preview as the cover: the grid serves those very bytes.
@@ -740,7 +746,10 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     .await;
     let (status, headers, body) = get_bytes(&app, preview).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(
+        headers[header::CACHE_CONTROL],
+        "max-age=0, stale-while-revalidate=604800"
+    );
     assert_eq!(body, embedded);
     // Carried over, it is the same file: a browser holding it keeps it.
     let new_etag = new_etag.expect("the extracted preview was served");
@@ -749,7 +758,10 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     let (status, headers, _) = get_bytes(&app, "/thumb/pro/S/a.mkv").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(
+        headers[header::CACHE_CONTROL],
+        "max-age=0, stale-while-revalidate=604800"
+    );
 }
 
 #[tokio::test]

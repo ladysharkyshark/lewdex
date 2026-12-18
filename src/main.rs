@@ -663,8 +663,10 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
     // A new thumbnail is a new file (a carried-over one is the same file), so
     // its tag changes exactly when the picture may have.
     let mut resp = serve_path(&cached, req).await;
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("max-age=0, stale-while-revalidate=604800"),
+    );
     resp
 }
 
