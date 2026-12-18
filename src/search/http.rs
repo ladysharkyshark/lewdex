@@ -13,7 +13,7 @@
 use std::{ops::Range, sync::Arc, time::Instant};
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{RawQuery, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -25,6 +25,7 @@ use serde_json::json;
 use crate::{
     index::{Cursor, Direction, SortBy},
     library::Kind,
+    meta::auth::Principal,
     views,
 };
 
@@ -213,8 +214,10 @@ struct Results {
 
 async fn search_page(
     State(search): State<Arc<SearchService>>,
+    Extension(who): Extension<Principal>,
     RawQuery(raw): RawQuery,
 ) -> Response {
+    let sections = who.visible_sections();
     let params = Params::parse(raw.as_deref());
     let query = Query::parse(&params.q);
     // An empty query with no filters does nothing.
@@ -228,7 +231,8 @@ async fn search_page(
         let started = Instant::now();
         let (terms, chars) = (query.terms.len(), p.q.chars().count());
         let worker = Arc::clone(&search);
-        let rendered = tokio::task::spawn_blocking(move || run(&worker, &p, &query)).await;
+        let rendered =
+            tokio::task::spawn_blocking(move || run(&worker, &p, &query, sections)).await;
         let elapsed_ms = started.elapsed().as_millis();
         match rendered {
             Ok(r) => {
@@ -258,8 +262,17 @@ async fn search_page(
     page(&params, results.as_ref()).into_response()
 }
 
-fn run(search: &SearchService, params: &Params, query: &Query) -> Results {
-    let filters = params.filters();
+/// One page of results; only files in `sections` (`None`: all) are found.
+fn run(
+    search: &SearchService,
+    params: &Params,
+    query: &Query,
+    sections: Option<Vec<String>>,
+) -> Results {
+    let filters = Filters {
+        sections,
+        ..params.filters()
+    };
     let after = params
         .after
         .as_deref()
@@ -474,11 +487,19 @@ fn form(p: &Params) -> Html {
     }
 }
 
-async fn performers(State(search): State<Arc<SearchService>>) -> Response {
+async fn performers(
+    State(search): State<Arc<SearchService>>,
+    Extension(who): Extension<Principal>,
+) -> Response {
     let worker = Arc::clone(&search);
-    let listed =
-        tokio::task::spawn_blocking(move || worker.read().index.facet_values(Facet::Performer))
-            .await;
+    let sections = who.visible_sections();
+    let listed = tokio::task::spawn_blocking(move || {
+        worker
+            .read()
+            .index
+            .facet_values(Facet::Performer, sections.as_deref())
+    })
+    .await;
     match listed {
         Ok(listed) => {
             let values: Vec<_> = listed
@@ -503,7 +524,12 @@ async fn performers(State(search): State<Arc<SearchService>>) -> Response {
     }
 }
 
-async fn facets(State(search): State<Arc<SearchService>>, RawQuery(raw): RawQuery) -> Response {
+async fn facets(
+    State(search): State<Arc<SearchService>>,
+    Extension(who): Extension<Principal>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let sections = who.visible_sections();
     let params = Params::parse(raw.as_deref());
     let Some(field) = params.field else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "values": [] }))).into_response();
@@ -523,7 +549,10 @@ async fn facets(State(search): State<Arc<SearchService>>, RawQuery(raw): RawQuer
             &guard.source,
             field,
             &Query::parse(&params.q),
-            &params.filters(),
+            &Filters {
+                sections,
+                ..params.filters()
+            },
             &params.prefix,
             FACET_SUGGESTIONS,
         )

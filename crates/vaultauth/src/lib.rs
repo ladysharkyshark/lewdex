@@ -50,6 +50,7 @@ use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer, cookie::SameSite}
 
 pub use config::{Config, PasswordLogin, parse_duration};
 pub use identity::{Client, Identity, PassId, UserId};
+pub use routes::same_origin;
 pub use users::{Account, Role, Users};
 
 /// Name of the session cookie.

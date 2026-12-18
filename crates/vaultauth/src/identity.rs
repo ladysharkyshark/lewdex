@@ -59,6 +59,12 @@ impl fmt::Display for UserId {
 pub struct PassId(String);
 
 impl PassId {
+    /// Any pass ID, for the app's tests (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub fn test(id: &str) -> PassId {
+        PassId(id.to_owned())
+    }
+
     /// The ID as text.
     pub fn as_str(&self) -> &str {
         &self.0

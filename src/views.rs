@@ -62,6 +62,16 @@ pub struct Viewer {
     pub name: Option<String>,
     pub admin: bool,
     pub guest: bool,
+    /// The sections the viewer may see; `None` for all of them.
+    pub sections: Option<Vec<String>>,
+}
+
+impl Viewer {
+    fn sees(&self, section: &str) -> bool {
+        self.sections
+            .as_ref()
+            .is_none_or(|s| s.iter().any(|v| v == section))
+    }
 }
 
 tokio::task_local! {
@@ -117,8 +127,8 @@ pub fn page_with(title: &str, head: Html, body: Html) -> Html {
                     a.brand href="/" { "PornVault" }
                     @if who.user || who.guest {
                         nav {
-                            a href="/pro" { "Pro" }
-                            a href="/amateur" { "Amateur" }
+                            @if who.sees(PRO) { a href="/pro" { "Pro" } }
+                            @if who.sees(AMATEUR) { a href="/amateur" { "Amateur" } }
                         }
                         form.headsearch action="/search" method="get" role="search" {
                             input type="search" name="q" maxlength="256" placeholder="Search" aria-label="Search";
@@ -127,7 +137,10 @@ pub fn page_with(title: &str, head: Html, body: Html) -> Html {
                     @if who.admin { (status_panel()) }
                     @if who.user {
                         nav.account {
-                            @if who.admin { a href="/admin/users" { "Accounts" } }
+                            @if who.admin {
+                                a href="/admin/sections" { "Sections" }
+                                a href="/admin/users" { "Accounts" }
+                            }
                             a href="/account" title="Your account" { (who.name.as_deref().unwrap_or("Account")) }
                             form.logout method="post" action="/logout" {
                                 button type="submit" { "Log out" }
@@ -151,20 +164,29 @@ pub fn not_found() -> Html {
     )
 }
 
-pub fn home(pro: &Stats, amateur: &Stats) -> Html {
+/// The section tiles; a section the viewer may not see is `None` and left
+/// out.
+pub fn home(pro: Option<&Stats>, amateur: Option<&Stats>) -> Html {
     page(
         "Home",
         html! {
             div.tiles {
-                a.tile href="/pro" {
-                    h2 { "Pro" }
-                    p { "Browse studio releases by studio and sub-studio." }
-                    span.stat { (pro.items) " items · " (pro.groups) " studios" }
+                @if let Some(pro) = pro {
+                    a.tile href="/pro" {
+                        h2 { "Pro" }
+                        p { "Browse studio releases by studio and sub-studio." }
+                        span.stat { (pro.items) " items · " (pro.groups) " studios" }
+                    }
                 }
-                a.tile href="/amateur" {
-                    h2 { "Amateur" }
-                    p { "Photos and videos grouped by the person featured." }
-                    span.stat { (amateur.items) " items · " (amateur.groups) " people" }
+                @if let Some(amateur) = amateur {
+                    a.tile href="/amateur" {
+                        h2 { "Amateur" }
+                        p { "Photos and videos grouped by the person featured." }
+                        span.stat { (amateur.items) " items · " (amateur.groups) " people" }
+                    }
+                }
+                @if pro.is_none() && amateur.is_none() {
+                    p.empty { "Nothing here is open to you yet." }
                 }
             }
         },

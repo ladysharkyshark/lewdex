@@ -7,6 +7,7 @@ mod janitor;
 mod library;
 mod meta;
 mod search;
+mod sections;
 mod security;
 mod server;
 mod slots;
@@ -79,6 +80,8 @@ struct AppState {
     backfill: Arc<tasks::thumbs::BackfillTask>,
     /// Accounts, login and sessions.
     auth: vaultauth::Auth,
+    /// Who may see each section.
+    sections: Arc<sections::Sections>,
 }
 
 #[tokio::main]
@@ -131,6 +134,12 @@ async fn main() -> std::io::Result<()> {
         Arc::new(views::page),
     )
     .inspect_err(|error| tracing::error!(%error, "cannot open the account store"))?;
+    let sections = sections::Sections::open(
+        state_dir.clone(),
+        sections::Sections::default_from_env(),
+        &[PRO, AMATEUR],
+    )
+    .inspect_err(|error| tracing::error!(%error, "cannot open the section settings"))?;
     let listing = Arc::clone(&lib);
     let files: FileList = Arc::new(move || {
         listing
@@ -164,6 +173,7 @@ async fn main() -> std::io::Result<()> {
         policy: Policy::from_env(),
         hosts: security::AllowedHosts::from_env(),
         auth,
+        sections,
     };
     let search = Arc::new(search::live::SearchService::new(Arc::clone(&clock)));
     search.follow(&state.lib)?;
@@ -249,7 +259,9 @@ fn router(
     let auth = state.auth.clone();
     let guard = meta::auth::Guard {
         users: auth.users().clone(),
+        sections: Arc::clone(&state.sections),
     };
+    let section_admin = sections::router(Arc::clone(&state.sections));
     let app = Router::new()
         .route("/", get(home))
         .route("/static/style.css", get(css))
@@ -272,6 +284,7 @@ fn router(
         .merge(status_api)
         .merge(search::http::router(search))
         .merge(auth.routes())
+        .merge(section_admin)
         // Every route, the login pages included, is behind the guard; the
         // guard reads the identity, so the auth layers wrap it.
         .layer(middleware::from_fn_with_state(guard, meta::auth::guard));
@@ -404,10 +417,15 @@ fn not_found() -> Response {
 
 // ---------------------------------------------------------------- pages
 
-async fn home(State(app): State<AppState>) -> Response {
+async fn home(
+    State(app): State<AppState>,
+    Extension(who): Extension<meta::auth::Principal>,
+) -> Response {
     let lib = Arc::clone(&app.lib);
     let (pro, amateur) = blocking(move || (lib.stats(PRO), lib.stats(AMATEUR))).await;
-    views::home(&pro, &amateur).into_response()
+    let pro = who.can_view(PRO).then_some(&pro);
+    let amateur = who.can_view(AMATEUR).then_some(&amateur);
+    views::home(pro, amateur).into_response()
 }
 
 async fn css() -> impl IntoResponse {
