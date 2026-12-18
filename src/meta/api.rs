@@ -36,7 +36,6 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -49,7 +48,7 @@ use crate::{
 
 use super::{
     MetaError,
-    auth::{self, Policy, Principal},
+    auth::{Policy, Principal},
     cache::stamp_of,
     model::{CoverEdit, CoverEdits, CoverInfo, CoverSlot, Field, Metadata, Snapshot},
     store::{Lookup, MetaStore},
@@ -81,11 +80,7 @@ pub fn router(state: ApiState) -> Router {
             post(stage_generated),
         )
         .route("/cover/{*path}", get(get_cover))
-        .route("/cover-preview/{*path}", get(get_preview_cover))
-        .layer(middleware::from_fn_with_state(
-            state.policy.clone(),
-            auth::guard,
-        ));
+        .route("/cover-preview/{*path}", get(get_preview_cover));
     guarded.with_state(state)
 }
 

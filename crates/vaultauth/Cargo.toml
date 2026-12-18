@@ -25,6 +25,10 @@ tracing = "0.1.44"
 hmac = "0.13.0"
 subtle = "2.6.1"
 
+[features]
+# Lets the app's tests set a request's Identity directly (AssumeIdentity).
+test-support = []
+
 [dev-dependencies]
 http-body-util = "0.1.5"
 tempfile = "3.27.0"

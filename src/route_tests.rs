@@ -18,6 +18,7 @@ use crate::testutil::have_ffmpeg;
 use super::{AppState, Library, MetaStore, Policy, Thumbs, router, task_registry, views};
 use crate::security::AllowedHosts;
 
+mod access;
 mod api;
 mod files;
 mod guards;
@@ -35,6 +36,10 @@ struct TestApp {
     state: AppState,
     registry: Arc<TaskRegistry>,
     search: Arc<SearchService>,
+    /// Who every request comes from, unless it carries its own
+    /// `AssumeIdentity`. An admin by default; `None` sends requests as they
+    /// are, so their session cookie decides.
+    identity: Option<vaultauth::Identity>,
 }
 
 fn write(root: &Path, rel: &str, len: usize) {
@@ -82,6 +87,12 @@ fn app(files: &[(String, usize)]) -> TestApp {
         metadata,
         policy: Policy { editing: false },
         hosts: AllowedHosts::parse("vault.example"),
+        auth: vaultauth::Auth::open(
+            &statedir::StateDir::open(dir.path().join("state")).unwrap(),
+            vaultauth::Config::default(),
+            Arc::new(views::page),
+        )
+        .unwrap(),
     };
     let search = Arc::new(SearchService::new(clock));
     search.follow(&state.lib).unwrap();
@@ -92,11 +103,21 @@ fn app(files: &[(String, usize)]) -> TestApp {
         state,
         registry,
         search,
+        identity: Some(crate::testutil::member(true)),
     }
 }
 
 /// Sends `req` through the whole router, security layers included.
-async fn call(app: &TestApp, req: Request<Body>) -> axum::response::Response {
+async fn call(app: &TestApp, mut req: Request<Body>) -> axum::response::Response {
+    if let Some(identity) = &app.identity
+        && req
+            .extensions()
+            .get::<vaultauth::AssumeIdentity>()
+            .is_none()
+    {
+        req.extensions_mut()
+            .insert(vaultauth::AssumeIdentity(identity.clone()));
+    }
     router(
         app.state.clone(),
         Arc::clone(&app.registry),

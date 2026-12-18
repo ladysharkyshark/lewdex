@@ -32,3 +32,31 @@ pub fn scratch() -> tempfile::TempDir {
         .tempdir()
         .expect("cannot create a scratch directory")
 }
+
+/// `router` behind the real access guard, with every request coming from
+/// `identity` (for module tests that don't build the whole app). Keep the
+/// directory guard alive as long as the router.
+pub fn guarded(
+    router: axum::Router,
+    identity: vaultauth::Identity,
+) -> (axum::Router, tempfile::TempDir) {
+    let dir = scratch();
+    let state = statedir::StateDir::open(dir.path()).unwrap();
+    let users =
+        vaultauth::Users::open(state, std::sync::Arc::new(std::time::SystemTime::now)).unwrap();
+    let router = router
+        .layer(axum::middleware::from_fn_with_state(
+            crate::meta::auth::Guard { users },
+            crate::meta::auth::guard,
+        ))
+        .layer(axum::Extension(identity));
+    (router, dir)
+}
+
+/// An admin, or a user who isn't one.
+pub fn member(admin: bool) -> vaultauth::Identity {
+    vaultauth::Identity::User {
+        id: if admin { "a" } else { "b" }.repeat(32).parse().unwrap(),
+        admin,
+    }
+}

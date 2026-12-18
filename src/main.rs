@@ -34,7 +34,7 @@ use std::{
 };
 
 use axum::{
-    Router,
+    Extension, Router,
     body::Body,
     extract::{Path, RawQuery, Request, State},
     http::{HeaderValue, StatusCode, header},
@@ -77,6 +77,8 @@ struct AppState {
     hosts: security::AllowedHosts,
     /// "Generate all thumbnails" in the status panel.
     backfill: Arc<tasks::thumbs::BackfillTask>,
+    /// Accounts, login and sessions.
+    auth: vaultauth::Auth,
 }
 
 #[tokio::main]
@@ -122,7 +124,13 @@ async fn main() -> std::io::Result<()> {
     // Held for the whole run: its lock stops a second server from using the
     // same directory. Opened once the cache and media directories exist, so
     // the overlap check sees them.
-    let _state_dir = open_state_dir(&state_path, &[&cache_dir, &media_root])?;
+    let state_dir = open_state_dir(&state_path, &[&cache_dir, &media_root])?;
+    let auth = vaultauth::Auth::open(
+        &state_dir,
+        vaultauth::Config::from_env(),
+        Arc::new(views::page),
+    )
+    .inspect_err(|error| tracing::error!(%error, "cannot open the account store"))?;
     let listing = Arc::clone(&lib);
     let files: FileList = Arc::new(move || {
         listing
@@ -153,15 +161,18 @@ async fn main() -> std::io::Result<()> {
         thumbs,
         meta,
         metadata,
-        policy: Policy::from_env(&bind),
+        policy: Policy::from_env(),
         hosts: security::AllowedHosts::from_env(),
+        auth,
     };
     let search = Arc::new(search::live::SearchService::new(Arc::clone(&clock)));
     search.follow(&state.lib)?;
     let registry = Arc::new(task_registry(&state, &search));
     tokio::spawn(Arc::clone(&registry).publish_while_watched(STATUS_POLL));
-    tracing::info!(editing = state.policy.editing, "metadata editing");
-    views::enable_status_panel(meta::auth::Principal::Anonymous.can_manage_tasks(&state.policy));
+    tracing::info!(
+        editing = state.policy.editing,
+        "metadata editing (admins only)"
+    );
     tokio::spawn(prune_caches(state.clone()));
     let meta_for_shutdown = Arc::clone(&state.meta);
     let app = router(state, registry, search);
@@ -233,12 +244,13 @@ fn router(
         policy: state.policy.clone(),
         thumbs: Arc::clone(&state.thumbs),
     });
-    let status_api = tasks::api::router(tasks::api::TasksState {
-        registry,
-        policy: state.policy.clone(),
-    });
+    let status_api = tasks::api::router(tasks::api::TasksState { registry });
     let hosts = state.hosts.clone();
-    Router::new()
+    let auth = state.auth.clone();
+    let guard = meta::auth::Guard {
+        users: auth.users().clone(),
+    };
+    let app = Router::new()
         .route("/", get(home))
         .route("/static/style.css", get(css))
         .route("/robots.txt", get(robots_txt))
@@ -260,6 +272,11 @@ fn router(
         .merge(api)
         .merge(status_api)
         .merge(search::http::router(search))
+        .merge(auth.routes())
+        // Every route, the login pages included, is behind the guard; the
+        // guard reads the identity, so the auth layers wrap it.
+        .layer(middleware::from_fn_with_state(guard, meta::auth::guard));
+    auth.wrap(app)
         .layer(middleware::from_fn_with_state(hosts, security::host_guard))
         .layer(middleware::from_fn(security::response_headers))
         // A handler that panics answers 500 instead of dropping the
@@ -528,7 +545,11 @@ async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
     }
 }
 
-async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response {
+async fn view(
+    State(app): State<AppState>,
+    Extension(who): Extension<meta::auth::Principal>,
+    Path(rel): Path<String>,
+) -> Response {
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
     let found = blocking(move || {
@@ -581,7 +602,7 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
         size,
         prev,
         next,
-        editable: app.policy.editing && matches!(looked_up, Lookup::Ready(..)),
+        editable: who.can_edit(&app.policy, &rel) && matches!(looked_up, Lookup::Ready(..)),
         sidecar: kind == Kind::Video && app.lib.index().still_of(&rel).is_some(),
         meta: item_meta,
     })

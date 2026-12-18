@@ -1834,6 +1834,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "vaultauth",
  "webp",
  "xmpkit",
  "xxhash-rust",

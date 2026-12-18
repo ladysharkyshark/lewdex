@@ -25,7 +25,7 @@ use axum::{
 };
 use serde_json::json;
 
-use crate::meta::auth::{self, Policy, Principal};
+use crate::meta::auth::Principal;
 
 use super::{TaskRegistry, registry::TriggerError};
 
@@ -34,7 +34,6 @@ const KEEP_ALIVE: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 pub struct TasksState {
     pub registry: Arc<TaskRegistry>,
-    pub policy: Policy,
 }
 
 pub fn router(state: TasksState) -> Router {
@@ -42,22 +41,18 @@ pub fn router(state: TasksState) -> Router {
         .route("/api/status", get(status))
         .route("/api/status/events", get(events))
         .route("/api/tasks/{id}/run", post(run))
-        .layer(middleware::from_fn_with_state(
-            state.policy.clone(),
-            auth::guard,
-        ))
-        // Outermost, so it runs before the guard's CSRF check.
-        .layer(middleware::from_fn_with_state(
-            state.policy.clone(),
-            hidden_unless_allowed,
-        ))
+        .layer(middleware::from_fn(hidden_unless_allowed))
         .with_state(state)
 }
 
-/// 404 for everyone who may not manage tasks. There is no login yet, so the
-/// anonymous principal stands for every client.
-async fn hidden_unless_allowed(State(policy): State<Policy>, req: Request, next: Next) -> Response {
-    if Principal::Anonymous.can_manage_tasks(&policy) {
+/// 404 for everyone who may not manage tasks (a request that never passed
+/// the guard has no principal and may not).
+async fn hidden_unless_allowed(req: Request, next: Next) -> Response {
+    if req
+        .extensions()
+        .get::<Principal>()
+        .is_some_and(Principal::can_manage_tasks)
+    {
         next.run(req).await
     } else {
         not_found()
@@ -75,14 +70,14 @@ fn no_store(mut resp: Response) -> Response {
 }
 
 async fn status(State(state): State<TasksState>, Extension(who): Extension<Principal>) -> Response {
-    if !who.can_manage_tasks(&state.policy) {
+    if !who.can_manage_tasks() {
         return not_found();
     }
     no_store(Json(state.registry.snapshot()).into_response())
 }
 
 async fn events(State(state): State<TasksState>, Extension(who): Extension<Principal>) -> Response {
-    if !who.can_manage_tasks(&state.policy) {
+    if !who.can_manage_tasks() {
         return not_found();
     }
     let rx = state.registry.subscribe();
@@ -120,7 +115,7 @@ async fn run(
     Extension(who): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Response {
-    if !who.can_manage_tasks(&state.policy) {
+    if !who.can_manage_tasks() {
         return not_found();
     }
     match state.registry.trigger(&id) {
@@ -149,14 +144,15 @@ mod tests {
         tasks::{TaskStatus, registry::tests::registry},
     };
 
-    fn app(editing: bool) -> (Router, Arc<TaskRegistry>) {
+    /// The status API as an admin (`true`) or as a user who isn't one.
+    fn app(admin: bool) -> (Router, Arc<TaskRegistry>, tempfile::TempDir) {
         let (reg, _, _) = registry();
         let reg = Arc::new(reg);
         let router = super::router(TasksState {
             registry: Arc::clone(&reg),
-            policy: Policy { editing },
         });
-        (router, reg)
+        let (router, dir) = crate::testutil::guarded(router, crate::testutil::member(admin));
+        (router, reg, dir)
     }
 
     fn request(method: Method, uri: &str, csrf: bool) -> Request<Body> {
@@ -176,22 +172,25 @@ mod tests {
 
     #[tokio::test]
     async fn everything_is_hidden_when_denied() {
-        let (app, reg) = app(false);
+        let (app, reg, _dir) = app(false);
         for (method, uri, csrf) in [
             (Method::GET, "/api/status", false),
             (Method::GET, "/api/status/events", false),
             (Method::POST, "/api/tasks/trig/run", true),
-            (Method::POST, "/api/tasks/trig/run", false),
         ] {
             let (status, _) = send(&app, request(method.clone(), uri, csrf)).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri} csrf={csrf}");
         }
+        // The guard refuses a write without the header before any route is
+        // looked at, for every path alike, so that says nothing either.
+        let (status, _) = send(&app, request(Method::POST, "/api/tasks/trig/run", false)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(!reg.snapshot().busy, "nothing was triggered");
     }
 
     #[tokio::test]
     async fn status_returns_the_snapshot() {
-        let (app, _) = app(true);
+        let (app, _, _dir) = app(true);
         let resp = app
             .clone()
             .oneshot(request(Method::GET, "/api/status", false))
@@ -207,7 +206,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_needs_the_csrf_header() {
-        let (app, reg) = app(true);
+        let (app, reg, _dir) = app(true);
         let (status, _) = send(&app, request(Method::POST, "/api/tasks/trig/run", false)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(!reg.snapshot().busy);
@@ -215,7 +214,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_starts_once_and_rejects_the_rest() {
-        let (app, _) = app(true);
+        let (app, _, _dir) = app(true);
         let (status, body) = send(&app, request(Method::POST, "/api/tasks/trig/run", true)).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(body["busy"], true);
@@ -255,7 +254,7 @@ mod tests {
 
     #[tokio::test]
     async fn events_stream_the_current_state_then_changes() {
-        let (app, reg) = app(true);
+        let (app, reg, _dir) = app(true);
         let resp = app
             .oneshot(request(Method::GET, "/api/status/events", false))
             .await
