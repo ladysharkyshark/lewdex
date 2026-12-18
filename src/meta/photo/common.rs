@@ -207,7 +207,8 @@ pub fn clean_date(s: &str) -> Option<String> {
     // EXIF: `YYYY:MM:DD[ HH:MM:SS[+HH:MM]]`
     let mut t = s.to_owned();
     let b = s.as_bytes();
-    if b.len() >= 10 && b[4] == b':' && b[7] == b':' {
+    // Bytes 4 and 7 are ASCII, so only 10 can split a character.
+    if b.len() >= 10 && b[4] == b':' && b[7] == b':' && s.is_char_boundary(10) {
         t = format!("{}-{}-{}{}", &s[0..4], &s[5..7], &s[8..10], &s[10..]);
         if t.as_bytes().get(10) == Some(&b' ') {
             t.replace_range(10..11, "T");
@@ -240,6 +241,13 @@ pub fn clean_date(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_exif_date_is_dropped_not_a_panic() {
+        // A multi-byte character straddling byte 10 used to panic the slice.
+        assert_eq!(clean_date("2021:03:0\u{91}x"), None);
+        assert_eq!(clean_date("2021:03:04\u{e9}").as_deref(), Some("2021-03-04"));
+    }
 
     #[test]
     fn dates_are_normalised() {
