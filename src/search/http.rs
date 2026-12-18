@@ -392,11 +392,10 @@ fn page(p: &Params, results: Option<&Results>) -> Html {
     } else {
         format!("Search: {}", p.q)
     };
-    views::page_with(
+    views::search_page(
         &title,
         head(),
         html! {
-            h1 { "Search" }
             (form(p))
             @match results {
                 None => p.empty { "Type something to search titles, names, studios, tags and descriptions, or pick filters." },
@@ -410,6 +409,7 @@ fn page(p: &Params, results: Option<&Results>) -> Html {
                 }
             }
         },
+        &p.q,
     )
 }
 
@@ -417,19 +417,29 @@ fn form(p: &Params) -> Html {
     let kind = |k: Option<Kind>| p.kind == k;
     html! {
         form.search #search action="/search" method="get" role="search" {
-            div.searchbar {
-                input type="search" name="q" value=(p.q) maxlength=(MAX_QUERY_CHARS)
-                    autocomplete="off" aria-label="Search" autofocus[p.q.is_empty()];
-                select name="sort" aria-label="Sort by" {
-                    @for s in SortBy::ALL {
-                        option value=(s.as_str()) selected[p.sort == s] { (s.label()) }
+            // The query is typed in the header's search box; static/header.js
+            // submits it through this form so sort and filters stay.
+            input type="hidden" name="q" value=(p.q);
+            div.searchhead {
+            h1 { "Search" }
+            div.sortbar {
+                label {
+                    "Sort by "
+                    select name="sort" data-autosubmit {
+                        @for s in SortBy::ALL {
+                            option value=(s.as_str()) selected[p.sort == s] { (s.label()) }
+                        }
                     }
                 }
-                select name="dir" aria-label="Direction" {
-                    option value="desc" selected[p.dir == Direction::Desc] { "Descending" }
-                    option value="asc" selected[p.dir == Direction::Asc] { "Ascending" }
+                label {
+                    span.sr-only { "Direction" }
+                    select name="dir" data-autosubmit {
+                        option value="desc" selected[p.dir == Direction::Desc] { "Descending" }
+                        option value="asc" selected[p.dir == Direction::Asc] { "Ascending" }
+                    }
                 }
-                button type="submit" { "Search" }
+                noscript { button type="submit" { "Apply" } }
+            }
             }
             details.filters #filters open[p.has_filters()] {
                 summary { "Filters" }

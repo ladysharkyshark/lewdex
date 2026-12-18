@@ -22,9 +22,13 @@ if (bar && form && open && close) {
   });
 }
 
-// The search page's own query stays in the box, so it can be refined.
-if (form && location.pathname === "/search") {
-  const q = new URLSearchParams(location.search).get("q");
-  const input = form.querySelector("input[name=q]");
-  if (q && input && !input.value) input.value = q;
+// On the search page the header box is the page's query box: submitting it
+// goes through the page's form, so the sort order and filters stay.
+const page = document.getElementById("search");
+if (form && page && location.pathname === "/search") {
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    page.elements.q.value = form.elements.q.value;
+    page.requestSubmit();
+  });
 }

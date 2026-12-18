@@ -356,6 +356,10 @@ function setupFacet(facet) {
 // ------------------------------------------------------------- wire up
 
 if (form) {
+  // Sort order and direction apply at once (the filters wait for Apply).
+  for (const select of form.querySelectorAll("select[data-autosubmit]")) {
+    select.addEventListener("change", () => form.requestSubmit());
+  }
   setupDates();
   for (const facet of form.querySelectorAll(".facet")) setupFacet(facet);
 }
