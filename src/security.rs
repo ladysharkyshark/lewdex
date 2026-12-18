@@ -19,7 +19,7 @@
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderName, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -141,7 +141,11 @@ object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 ///   something else;
 /// * `Content-Security-Policy` ([`CSP`]): only this app's own scripts,
 ///   styles and images, and no other site may show these pages in a frame,
-///   which rules out clickjacking the editor.
+///   which rules out clickjacking the editor;
+/// * `X-Robots-Tag` ([`ROBOTS_TAG`]): search engines must not index, follow
+///   or archive anything here, media and images included (which
+///   `robots.txt` alone can't promise: a URL linked from elsewhere may be
+///   indexed without being crawled).
 pub async fn response_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
@@ -153,8 +157,18 @@ pub async fn response_headers(req: Request, next: Next) -> Response {
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(CSP),
     );
+    h.insert(
+        HeaderName::from_static("x-robots-tag"),
+        HeaderValue::from_static(ROBOTS_TAG),
+    );
     resp
 }
+
+/// `X-Robots-Tag` on every response.
+pub const ROBOTS_TAG: &str = "noindex, nofollow, noarchive";
+
+/// `/robots.txt`: no crawling anywhere.
+pub const ROBOTS_TXT: &str = "User-agent: *\nDisallow: /\n";
 
 #[cfg(test)]
 mod tests {

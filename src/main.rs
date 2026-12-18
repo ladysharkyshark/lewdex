@@ -241,6 +241,7 @@ fn router(
     Router::new()
         .route("/", get(home))
         .route("/static/style.css", get(css))
+        .route("/robots.txt", get(robots_txt))
         .route("/pro", get(pro_root))
         .route("/pro/{*path}", get(pro_sub))
         .route("/amateur", get(amateur_root))
@@ -391,6 +392,13 @@ async fn home(State(app): State<AppState>) -> Response {
     let lib = Arc::clone(&app.lib);
     let (pro, amateur) = blocking(move || (lib.stats(PRO), lib.stats(AMATEUR))).await;
     views::home(&pro, &amateur).into_response()
+}
+
+async fn robots_txt() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        security::ROBOTS_TXT,
+    )
 }
 
 async fn css() -> impl IntoResponse {
