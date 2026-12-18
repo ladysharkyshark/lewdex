@@ -139,6 +139,7 @@ async fn main() -> std::io::Result<()> {
             embedded,
             env_count("THUMB_JOBS", stills),
             env_count("PREVIEW_JOBS", previews),
+            thumbs::Sizes::from_env(),
         )?
     });
     let state = AppState {
