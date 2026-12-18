@@ -48,7 +48,7 @@ Toolchain: rustc/cargo 1.97.0, edition 2024 (code uses let-chains: `if let … &
 
 System dependencies: `ffmpeg` and `ffprobe` on PATH (video and AVIF thumbnails; 8.1+ for AVIF rotation and tile grids). Re-run `cargo add`/`cargo update` to check for newer versions before assuming these are current.
 
-Dev shells (`flake.nix`, entered by direnv via `.envrc`): `nix develop` gives latest stable Rust (rust-overlay, with rust-src, rust-analyzer, llvm-tools), ffmpeg/ffprobe, mediainfo, cargo-llvm-cov, cargo-insta, cargo-audit, bacon, tokei, ripgrep, eza and repomix, and sets `PORNVAULT_REQUIRE_FFMPEG=1` like CI. `nix develop .#nightly` is the same on the latest nightly plus cargo-fuzz, for fuzzing and `cargo llvm-cov --branch`. Add any new dev tool to the flake.
+Dev shells (`flake.nix`, entered by direnv via `.envrc`): `nix develop` gives latest stable Rust (rust-overlay, with rust-src, rust-analyzer, llvm-tools), ffmpeg/ffprobe, mediainfo, cargo-llvm-cov, cargo-insta, cargo-audit, bacon, tokei, ripgrep, eza and repomix, and sets `PORNVAULT_REQUIRE_FFMPEG=1`. CI runs its jobs inside this shell (`nix develop --command …`), so CI and local builds share one toolchain and ffmpeg pinned by `flake.lock`. `nix develop .#nightly` is the same on the latest nightly plus cargo-fuzz, for fuzzing and `cargo llvm-cov --branch`. Add any new dev tool to the flake.
 
 ### API facts verified from crate source (don't re-assume)
 
@@ -135,7 +135,7 @@ src/views.rs              maud templates + URL/size helpers
 - Client (`static/preview.js`, loaded on every page): video cards carry `data-preview` + `data-thumb` (and a `<noscript>` JPEG). When a card comes within 300 px of the viewport, the WebP is streamed (`fetch` body → WebCodecs `ImageDecoder`; Chrome 94+, Firefox 133+, Safari 27.3+), frame 0 drawn on a canvas as soon as it decodes; hover/focus plays from frame 0 after `decoder.completed`, leave redraws frame 0. No ImageDecoder or a failed preview → static JPEG + a temporary `<img>` of the WebP while hovered. Honours `prefers-reduced-motion`.
 - libwebp merges identical consecutive frames, so tests measure total delay rather than frame count. ffmpeg 6 cannot decode animated WebP; tests decode with `image::codecs::webp::WebPDecoder` + `AnimationDecoder`.
 - Photos have no embedded-thumbnail override on purpose: EXIF thumbnails are ~160px and worse than generating from the photo.
-- Tests (`cargo test`): `ffprobe` output parser, cache-key behaviour, and end-to-end mid-frame / embedded-cover tests that build synthetic clips with ffmpeg (skipped if ffmpeg is absent, unless `PORNVAULT_REQUIRE_FFMPEG` is set: then they fail. CI sets it and installs ffmpeg; see `src/testutil.rs`).
+- Tests (`cargo test`): `ffprobe` output parser, cache-key behaviour, and end-to-end mid-frame / embedded-cover tests that build synthetic clips with ffmpeg (skipped if ffmpeg is absent, unless `PORNVAULT_REQUIRE_FFMPEG` is set: then they fail. the dev shell, and so CI, sets it; see `src/testutil.rs`).
 - Failures are logged and return 404 (the UI shows a striped placeholder). A failed generation leaves an empty `<key>.<ext>.failed` marker; it isn't retried for 24 h (`FAILURE_TTL`) unless the file changes (new key). A missing ffmpeg is not recorded.
 
 ### views.rs

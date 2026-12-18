@@ -12,20 +12,29 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Tests that need ffmpeg fail instead of skipping themselves.
-  PORNVAULT_REQUIRE_FFMPEG: "1"
 
+# Both jobs run inside the flake's default dev shell, so CI uses the same
+# Rust toolchain, ffmpeg and cargo tools as `nix develop` (pinned by
+# flake.lock). The shell also sets PORNVAULT_REQUIRE_FFMPEG=1.
 jobs:
   test:
     name: Test (x86_64-unknown-linux-gnu)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Nix store
+        uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
+        with:
+          # The runner's own rustc is not the one we build with.
+          key: ${{ hashFiles('flake.lock') }}
+      - run: nix develop --command cargo test --workspace --locked
 
   coverage:
     name: Coverage report
@@ -34,18 +43,22 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v7
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: cachix/install-nix-action@v32
         with:
-          components: llvm-tools
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Nix store
+        uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          # The test job saves the same store under this key.
+          save: false
       - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-llvm-cov
+          key: ${{ hashFiles('flake.lock') }}
       - name: Measure
         run: |
-          cargo llvm-cov --workspace --locked --summary-only | tee coverage.txt
+          nix develop --command cargo llvm-cov --workspace --locked --summary-only | tee coverage.txt
           {
             echo '## Line coverage'
             echo '```'
