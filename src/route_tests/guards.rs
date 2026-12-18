@@ -157,12 +157,17 @@ async fn every_response_carries_the_security_headers() {
             crate::security::CSP,
             "{what}"
         );
+        assert_eq!(
+            headers["x-robots-tag"], "noindex, nofollow, noarchive",
+            "{what}"
+        );
     };
     for uri in [
         "/",
         "/pro/S",
         "/file/pro/S/a.mp4",
         "/static/style.css",
+        "/robots.txt",
         "/no/such/page",
         "/api/meta/pro/S/missing.mp4",
         "/search?q=a",
@@ -290,4 +295,13 @@ async fn pages_have_nothing_inline_the_csp_would_block() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn robots_txt_disallows_everything() {
+    let app = hostile_app();
+    let (status, headers, body) = get_bytes(&app, "/robots.txt").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+    assert_eq!(body, b"User-agent: *\nDisallow: /\n");
 }

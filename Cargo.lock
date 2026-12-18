@@ -847,6 +847,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2833,6 +2842,7 @@ dependencies = [
  "base64 0.23.1",
  "form_urlencoded",
  "getrandom 0.4.4",
+ "hmac",
  "http-body-util",
  "maud",
  "password-auth",
@@ -2840,6 +2850,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "statedir",
+ "subtle",
  "tempfile",
  "time",
  "tokio",

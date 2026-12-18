@@ -28,7 +28,7 @@ use crate::{
     users::{Refused, valid_username},
 };
 
-type Session = AuthSession<Backend>;
+pub(crate) type Session = AuthSession<Backend>;
 
 pub(crate) fn router(auth: Auth) -> Router {
     Router::new()
@@ -43,7 +43,8 @@ pub(crate) fn router(auth: Auth) -> Router {
         .route("/admin/users/{id}/reset", post(admin_reset))
         .route("/admin/users/{id}/role", post(admin_role))
         .route("/admin/users/{id}/remove", post(admin_remove))
-        .with_state(auth)
+        .with_state(auth.clone())
+        .merge(crate::guest::router(auth))
 }
 
 /// May this form post be acted on? Browsers send `Origin` with every POST
@@ -85,14 +86,14 @@ pub fn safe_next(next: Option<&str>) -> String {
 }
 
 impl Auth {
-    fn page(&self, status: StatusCode, title: &str, body: Html) -> Response {
+    pub(crate) fn page(&self, status: StatusCode, title: &str, body: Html) -> Response {
         let mut resp = (status, (self.inner.page)(title, body)).into_response();
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         resp
     }
 
-    fn not_found(&self) -> Response {
+    pub(crate) fn not_found(&self) -> Response {
         self.page(
             StatusCode::NOT_FOUND,
             "Not found",
@@ -100,7 +101,7 @@ impl Auth {
         )
     }
 
-    fn cross_site(&self) -> Response {
+    pub(crate) fn cross_site(&self) -> Response {
         self.page(
             StatusCode::FORBIDDEN,
             "Refused",
@@ -158,7 +159,7 @@ impl Auth {
 }
 
 /// Runs blocking work (Argon2, state file writes) off the async workers.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(f)
         .await
         .expect("blocking auth task panicked")
@@ -627,7 +628,7 @@ async fn change_password(
 impl Auth {
     /// The logged-in admin, or the response to give anyone else: admin
     /// pages don't exist for them.
-    async fn admin(&self, session: &Session) -> Result<SessionUser, Response> {
+    pub(crate) async fn admin(&self, session: &Session) -> Result<SessionUser, Response> {
         match Auth::current(session).await {
             Some(u) if u.account.is_admin() => Ok(u),
             _ => Err(self.not_found()),

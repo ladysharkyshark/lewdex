@@ -171,6 +171,7 @@ pub(crate) fn admin_users(
     html! {
         section.auth.admin-users {
             h1 { "Accounts" }
+            p { a href="/admin/passes" { "Guest passes" } }
             (error(error_text))
             @if let Some((username, path)) = link {
                 p.auth-notice role="status" {
@@ -227,8 +228,96 @@ pub(crate) fn admin_users(
     }
 }
 
+/// A duration as the largest whole unit that fits: "14 days", "3 hours".
+pub(crate) fn span(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    let (n, unit) = if s >= 86_400 {
+        (s / 86_400, "day")
+    } else if s >= 3600 {
+        (s / 3600, "hour")
+    } else {
+        (s / 60, "minute")
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+pub(crate) fn admin_passes(
+    passes: &[crate::Pass],
+    bounds: crate::PassLifetimes,
+    now: u64,
+    error_text: Option<&str>,
+    issued: Option<(&crate::Pass, &str)>,
+) -> Html {
+    let at = |unix: u64| when(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(unix));
+    let days = bounds.default.as_secs().is_multiple_of(86_400);
+    let (amount, unit) = if days {
+        (bounds.default.as_secs() / 86_400, "days")
+    } else {
+        (bounds.default.as_secs().div_ceil(3600), "hours")
+    };
+    html! {
+        section.auth.admin-passes {
+            h1 { "Guest passes" }
+            p { a href="/admin/users" { "Accounts" } }
+            p {
+                "A guest pass lets whoever opens its link browse, stream and search read-only, without an account, until it expires or you revoke it. Guests can't download, edit or rate."
+            }
+            (error(error_text))
+            @if let Some((pass, path)) = issued {
+                p.auth-notice role="status" {
+                    "Send this link for " strong { (pass.label) } ". It works until " (at(pass.expires)) " and is shown only now. "
+                    a.pass-link href=(path) { (path) }
+                }
+            }
+            @if passes.is_empty() {
+                p { "No guest passes are active." }
+            } @else {
+                table.passes {
+                    thead { tr { th { "Label" } th { "Created" } th { "Expires" } th {} } }
+                    tbody {
+                        @for p in passes {
+                            tr {
+                                td { (p.label) }
+                                td { (at(p.created)) }
+                                td { (at(p.expires)) " (in " (span(std::time::Duration::from_secs(p.expires.saturating_sub(now)))) ")" }
+                                td.row-actions {
+                                    form method="post" action={ "/admin/passes/" (p.id) "/revoke" } {
+                                        button type="submit" { "Revoke" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            h2 { "New guest pass" }
+            form method="post" action="/admin/passes" {
+                label { "Label" input name="label" maxlength="80" placeholder="Who it's for"; }
+                label { "Lasts"
+                    input name="amount" type="number" min="1" step="1" required value=(amount);
+                    select name="unit" {
+                        option value="hours" selected[unit == "hours"] { "hours" }
+                        option value="days" selected[unit == "days"] { "days" }
+                    }
+                }
+                p.hint { "Between " (span(bounds.min)) " and " (span(bounds.max)) "; anything outside is brought within." }
+                button type="submit" { "Create and get a link" }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spans_use_the_largest_whole_unit() {
+        let s = std::time::Duration::from_secs;
+        assert_eq!(super::span(s(14 * 86_400)), "14 days");
+        assert_eq!(super::span(s(86_400 + 7200)), "1 day");
+        assert_eq!(super::span(s(3600)), "1 hour");
+        assert_eq!(super::span(s(120)), "2 minutes");
+    }
+
     #[test]
     fn times_are_utc_minutes() {
         let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);

@@ -20,7 +20,7 @@ use axum::{
 };
 use std::sync::Arc;
 
-use vaultauth::{Identity, Users};
+use vaultauth::{Identity, MediaLinks, UserId, Users};
 
 use crate::{
     sections::{self, Sections},
@@ -101,28 +101,75 @@ pub const CSRF_HEADER: &str = "x-pornvault-request";
 /// What [`guard`] needs.
 #[derive(Clone, Debug)]
 pub struct Guard {
-    /// For the name in the page header.
+    /// For the name in the page header, and whether a signed link's user
+    /// still exists and what they may see.
     pub users: Users,
     pub sections: Arc<Sections>,
+    /// Checks signed media links.
+    pub links: MediaLinks,
 }
 
 /// Paths of `vaultauth`'s forms, which check `Origin` themselves.
 fn auth_form(path: &str) -> bool {
     matches!(
         path,
-        "/login" | "/logout" | "/account" | "/admin/users" | "/admin/sections"
-    ) || ["/setup/", "/account/", "/admin/users/"]
+        "/login" | "/logout" | "/account" | "/admin/users" | "/admin/sections" | "/admin/passes"
+    ) || ["/setup/", "/account/", "/admin/users/", "/admin/passes/"]
         .iter()
         .any(|p| path.starts_with(p))
 }
 
 /// What a request with no login and no guest pass may still reach: the
-/// login and setup pages and the stylesheet and scripts they use.
+/// login, setup and guest pass pages, the stylesheet and scripts they use,
+/// and `robots.txt`. (A signed media link is checked separately, see
+/// [`signed_media`].)
 pub fn stranger_may(req: &Request) -> bool {
     let path = req.uri().path();
-    matches!(path, "/login" | "/logout")
+    matches!(path, "/login" | "/logout" | "/robots.txt")
         || path.starts_with("/setup/")
+        || path.starts_with("/pass/")
         || path.starts_with("/static/")
+}
+
+/// Routes a signed media link opens: the file itself, its thumbnail and its
+/// animated preview. Never `/download`, `/view` or the API.
+const SIGNED_ROUTES: [&str; 3] = ["/file/", "/thumb/", "/preview/"];
+
+/// Routes that serve media: they need a guest or a user (or a signed link).
+/// `/download` needs a user.
+pub const DOWNLOAD: &str = "/download/";
+
+/// The library path a request for one of [`SIGNED_ROUTES`] asks for,
+/// percent-decoded the way the router's `Path` extractor decodes it.
+fn signed_route_rel(path: &str) -> Option<String> {
+    let rest = SIGNED_ROUTES
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix))?;
+    percent_encoding::percent_decode_str(rest)
+        .decode_utf8()
+        .ok()
+        .map(|rel| rel.into_owned())
+}
+
+/// The identity a signed media link stands in for, if `req` is a read of
+/// one of [`SIGNED_ROUTES`] carrying a genuine, unexpired link whose user
+/// still exists and may still see the file. Section visibility is that
+/// user's: a link never shows more than its user could see.
+fn signed_media(g: &Guard, req: &Request) -> Option<Identity> {
+    if !matches!(*req.method(), Method::GET | Method::HEAD) {
+        return None;
+    }
+    let query = req.uri().query()?;
+    let rel = signed_route_rel(req.uri().path())?;
+    let user: UserId = g.links.verify(&rel, query)?;
+    let account = g.users.get(&user)?;
+    let minter = Identity::User {
+        admin: account.is_admin(),
+        id: user,
+    };
+    Principal::new(minter.clone(), Arc::clone(&g.sections))
+        .can_view(rel.trim_matches('/'))
+        .then_some(minter)
 }
 
 /// Where a stranger is sent to log in, coming back to `uri` afterwards.
@@ -136,8 +183,9 @@ fn login_redirect(uri: &Uri) -> Response {
 }
 
 /// Routes whose path after a prefix is a library path.
-const PATH_ROUTES: [&str; 8] = [
+const PATH_ROUTES: [&str; 9] = [
     "/view/",
+    "/share/",
     "/file/",
     "/download/",
     "/thumb/",
@@ -195,6 +243,17 @@ pub async fn guard(State(g): State<Guard>, mut req: Request, next: Next) -> Resp
         );
         return (StatusCode::FORBIDDEN, "cross-site or malformed request").into_response();
     }
+    if identity.is_stranger()
+        && !stranger_may(&req)
+        && let Some(minter) = signed_media(&g, &req)
+    {
+        // The request is answered for the link's user, so the handlers'
+        // visibility checks are theirs; the `Identity` extension stays
+        // `Stranger`, so anything that limits strangers still does.
+        req.extensions_mut()
+            .insert(Principal::new(minter, Arc::clone(&g.sections)));
+        return views::VIEWER.scope(Viewer::default(), next.run(req)).await;
+    }
     if identity.is_stranger() && !stranger_may(&req) {
         // Pages send the browser to log in; the API and writes just refuse.
         return if mutating || path.starts_with("/api/") {
@@ -208,6 +267,11 @@ pub async fn guard(State(g): State<Guard>, mut req: Request, next: Next) -> Resp
     {
         tracing::debug!(path = %path, "hidden section");
         return (StatusCode::NOT_FOUND, views::not_found()).into_response();
+    }
+    // After the section check, so a hidden file is a 404 here too.
+    if path.starts_with(DOWNLOAD) && !identity.is_user() && !identity.is_stranger() {
+        // Guests browse and stream; downloading is for accounts.
+        return (StatusCode::FORBIDDEN, "downloads need an account").into_response();
     }
     let viewer = Viewer {
         user: identity.is_user(),
@@ -350,6 +414,8 @@ mod tests {
             "/account/password",
             "/admin/users",
             "/admin/users/x/role",
+            "/admin/passes",
+            "/admin/passes/x/revoke",
             "/setup/abc",
         ] {
             assert!(auth_form(p), "{p}");
@@ -358,7 +424,13 @@ mod tests {
             assert!(!auth_form(p), "{p}");
         }
         let may = |p: &str| stranger_may(&Request::get(p).body(axum::body::Body::empty()).unwrap());
-        for p in ["/login", "/setup/x", "/static/style.css"] {
+        for p in [
+            "/login",
+            "/setup/x",
+            "/static/style.css",
+            "/pass/id/secret",
+            "/robots.txt",
+        ] {
             assert!(may(p), "{p}");
         }
         for p in [
@@ -369,9 +441,33 @@ mod tests {
             "/api/status",
             "/account",
             "/admin/users",
+            "/admin/passes",
             "/search",
+            "/passes",
+            "/download/pro/a.mp4",
         ] {
             assert!(!may(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn signed_links_open_only_file_thumb_and_preview() {
+        assert_eq!(
+            signed_route_rel("/file/pro/a%20b%2B.mp4").as_deref(),
+            Some("pro/a b+.mp4")
+        );
+        assert_eq!(signed_route_rel("/thumb/x").as_deref(), Some("x"));
+        assert_eq!(signed_route_rel("/preview/x").as_deref(), Some("x"));
+        for p in [
+            "/download/x",
+            "/view/x",
+            "/cover/x",
+            "/api/meta/x",
+            "/file",
+            "/files/x",
+            "/file/%FF",
+        ] {
+            assert_eq!(signed_route_rel(p), None, "{p}");
         }
     }
 

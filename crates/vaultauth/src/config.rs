@@ -47,6 +47,10 @@ pub struct Config {
     pub setup_link_ttl: Duration,
     /// `PASSWORD_LOGIN`.
     pub password_login: PasswordLogin,
+    /// `GUEST_PASS_DEFAULT`, `GUEST_PASS_MIN` and `GUEST_PASS_MAX`.
+    pub guest_pass: PassLifetimes,
+    /// `MEDIA_LINK_TTL`: how long a signed media link works.
+    pub media_link_ttl: Duration,
     /// Mark the session cookie `Secure`. Browsers still send such a cookie
     /// to `http://localhost`, so this is on everywhere; tests turn it off.
     pub secure_cookie: bool,
@@ -60,6 +64,8 @@ impl std::fmt::Debug for Config {
             .field("session_ttl", &self.session_ttl)
             .field("setup_link_ttl", &self.setup_link_ttl)
             .field("password_login", &self.password_login)
+            .field("guest_pass", &self.guest_pass)
+            .field("media_link_ttl", &self.media_link_ttl)
             .field("secure_cookie", &self.secure_cookie)
             .finish_non_exhaustive()
     }
@@ -69,6 +75,37 @@ impl std::fmt::Debug for Config {
 pub const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// `SETUP_LINK_TTL` default: 48 hours.
 pub const SETUP_LINK_TTL: Duration = Duration::from_secs(48 * 60 * 60);
+/// `MEDIA_LINK_TTL` default: 7 days.
+pub const MEDIA_LINK_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// How long a guest pass may last. The admin picks a lifetime per pass,
+/// pre-filled with `default` and clamped between `min` and `max`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassLifetimes {
+    /// `GUEST_PASS_DEFAULT`, 14 days.
+    pub default: Duration,
+    /// `GUEST_PASS_MIN`, 1 hour.
+    pub min: Duration,
+    /// `GUEST_PASS_MAX`, 90 days.
+    pub max: Duration,
+}
+
+impl Default for PassLifetimes {
+    fn default() -> PassLifetimes {
+        PassLifetimes {
+            default: Duration::from_secs(14 * 24 * 60 * 60),
+            min: Duration::from_secs(60 * 60),
+            max: Duration::from_secs(90 * 24 * 60 * 60),
+        }
+    }
+}
+
+impl PassLifetimes {
+    /// `wanted`, brought within the bounds.
+    pub fn clamp(&self, wanted: Duration) -> Duration {
+        wanted.clamp(self.min, self.max)
+    }
+}
 
 impl Default for Config {
     fn default() -> Config {
@@ -76,6 +113,8 @@ impl Default for Config {
             session_ttl: SESSION_TTL,
             setup_link_ttl: SETUP_LINK_TTL,
             password_login: PasswordLogin::All,
+            guest_pass: PassLifetimes::default(),
+            media_link_ttl: MEDIA_LINK_TTL,
             secure_cookie: true,
             now: Arc::new(SystemTime::now),
         }
@@ -104,6 +143,27 @@ impl Config {
         };
         config.session_ttl = duration("SESSION_TTL", SESSION_TTL);
         config.setup_link_ttl = duration("SETUP_LINK_TTL", SETUP_LINK_TTL);
+        config.media_link_ttl = duration("MEDIA_LINK_TTL", MEDIA_LINK_TTL);
+        let d = PassLifetimes::default();
+        let (min, max) = (
+            duration("GUEST_PASS_MIN", d.min),
+            duration("GUEST_PASS_MAX", d.max),
+        );
+        let (min, max) = if min <= max {
+            (min, max)
+        } else {
+            tracing::warn!(
+                min_s = min.as_secs(),
+                max_s = max.as_secs(),
+                "GUEST_PASS_MIN is above GUEST_PASS_MAX; using the defaults for both"
+            );
+            (d.min, d.max)
+        };
+        config.guest_pass = PassLifetimes {
+            default: duration("GUEST_PASS_DEFAULT", d.default).clamp(min, max),
+            min,
+            max,
+        };
         if let Some(v) = var("PASSWORD_LOGIN") {
             config.password_login = PasswordLogin::parse(&v).unwrap_or_else(|| {
                 tracing::warn!(value = %v, "ignoring invalid PASSWORD_LOGIN (all, admins or off)");
@@ -176,6 +236,39 @@ mod tests {
         let c = Config::from_vars(|_| Some("off".into()));
         assert_eq!(c.password_login, PasswordLogin::Off);
         assert_eq!(c.session_ttl, SESSION_TTL);
+    }
+
+    #[test]
+    fn guest_pass_lifetimes_and_media_links() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            Config::from_vars(move |name| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| (*v).to_owned())
+            })
+        };
+        let c = vars(&[]);
+        assert_eq!(c.guest_pass, PassLifetimes::default());
+        assert_eq!(c.media_link_ttl, MEDIA_LINK_TTL);
+        let h = |n: u64| Duration::from_secs(n * 3600);
+        let c = vars(&[
+            ("GUEST_PASS_MIN", "2h"),
+            ("GUEST_PASS_MAX", "7d"),
+            ("GUEST_PASS_DEFAULT", "30d"),
+            ("MEDIA_LINK_TTL", "1d"),
+        ]);
+        assert_eq!(c.guest_pass.min, h(2));
+        assert_eq!(c.guest_pass.max, h(168));
+        assert_eq!(c.guest_pass.default, h(168), "default clamped to max");
+        assert_eq!(c.guest_pass.clamp(Duration::from_secs(1)), h(2));
+        assert_eq!(c.guest_pass.clamp(h(1000)), h(168));
+        assert_eq!(c.media_link_ttl, h(24));
+        let c = vars(&[("GUEST_PASS_MIN", "9d"), ("GUEST_PASS_MAX", "1d")]);
+        assert_eq!(c.guest_pass, PassLifetimes::default(), "min above max");
+        let c = vars(&[("GUEST_PASS_DEFAULT", "soon"), ("MEDIA_LINK_TTL", "x")]);
+        assert_eq!(c.guest_pass, PassLifetimes::default());
+        assert_eq!(c.media_link_ttl, MEDIA_LINK_TTL);
     }
 
     #[test]

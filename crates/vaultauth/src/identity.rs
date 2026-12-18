@@ -54,11 +54,16 @@ impl fmt::Display for UserId {
     }
 }
 
-/// A guest pass's opaque ID. Guest passes themselves arrive with #43.
+/// A guest pass's opaque, random ID (see [`crate::passes`]).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct PassId(String);
 
 impl PassId {
+    pub(crate) fn new(id: String) -> PassId {
+        PassId(id)
+    }
+
     /// Any pass ID, for the app's tests (feature `test-support`).
     #[cfg(feature = "test-support")]
     pub fn test(id: &str) -> PassId {

@@ -38,6 +38,9 @@ cargo run --release
 | `SESSION_TTL` | `30d`           | A login ends after this long without a request (`90m`, `48h`, `30d`, or seconds) |
 | `SETUP_LINK_TTL` | `48h`        | How long a one-time setup link (new account or password reset) works |
 | `PASSWORD_LOGIN` | `all`        | Who may log in with a password: `all`, `admins` or `off` |
+| `GUEST_PASS_DEFAULT` | `14d`    | Lifetime pre-filled when an admin makes a guest pass |
+| `GUEST_PASS_MIN` / `GUEST_PASS_MAX` | `1h` / `90d` | Bounds on a guest pass's lifetime; anything outside is brought within |
+| `MEDIA_LINK_TTL` | `7d`         | How long a signed media link (the "Share link" button) works |
 | `NEW_SECTION_VISIBILITY` | `admins` | Who may see a section the first time the server sees it: `guests`, `users` or `admins` |
 | `REFLINK`    | `1`              | Try a reflink (instant copy-on-write clone) when staging an edit; `0`/`false`/`no`/`off` always copies |
 | `SIDECAR_STILLS` | `1`          | Treat an image with a video's file name (`clip.jpg` beside `clip.mp4`) as that video's still, hidden from the library; `0`/`false`/`no`/`off` lists it as a photo |
@@ -59,8 +62,10 @@ or a name in `ALLOWED_HOSTS` are refused with 421. That stops DNS rebinding: a
 web page pointing its own domain at your machine to use the app from your
 browser. If you reach the server by a name (a LAN hostname, a reverse proxy
 that passes `Host` through), list that name in `ALLOWED_HOSTS`. Every response
-also carries `X-Content-Type-Options: nosniff` and
-`Content-Security-Policy: frame-ancestors 'none'` (no framing by other sites).
+also carries `X-Content-Type-Options: nosniff`,
+`Content-Security-Policy: frame-ancestors 'none'` (no framing by other sites)
+and `X-Robots-Tag: noindex, nofollow, noarchive`; `/robots.txt` disallows
+everything.
 
 ## Accounts
 
@@ -79,6 +84,19 @@ and manage accounts; **users** browse and watch.
   forgotten password; the old password works until the link is used. Admins
   can also promote, demote and remove accounts; the last admin can't be
   removed or demoted.
+* **Guest passes** (`/admin/passes`): an admin gives a pass a label and a
+  lifetime and gets a link, `/pass/<id>/<secret>`, shown only then. Opening it
+  sets a guest cookie that lasts until the pass expires. Guests browse,
+  stream, search and read metadata, but can't download, edit, rate or see the
+  task panel. Revoking a pass ends it for every browser that used it at once.
+  Only the SHA-256 of each pass's secret is stored
+  (`STATE_DIR/auth/passes.json`), and nothing about who used it.
+* **Sharing one file**: on a file's page, users get "Share link", a signed
+  link (HMAC-SHA256, key in `STATE_DIR/auth/link.key`) that lets anyone
+  holding it fetch that one file, with its thumbnail and preview, without
+  logging in, until `MEDIA_LINK_TTL` runs out. It dies early if its user is
+  removed or can no longer see the file. Deleting `link.key` (then
+  restarting) ends every shared link.
 * **Your account** (`/account`): every session with its device ("Firefox on
   Linux"), when it logged in and when it was last seen, each with a log-out
   button, plus "Log out everywhere" and a password change (which logs out the
