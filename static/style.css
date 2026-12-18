@@ -370,5 +370,6 @@ form.logout button:hover, form.logout button:focus-visible { color: var(--text);
 .auth.account, .auth.admin-users { max-width: 56rem; }
 .auth table { border-collapse: collapse; width: 100%; margin: .5rem 0 1rem; }
 .auth th, .auth td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid var(--border); vertical-align: middle; }
-.auth td form { display: inline-flex; margin: 0 .3rem 0 0; }
+.auth td form { display: inline-block; margin: 0 .3rem 0 0; }
+.auth td.row-actions { white-space: nowrap; }
 .auth td button { padding: .3rem .7rem; font-weight: 500; background: var(--panel2); color: var(--text); border: 1px solid var(--border); }

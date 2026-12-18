@@ -121,13 +121,9 @@ impl Auth {
             config.media_link_ttl,
             Arc::clone(&config.now),
         )?;
-        let bootstrap = users.is_empty().then(|| {
-            let token = secret::token();
-            tracing::warn!(
-                "no accounts yet: open /setup/{token} on this machine (a local, unforwarded request, e.g. http://localhost:<port>/setup/{token}) to create the first admin"
-            );
-            token
-        });
+        // The caller shows the link ([`Auth::bootstrap_token`]): it knows
+        // the address and where its logs go.
+        let bootstrap = users.is_empty().then(secret::token);
         tracing::info!(
             password_login = ?config.password_login,
             session_ttl_s = config.session_ttl.as_secs(),
