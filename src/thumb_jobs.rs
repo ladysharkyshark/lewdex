@@ -11,6 +11,7 @@ use crate::{
     clock::Clock,
     library::{Kind, Library},
     meta::{cache::MetaState, model::Stamp, store::MetaStore},
+    slots::Priority,
     tasks::thumbs::{BackfillRun, BackfillTask, Done},
     thumbs::{self, Lookup, Thumbs, Variant},
 };
@@ -59,8 +60,14 @@ pub fn locate(
 }
 
 /// The thumbnail of `src`, made if need be from its stored cover (if
-/// `has_cover`), falling back to the video's own pictures.
-pub async fn make(thumbs: &Thumbs, meta: &Arc<MetaStore>, src: Source) -> Option<PathBuf> {
+/// `has_cover`), falling back to the video's own pictures. Someone viewing
+/// it goes before background work in the queue for a slot.
+pub async fn make(
+    thumbs: &Thumbs,
+    meta: &Arc<MetaStore>,
+    src: Source,
+    priority: Priority,
+) -> Option<PathBuf> {
     let loader: thumbs::CoverLoader = {
         let (store, key, path) = (Arc::clone(meta), src.key.clone(), src.path.clone());
         Box::new(move || {
@@ -80,6 +87,7 @@ pub async fn make(thumbs: &Thumbs, meta: &Arc<MetaStore>, src: Source) -> Option
             src.variant,
             src.has_cover,
             loader,
+            priority,
         )
         .await;
     if made.is_some() || !src.has_cover {
@@ -95,6 +103,7 @@ pub async fn make(thumbs: &Thumbs, meta: &Arc<MetaStore>, src: Source) -> Option
             src.variant,
             false,
             thumbs::no_cover(),
+            priority,
         )
         .await
 }
@@ -111,9 +120,9 @@ struct Backfill {
 /// the site shows that isn't cached yet (stills of photos and videos, the
 /// grid's animated previews of videos).
 ///
-/// It keeps exactly as many jobs going as [`Thumbs`] has slots, stills and
-/// previews side by side, and no more: the slots queue fairly, so a page
-/// being browsed meanwhile waits for one job to end, not for the library.
+/// It keeps as many jobs going as [`Thumbs`] has slots, stills and previews
+/// side by side, at [`Priority::Background`]: whatever is being viewed
+/// meanwhile takes the next free slot, ahead of the backfill.
 pub fn backfill(
     clock: Arc<dyn Clock>,
     lib: &Arc<Library>,
@@ -200,7 +209,7 @@ impl Backfill {
             },
             Lookup::Miss { .. } => source,
         };
-        match make(&self.thumbs, &self.meta, source).await {
+        match make(&self.thumbs, &self.meta, source, Priority::Background).await {
             Some(_) => Done::Made,
             None => Done::Failed,
         }

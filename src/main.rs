@@ -9,6 +9,7 @@ mod meta;
 mod search;
 mod security;
 mod server;
+mod slots;
 mod tasks;
 #[cfg_attr(
     not(test),
@@ -202,7 +203,7 @@ fn logging_then(previous: PanicHook) -> PanicHook {
 }
 
 async fn make_thumbnail(app: &AppState, src: thumb_jobs::Source) -> Option<PathBuf> {
-    thumb_jobs::make(&app.thumbs, &app.meta, src).await
+    thumb_jobs::make(&app.thumbs, &app.meta, src, slots::Priority::Viewing).await
 }
 
 /// Every route, with the security layers.
