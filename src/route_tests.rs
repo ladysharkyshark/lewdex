@@ -116,7 +116,7 @@ fn app(files: &[(String, usize)]) -> TestApp {
         policy: Policy { editing: false },
         hosts: AllowedHosts::parse("vault.example"),
         auth: vaultauth::Auth::open(
-            &statedir::StateDir::open(dir.path().join("state")).unwrap(),
+            &state_dir,
             vaultauth::Config::default(),
             Arc::new(views::page),
         )
