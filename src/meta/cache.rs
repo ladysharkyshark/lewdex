@@ -2,7 +2,7 @@
 //! record for every media file the library holds.
 //!
 //! ```text
-//! { "version": 3,
+//! { "version": 4,
 //!   "entries": { "<rel>": { "stamp": {..} | null, "added": <ns>, "snapshot"?: {..}, "error"?: ".." } } }
 //! ```
 //!
@@ -40,7 +40,7 @@ use super::model::{Snapshot, Stamp};
 
 /// Bump whenever `Snapshot`, a schema or this layout changes meaning; an
 /// older document is then dropped and rebuilt by the next pass.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// Name of the document inside `CACHE_DIR`.
 pub const FILE_NAME: &str = "meta.json";
@@ -469,7 +469,7 @@ mod tests {
         }
         // Readable for debugging: one document, plain JSON.
         let text = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
-        assert!(text.starts_with("{\"version\":3,"), "{text}");
+        assert!(text.starts_with("{\"version\":4,"), "{text}");
         let leftovers: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
         assert_eq!(leftovers.len(), 1, "no temp files left behind");
     }
