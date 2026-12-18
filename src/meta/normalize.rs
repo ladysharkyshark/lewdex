@@ -109,7 +109,15 @@ pub fn read(schema: &Schema, raw: &Raw) -> Normalised {
                     .map(|v| v.trim().to_owned())
                     .filter(|v| !v.is_empty())
                     .collect(),
-                _ => values,
+                // Taggers that can't write repeated entries put several
+                // names in one, `A; B` (ffmpeg, Windows' XP* fields).
+                Codec::List => values
+                    .iter()
+                    .flat_map(|v| v.split(';'))
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+                    .collect(),
+                Codec::Text => values,
             };
             apply(&mut md, rule.field, rule.codec, values);
             provenance.insert(rule.field, (*key).to_owned());
@@ -278,6 +286,15 @@ mod tests {
             Some("old"),
             "blank T is skipped"
         );
+    }
+
+    #[test]
+    fn semicolon_joined_list_entries_split() {
+        let n = read(&S, &raw(&[("P", &["Ann; Bo ;", "Cy"])]));
+        assert_eq!(n.metadata.performers, ["Ann", "Bo", "Cy"]);
+        // Read back unchanged, nothing is rewritten.
+        let same = n.metadata.clone();
+        assert!(plan_writes(&S, &n.metadata, &same).is_empty());
     }
 
     #[test]
