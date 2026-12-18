@@ -8,13 +8,18 @@ use axum::{extract::ConnectInfo, http::Method};
 use vaultauth::Identity;
 
 use super::*;
-use crate::{meta::auth::CSRF_HEADER, testutil::member};
+use crate::{meta::auth::CSRF_HEADER, sections::Visibility, testutil::member};
 
+/// One file in each section, both sections open to users.
 fn library() -> TestApp {
-    app(&[
+    let app = app(&[
         ("pro/S/a.mp4".to_owned(), 3),
         ("amateur/P/b.jpg".to_owned(), 3),
-    ])
+    ]);
+    for s in [crate::library::PRO, crate::library::AMATEUR] {
+        app.state.sections.set(s, Visibility::Users).unwrap();
+    }
+    app
 }
 
 fn as_(mut app: TestApp, who: Identity) -> TestApp {
@@ -253,4 +258,128 @@ async fn a_cross_site_login_form_is_refused() {
     req.headers_mut()
         .insert(header::ORIGIN, "https://evil.example".parse().unwrap());
     assert_eq!(call(&app, req).await.status(), StatusCode::FORBIDDEN);
+}
+
+fn guest() -> Identity {
+    Identity::Guest {
+        pass: vaultauth::PassId::test("p"),
+    }
+}
+
+/// Every route that shows or names something in `pro`.
+const PRO_ROUTES: [&str; 12] = [
+    "/pro",
+    "/pro/S",
+    "/pr%6f/S",
+    "/view/pro/S/a.mp4",
+    "/file/pro/S/a.mp4",
+    "/download/pro/S/a.mp4",
+    "/thumb/pro/S/a.mp4",
+    "/preview/pro/S/a.mp4",
+    "/cover/pro/S/a.mp4",
+    "/cover-preview/pro/S/a.mp4",
+    "/api/meta/pro/S/a.mp4",
+    "/file/%70ro/S/a.mp4",
+];
+
+#[tokio::test]
+async fn a_hidden_section_is_not_found_on_any_route_for_users_and_guests() {
+    let base = library();
+    base.state.sections.set("pro", Visibility::Admins).unwrap();
+    base.state
+        .sections
+        .set("amateur", Visibility::Guests)
+        .unwrap();
+    for who in [member(false), guest()] {
+        let mut app = library();
+        app.state = base.state.clone();
+        app.identity = Some(who.clone());
+        for uri in PRO_ROUTES {
+            let (status, _) = status_of(&app, Method::GET, uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{who:?} {uri}");
+        }
+        // The open section works, and nothing in the header or on the home
+        // page names the hidden one.
+        assert_eq!(get(&app, "/amateur/P").await.0, StatusCode::OK, "{who:?}");
+        let (_, html, _) = get(&app, "/").await;
+        assert!(!html.contains(r#"href="/pro""#), "{who:?}: {html}");
+        assert!(html.contains(r#"href="/amateur""#), "{who:?}");
+    }
+    // Admins see everything.
+    let mut app = library();
+    app.state = base.state.clone();
+    for uri in ["/pro/S", "/view/pro/S/a.mp4", "/file/pro/S/a.mp4"] {
+        assert_eq!(get(&app, uri).await.0, StatusCode::OK, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn guests_only_see_sections_open_to_guests() {
+    let app = as_(library(), guest());
+    // Open to users, so not to guests.
+    for uri in [
+        "/amateur",
+        "/amateur/P",
+        "/thumb/amateur/P/b.jpg",
+        "/file/amateur/P/b.jpg",
+    ] {
+        assert_eq!(get(&app, uri).await.0, StatusCode::NOT_FOUND, "{uri}");
+    }
+    app.state
+        .sections
+        .set("amateur", Visibility::Guests)
+        .unwrap();
+    assert_eq!(get(&app, "/amateur/P").await.0, StatusCode::OK);
+    assert_eq!(get(&app, "/file/amateur/P/b.jpg").await.0, StatusCode::OK);
+    let (_, html, _) = get(&app, "/").await;
+    assert!(html.contains(r#"href="/amateur""#));
+    assert!(
+        !html.contains(r#"href="/account""#),
+        "guests have no account"
+    );
+}
+
+#[tokio::test]
+async fn admins_set_section_visibility_and_nobody_else_can() {
+    let app = library();
+    let (status, html, _) = get(&app, "/admin/sections").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"value="amateur""#), "{html}");
+    let form = |section: &str, v: &str| {
+        Request::post("/admin/sections")
+            .header(header::HOST, "localhost")
+            .header(header::ORIGIN, "http://localhost")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("section={section}&visibility={v}")))
+            .unwrap()
+    };
+    assert_eq!(
+        call(&app, form("pro", "admins")).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(app.state.sections.get("pro"), Visibility::Admins);
+    assert_eq!(
+        call(&app, form("nope", "admins")).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&app, form("pro", "everyone")).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut cross = form("pro", "guests");
+    cross
+        .headers_mut()
+        .insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+    assert_eq!(call(&app, cross).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(app.state.sections.get("pro"), Visibility::Admins);
+
+    for who in [member(false), guest()] {
+        let app = as_(library(), who);
+        assert_eq!(get(&app, "/admin/sections").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            call(&app, form("pro", "guests")).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(app.state.sections.get("pro"), Visibility::Users);
+    }
 }
