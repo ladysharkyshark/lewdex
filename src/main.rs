@@ -6,6 +6,7 @@ mod index;
 mod janitor;
 mod library;
 mod limits;
+mod mediaid;
 mod meta;
 mod search;
 mod security;
@@ -51,6 +52,10 @@ use tracing_subscriber::EnvFilter;
 use clock::{Clock, SystemClock};
 use index::ScanRules;
 use library::{AMATEUR, Kind, Library, PRO};
+use mediaid::{
+    store::IdStore,
+    worker::{FsHasher, MediaIds},
+};
 use meta::{
     api::ApiState,
     auth::Policy,
@@ -73,6 +78,8 @@ struct AppState {
     meta: Arc<MetaStore>,
     /// The background metadata pass (the status panel's "metadata" task).
     metadata: Arc<MetadataWorker>,
+    /// Content-based media IDs and the pass that computes them.
+    media_ids: Arc<MediaIds>,
     policy: Policy,
     /// Host names accepted besides IP literals and `localhost`.
     hosts: security::AllowedHosts,
@@ -149,9 +156,16 @@ async fn main() -> std::io::Result<()> {
     let metadata = Arc::new(MetadataWorker::start(
         Arc::clone(meta.cache()),
         Arc::new(FsReader),
-        files,
+        Arc::clone(&files),
     )?);
     lib.follow_metadata(&metadata)?;
+    let media_ids = Arc::new(MediaIds::start(
+        Arc::new(IdStore::open(&cache_dir)?),
+        Arc::new(FsHasher),
+        files,
+        Arc::clone(&clock),
+    )?);
+    lib.follow_media_ids(&media_ids)?;
     let thumbs = Arc::new({
         let (stills, previews) = thumbs::default_jobs();
         Thumbs::with_jobs(
@@ -168,6 +182,7 @@ async fn main() -> std::io::Result<()> {
         thumbs,
         meta,
         metadata,
+        media_ids,
         policy: Policy::from_env(),
         hosts: security::AllowedHosts::from_env(),
         auth,
@@ -188,6 +203,7 @@ async fn main() -> std::io::Result<()> {
     );
     tokio::spawn(prune_caches(state.clone()));
     let meta_for_shutdown = Arc::clone(&state.meta);
+    let ids_for_shutdown = Arc::clone(&state.media_ids);
     let app = router(state, registry, search);
 
     let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
@@ -202,6 +218,11 @@ async fn main() -> std::io::Result<()> {
         Ok(Some(bytes)) => tracing::info!(bytes, "metadata store written"),
         Ok(None) => {}
         Err(error) => tracing::error!(%error, "cannot write the metadata store on shutdown"),
+    }
+    match blocking(move || ids_for_shutdown.flush()).await {
+        Ok(Some(bytes)) => tracing::info!(bytes, "media ID store written"),
+        Ok(None) => {}
+        Err(error) => tracing::error!(%error, "cannot write the media ID store on shutdown"),
     }
     tracing::info!("stopped");
     Ok(())
@@ -339,6 +360,7 @@ fn task_registry(app: &AppState, search: &Arc<search::live::SearchService>) -> T
     registry.register_triggerable(Arc::<tasks::thumbs::BackfillTask>::clone(&app.backfill));
     registry.register_triggerable(Arc::<RescanTask>::clone(&index.rescan));
     registry.register_triggerable(Arc::<MetadataWorker>::clone(&app.metadata));
+    registry.register(Arc::<MediaIds>::clone(&app.media_ids));
     registry.register(Arc::<search::live::SearchService>::clone(search));
     registry
 }

@@ -1,0 +1,428 @@
+//! The hashing pass: the background task that keeps the [`IdStore`] in step
+//! with the library.
+//!
+//! [`MediaIds`] owns one thread with a queue, like the metadata pass. Change
+//! events from the catalogue go to the front; a full scan (at startup) goes
+//! behind them. For every file it
+//!
+//! 1. stats it, and stops if the store already has an ID for that stamp, so a
+//!    restart only hashes what is new or changed;
+//! 2. takes the ID of a file that vanished lately with the same stamp (a
+//!    rename or move), without reading anything;
+//! 3. otherwise hashes the payload, and records the ID only if the file still
+//!    has the stamp it had before the read.
+//!
+//! A `Gone` event is applied the moment it arrives, ahead of anything
+//! queued, so the `Seen` of a renamed file finds its old ID.
+//!
+//! [`MediaIds::ensure`] hashes one file right away, on the caller's thread,
+//! for someone who needs its ID now.
+
+use std::{
+    borrow::Cow,
+    collections::{HashSet, VecDeque},
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    clock::Clock,
+    meta::{
+        model::Stamp,
+        worker::{FileList, FileStat, MetaChange},
+    },
+    tasks::{BackgroundTask, Outcome, TaskId, TaskStatus},
+};
+
+use super::{MediaId, payload, store::IdStore};
+
+/// The hashing pass's id in the status panel.
+pub const TASK_ID: TaskId = TaskId("media-ids");
+
+/// How often the store is written while the pass is busy.
+const FLUSH_EVERY: Duration = Duration::from_secs(60);
+
+/// Where IDs come from. The real one is [`FsHasher`]; tests count calls.
+pub trait Hasher: Send + Sync {
+    fn hash(&self, path: &Path) -> io::Result<MediaId>;
+
+    fn stamp(&self, path: &Path) -> io::Result<Stamp> {
+        FileStat::of(path).map(|s| s.stamp)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FsHasher;
+
+impl Hasher for FsHasher {
+    fn hash(&self, path: &Path) -> io::Result<MediaId> {
+        payload::hash_file(path)
+    }
+}
+
+enum Msg {
+    Change(MetaChange),
+    Scan,
+    #[cfg(test)]
+    Idle(mpsc::Sender<()>),
+}
+
+struct Shared {
+    status: Mutex<TaskStatus>,
+    /// Bytes hashed since the pass last went idle, for the panel.
+    bytes: AtomicU64,
+}
+
+impl Shared {
+    fn set(&self, s: TaskStatus) {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = s;
+    }
+}
+
+pub struct MediaIds {
+    tx: mpsc::Sender<Msg>,
+    shared: Arc<Shared>,
+    store: Arc<IdStore>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by ratings and the log (#48, #49)")
+    )]
+    hasher: Arc<dyn Hasher>,
+}
+
+impl std::fmt::Debug for MediaIds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaIds")
+            .field("store", &self.store)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MediaIds {
+    /// Starts the hashing thread and queues the startup scan. The thread
+    /// writes the store and stops once this is dropped.
+    pub fn start(
+        store: Arc<IdStore>,
+        hasher: Arc<dyn Hasher>,
+        files: FileList,
+        clock: Arc<dyn Clock>,
+    ) -> io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            status: Mutex::new(TaskStatus::Idle),
+            bytes: AtomicU64::new(0),
+        });
+        let mut run = Run {
+            store: Arc::clone(&store),
+            hasher: Arc::clone(&hasher),
+            files,
+            clock,
+            shared: Arc::clone(&shared),
+            urgent: VecDeque::new(),
+            queued: HashSet::new(),
+            scan: VecDeque::new(),
+            done: 0,
+            busy: false,
+            failed: 0,
+            failure: None,
+            last_flush: Instant::now(),
+            #[cfg(test)]
+            idle_waiters: Vec::new(),
+        };
+        thread::Builder::new()
+            .name("media-ids".into())
+            .spawn(move || run.run(&rx))?;
+        let _ = tx.send(Msg::Scan);
+        Ok(MediaIds {
+            tx,
+            shared,
+            store,
+            hasher,
+        })
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by ratings and the log (#48, #49)")
+    )]
+    pub fn store(&self) -> &Arc<IdStore> {
+        &self.store
+    }
+
+    /// Queues one change, ahead of any scan in progress.
+    pub fn notify(&self, change: MetaChange) {
+        self.send(Msg::Change(change));
+    }
+
+    fn send(&self, m: Msg) {
+        let _ = self.tx.send(m);
+    }
+
+    /// The ID of `rel` as it is on disk now, hashing it on this thread if
+    /// the pass hasn't got to it yet (or it changed since). Blocking; slow
+    /// for a large file that isn't hashed yet.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by ratings and the log (#48, #49)")
+    )]
+    pub fn ensure(&self, rel: &str, path: &Path) -> io::Result<MediaId> {
+        let stamp = self.hasher.stamp(path)?;
+        if let Some(id) = self.store.id_of(rel, Some(stamp)) {
+            return Ok(id);
+        }
+        let id = match self.store.adopt(stamp) {
+            Some(id) => id,
+            None => self.hasher.hash(path)?,
+        };
+        if self.hasher.stamp(path)? != stamp {
+            return Err(io::Error::other("the file changed while it was hashed"));
+        }
+        self.store.put(rel, stamp, id);
+        Ok(id)
+    }
+
+    /// Writes the store if anything changed. Blocking.
+    pub fn flush(&self) -> io::Result<Option<usize>> {
+        self.store.flush()
+    }
+
+    /// Blocks until everything queued so far has been processed.
+    #[cfg(test)]
+    pub fn wait_idle(&self) {
+        let (tx, rx) = mpsc::channel();
+        self.send(Msg::Idle(tx));
+        rx.recv().unwrap();
+    }
+}
+
+impl crate::library::ChangeSink for MediaIds {
+    fn notify(&self, change: MetaChange) {
+        MediaIds::notify(self, change);
+    }
+}
+
+impl BackgroundTask for MediaIds {
+    fn id(&self) -> TaskId {
+        TASK_ID
+    }
+
+    fn label(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Content IDs")
+    }
+
+    fn status(&self) -> TaskStatus {
+        self.shared
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn detail(&self) -> Option<String> {
+        let bytes = self.shared.bytes.load(Ordering::Relaxed);
+        let files = self.store.len();
+        Some(if bytes > 0 {
+            format!("{files} files known; {} hashed this run", human(bytes))
+        } else {
+            format!("{files} files known")
+        })
+    }
+}
+
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut n = bytes as f64;
+    let mut unit = 0;
+    while n >= 1024.0 && unit + 1 < UNITS.len() {
+        n /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{n:.1} {}", UNITS[unit])
+    }
+}
+
+struct Run {
+    store: Arc<IdStore>,
+    hasher: Arc<dyn Hasher>,
+    files: FileList,
+    clock: Arc<dyn Clock>,
+    shared: Arc<Shared>,
+    urgent: VecDeque<(String, PathBuf)>,
+    /// Paths waiting in `urgent`, so a burst of events hashes once.
+    queued: HashSet<String>,
+    scan: VecDeque<(String, PathBuf)>,
+    done: u64,
+    busy: bool,
+    failed: u64,
+    failure: Option<String>,
+    last_flush: Instant,
+    #[cfg(test)]
+    idle_waiters: Vec<mpsc::Sender<()>>,
+}
+
+impl Run {
+    fn run(&mut self, rx: &mpsc::Receiver<Msg>) {
+        loop {
+            while let Ok(m) = rx.try_recv() {
+                self.accept(m);
+            }
+            if self.step() {
+                if self.last_flush.elapsed() >= FLUSH_EVERY {
+                    self.flush();
+                }
+                continue;
+            }
+            self.went_idle();
+            match rx.recv_timeout(FLUSH_EVERY) {
+                Ok(m) => self.accept(m),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.flush();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn accept(&mut self, m: Msg) {
+        match m {
+            Msg::Change(MetaChange::Seen { rel, path }) => {
+                if self.queued.insert(rel.clone()) {
+                    self.urgent.push_back((rel, path));
+                }
+            }
+            Msg::Change(MetaChange::Gone { rel }) => {
+                // A `Seen` still queued for it finds no file and does nothing.
+                self.queued.remove(&rel);
+                self.store.remove(&rel);
+            }
+            Msg::Scan => self.plan_scan(),
+            #[cfg(test)]
+            Msg::Idle(tx) => self.idle_waiters.push(tx),
+        }
+    }
+
+    fn plan_scan(&mut self) {
+        self.busy = true;
+        let files = (self.files)();
+        if files.is_empty() {
+            tracing::info!("library is empty (media drive not mounted?); hashing skipped");
+            self.failure = Some("the library is empty; is the media drive mounted?".into());
+            return;
+        }
+        let listed: HashSet<&str> = files.iter().map(|(rel, _)| rel.as_str()).collect();
+        let dropped = self.store.retain(|rel| listed.contains(rel));
+        if dropped > 0 {
+            tracing::info!(
+                files = dropped,
+                "dropped media IDs of files no longer in the library"
+            );
+        }
+        tracing::info!(files = files.len(), "media ID scan started");
+        self.scan.extend(files);
+    }
+
+    fn step(&mut self) -> bool {
+        let (rel, path) = if let Some(job) = self.urgent.pop_front() {
+            self.queued.remove(&job.0);
+            job
+        } else if let Some(job) = self.scan.pop_front() {
+            job
+        } else {
+            return false;
+        };
+        self.refresh(&rel, &path);
+        self.busy = true;
+        self.done += 1;
+        let left = (self.urgent.len() + self.scan.len()) as u64;
+        self.shared.set(TaskStatus::Running {
+            done: self.done,
+            total: self.done + left,
+        });
+        true
+    }
+
+    fn went_idle(&mut self) {
+        if self.busy {
+            self.busy = false;
+            tracing::info!(
+                files = self.done,
+                failed = self.failed,
+                "media IDs up to date"
+            );
+            let outcome = match (self.failure.take(), self.failed) {
+                (Some(why), _) => Outcome::Failed(why),
+                (None, 0) => Outcome::Ok,
+                (None, n) => Outcome::Failed(format!("{n} files could not be read")),
+            };
+            self.shared.set(TaskStatus::Finished {
+                at: self.clock.now(),
+                outcome,
+            });
+            self.done = 0;
+            self.failed = 0;
+            self.shared.bytes.store(0, Ordering::Relaxed);
+        }
+        self.flush();
+        #[cfg(test)]
+        for tx in self.idle_waiters.drain(..) {
+            let _ = tx.send(());
+        }
+    }
+
+    fn flush(&mut self) {
+        match self.store.flush() {
+            Ok(Some(bytes)) => tracing::debug!(bytes, "media ID store written"),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "cannot write the media ID store"),
+        }
+        self.last_flush = Instant::now();
+    }
+
+    fn refresh(&mut self, rel: &str, path: &Path) {
+        let stamp = match self.hasher.stamp(path) {
+            Ok(s) => s,
+            // Its `Gone` event (or the next scan) drops the record.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => {
+                tracing::warn!(path = rel, %error, "cannot stat file for its media ID");
+                self.failed += 1;
+                return;
+            }
+        };
+        if self.store.id_of(rel, Some(stamp)).is_some() {
+            return;
+        }
+        if let Some(id) = self.store.adopt(stamp) {
+            tracing::debug!(path = rel, "media ID carried over from a moved file");
+            self.store.put(rel, stamp, id);
+            return;
+        }
+        let id = match self.hasher.hash(path) {
+            Ok(id) => id,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => {
+                tracing::warn!(path = rel, %error, "cannot hash file");
+                self.failed += 1;
+                return;
+            }
+        };
+        self.shared.bytes.fetch_add(stamp.size, Ordering::Relaxed);
+        if self.hasher.stamp(path).is_ok_and(|s| s == stamp) {
+            self.store.put(rel, stamp, id);
+        } else {
+            // Its change event brings it back.
+            tracing::debug!(path = rel, "file changed while it was hashed; discarded");
+        }
+    }
+}
