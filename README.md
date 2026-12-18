@@ -129,15 +129,18 @@ removes the whole chain. Tables live in `src/meta/video/*.rs` and `src/meta/phot
 EXIF / PNG text values are read as fallbacks for photos but never written; a photo field that
 only has a value there cannot be cleared (the editor reports this).
 
-Covers are stored as **WebP** (static or animated; PNG/JPEG uploads are converted,
-WebP is kept untouched, no size cap). MKV: attachment `cover.webp`. MP4: the standard
-`covr` atom only allows JPEG/PNG/BMP, so a WebP cover is stored in a private freeform
-atom (`----:com.pornvault:cover`); other players do not display it, existing `covr`
-art is kept and shown if there is no WebP cover.
+A video holds two pictures, each optional and edited on its own: the **cover**, a
+still (PNG/JPEG uploads are converted to WebP), and the **animated preview**, an
+animated WebP kept untouched (no size cap). MKV: attachments `cover.webp` and
+`preview.webp`. MP4: the standard `covr` atom only allows JPEG/PNG/BMP, so they are
+stored in private freeform atoms (`----:com.pornvault:cover` and
+`----:com.pornvault:preview`); other players do not display them, existing `covr` art
+is kept and shown if there is no WebP cover. Older versions stored an animated preview
+as the cover; it is read as the preview, and moved to its own slot on the next edit.
 
 JSON API (all under the same-origin guard, mutating calls need `X-PornVault-Request: 1`):
 `GET|PUT /api/meta/<path>`, `POST /api/cover-stage`, `GET /api/cover-stage/<token>`,
-`GET /cover/<path>`. See `src/meta/api.rs`. Authentication is not implemented, but all
+`GET /cover/<path>`, `GET /cover-preview/<path>`. See `src/meta/api.rs`. Authentication is not implemented, but all
 requests pass through `meta::auth::guard` and handlers ask the `Principal` for
 permission, so it can be added without touching them.
 
@@ -152,14 +155,19 @@ mtime) when the library first sees it, and edits keep it.
 - Thumbnails: photos via the `image` crate (EXIF rotation honoured). Videos use,
   in order: the cover image embedded in the file (MP4/MOV cover art, MKV cover
   attachment; disable with `EMBEDDED_THUMBS=0`), else a frame from the middle of
-  the video (duration from `ffprobe`), else the first frame. The cache key
-  includes mtime and size, so replacing a file refreshes its thumbnail.
+  the video (duration from `ffprobe`), else the first frame. The grid shows that
+  still at once and plays the animated preview (the stored one, else 12 short
+  clips) over it on hover once it has arrived. The cache key includes mtime and
+  size, so replacing a file refreshes its thumbnail.
 - Sidecar images are not library items: they are left out of listings, search and
   every file route. A folder's `cover.jpg` / `.png` / `.webp` (any image type, any
   case; Jellyfin/Kodi style) is its card picture, before its first file; a folder
   with no files of its own still takes its first child's picture. An image with a
   video's file name, extension aside (`clip.jpg` beside `clip.mp4`, matched
-  case-sensitively), is that video's still (see `SIDECAR_STILLS`). When several
+  case-sensitively), is that video's still (see `SIDECAR_STILLS`): its grid and
+  poster picture when the file has no still of its own (before a generated frame),
+  and one click in the editor's cover section ("Use sidecar image") stages it to
+  embed. Embedding it leaves the image file where it is. When several
   fit, jpg, jpeg, png, webp, avif, gif, bmp is the order of preference.
 - Path handling: every segment is validated (no empty, dot-prefixed, `\` or NUL
   segments) and only files under `pro/` or `amateur/` with a known extension are

@@ -8,7 +8,7 @@ use crate::index::{self, Direction, FolderPlacement, Order, Page, SortBy};
 use crate::library::{AMATEUR, CardThumb, FileEntry, Kind, PRO, Stats};
 use crate::meta::{
     derived::PathAttrs,
-    model::{CoverInfo, Field, FileInfo, Metadata, Snapshot, StreamInfo, StreamKind},
+    model::{CoverInfo, CoverSlot, Field, FileInfo, Metadata, Snapshot, StreamInfo, StreamKind},
 };
 
 /// Characters left unescaped inside a URL path segment.
@@ -198,8 +198,8 @@ pub fn card_marked(
     html! {
         a.card href=(href) {
             @match thumb_rel {
-                // Video: static/preview.js draws the animated WebP's first
-                // frame and plays the rest on hover.
+                // Video: static/preview.js shows the still at once and plays
+                // the animated preview over it on hover, once it is in.
                 Some(rel) if video => div.thumb data-preview=(url("/preview", rel)) data-thumb=(url("/thumb", rel)) {
                     noscript { img src=(url("/thumb", rel)) loading="lazy" alt=""; }
                     span.badge { "VIDEO" }
@@ -400,6 +400,8 @@ pub struct Item<'a> {
     /// Whether the editor controls are rendered (otherwise a read-only
     /// summary). Only honoured when the metadata is ready.
     pub editable: bool,
+    /// Whether the video has a sidecar still the editor can offer as its cover.
+    pub sidecar: bool,
 }
 
 /// What the metadata pass knows about the file.
@@ -747,8 +749,9 @@ fn cover_info_line(c: &CoverInfo) -> String {
     parts.join(" · ")
 }
 
-fn cover_url(rel: &str, etag: Option<&str>) -> String {
-    let base = url("/cover", rel);
+/// `/cover` (the still) or `/cover-preview` (the animated preview) of `rel`.
+fn cover_url(route: &str, rel: &str, etag: Option<&str>) -> String {
+    let base = url(route, rel);
     match etag {
         Some(e) => format!("{base}?v={}", utf8_percent_encode(e, SEGMENT)),
         None => base,
@@ -802,7 +805,14 @@ fn summary_panel(i: &Item<'_>, s: &Snapshot) -> Html {
             @if let Some(c) = &s.cover {
                 h3.subhead { "Cover" }
                 div.cover-frame {
-                    img src=(cover_url(i.rel, i.etag())) alt="Cover image";
+                    img src=(cover_url("/cover", i.rel, i.etag())) alt="Cover image";
+                }
+                p.cover-info { (cover_info_line(c)) }
+            }
+            @if let Some(c) = &s.preview {
+                h3.subhead { "Animated preview" }
+                div.cover-frame {
+                    img src=(cover_url("/cover-preview", i.rel, i.etag())) alt="Animated preview";
                 }
                 p.cover-info { (cover_info_line(c)) }
             }
@@ -896,6 +906,7 @@ fn editor_panel(i: &Item<'_>, s: &Snapshot) -> Html {
                 data-api=(url("/api/meta", i.rel))
                 data-etag=[i.etag()]
                 data-cover-base=(url("/cover", i.rel))
+                data-preview-base=(url("/cover-preview", i.rel))
             {
                 fieldset.plain id="meta-fields" {
                     legend.sr-only { "Metadata fields" }
@@ -925,33 +936,63 @@ fn editor_panel(i: &Item<'_>, s: &Snapshot) -> Html {
     }
 }
 
+/// The two pictures of a video: the still and the animated preview, each
+/// with its own controls (`static/editor.js` drives them). Uploads go to the
+/// slot that fits them, whichever section they were dropped on.
 fn cover_editor(i: &Item<'_>, s: &Snapshot) -> Html {
-    let has = s.cover.is_some();
     html! {
-        section.cover id="cover-section" data-supports-cover data-has-cover=(has) aria-labelledby="cover-h" {
-            div.fieldhead { h3.subhead id="cover-h" { "Cover" } }
-            div.cover-frame id="cover-frame" {
-                img id="cover-img" alt="Current cover" hidden[!has] src=[has.then(|| cover_url(i.rel, i.etag()))];
-                div.cover-empty id="cover-empty" hidden[has] { "No cover" }
-                span.cover-badge id="cover-badge" hidden { "Not saved yet" }
+        (cover_slot(i, CoverSlot::Still, s.cover.as_ref()))
+        (cover_slot(i, CoverSlot::Preview, s.preview.as_ref()))
+        p.hint {
+            "Drop an image onto either section or paste one from the clipboard: a still image becomes the cover (PNG and JPEG are converted to WebP), an animated WebP the preview, kept as it is. The generated ones are made from the video itself."
+        }
+    }
+}
+
+fn cover_slot(i: &Item<'_>, slot: CoverSlot, info: Option<&CoverInfo>) -> Html {
+    // The still keeps the `cover` names it always had.
+    let (p, title, route, choose, none) = match slot {
+        CoverSlot::Still => ("cover", "Cover", "/cover", "Choose image…", "No cover"),
+        CoverSlot::Preview => (
+            "preview",
+            "Animated preview",
+            "/cover-preview",
+            "Choose animated WebP…",
+            "No animated preview",
+        ),
+    };
+    let (generate, generate_label) = match slot {
+        CoverSlot::Still => ("still", "Use generated still"),
+        CoverSlot::Preview => ("animated", "Use generated preview"),
+    };
+    let has = info.is_some();
+    let id = |part: &str| format!("{p}-{part}");
+    html! {
+        section.cover id=(id("section")) data-cover-slot=(p) data-has-cover=(has) aria-labelledby=(id("h")) {
+            div.fieldhead { h3.subhead id=(id("h")) { (title) } }
+            div.cover-frame {
+                img id=(id("img")) alt=(format!("Current {}", title.to_lowercase())) hidden[!has] src=[has.then(|| cover_url(route, i.rel, i.etag()))];
+                div.cover-empty id=(id("empty")) hidden[has] { (none) }
+                span.cover-badge id=(id("badge")) hidden { "Not saved yet" }
             }
-            p.cover-info id="cover-info" {
-                @if let Some(c) = &s.cover { (cover_info_line(c)) } @else { "No cover image" }
+            p.cover-info id=(id("info")) {
+                @if let Some(c) = info { (cover_info_line(c)) } @else { (none) }
             }
-            div.progress id="cover-progress" hidden {
+            div.progress id=(id("progress")) hidden {
                 progress max="100" aria-label="Upload progress" {}
-                span.hint id="cover-progress-text" {}
+                span.hint id=(id("progress-text")) {}
             }
             div.cover-actions {
-                button.btn.secondary.small type="button" id="cover-choose" { "Choose image…" }
-                button.btn.secondary.small type="button" id="cover-gen-still" data-generate="still" { "Use generated still" }
-                button.btn.secondary.small type="button" id="cover-gen-animated" data-generate="animated" { "Use generated preview" }
-                button.btn.secondary.small type="button" id="cover-remove" disabled[!has] { "Remove cover" }
-                button.btn.secondary.small type="button" id="cover-undo" hidden { "Undo" }
-                input type="file" id="cover-file" accept="image/*" hidden aria-label="Cover image file";
+                button.btn.secondary.small type="button" id=(id("choose")) { (choose) }
+                button.btn.secondary.small type="button" id=(id("gen")) data-generate=(generate) { (generate_label) }
+                @if slot == CoverSlot::Still && i.sidecar {
+                    button.btn.secondary.small type="button" id=(id("sidecar")) data-generate="sidecar" { "Use sidecar image" }
+                }
+                button.btn.secondary.small type="button" id=(id("remove")) disabled[!has] { "Remove" }
+                button.btn.secondary.small type="button" id=(id("undo")) hidden { "Undo" }
+                input type="file" id=(id("file")) accept=(if slot == CoverSlot::Preview { "image/webp" } else { "image/*" }) hidden aria-label=(format!("{title} file"));
             }
-            p.hint { "Drop an image onto this section or paste one from the clipboard. An animated WebP is kept as is; PNG and JPEG images are converted to WebP. The generated still and preview are made from the video itself and saved as WebP." }
-            p.field-error id="e-cover" data-error-for="cover" role="alert" hidden {}
+            p.field-error id=(format!("e-{p}")) data-error-for=(p) role="alert" hidden {}
         }
     }
 }
@@ -1039,6 +1080,7 @@ mod tests {
             size: 10,
             prev: Some(&prev),
             next: None,
+            sidecar: false,
             meta: snap.map_or(ItemMeta::Unsupported, |snapshot| ItemMeta::Ready {
                 snapshot,
                 etag: "1\"2<x>-3",
@@ -1103,7 +1145,10 @@ mod tests {
             assert!(out.contains("src=\"/static/editor.js\""));
             assert!(out.contains("data-etag="));
             assert!(out.contains("Remove P "));
-            assert_eq!(out.contains("data-supports-cover"), kind == Kind::Video);
+            assert_eq!(
+                out.contains("data-cover-slot=\"preview\""),
+                kind == Kind::Video
+            );
             assert_eq!(out.contains("id=\"cover-img\""), kind == Kind::Video);
             assert!(out.contains("1:02:05"), "duration");
             assert!(out.contains("4.2 Mb/s"), "bit rate");
@@ -1158,6 +1203,7 @@ mod tests {
             next: None,
             meta,
             editable: true,
+            sidecar: false,
         })
         .into_string()
     }

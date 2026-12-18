@@ -56,9 +56,9 @@ pub fn run(lib: &Library, thumbs: &Thumbs, meta: &MetaStore) {
         tracing::info!("library is empty (media drive not mounted?); not pruning caches");
         return;
     }
-    // Folder covers aren't library files, but their thumbnails are current.
+    // Sidecar images aren't library files, but their thumbnails are current.
     let mut pictures = files.clone();
-    pictures.extend(lib.folder_covers());
+    pictures.extend(lib.sidecar_images());
     let thumbs_swept = thumbs.prune(&pictures);
     let meta_swept = meta.prune(&files);
     tracing::info!(

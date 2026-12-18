@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, fs::File, io::BufReader, path::Path};
 use super::{
     super::{
         Loaded, MetaError,
-        model::{CoverEdit, Field, FileInfo, valid_date, valid_url},
+        model::{CoverEdits, Field, FileInfo, valid_date, valid_url},
         normalize::{Raw, RawWrite, Schema},
     },
     exif, jpegscan, pngscan, xmp,
@@ -111,6 +111,7 @@ pub fn load(kind: Kind, schema: &'static Schema, path: &Path) -> Result<Loaded, 
             ..FileInfo::default()
         },
         cover: None,
+        preview: None,
     })
 }
 
@@ -134,9 +135,9 @@ pub fn save(
     src: &Path,
     dst: &Path,
     writes: &[RawWrite],
-    cover: &CoverEdit,
+    covers: &CoverEdits,
 ) -> Result<(), MetaError> {
-    if !matches!(cover, CoverEdit::Keep) {
+    if !covers.is_keep() {
         return Err(MetaError::Invalid("photos have no cover art".into()));
     }
     refuse_unclearable(kind, schema, src, writes)?;

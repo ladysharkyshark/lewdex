@@ -12,7 +12,7 @@ use crate::{
     clock::Clock,
     index::{
         AddedSource, Change, FileId, FirstSeen, LibraryIndex, MetaState, Page, PageRequest,
-        RecordUpdate, ScanRules, ScannedFile,
+        RecordUpdate, ScanRules, ScannedFile, Sidecar,
     },
     meta::{
         cache::{self, MetaCache},
@@ -370,26 +370,45 @@ impl Library {
     }
 
     /// Every folder's `cover.*` image as the photo it is, with its path on
-    /// disk: what the thumbnail cache keeps besides [`Library::files`].
+    /// disk; the entry's `rel` is the folder's, which its thumbnail is asked
+    /// for by.
     pub fn folder_covers(&self) -> Vec<(PathBuf, FileEntry)> {
-        self.index
-            .folder_covers()
+        self.pictures(self.index.folder_covers(), |folder, _| folder.to_owned())
+    }
+
+    /// Every sidecar image (folder covers and video stills) as the photo it
+    /// is, with its path on disk: what the thumbnail cache keeps besides
+    /// [`Library::files`].
+    pub fn sidecar_images(&self) -> Vec<(PathBuf, FileEntry)> {
+        let mut all = self.folder_covers();
+        all.extend(self.pictures(self.index.video_stills(), |folder, name| {
+            if folder.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{folder}/{name}")
+            }
+        }));
+        all
+    }
+
+    fn pictures(
+        &self,
+        found: Vec<(String, Sidecar)>,
+        rel: impl Fn(&str, &str) -> String,
+    ) -> Vec<(PathBuf, FileEntry)> {
+        found
             .into_iter()
-            .filter_map(|(rel, c)| {
-                let image = if rel.is_empty() {
-                    c.name.to_string()
-                } else {
-                    format!("{rel}/{}", c.name)
-                };
+            .filter_map(|(folder, c)| {
+                let path = self.safe_join(&folder)?.join(&*c.name);
                 let entry = FileEntry {
-                    name: c.name.to_string(),
+                    rel: rel(&folder, &c.name),
+                    name: c.name.into(),
                     title: None,
                     kind: Kind::Photo,
                     size: c.stamp.map_or(0, |s| s.size),
                     stamp: c.stamp,
-                    rel,
                 };
-                Some((self.safe_join(&image)?, entry))
+                Some((path, entry))
             })
             .collect()
     }

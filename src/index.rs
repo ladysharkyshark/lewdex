@@ -661,6 +661,20 @@ impl LibraryIndex {
             .collect()
     }
 
+    /// Every video still image, with the folder it is in.
+    pub fn video_stills(&self) -> Vec<(String, Sidecar)> {
+        let cat = self.shared.read();
+        let mut stills: Vec<_> = cat
+            .files
+            .iter()
+            .filter_map(|(_, r)| Some((r.parent().to_owned(), r.still.clone()?)))
+            .collect();
+        // Videos that share a stem share the image.
+        stills.sort_by(|a, b| (&a.0, &a.1.name).cmp(&(&b.0, &b.1.name)));
+        stills.dedup();
+        stills
+    }
+
     /// One page of a folder's contents.
     pub fn page(&self, rel: &str, request: &PageRequest) -> Option<Page> {
         self.shared.read().page(rel, request)

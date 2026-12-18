@@ -2,13 +2,15 @@
 //!
 //! ```text
 //! GET    /api/meta/{path}          -> { snapshot, etag, editable }
-//! PUT    /api/meta/{path}          <- { expected_etag?, metadata, cover? }   -> { snapshot, etag, editable }
-//!                                     cover: {"action":"keep"} | {"action":"remove"} | {"action":"set","token":"..."}
+//! PUT    /api/meta/{path}          <- { expected_etag?, metadata, cover?, preview? }   -> { snapshot, etag, editable }
+//!                                     cover (the still) and preview (the animated one), each
+//!                                     {"action":"keep"} | {"action":"remove"} | {"action":"set","token":"..."}
 //! POST   /api/cover-stage          <- raw image bytes (up to 128 MiB)  -> { token, cover, preview_url }
-//! POST   /api/cover-generate/{still|animated}/{path}                  -> { token, cover, preview_url }
-//!                                     stages a WebP made from the video itself (see below)
+//! POST   /api/cover-generate/{still|animated|sidecar}/{path}          -> { token, cover, preview_url }
+//!                                     stages a WebP made from the video itself, or its sidecar image (see below)
 //! GET    /api/cover-stage/{token}  -> the staged (already transcoded) image
-//! GET    /cover/{path}             -> the stored cover (ETag, 304 aware)
+//! GET    /cover/{path}             -> the stored still (ETag, 304 aware)
+//! GET    /cover-preview/{path}     -> the stored animated preview (ETag, 304 aware)
 //! ```
 //!
 //! Errors are `{ "error": "message", "field": "date" | null }` with a matching status:
@@ -19,7 +21,10 @@
 //! `cover-generate` stages, like an upload, the thumbnail the app generates
 //! for a video, built from the video's own frames (any stored or embedded
 //! cover is ignored): `still`, the middle frame as a WebP, or `animated`, the
-//! animated WebP grid preview. Saving it with `{"action":"set"}` embeds it.
+//! animated WebP grid preview. Saving it with `{"action":"set"}` in `cover`
+//! (a still) or `preview` (an animated one) embeds it. `sidecar` stages the
+//! image beside the video (`clip.jpg` for `clip.mp4`, see `SIDECAR_STILLS`),
+//! 404 if it has none.
 //! Videos only; photos get 415.
 //!
 //! Mutating requests need the `X-PornVault-Request: 1` header (see `auth`).
@@ -46,7 +51,7 @@ use super::{
     MetaError,
     auth::{self, Policy, Principal},
     cache::stamp_of,
-    model::{CoverEdit, CoverInfo, Field, Metadata, Snapshot},
+    model::{CoverEdit, CoverEdits, CoverInfo, CoverSlot, Field, Metadata, Snapshot},
     store::{Lookup, MetaStore},
 };
 
@@ -76,6 +81,7 @@ pub fn router(state: ApiState) -> Router {
             post(stage_generated),
         )
         .route("/cover/{*path}", get(get_cover))
+        .route("/cover-preview/{*path}", get(get_preview_cover))
         .layer(middleware::from_fn_with_state(
             state.policy.clone(),
             auth::guard,
@@ -198,6 +204,8 @@ struct EditRequest {
     metadata: Metadata,
     #[serde(default = "keep")]
     cover: CoverAction,
+    #[serde(default = "keep")]
+    preview: CoverAction,
 }
 
 fn keep() -> CoverAction {
@@ -218,16 +226,22 @@ async fn put_meta(
         .metadata
         .sanitize()
         .map_err(|e| ApiError(MetaError::Invalid(e.message), Some(e.field)))?;
-    let cover = match req.cover {
-        CoverAction::Keep => CoverEdit::Keep,
-        CoverAction::Remove => CoverEdit::Remove,
-        CoverAction::Set { token } => {
-            CoverEdit::Set(state.store.staged(&token).await.ok_or_else(|| {
-                MetaError::Invalid("the uploaded cover expired; upload it again".into())
-            })?)
-        }
+    let edit = async |action| -> Result<CoverEdit, MetaError> {
+        Ok(match action {
+            CoverAction::Keep => CoverEdit::Keep,
+            CoverAction::Remove => CoverEdit::Remove,
+            CoverAction::Set { token } => {
+                CoverEdit::Set(state.store.staged(&token).await.ok_or_else(|| {
+                    MetaError::Invalid("the uploaded picture expired; upload it again".into())
+                })?)
+            }
+        })
     };
-    let same_cover = matches!(cover, CoverEdit::Keep);
+    let cover = CoverEdits {
+        still: edit(req.cover).await?,
+        preview: edit(req.preview).await?,
+    };
+    let same_cover = cover.is_keep();
     let edited = state
         .store
         .edit(
@@ -286,6 +300,8 @@ async fn stage_cover(
 enum Generated {
     Still,
     Animated,
+    /// Not generated: the video's sidecar still, as it is.
+    Sidecar,
 }
 
 async fn stage_generated(
@@ -309,12 +325,28 @@ async fn stage_generated(
     let variant = match which {
         Generated::Still => Variant::Still,
         Generated::Animated => Variant::Animated,
+        Generated::Sidecar => {
+            let lib = Arc::clone(&state.lib);
+            let read = tokio::task::spawn_blocking(move || {
+                let (still, _) = lib.video_still(&rel).ok_or(MetaError::NotFound)?;
+                std::fs::read(still).map_err(|_| MetaError::NotFound)
+            });
+            let bytes = read
+                .await
+                .map_err(|e| MetaError::Io(std::io::Error::other(e)))??;
+            return staged(&state, bytes).await;
+        }
     };
     let bytes = state
         .thumbs
         .generated(&path, variant)
         .await
         .ok_or_else(|| MetaError::Parse("could not generate a thumbnail from this video".into()))?;
+    staged(&state, bytes).await
+}
+
+/// Stages `bytes` as a picture for the editor to save.
+async fn staged(state: &ApiState, bytes: Vec<u8>) -> Result<Json<Staged>, ApiError> {
     let (token, cover) = state.store.stage(bytes).await?;
     Ok(Json(Staged {
         preview_url: format!("/api/cover-stage/{token}"),
@@ -340,10 +372,29 @@ async fn get_staged(
 }
 
 async fn get_cover(
+    state: State<ApiState>,
+    who: Extension<Principal>,
+    rel: Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    stored_picture(state, who, rel, headers, CoverSlot::Still).await
+}
+
+async fn get_preview_cover(
+    state: State<ApiState>,
+    who: Extension<Principal>,
+    rel: Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    stored_picture(state, who, rel, headers, CoverSlot::Preview).await
+}
+
+async fn stored_picture(
     State(state): State<ApiState>,
     Extension(who): Extension<Principal>,
     Path(rel): Path<String>,
     headers: HeaderMap,
+    slot: CoverSlot,
 ) -> Result<Response, ApiError> {
     if !who.can_view(&rel) {
         return Err(MetaError::NotFound.into());
@@ -351,7 +402,7 @@ async fn get_cover(
     let path = resolve(&state, &rel).await?;
     let (cover, etag) = state
         .store
-        .cover(rel.trim_matches('/'), &path)
+        .cover(rel.trim_matches('/'), &path, slot)
         .await?
         .ok_or(MetaError::NotFound)?;
     Ok(image_response(

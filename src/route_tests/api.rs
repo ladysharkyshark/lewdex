@@ -256,7 +256,7 @@ async fn stored_covers_are_served_with_an_etag() {
     let (_, staged) = stage(&app, plain_png(30, 20)).await;
     let (_, _, staged_bytes) = get_bytes(&app, staged["preview_url"].as_str().unwrap()).await;
     let set = serde_json::json!({ "action": "set", "token": staged["token"] });
-    save_video(&app, |_| {}, set).await;
+    save_video(&app, |_| {}, "cover", set).await;
 
     let (status, headers, body) = get_bytes(&app, cover).await;
     assert_eq!(status, StatusCode::OK);
@@ -272,13 +272,20 @@ async fn stored_covers_are_served_with_an_etag() {
     save_video(
         &app,
         |m| m["title"] = serde_json::json!("Retitled"),
+        "cover",
         serde_json::json!({ "action": "keep" }),
     )
     .await;
     let (status, _, _) = get_if(&app, cover, Some(&etag)).await;
     assert_eq!(status, StatusCode::OK);
 
-    save_video(&app, |_| {}, serde_json::json!({ "action": "remove" })).await;
+    save_video(
+        &app,
+        |_| {},
+        "cover",
+        serde_json::json!({ "action": "remove" }),
+    )
+    .await;
     let (status, _, _) = get_bytes(&app, cover).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }

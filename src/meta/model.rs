@@ -224,13 +224,124 @@ pub struct CoverInfo {
     pub height: Option<u32>,
 }
 
-/// What an edit does to the cover.
+/// What an edit does to one cover slot.
 #[derive(Clone, Debug, Default)]
 pub enum CoverEdit {
     #[default]
     Keep,
     Remove,
     Set(Cover),
+}
+
+impl CoverEdit {
+    pub fn is_keep(&self) -> bool {
+        matches!(self, CoverEdit::Keep)
+    }
+}
+
+/// The two pictures a video can carry: a static still (its cover, the
+/// poster and grid image) and an animated preview (an animated WebP, played
+/// on hover). Photos have neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverSlot {
+    Still,
+    Preview,
+}
+
+/// What an edit does to each cover slot.
+#[derive(Clone, Debug, Default)]
+pub struct CoverEdits {
+    pub still: CoverEdit,
+    pub preview: CoverEdit,
+}
+
+impl CoverEdits {
+    /// Leaves both as they are.
+    #[cfg(test)]
+    pub const KEEP: CoverEdits = CoverEdits {
+        still: CoverEdit::Keep,
+        preview: CoverEdit::Keep,
+    };
+
+    /// Changes the still only.
+    #[cfg(test)]
+    pub fn still(edit: CoverEdit) -> Self {
+        Self {
+            still: edit,
+            preview: CoverEdit::Keep,
+        }
+    }
+
+    /// Changes the preview only.
+    #[cfg(test)]
+    pub fn preview(edit: CoverEdit) -> Self {
+        Self {
+            still: CoverEdit::Keep,
+            preview: edit,
+        }
+    }
+
+    pub fn is_keep(&self) -> bool {
+        self.still.is_keep() && self.preview.is_keep()
+    }
+}
+
+/// The pictures a file holds, one per [`CoverSlot`].
+#[derive(Clone, Debug, Default)]
+pub struct Covers {
+    pub still: Option<Cover>,
+    pub preview: Option<Cover>,
+}
+
+impl Covers {
+    pub fn take(self, slot: CoverSlot) -> Option<Cover> {
+        match slot {
+            CoverSlot::Still => self.still,
+            CoverSlot::Preview => self.preview,
+        }
+    }
+
+    /// Sorts pictures into slots: animated ones are previews, the rest
+    /// stills; the first of each kind wins. Older versions stored an animated
+    /// preview as the cover, which this reads as the preview.
+    pub fn sort(found: impl IntoIterator<Item = Cover>) -> Self {
+        let mut out = Self::default();
+        for c in found {
+            let slot = if c.is_animated() {
+                &mut out.preview
+            } else {
+                &mut out.still
+            };
+            if slot.is_none() {
+                *slot = Some(c);
+            }
+            if out.still.is_some() && out.preview.is_some() {
+                break;
+            }
+        }
+        out
+    }
+
+    /// What the file should hold after `edits`.
+    pub fn after(self, edits: &CoverEdits) -> Self {
+        let apply = |now: Option<Cover>, edit: &CoverEdit| match edit {
+            CoverEdit::Keep => now,
+            CoverEdit::Remove => None,
+            CoverEdit::Set(c) => Some(c.clone()),
+        };
+        Self {
+            still: apply(self.still, &edits.still),
+            preview: apply(self.preview, &edits.preview),
+        }
+    }
+}
+
+impl Cover {
+    /// An animated WebP: a preview rather than a still.
+    pub fn is_animated(&self) -> bool {
+        self.mime == "image/webp" && super::cover::webp_is_animated(&self.bytes)
+    }
 }
 
 // ------------------------------------------------------------------ file info
@@ -312,7 +423,11 @@ pub struct Snapshot {
     /// can say where a fallback value came from.
     pub provenance: BTreeMap<Field, String>,
     pub info: FileInfo,
+    /// The still ([`CoverSlot::Still`]).
     pub cover: Option<CoverInfo>,
+    /// The animated preview ([`CoverSlot::Preview`]), videos only.
+    #[serde(default)]
+    pub preview: Option<CoverInfo>,
     /// Name of the canonical location writes go to, per field.
     pub write_targets: BTreeMap<Field, String>,
 }

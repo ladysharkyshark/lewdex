@@ -538,6 +538,7 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
         prev,
         next,
         editable: app.policy.editing && matches!(looked_up, Lookup::Ready(..)),
+        sidecar: kind == Kind::Video && app.lib.index().still_of(&rel).is_some(),
         meta: item_meta,
     })
     .into_response()

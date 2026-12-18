@@ -46,7 +46,7 @@ use super::{
     MetaError,
     cache::{self, MetaCache, MetaState, stamp_of},
     cover, edit_file,
-    model::{Cover, CoverEdit, CoverInfo, Metadata, Snapshot, Stamp},
+    model::{Cover, CoverEdit, CoverEdits, CoverInfo, CoverSlot, Metadata, Snapshot, Stamp},
     stage::Stager,
 };
 
@@ -185,6 +185,7 @@ impl MetaStore {
         &self,
         rel: &str,
         path: &Path,
+        slot: CoverSlot,
     ) -> Result<Option<(Cover, String)>, MetaError> {
         let (rel, path) = (rel.to_owned(), path.to_owned());
         blocking(move || {
@@ -196,7 +197,7 @@ impl MetaStore {
             };
             let etag = stamp_of(&path)?.etag();
             let _ = rel;
-            Ok(fmt.cover(&path)?.map(|c| (c, etag)))
+            Ok(fmt.cover(&path, slot)?.map(|c| (c, etag)))
         })
         .await
     }
@@ -208,7 +209,7 @@ impl MetaStore {
         path: &Path,
         expected_etag: Option<&str>,
         metadata: Metadata,
-        cover_edit: CoverEdit,
+        cover_edit: CoverEdits,
     ) -> Result<Edited, MetaError> {
         let (cache, rel, path) = (Arc::clone(&self.cache), rel.to_owned(), path.to_owned());
         let stager = self.stager;
@@ -275,9 +276,18 @@ impl MetaStore {
                 &rel,
                 &edit.before,
                 &snapshot.metadata,
-                &cover_edit,
-                edit.cover_before.as_ref(),
-                snapshot.cover.as_ref(),
+                [
+                    (
+                        &cover_edit.still,
+                        edit.cover_before.as_ref(),
+                        snapshot.cover.as_ref(),
+                    ),
+                    (
+                        &cover_edit.preview,
+                        edit.preview_before.as_ref(),
+                        snapshot.preview.as_ref(),
+                    ),
+                ],
                 (&before.etag(), &after.etag()),
             );
             Ok(Edited {
@@ -352,9 +362,10 @@ fn log_edit(
     rel: &str,
     old: &Metadata,
     new: &Metadata,
-    cover: &CoverEdit,
-    cover_old: Option<&CoverInfo>,
-    cover_new: Option<&CoverInfo>,
+    [
+        (cover, cover_old, cover_new),
+        (preview, preview_old, preview_new),
+    ]: [(&CoverEdit, Option<&CoverInfo>, Option<&CoverInfo>); 2],
     (etag_old, etag_new): (&str, &str),
 ) {
     let changes = changes(old, new);
@@ -369,7 +380,7 @@ fn log_edit(
         ),
         None => "none".to_owned(),
     };
-    let action = match cover {
+    let action = |edit: &CoverEdit| match edit {
         CoverEdit::Keep => "keep",
         CoverEdit::Remove => "remove",
         CoverEdit::Set(_) => "set",
@@ -377,9 +388,12 @@ fn log_edit(
     tracing::info!(
         path = rel,
         changes = %changes,
-        cover = action,
+        cover = action(cover),
         cover_old = %describe(cover_old),
         cover_new = %describe(cover_new),
+        preview = action(preview),
+        preview_old = %describe(preview_old),
+        preview_new = %describe(preview_new),
         etag_old,
         etag_new,
         "metadata edited"
@@ -469,7 +483,7 @@ fn sweep(dir: &Path) -> Swept {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meta::model::{Cover, Field};
+    use crate::meta::model::{Cover, CoverEdits, CoverSlot, Field};
     use crate::testutil::{have_ffmpeg, scratch};
     use std::process::Command;
 
@@ -640,7 +654,7 @@ mod tests {
         );
 
         let Edited { snapshot: snap, .. } = store
-            .edit("clip.mp4", &path, Some(&etag), md("New"), CoverEdit::Keep)
+            .edit("clip.mp4", &path, Some(&etag), md("New"), CoverEdits::KEEP)
             .await
             .unwrap();
         assert_eq!(snap.metadata, md("New"));
@@ -667,7 +681,7 @@ mod tests {
         let mut m = md("T");
         m.description = None; // "old comment" is the current effective description
         let Edited { snapshot: snap, .. } = store
-            .edit("clip.mp4", &path, Some(&etag), m, CoverEdit::Keep)
+            .edit("clip.mp4", &path, Some(&etag), m, CoverEdits::KEEP)
             .await
             .unwrap();
         assert_eq!(snap.metadata.description, None);
@@ -703,7 +717,7 @@ mod tests {
                 &path,
                 None,
                 md("T"),
-                CoverEdit::Set(cover.clone()),
+                CoverEdits::still(CoverEdit::Set(cover.clone())),
             )
             .await
             .unwrap();
@@ -712,11 +726,15 @@ mod tests {
             (info.mime.as_str(), info.width, info.height),
             ("image/webp", Some(40), Some(30))
         );
-        let (got, _) = store.cover("clip.mp4", &path).await.unwrap().unwrap();
+        let (got, _) = store
+            .cover("clip.mp4", &path, CoverSlot::Still)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(got.bytes, cover.bytes);
 
         let Edited { snapshot: s, .. } = store
-            .edit("clip.mp4", &path, None, md("T2"), CoverEdit::Keep)
+            .edit("clip.mp4", &path, None, md("T2"), CoverEdits::KEEP)
             .await
             .unwrap();
         assert_eq!(s.cover, Some(info));
@@ -724,7 +742,13 @@ mod tests {
         assert_eq!(*s, crate::meta::read_snapshot(&path).unwrap());
 
         let Edited { snapshot: s, .. } = store
-            .edit("clip.mp4", &path, None, md("T2"), CoverEdit::Remove)
+            .edit(
+                "clip.mp4",
+                &path,
+                None,
+                md("T2"),
+                CoverEdits::still(CoverEdit::Remove),
+            )
             .await
             .unwrap();
         assert!(s.cover.is_none());
@@ -742,7 +766,7 @@ mod tests {
         let store = sb.store();
         let before = fs::read(&path).unwrap();
         let err = store
-            .edit("clip.mp4", &path, Some("1-1"), md("X"), CoverEdit::Keep)
+            .edit("clip.mp4", &path, Some("1-1"), md("X"), CoverEdits::KEEP)
             .await
             .unwrap_err();
         assert!(matches!(err, MetaError::Conflict));
@@ -765,7 +789,7 @@ mod tests {
         let store = sb.store().with_temp_dir(other.path().join("pv")).unwrap();
         let before = fs::read(&path).unwrap();
         let err = store
-            .edit("clip.mp4", &path, None, md("X"), CoverEdit::Keep)
+            .edit("clip.mp4", &path, None, md("X"), CoverEdits::KEEP)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("CACHE_DIR"), "{err}");
@@ -794,7 +818,7 @@ mod tests {
                         &wpath,
                         Some(&wtag),
                         md(&format!("title {i}")),
-                        CoverEdit::Keep,
+                        CoverEdits::KEEP,
                     )
                     .await
                     .map(|_| ())
@@ -854,7 +878,7 @@ mod tests {
                         &wpath,
                         None,
                         md(&format!("title {i}")),
-                        CoverEdit::Keep,
+                        CoverEdits::KEEP,
                     )
                     .await
                     .map(|_| ())
@@ -903,7 +927,7 @@ mod tests {
                 &path,
                 Some(&etag_of(&path)),
                 md("New"),
-                CoverEdit::Keep,
+                CoverEdits::KEEP,
             )
             .await
             .unwrap();

@@ -29,7 +29,9 @@ pub mod worker;
 
 use std::{fmt, io, path::Path};
 
-use model::{Cover, CoverEdit, CoverInfo, FileInfo, Metadata, Snapshot};
+use model::{
+    Cover, CoverEdit, CoverEdits, CoverInfo, CoverSlot, Covers, FileInfo, Metadata, Snapshot,
+};
 use normalize::{Raw, Schema};
 
 #[derive(Debug)]
@@ -97,7 +99,10 @@ impl From<tagpatch::Error> for MetaError {
 pub struct Loaded {
     pub raw: Raw,
     pub info: FileInfo,
+    /// The still.
     pub cover: Option<CoverInfo>,
+    /// The animated preview.
+    pub preview: Option<CoverInfo>,
 }
 
 /// One container / image format. Backends only translate between the file and
@@ -112,7 +117,13 @@ pub trait Format: Send + Sync {
 
     fn load(&self, path: &Path) -> Result<Loaded, MetaError>;
 
-    fn cover(&self, path: &Path) -> Result<Option<Cover>, MetaError>;
+    /// The pictures stored in the file.
+    fn covers(&self, path: &Path) -> Result<Covers, MetaError>;
+
+    /// The picture stored in `slot`.
+    fn cover(&self, path: &Path, slot: CoverSlot) -> Result<Option<Cover>, MetaError> {
+        self.covers(path).map(|c| c.take(slot))
+    }
 
     /// Writes a complete, edited copy of `src` to `dst`, a path that does not
     /// exist yet. Must preserve every tag and stream it does not explicitly
@@ -128,7 +139,7 @@ pub trait Format: Send + Sync {
         src: &Path,
         dst: &Path,
         writes: &[normalize::RawWrite],
-        cover: &CoverEdit,
+        covers: &CoverEdits,
         stage: &stage::Stager,
     ) -> Result<(), MetaError>;
 }
@@ -179,6 +190,7 @@ fn snapshot_of(fmt: &dyn Format, path: &Path, loaded: Loaded) -> Result<Snapshot
         provenance: n.provenance,
         info,
         cover: loaded.cover,
+        preview: loaded.preview,
         write_targets: model::Field::ALL
             .into_iter()
             .filter_map(|f| fmt.schema().canonical(f).map(|k| (f, k.to_owned())))
@@ -195,17 +207,38 @@ pub fn write_edited(
     src: &Path,
     dst: &Path,
     wanted: &Metadata,
-    cover: &CoverEdit,
+    covers: &CoverEdits,
     stage: &stage::Stager,
 ) -> Result<Snapshot, MetaError> {
-    edit_file(src, dst, wanted, cover, stage).map(|e| e.snapshot)
+    edit_file(src, dst, wanted, covers, stage).map(|e| e.snapshot)
+}
+
+/// A still must be static and a preview animated, so each lands in the
+/// slot it is read back from.
+fn check_slots(covers: &CoverEdits) -> Result<(), MetaError> {
+    if let CoverEdit::Set(c) = &covers.still
+        && c.is_animated()
+    {
+        return Err(MetaError::Invalid(
+            "the cover must be a still image; an animated WebP is a preview".into(),
+        ));
+    }
+    if let CoverEdit::Set(c) = &covers.preview
+        && !c.is_animated()
+    {
+        return Err(MetaError::Invalid(
+            "the preview must be an animated WebP".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// What [`edit_file`] read from the file before writing, and the result.
 #[derive(Debug)]
 pub struct FileEdit {
     pub before: Metadata,
-    pub cover_before: Option<model::CoverInfo>,
+    pub cover_before: Option<CoverInfo>,
+    pub preview_before: Option<CoverInfo>,
     pub snapshot: Snapshot,
 }
 
@@ -215,19 +248,20 @@ pub fn edit_file(
     src: &Path,
     dst: &Path,
     wanted: &Metadata,
-    cover: &CoverEdit,
+    covers: &CoverEdits,
     stage: &stage::Stager,
 ) -> Result<FileEdit, MetaError> {
     let fmt = format_for(src)
         .filter(|_| is_implemented(src))
         .ok_or_else(|| MetaError::Unsupported("no metadata support for this file type".into()))?;
-    if !matches!(cover, CoverEdit::Keep) && !fmt.supports_cover() {
+    if !covers.is_keep() && !fmt.supports_cover() {
         return Err(MetaError::Invalid("this file type has no cover art".into()));
     }
+    check_slots(covers)?;
     let before = fmt.load(src)?;
     let current = normalize::read(fmt.schema(), &before.raw).metadata;
     let writes = normalize::plan_writes(fmt.schema(), &current, wanted);
-    fmt.save(src, dst, &writes, cover, stage)?;
+    fmt.save(src, dst, &writes, covers, stage)?;
 
     // Verify: the new file must parse and read back what we asked for.
     let after = fmt.load(dst)?;
@@ -238,24 +272,28 @@ pub fn edit_file(
             "verification failed after write (expected {expect:?}, got {got:?})"
         )));
     }
-    match cover {
-        CoverEdit::Keep => {
-            if before.cover != after.cover {
-                return Err(MetaError::Parse("cover changed unexpectedly".into()));
+    for (name, edit, was, now) in [
+        ("cover", &covers.still, &before.cover, &after.cover),
+        ("preview", &covers.preview, &before.preview, &after.preview),
+    ] {
+        match edit {
+            CoverEdit::Keep if was != now => {
+                return Err(MetaError::Parse(format!("{name} changed unexpectedly")));
             }
+            CoverEdit::Remove if now.is_some() => {
+                return Err(MetaError::Parse(format!("{name} was not removed")));
+            }
+            CoverEdit::Set(_) if now.is_none() => {
+                return Err(MetaError::Parse(format!("{name} was not written")));
+            }
+            _ => {}
         }
-        CoverEdit::Remove if after.cover.is_some() => {
-            return Err(MetaError::Parse("cover was not removed".into()));
-        }
-        CoverEdit::Set(_) if after.cover.is_none() => {
-            return Err(MetaError::Parse("cover was not written".into()));
-        }
-        _ => {}
     }
-    let cover_before = before.cover.clone();
+    let (cover_before, preview_before) = (before.cover.clone(), before.preview.clone());
     Ok(FileEdit {
         before: current,
         cover_before,
+        preview_before,
         snapshot: snapshot_of(fmt, dst, after)?,
     })
 }
