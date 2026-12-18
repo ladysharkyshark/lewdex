@@ -10,7 +10,8 @@
 //!   of the (cloned) file keeps sharing blocks with the original.
 //! * An edit that does not fit grows `moov` by [`Options::padding`] bytes of
 //!   fresh padding, which moves everything behind `moov`. That is one full
-//!   rewrite (the chunk offsets in `stco`/`co64` are fixed up); the edits after
+//!   rewrite (the chunk offsets in `stco`/`co64` are fixed up, and an `stco`
+//!   becomes a `co64` when the data moves past 4 GiB); the edits after
 //!   it fit again.
 //! * When `moov` is the last box nothing is behind it, so growing and shrinking
 //!   is always a tail patch and no padding is added.
@@ -290,42 +291,40 @@ fn apply(items: &mut Vec<Item>, edit: &Edit) -> Result<()> {
 
 // ------------------------------------------------------------------ chunk offsets
 
-/// Adds `d` to every chunk offset that points at or after `moov_end` (data that
-/// moves when `moov` changes size).
-///
 /// Chunk offset tables live at `moov/trak/mdia/minf/stbl/{stco,co64}`; only that
 /// path is followed. Descending into any box of those names wherever it
 /// appears would let a file nest `trak`s a million deep and overflow the stack.
-fn shift_offsets(buf: &mut [u8], moov_end: u64, d: i64) -> Result<()> {
-    const PATH: [&[u8; 4]; 4] = [b"trak", b"mdia", b"minf", b"stbl"];
+const STBL_PATH: [&[u8; 4]; 4] = [b"trak", b"mdia", b"minf", b"stbl"];
+
+/// Calls `f` on every chunk offset table in `buf` (a whole `moov`).
+fn each_table(buf: &mut [u8], f: &mut dyn FnMut(&mut [u8], Kid) -> Result<()>) -> Result<()> {
     fn walk(
         buf: &mut [u8],
         from: usize,
         to: usize,
         depth: usize,
-        moov_end: u64,
-        d: i64,
+        f: &mut dyn FnMut(&mut [u8], Kid) -> Result<()>,
     ) -> Result<()> {
         for k in kids(buf, from, to)? {
-            if let Some(next) = PATH.get(depth) {
+            if let Some(next) = STBL_PATH.get(depth) {
                 if k.typ == **next {
-                    walk(buf, k.body(), k.end(), depth.saturating_add(1), moov_end, d)?;
+                    walk(buf, k.body(), k.end(), depth.saturating_add(1), f)?;
                 }
                 continue;
             }
             if k.typ == *b"stco" || k.typ == *b"co64" {
-                shift_table(buf, k, moov_end, d)?;
+                f(buf, k)?;
             }
         }
         Ok(())
     }
     let len = buf.len();
-    walk(buf, 8, len, 0, moov_end, d)
+    walk(buf, 8, len, 0, f)
 }
 
-fn shift_table(buf: &mut [u8], k: Kid, moov_end: u64, d: i64) -> Result<()> {
-    let wide = k.typ == *b"co64";
-    let w: usize = if wide { 8 } else { 4 };
+/// The entries of the chunk offset table `k`, and their width in bytes.
+fn table_entries(buf: &mut [u8], k: Kid) -> Result<(&mut [u8], usize)> {
+    let w: usize = if k.typ == *b"co64" { 8 } else { 4 };
     if k.size < 16 {
         return Err(parse_err("short chunk offset table"));
     }
@@ -339,26 +338,95 @@ fn shift_table(buf: &mut [u8], k: Kid, moov_end: u64, d: i64) -> Result<()> {
     let table = buf
         .get_mut(k.off.saturating_add(16)..k.off.saturating_add(table_end))
         .ok_or_else(|| parse_err("chunk offset table runs past its box"))?;
-    for entry in table.chunks_exact_mut(w) {
-        let v = match &*entry {
-            [a, b, c, e] => u64::from(u32::from_be_bytes([*a, *b, *c, *e])),
-            _ => u64::from_be_bytes(chunk::<8>(entry, 0)?),
-        };
-        if v < moov_end {
-            continue;
-        }
-        let nv = v
-            .checked_add_signed(d)
-            .ok_or_else(|| parse_err("chunk offset out of range"))?;
-        if wide {
-            entry.copy_from_slice(&nv.to_be_bytes());
-        } else {
-            let nv = u32::try_from(nv)
-                .map_err(|_| unsupported("the new chunk offsets need a co64 table"))?;
-            entry.copy_from_slice(&nv.to_be_bytes());
-        }
+    Ok((table, w))
+}
+
+fn entry_value(entry: &[u8]) -> Result<u64> {
+    match entry {
+        [a, b, c, e] => Ok(u64::from(u32::from_be_bytes([*a, *b, *c, *e]))),
+        _ => chunk::<8>(entry, 0).map(u64::from_be_bytes),
     }
-    Ok(())
+}
+
+/// `v` moved by `d` when it points at or after `moov_end` (data that moves when
+/// `moov` changes size).
+fn shifted(v: u64, moov_end: u64, d: i64) -> Result<u64> {
+    if v < moov_end {
+        return Ok(v);
+    }
+    v.checked_add_signed(d)
+        .ok_or_else(|| parse_err("chunk offset out of range"))
+}
+
+/// Whether moving the data behind `moov` by `d` pushes an `stco` entry past
+/// 4 GiB, so that its table has to become a `co64`.
+fn stco_overflows(buf: &mut [u8], moov_end: u64, d: i64) -> Result<bool> {
+    let mut over = false;
+    each_table(buf, &mut |buf, k| {
+        if over || k.typ != *b"stco" {
+            return Ok(());
+        }
+        let (table, w) = table_entries(buf, k)?;
+        for entry in table.chunks_exact(w) {
+            if shifted(entry_value(entry)?, moov_end, d)? > u64::from(u32::MAX) {
+                over = true;
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(over)
+}
+
+/// Adds `d` to every chunk offset that points at or after `moov_end`.
+fn shift_offsets(buf: &mut [u8], moov_end: u64, d: i64) -> Result<()> {
+    each_table(buf, &mut |buf, k| {
+        let (table, w) = table_entries(buf, k)?;
+        for entry in table.chunks_exact_mut(w) {
+            let nv = shifted(entry_value(entry)?, moov_end, d)?;
+            if w == 8 {
+                entry.copy_from_slice(&nv.to_be_bytes());
+            } else {
+                let nv = u32::try_from(nv)
+                    .map_err(|_| internal("stco entry overflows after widening"))?;
+                entry.copy_from_slice(&nv.to_be_bytes());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// `moov` (all of `buf`) with every `stco` rewritten as a `co64`, which holds
+/// 64-bit offsets. The boxes on the way to them grow to match; everything else is
+/// copied byte for byte.
+fn widen_tables(buf: &[u8]) -> Result<Vec<u8>> {
+    fn walk(buf: &[u8], from: usize, to: usize, depth: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(to.saturating_sub(from));
+        for k in kids(buf, from, to)? {
+            match STBL_PATH.get(depth) {
+                Some(next) if k.typ == **next => {
+                    out.extend(put_box(
+                        &k.typ,
+                        &walk(buf, k.body(), k.end(), depth.saturating_add(1))?,
+                    )?);
+                }
+                None if k.typ == *b"stco" => {
+                    let mut scratch = sl(buf, k.off, k.end())?.to_vec();
+                    let local = Kid { off: 0, ..k };
+                    let (table, _) = table_entries(&mut scratch, local)?;
+                    // version/flags and entry count carry over unchanged
+                    let mut body = sl(buf, k.body(), k.off.saturating_add(16))?.to_vec();
+                    for entry in table.chunks_exact(4) {
+                        body.extend_from_slice(&entry_value(entry)?.to_be_bytes());
+                    }
+                    out.extend(put_box(b"co64", &body)?);
+                }
+                _ => out.extend_from_slice(sl(buf, k.off, k.end())?),
+            }
+        }
+        Ok(out)
+    }
+    put_box(b"moov", &walk(buf, 8, buf.len(), 0)?)
 }
 
 // ------------------------------------------------------------------ save
@@ -507,6 +575,8 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
         .and_then(|(i, r)| i.checked_sub(r))
         .ok_or_else(|| unsupported("moov would exceed 4 GiB"))?;
 
+    splice(&mut buf, at, remove, &insert, &ancestors)?;
+
     // ---- moving the data behind moov: fix chunk offsets, refuse layouts we cannot fix
     if d != 0 && !moov_last {
         let behind = tops.get(moov_i.saturating_add(1)..).unwrap_or_default();
@@ -516,9 +586,20 @@ pub(super) fn plan<R: Read + Seek + ?Sized>(
                 String::from_utf8_lossy(&bad.typ)
             )));
         }
+        // An `stco` holds 32-bit offsets. When the move pushes media data past
+        // 4 GiB, every `stco` becomes a `co64`; that grows `moov` (and so the
+        // move) once more, but `co64` offsets cannot overflow.
+        let mut d = d;
+        if stco_overflows(&mut buf, moov.end(), d)? {
+            buf = widen_tables(&buf)?;
+            d = i64::try_from(buf.len())
+                .ok()
+                .zip(i64::try_from(moov_len).ok())
+                .and_then(|(n, o)| n.checked_sub(o))
+                .ok_or_else(|| unsupported("moov would exceed 4 GiB"))?;
+        }
         shift_offsets(&mut buf, moov.end(), d)?;
     }
-    splice(&mut buf, at, remove, &insert, &ancestors)?;
     if u32::try_from(buf.len()).ok() != chunk::<4>(&buf, 0).ok().map(u32::from_be_bytes) {
         return Err(internal("moov size field does not match its contents"));
     }
