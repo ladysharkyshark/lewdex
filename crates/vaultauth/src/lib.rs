@@ -76,7 +76,12 @@ struct Inner {
     /// A hash to verify against when the username is unknown, so a wrong
     /// name takes as long as a wrong password.
     dummy_hash: String,
+    /// Called with each removed account, after the removal is saved.
+    on_removed: Mutex<Vec<RemovedHook>>,
 }
+
+/// See [`Auth::on_account_removed`].
+pub type RemovedHook = Arc<dyn Fn(&UserId) + Send + Sync>;
 
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -115,6 +120,7 @@ impl Auth {
                 bootstrap: Mutex::new(bootstrap),
                 page,
                 dummy_hash: password_auth::generate_hash(secret::token()),
+                on_removed: Mutex::default(),
                 config,
             }),
         })
@@ -123,6 +129,30 @@ impl Auth {
     /// The account store.
     pub fn users(&self) -> &Users {
         &self.inner.users
+    }
+
+    /// Runs `hook` whenever an account is removed, after the removal is
+    /// saved, so whatever is stored for that user can go with it. It runs on
+    /// a blocking thread: it may touch the disk.
+    pub fn on_account_removed(&self, hook: impl Fn(&UserId) + Send + Sync + 'static) {
+        self.inner
+            .on_removed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::new(hook));
+    }
+
+    /// Runs the removal hooks for `id`. Blocking.
+    fn removed(&self, id: &UserId) {
+        let hooks = self
+            .inner
+            .on_removed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for hook in hooks {
+            hook(id);
+        }
     }
 
     /// The first-admin link's token, while there are no accounts. For

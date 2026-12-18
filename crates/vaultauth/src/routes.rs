@@ -812,9 +812,13 @@ async fn admin_remove(
     let Some(id) = parse_id(&id) else {
         return auth.not_found();
     };
-    let users = auth.users().clone();
-    let target = id.clone();
-    match blocking(move || users.remove(&target)).await {
+    let (users, hooks, target) = (auth.users().clone(), auth.clone(), id.clone());
+    let removed = blocking(move || {
+        users.remove(&target)?;
+        hooks.removed(&target);
+        Ok::<_, Refused>(())
+    });
+    match removed.await {
         Ok(()) => {
             auth.inner.logins.end_all(&id);
             tracing::info!(user = %id, "account removed");
