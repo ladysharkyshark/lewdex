@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::mediaid::MediaId;
+use crate::sections::Visibility;
 use vaultauth::{Identity, UserId};
 
 fn user(n: u8) -> Identity {
@@ -65,12 +66,16 @@ async fn rate(
     (s, serde_json::from_str(&body).unwrap_or_default())
 }
 
+/// Three files in `pro`, which plain users may see.
 fn videos() -> TestApp {
-    app(&[
+    let app = app(&[
         ("pro/S/a.mp4".to_owned(), 10),
         ("pro/S/b.mp4".to_owned(), 20),
         ("pro/S/photo.jpg".to_owned(), 30),
-    ])
+        ("amateur/P/hidden.mp4".to_owned(), 40),
+    ]);
+    app.state.sections.set("pro", Visibility::Users).unwrap();
+    app
 }
 
 #[tokio::test]
@@ -291,4 +296,46 @@ async fn removing_an_account_removes_its_votes_and_log() {
     assert_eq!(totals.likes, 1);
     let (_, mine, _) = send(&app, &user(1), "GET", "/me/log", None).await;
     assert!(mine.contains("Nothing logged yet"));
+}
+
+#[tokio::test]
+async fn hidden_sections_stay_hidden_through_the_body_and_the_lists() {
+    let app = videos(); // amateur is for admins only
+    let hidden = "amateur/P/hidden.mp4";
+    // The path comes in the body, past the guard's per-path check.
+    assert_eq!(
+        rate(&app, &user(1), hidden, "like").await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (s, _, _) = send(
+        &app,
+        &user(1),
+        "POST",
+        "/api/came",
+        Some(serde_json::json!({ "path": hidden })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(rate(&app, &admin(), hidden, "like").await.0, StatusCode::OK);
+
+    // Liked while visible, then the section is hidden: the list keeps the
+    // entry but says nothing about the file.
+    rate(&app, &user(1), "pro/S/a.mp4", "like").await;
+    send(
+        &app,
+        &user(1),
+        "POST",
+        "/api/came",
+        Some(serde_json::json!({ "path": "pro/S/a.mp4" })),
+    )
+    .await;
+    app.state.sections.set("pro", Visibility::Admins).unwrap();
+    for page in ["/liked", "/me/log"] {
+        let (s, body, _) = send(&app, &user(1), "GET", page, None).await;
+        assert_eq!(s, StatusCode::OK, "{page}");
+        assert!(
+            !body.contains("pro/S/a.mp4") && body.contains("Not available"),
+            "{page}: {body}"
+        );
+    }
 }
