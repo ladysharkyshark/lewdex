@@ -76,6 +76,9 @@ struct Inner {
     /// A hash to verify against when the username is unknown, so a wrong
     /// name takes as long as a wrong password.
     dummy_hash: String,
+    /// Session data. Owned here, not by the layer, so every router built
+    /// from this service shares the sessions.
+    store: MemoryStore,
     /// Called with each removed account, after the removal is saved.
     on_removed: Mutex<Vec<RemovedHook>>,
 }
@@ -121,6 +124,7 @@ impl Auth {
                 page,
                 dummy_hash: password_auth::generate_hash(secret::token()),
                 on_removed: Mutex::default(),
+                store: MemoryStore::default(),
                 config,
             }),
         })
@@ -182,7 +186,7 @@ impl Auth {
     /// goes inside (it reads the identity); anything that sets [`Client`]
     /// from trusted proxies goes outside.
     pub fn wrap(&self, app: Router) -> Router {
-        let session_layer = SessionManagerLayer::new(MemoryStore::default())
+        let session_layer = SessionManagerLayer::new(self.inner.store.clone())
             .with_name(COOKIE)
             .with_http_only(true)
             .with_same_site(SameSite::Lax)

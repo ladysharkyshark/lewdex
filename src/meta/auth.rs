@@ -1,101 +1,160 @@
-//! The seam where real authentication plugs in later.
+//! Who may do what. Authentication itself lives in the `vaultauth` crate;
+//! this is where its [`Identity`] meets the app.
 //!
-//! There is no login yet. What exists is the *shape* of it:
-//!
-//! * every `/api` request passes through [`guard`], which attaches a [`Principal`];
-//! * handlers never decide on their own: they ask the principal (`can_view`,
-//!   `can_edit`), so per-user or per-folder rules need no handler changes;
-//! * mutating requests must carry `X-PornVault-Request` (a header a cross-site form
-//!   cannot send, and one that forces a CORS preflight for cross-site scripts) and,
-//!   if the browser sent `Origin`, it must match `Host`. That is the CSRF defence a
-//!   cookie-based session will also need.
-//!
-//! To add auth: make `guard` look up a session / token, return 401 when missing,
-//! and put a real `Principal::User { .. }` in the request extensions.
+//! * [`guard`] covers the whole router (inside `vaultauth`'s layers): it
+//!   sends strangers to the login page, refuses cross-site writes, and
+//!   attaches a [`Principal`] to every request;
+//! * handlers never decide on their own: they ask the principal
+//!   (`can_view`, `can_edit`, `can_manage_tasks`);
+//! * mutating requests must carry `X-PornVault-Request` (a header a
+//!   cross-site form cannot send, and one that forces a CORS preflight for
+//!   cross-site scripts) and, if the browser sent `Origin`, it must match
+//!   `Host`. The login and account forms can't send the header; `vaultauth`
+//!   checks their `Origin` instead.
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
 };
+use vaultauth::{Identity, Users};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Principal {
-    /// Nobody is logged in (the only kind that exists today).
-    Anonymous,
-}
+use crate::views::{self, Viewer};
+
+/// The identity of a request, and what it may do.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Principal(Identity);
 
 impl Principal {
-    /// May this principal see metadata for `rel`?
+    pub fn new(identity: Identity) -> Principal {
+        Principal(identity)
+    }
+
+    /// May this principal see `rel` (a library path) and its metadata?
     pub fn can_view(&self, _rel: &str) -> bool {
-        true
+        !self.0.is_stranger()
     }
 
-    /// May this principal modify metadata for `rel`? Today: only when editing is enabled.
+    /// May this principal modify metadata for `rel`? Admins, while editing
+    /// is on.
     pub fn can_edit(&self, policy: &Policy, _rel: &str) -> bool {
-        policy.editing
+        policy.editing && self.0.is_admin()
     }
 
-    /// May this principal see background tasks and start them? Same rule as
-    /// editing until there are users.
-    pub fn can_manage_tasks(&self, policy: &Policy) -> bool {
-        policy.editing
+    /// May this principal see background tasks and start them? Admins.
+    pub fn can_manage_tasks(&self) -> bool {
+        self.0.is_admin()
     }
 }
 
 /// Deployment-level switches.
 #[derive(Clone, Debug)]
 pub struct Policy {
-    /// Whether metadata edits are accepted at all.
+    /// Whether metadata edits are accepted at all (by admins).
     pub editing: bool,
 }
 
 impl Policy {
-    /// `EDITING=on|off|auto`. `auto` (the default) enables editing only when the server
-    /// listens on a loopback address, because there is no authentication yet.
-    pub fn from_env(bind: &str) -> Policy {
-        Policy::from_setting(std::env::var("EDITING").ok().as_deref(), bind)
+    /// `EDITING=on|off` (default `on`): an off switch for metadata edits.
+    pub fn from_env() -> Policy {
+        Policy::from_setting(std::env::var("EDITING").ok().as_deref())
     }
 
     /// [`Policy::from_env`] for a given `EDITING` value (`None` when unset).
-    pub fn from_setting(setting: Option<&str>, bind: &str) -> Policy {
-        let var = setting.unwrap_or("auto");
-        let loopback = bind
-            .parse::<std::net::SocketAddr>()
-            .map(|a| a.ip().is_loopback())
-            .unwrap_or(false);
-        let editing = match var.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" => false,
-            _ => loopback,
+    pub fn from_setting(setting: Option<&str>) -> Policy {
+        let editing = match setting.map(|s| s.trim().to_ascii_lowercase()) {
+            None => true,
+            Some(v) => match v.as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                other => {
+                    tracing::warn!(
+                        value = other,
+                        "EDITING is on or off; treating it as on (only admins can edit)"
+                    );
+                    true
+                }
+            },
         };
-        if editing && !loopback {
-            tracing::warn!(
-                "metadata editing is ON for a non-loopback address and there is no authentication"
-            );
-        }
         Policy { editing }
     }
 }
 
 pub const CSRF_HEADER: &str = "x-pornvault-request";
 
-/// Middleware for the whole `/api` tree.
-pub async fn guard(State(_policy): State<Policy>, mut req: Request, next: Next) -> Response {
+/// What [`guard`] needs.
+#[derive(Clone, Debug)]
+pub struct Guard {
+    /// For the name in the page header.
+    pub users: Users,
+}
+
+/// Paths of `vaultauth`'s forms, which check `Origin` themselves.
+fn auth_form(path: &str) -> bool {
+    matches!(path, "/login" | "/logout" | "/account" | "/admin/users")
+        || ["/setup/", "/account/", "/admin/users/"]
+            .iter()
+            .any(|p| path.starts_with(p))
+}
+
+/// What a request with no login and no guest pass may still reach: the
+/// login and setup pages and the stylesheet and scripts they use.
+pub fn stranger_may(req: &Request) -> bool {
+    let path = req.uri().path();
+    matches!(path, "/login" | "/logout")
+        || path.starts_with("/setup/")
+        || path.starts_with("/static/")
+}
+
+/// Where a stranger is sent to log in, coming back to `uri` afterwards.
+fn login_redirect(uri: &Uri) -> Response {
+    let back = uri.path_and_query().map_or("/", |p| p.as_str());
+    if back == "/" {
+        return Redirect::to("/login").into_response();
+    }
+    let next: String = form_urlencoded::byte_serialize(back.as_bytes()).collect();
+    Redirect::to(&format!("/login?next={next}")).into_response()
+}
+
+/// Middleware for the whole router.
+pub async fn guard(State(g): State<Guard>, mut req: Request, next: Next) -> Response {
+    let identity = req
+        .extensions()
+        .get::<Identity>()
+        .cloned()
+        .unwrap_or_default();
+    let path = req.uri().path().to_owned();
     let mutating = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    if mutating && !same_origin_request(req.headers()) {
+    if mutating && !auth_form(&path) && !same_origin_request(req.headers()) {
         tracing::warn!(
             method = %req.method(),
-            path = %req.uri().path(),
+            path = %path,
             origin = ?req.headers().get(header::ORIGIN),
             has_header = req.headers().contains_key(CSRF_HEADER),
             "refused a cross-site or malformed request"
         );
         return (StatusCode::FORBIDDEN, "cross-site or malformed request").into_response();
     }
-    req.extensions_mut().insert(Principal::Anonymous);
-    next.run(req).await
+    if identity.is_stranger() && !stranger_may(&req) {
+        // Pages send the browser to log in; the API and writes just refuse.
+        return if mutating || path.starts_with("/api/") {
+            (StatusCode::UNAUTHORIZED, "log in first").into_response()
+        } else {
+            login_redirect(req.uri())
+        };
+    }
+    let viewer = Viewer {
+        user: identity.is_user(),
+        name: identity
+            .user_id()
+            .and_then(|id| g.users.get(id))
+            .map(|a| a.username),
+        admin: identity.is_admin(),
+        guest: matches!(identity, Identity::Guest { .. }),
+    };
+    req.extensions_mut().insert(Principal::new(identity));
+    views::VIEWER.scope(viewer, next.run(req)).await
 }
 
 fn same_origin_request(h: &HeaderMap) -> bool {
@@ -150,27 +209,68 @@ mod tests {
     }
 
     #[test]
-    fn editing_defaults_to_loopback_only() {
-        let editing = |setting, bind| Policy::from_setting(setting, bind).editing;
-        for bind in ["127.0.0.1:3000", "[::1]:3000", "127.8.9.1:80"] {
-            assert!(editing(None, bind), "{bind}");
-            assert!(editing(Some("auto"), bind), "{bind}");
-        }
-        for bind in [
-            "0.0.0.0:3000",
-            "192.168.1.5:3000",
-            "[::]:3000",
-            "localhost:3000",
-            "junk",
-        ] {
-            assert!(!editing(None, bind), "{bind}: not a loopback address");
-            assert!(!editing(Some("whatever"), bind), "{bind}");
-        }
-        for on in ["1", "true", "YES", " on "] {
-            assert!(editing(Some(on), "0.0.0.0:3000"), "{on}");
+    fn editing_is_an_off_switch() {
+        let editing = |setting| Policy::from_setting(setting).editing;
+        assert!(editing(None));
+        for on in ["1", "true", "YES", " on ", "auto", "whatever"] {
+            assert!(editing(Some(on)), "{on}");
         }
         for off in ["0", "false", "No", "OFF "] {
-            assert!(!editing(Some(off), "127.0.0.1:3000"), "{off}");
+            assert!(!editing(Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn only_admins_edit_and_manage_tasks() {
+        let on = Policy { editing: true };
+        let off = Policy { editing: false };
+        let admin = Principal::new(Identity::User {
+            id: "0".repeat(32).parse().unwrap(),
+            admin: true,
+        });
+        let user = Principal::new(Identity::User {
+            id: "1".repeat(32).parse().unwrap(),
+            admin: false,
+        });
+        let stranger = Principal::default();
+        assert!(admin.can_edit(&on, "pro/x.mp4") && admin.can_manage_tasks());
+        assert!(!admin.can_edit(&off, "pro/x.mp4"));
+        assert!(!user.can_edit(&on, "pro/x.mp4") && !user.can_manage_tasks());
+        assert!(user.can_view("pro/x.mp4"));
+        assert!(!stranger.can_view("pro/x.mp4") && !stranger.can_manage_tasks());
+    }
+
+    #[test]
+    fn auth_forms_and_stranger_paths() {
+        for p in [
+            "/login",
+            "/logout",
+            "/account",
+            "/account/password",
+            "/admin/users",
+            "/admin/users/x/role",
+            "/setup/abc",
+        ] {
+            assert!(auth_form(p), "{p}");
+        }
+        for p in ["/api/meta/x", "/administrator", "/loginx", "/"] {
+            assert!(!auth_form(p), "{p}");
+        }
+        let may = |p: &str| stranger_may(&Request::get(p).body(axum::body::Body::empty()).unwrap());
+        for p in ["/login", "/setup/x", "/static/style.css"] {
+            assert!(may(p), "{p}");
+        }
+        for p in [
+            "/",
+            "/pro",
+            "/file/pro/a.mp4",
+            "/thumb/x",
+            "/api/status",
+            "/account",
+            "/admin/users",
+            "/search",
+        ] {
+            assert!(!may(p), "{p}");
         }
     }
 
