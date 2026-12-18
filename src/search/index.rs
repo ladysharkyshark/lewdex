@@ -3,6 +3,7 @@
 //! anything that needs text reads it from a [`RecordSource`].
 
 use std::{
+    cell::RefCell,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
@@ -403,6 +404,23 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
         )
     }
 
+    /// The fields of `id` that contain every word of `phrase` (none when a
+    /// word isn't indexed for it).
+    fn phrase_fields(&self, phrase: &[String], id: Id) -> FieldMask {
+        let mut mask = FieldMask(u8::MAX);
+        for word in phrase {
+            let Some(tid) = self.dict.get(word) else {
+                return FieldMask::default();
+            };
+            let list = &self.postings[tid.index()];
+            match list.binary_search_by(|p| p.0.cmp(&id)) {
+                Ok(i) => mask.0 &= list[i].1.0,
+                Err(_) => return FieldMask::default(),
+            }
+        }
+        mask
+    }
+
     /// Every match with its relevance score, unordered.
     fn matching<R: RecordSource<Id = Id>>(
         &self,
@@ -496,15 +514,25 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
             .filter_map(|w| self.dict.get(w))
             .flat_map(|t| self.postings[t.index()].iter().map(|p| p.0))
             .collect();
+        // Only fields that hold every word of a phrase can hold the phrase,
+        // and the postings say which those are: most candidates are settled
+        // without building the document, and the rest only tokenise those
+        // fields.
         let phrase_ok = |id: Id| -> bool {
             if query.phrases.is_empty() && query.excluded_phrases.is_empty() {
                 return true;
             }
-            let Some(doc) = source.doc(id) else {
-                return false;
+            let mut doc = None;
+            let mut holds = |phrase: &[String]| -> bool {
+                let fields = self.phrase_fields(phrase, id);
+                if fields.0 == 0 {
+                    return false;
+                }
+                let doc = doc.get_or_insert_with(|| source.doc(id));
+                doc.as_ref().is_some_and(|d| has_phrase(d, phrase, fields))
             };
-            query.phrases.iter().all(|p| has_phrase(&doc, p))
-                && !query.excluded_phrases.iter().any(|p| has_phrase(&doc, p))
+            query.phrases.iter().all(|p| holds(p))
+                && !query.excluded_phrases.iter().any(|p| holds(p))
         };
         hits.retain(|id, _| !excluded.contains(id) && phrase_ok(*id));
 
@@ -562,37 +590,48 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
     }
 
     /// Runs a search and returns one page of it.
+    ///
+    /// Every match gets its sort key, but only the page itself is sorted:
+    /// matches at or before the cursor are dropped first, then the `limit`
+    /// smallest of the rest are selected (linear) and sorted.
     pub fn search<R: RecordSource<Id = Id>>(&self, source: &R, req: &Request<'_>) -> Page<Id> {
         let (matches, highlighter) = self.matching(source, req.query, req.filters);
+        let order = sort::order(req.sort, req.dir);
+        let after = req.after.filter(|c| c.order == order).map(|c| &c.position);
+        let mut total = 0;
         let mut keyed: Vec<(Position, Id, f32)> = matches
             .into_iter()
             .filter_map(|(id, score)| {
-                let doc = source.doc(id)?;
+                let f = source.sort_fields(id)?;
                 let parts = KeyParts {
                     score,
-                    name_key: doc.name_key,
-                    filename_key: doc.filename_key,
-                    added: doc.added,
-                    size: doc.size,
+                    name_key: f.name_key,
+                    filename_key: f.filename_key,
+                    added: f.added,
+                    size: f.size,
                     released: self.docs.get(&id).and_then(|e| e.date).map(|d| d.0),
                     id: id.file_id(),
                 };
-                Some((sort::position(req.sort, req.dir, &parts), id, score))
+                total += 1;
+                let position = sort::position(req.sort, req.dir, &parts);
+                after
+                    .is_none_or(|c| sort::COMPARE.cmp(&position, c) == Ordering::Greater)
+                    .then_some((position, id, score))
             })
             .collect();
-        let total = keyed.len();
-        keyed.sort_by(|a, b| sort::COMPARE.cmp(&a.0, &b.0));
-        let order = sort::order(req.sort, req.dir);
-        let start = req.after.filter(|c| c.order == order).map_or(0, |c| {
-            keyed.partition_point(|k| sort::COMPARE.cmp(&k.0, &c.position) != Ordering::Greater)
-        });
-        let end = start.saturating_add(req.limit).min(keyed.len());
-        let next = (end < keyed.len() && end > start).then(|| Cursor {
+        let cmp = |a: &(Position, Id, f32), b: &(Position, Id, f32)| sort::COMPARE.cmp(&a.0, &b.0);
+        let more = keyed.len() > req.limit;
+        if more {
+            keyed.select_nth_unstable_by(req.limit, cmp);
+            keyed.truncate(req.limit);
+        }
+        keyed.sort_unstable_by(cmp);
+        let next = keyed.last().filter(|_| more).map(|last| Cursor {
             order,
-            position: keyed[end - 1].0.clone(),
+            position: last.0.clone(),
         });
         let items = keyed
-            .drain(start..end)
+            .into_iter()
             .map(|(_, id, score)| (id, score))
             .collect();
         Page {
@@ -711,23 +750,37 @@ fn nucleo_score(pattern: &Pattern, matcher: &mut Matcher, doc: &SearchDoc<'_>) -
         .max()
 }
 
-/// Whether some field holds the folded words next to each other.
-fn has_phrase(doc: &SearchDoc<'_>, phrase: &[String]) -> bool {
-    doc.texts().any(|(field, text)| {
-        let tokens: Vec<_> = field_tokens(field, text);
-        tokens
-            .windows(phrase.len())
-            .any(|w| w.iter().zip(phrase).all(|(t, p)| t.text == *p))
-    })
+/// Whether one of `fields` holds the folded words next to each other.
+fn has_phrase(doc: &SearchDoc<'_>, phrase: &[String], fields: FieldMask) -> bool {
+    doc.texts()
+        .filter(|(f, _)| fields.contains(*f))
+        .any(|(field, text)| {
+            let tokens: Vec<_> = field_tokens(field, text);
+            tokens
+                .windows(phrase.len())
+                .any(|w| w.iter().zip(phrase).all(|(t, p)| t.text == *p))
+        })
 }
 
 /// Marks what matched in text shown on a result card.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Highlighter {
     /// Folded dictionary terms the query expanded to.
     terms: HashSet<String>,
     /// Set when results came from the nucleo fallback.
     pattern: Option<Pattern>,
+    /// One matcher for every field highlighted (a matcher preallocates its
+    /// scoring matrix), made on first use.
+    matcher: RefCell<Option<Matcher>>,
+}
+
+impl std::fmt::Debug for Highlighter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Highlighter")
+            .field("terms", &self.terms)
+            .field("pattern", &self.pattern)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Highlighter {
@@ -738,11 +791,12 @@ impl Highlighter {
             if !text.is_ascii() {
                 return Vec::new();
             }
-            let mut matcher = Matcher::new(Config::DEFAULT);
+            let mut matcher = self.matcher.borrow_mut();
+            let matcher = matcher.get_or_insert_with(|| Matcher::new(Config::DEFAULT));
             let mut buf = Vec::new();
             let mut idx = Vec::new();
             if pattern
-                .indices(Utf32Str::new(text, &mut buf), &mut matcher, &mut idx)
+                .indices(Utf32Str::new(text, &mut buf), matcher, &mut idx)
                 .is_none()
             {
                 return Vec::new();

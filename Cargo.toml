@@ -67,9 +67,10 @@ image = { version = "0.25.10", default-features = false, features = ["bmp", "gif
 notify = "8.2"
 maud = { version = "0.28.0", features = ["axum"] }
 percent-encoding = "2.3.2"
-tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "time", "process", "sync"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "time", "process", "sync", "signal"] }
 tower = "0.5.3"
-tower-http = { version = "0.7.1", features = ["fs"] }
+hyper-util = { version = "0.1.22", features = ["server-auto", "server-graceful", "service", "tokio", "http1", "http2"] }
+tower-http = { version = "0.7.1", features = ["fs", "trace", "catch-panic"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }

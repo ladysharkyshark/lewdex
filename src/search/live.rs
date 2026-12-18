@@ -10,8 +10,14 @@
 use std::{
     borrow::Cow,
     collections::BTreeSet,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Instant,
 };
+
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::{
     clock::{Clock, SystemClock},
@@ -22,7 +28,7 @@ use crate::{
 };
 
 use super::{
-    doc::{RecordSource, SearchDoc},
+    doc::{RecordSource, SearchDoc, SortFields},
     index::SearchIndex,
 };
 
@@ -61,9 +67,23 @@ impl RecordSource for LiveSource {
             filename_key: r.name_key.as_bytes(),
         })
     }
+
+    fn sort_fields(&self, id: FileId) -> Option<SortFields<'_>> {
+        self.sort_fields_of(id)
+    }
 }
 
 impl LiveSource {
+    fn sort_fields_of(&self, id: FileId) -> Option<SortFields<'_>> {
+        let r = self.get(id)?;
+        Some(SortFields {
+            name_key: r.display_key().as_bytes(),
+            filename_key: r.name_key.as_bytes(),
+            added: r.added,
+            size: r.size,
+        })
+    }
+
     fn get(&self, id: FileId) -> Option<&FileRecord> {
         self.docs.get(id.0 as usize)?.as_ref()
     }
@@ -101,6 +121,13 @@ pub struct Searchable {
 pub struct SearchService {
     inner: RwLock<Searchable>,
     status: StatusCell,
+    /// What the status panel shows, kept outside the lock: the panel polls
+    /// on the async workers and must never wait for a long update.
+    files: AtomicUsize,
+    delta_terms: AtomicUsize,
+    merges: AtomicU64,
+    /// Searches running at once (each is CPU-bound).
+    queries: Semaphore,
 }
 
 pub const SEARCH_INDEX: TaskId = TaskId("search-index");
@@ -108,6 +135,10 @@ pub const SEARCH_INDEX: TaskId = TaskId("search-index");
 /// Updates this many files or more are reported to the status panel as a
 /// run; smaller ones (an edit, a new file) just happen.
 const REPORT_AT: usize = 64;
+
+/// Updates applied per hold of the write lock, so searches never wait long
+/// behind a rescan.
+const CHUNK: usize = 1024;
 
 impl Default for SearchService {
     fn default() -> Self {
@@ -125,10 +156,20 @@ impl std::fmt::Debug for SearchService {
 
 impl SearchService {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
+        let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
         Self {
             inner: RwLock::default(),
             status: StatusCell::new(clock),
+            files: AtomicUsize::new(0),
+            delta_terms: AtomicUsize::new(0),
+            merges: AtomicU64::new(0),
+            queries: Semaphore::new(cores),
         }
+    }
+
+    /// A slot for one search; searches beyond the number of cores wait.
+    pub async fn slot(&self) -> Option<SemaphorePermit<'_>> {
+        self.queries.acquire().await.ok()
     }
 
     pub fn read(&self) -> std::sync::RwLockReadGuard<'_, Searchable> {
@@ -136,48 +177,71 @@ impl SearchService {
     }
 
     /// Indexes the given records (`None` removes the file) and returns how
-    /// many there were.
+    /// many there were. Large batches are applied [`CHUNK`] files per hold
+    /// of the write lock: a search in between sees part of the batch, as it
+    /// would had the changes arrived one by one.
     pub fn apply(&self, updates: Vec<(FileId, Option<FileRecord>)>) -> usize {
         let changed = updates.len();
         if changed == 0 {
             return 0;
         }
+        let started = Instant::now();
         let total = u64::try_from(changed).unwrap_or(u64::MAX);
         let run = (changed >= REPORT_AT).then(|| self.status.start(total));
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let Searchable { source, index } = &mut *guard;
         let mut moved = 0;
-        for (done, (id, record)) in (1..).zip(updates) {
-            let present = record.is_some();
-            if source.set(id, record) {
-                moved += 1;
+        let mut done = 0_u64;
+        let mut updates = updates.into_iter().peekable();
+        while updates.peek().is_some() {
+            let mut guard = self.write();
+            let Searchable { source, index } = &mut *guard;
+            for (id, record) in updates.by_ref().take(CHUNK) {
+                let present = record.is_some();
+                if source.set(id, record) {
+                    moved += 1;
+                }
+                match source.doc(id) {
+                    Some(doc) if present => index.upsert(id, &doc),
+                    _ => index.remove(id),
+                }
             }
-            match source.doc(id) {
-                Some(doc) if present => index.upsert(id, &doc),
-                _ => index.remove(id),
-            }
-            if let Some(run) = &run
-                && done % 1024 == 0
-            {
-                run.progress(done, total);
+            self.publish(&guard);
+            drop(guard);
+            done += u64::try_from(CHUNK).unwrap_or(u64::MAX);
+            if let Some(run) = &run {
+                run.progress(done.min(total), total);
             }
         }
+        let mut guard = self.write();
         // Many files came or went: a rescan. Start the next one from a
         // compact fst.
-        if moved * 4 >= source.len.max(1) {
-            index.merge();
+        if moved * 4 >= guard.source.len.max(1) {
+            guard.index.merge();
         }
-        tracing::debug!(
-            changed,
-            files = source.len,
-            delta_terms = index.delta_len(),
-            merges = index.merges(),
-            "search index updated"
-        );
+        self.publish(&guard);
+        let files = guard.source.len;
+        drop(guard);
+        let elapsed_ms = started.elapsed().as_millis();
+        if changed >= REPORT_AT {
+            tracing::info!(changed, files, elapsed_ms, "search index updated");
+        } else {
+            tracing::debug!(changed, files, elapsed_ms, "search index updated");
+        }
         if let Some(run) = run {
             run.finish(Outcome::Ok);
         }
         changed
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Searchable> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Copies what the status panel shows out of the lock.
+    fn publish(&self, s: &Searchable) {
+        self.files.store(s.source.len, Ordering::Relaxed);
+        self.delta_terms
+            .store(s.index.delta_len(), Ordering::Relaxed);
+        self.merges.store(s.index.merges(), Ordering::Relaxed);
     }
 
     /// Keeps the index in step with the catalogue: loads every file it has
@@ -255,12 +319,32 @@ impl BackgroundTask for SearchService {
     }
 
     fn detail(&self) -> Option<String> {
-        let g = self.read();
         Some(format!(
             "{} files, {} new terms, {} merges",
-            g.source.len,
-            g.index.delta_len(),
-            g.index.merges()
+            self.files.load(Ordering::Relaxed),
+            self.delta_terms.load(Ordering::Relaxed),
+            self.merges.load(Ordering::Relaxed)
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use super::*;
+
+    #[test]
+    fn the_status_panel_never_waits_for_the_index() {
+        let search = Arc::new(SearchService::default());
+        let held = search.write();
+        let (tx, rx) = mpsc::channel();
+        let polled = Arc::clone(&search);
+        std::thread::spawn(move || tx.send(polled.detail()).unwrap());
+        let detail = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("detail() returned while an update held the lock");
+        assert_eq!(detail.unwrap(), "0 files, 0 new terms, 0 merges");
+        drop(held);
     }
 }

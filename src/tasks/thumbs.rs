@@ -4,7 +4,7 @@
 use std::{
     borrow::Cow,
     sync::{Arc, Mutex, MutexGuard},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use crate::clock::Clock;
@@ -30,6 +30,9 @@ struct QueueState {
     /// When the last burst ended and how many of its thumbnails failed.
     last: Option<(SystemTime, u64)>,
     failed_since_start: u64,
+    /// Made in the current burst, and the time spent making them.
+    made: u64,
+    busy: Duration,
 }
 
 impl ThumbQueue {
@@ -52,11 +55,27 @@ impl ThumbQueue {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// One thumbnail was made, taking `took`.
+    pub fn made(&self, took: Duration) {
+        let mut s = self.lock();
+        s.made += 1;
+        s.busy += took;
+    }
+
     fn leave(&self, s: &mut QueueState) {
         s.done += 1;
         if s.queued == 0 && s.active == 0 {
+            if s.made > 0 || s.failed > 0 {
+                tracing::info!(
+                    made = s.made,
+                    failed = s.failed,
+                    work_ms = s.busy.as_millis(),
+                    "thumbnail queue drained"
+                );
+            }
             s.last = Some((self.clock.now(), s.failed));
-            (s.done, s.total, s.failed) = (0, 0, 0);
+            (s.done, s.total, s.failed, s.made) = (0, 0, 0, 0);
+            s.busy = Duration::ZERO;
         }
     }
 }

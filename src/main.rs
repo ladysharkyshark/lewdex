@@ -8,6 +8,7 @@ mod library;
 mod meta;
 mod search;
 mod security;
+mod server;
 mod tasks;
 #[cfg_attr(
     not(test),
@@ -41,7 +42,7 @@ use axum::{
 };
 use percent_encoding::utf8_percent_encode;
 use tower::ServiceExt;
-use tower_http::services::ServeFile;
+use tower_http::{catch_panic::CatchPanicLayer, services::ServeFile, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 
 use clock::{Clock, SystemClock};
@@ -81,6 +82,7 @@ async fn main() -> std::io::Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("pornvault=info")),
         )
         .init();
+    log_panics();
 
     let media_root = env_path("MEDIA_ROOT", "media");
     let cache_dir = env_path("CACHE_DIR", "cache");
@@ -93,10 +95,22 @@ async fn main() -> std::io::Result<()> {
     };
 
     tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), embedded_thumbs = embedded, "starting PornVault");
+    thumbs::log_tools();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     // The metadata store loads before the library's first scan, so date
     // added is known as soon as there is anything to sort.
-    let meta = Arc::new(MetaStore::new(&cache_dir, Arc::clone(&clock))?.with_stager(stager));
+    let temp_dir = env_path("TEMP_DIR", "/tmp/pornvault");
+    tracing::info!(temp_dir = %temp_dir.display(), "edits stage their working copies here");
+    let meta = Arc::new(
+        MetaStore::new(&cache_dir, Arc::clone(&clock))?
+            .with_stager(stager)
+            .with_temp_dir(temp_dir)?,
+    );
+    meta.check_temp_dir(&[
+        media_root.clone(),
+        media_root.join(PRO),
+        media_root.join(AMATEUR),
+    ]);
     let lib = Arc::new(Library::with_metadata(media_root, &clock, meta.cache())?);
     let listing = Arc::clone(&lib);
     let files: FileList = Arc::new(move || {
@@ -114,7 +128,15 @@ async fn main() -> std::io::Result<()> {
     lib.follow_metadata(&metadata)?;
     let state = AppState {
         lib,
-        thumbs: Arc::new(Thumbs::new(cache_dir.join("thumbs"), embedded)?),
+        thumbs: Arc::new({
+            let (stills, previews) = thumbs::default_jobs();
+            Thumbs::with_jobs(
+                cache_dir.join("thumbs"),
+                embedded,
+                env_count("THUMB_JOBS", stills),
+                env_count("PREVIEW_JOBS", previews),
+            )?
+        }),
         meta,
         metadata,
         policy: Policy::from_env(&bind),
@@ -127,6 +149,7 @@ async fn main() -> std::io::Result<()> {
     tracing::info!(editing = state.policy.editing, "metadata editing");
     views::enable_status_panel(meta::auth::Principal::Anonymous.can_manage_tasks(&state.policy));
     tokio::spawn(prune_caches(state.clone()));
+    let meta_for_shutdown = Arc::clone(&state.meta);
     let app = router(state, registry, search);
 
     let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
@@ -134,7 +157,50 @@ async fn main() -> std::io::Result<()> {
         e
     })?;
     tracing::info!("listening on http://{bind}");
-    axum::serve(listener, app).await
+    server::serve(listener, app, server::signal(), server::Limits::default()).await;
+    // Whatever the background pass read since its last write.
+    let store = Arc::clone(&meta_for_shutdown);
+    match blocking(move || store.cache().flush()).await {
+        Ok(Some(bytes)) => tracing::info!(bytes, "metadata store written"),
+        Ok(None) => {}
+        Err(error) => tracing::error!(%error, "cannot write the metadata store on shutdown"),
+    }
+    tracing::info!("stopped");
+    Ok(())
+}
+
+/// Also sends every panic, on any thread, through tracing. The hook that was
+/// installed before still runs after it, so stderr output and backtraces are
+/// as before, and what a panic does is unchanged: a task's panic is still
+/// caught by tokio, a thread's still ends the thread.
+fn log_panics() {
+    std::panic::set_hook(logging_then(std::panic::take_hook()));
+}
+
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+/// A hook that logs the panic through tracing, then runs `previous`, so the
+/// default message on stderr and RUST_BACKTRACE output are unchanged.
+fn logging_then(previous: PanicHook) -> PanicHook {
+    Box::new(move |info| {
+        let thread = std::thread::current();
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("(no message)");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_default();
+        tracing::error!(
+            thread = thread.name().unwrap_or("unnamed"),
+            location,
+            "panicked: {message}"
+        );
+        previous(info);
+    })
 }
 
 /// Every route, with the security layers.
@@ -177,6 +243,32 @@ fn router(
         .merge(search::http::router(search))
         .layer(middleware::from_fn_with_state(hosts, security::host_guard))
         .layer(middleware::from_fn(security::response_headers))
+        // A handler that panics answers 500 instead of dropping the
+        // connection; the panic hook has logged it.
+        .layer(CatchPanicLayer::new())
+        // A span per request (method and path), so everything logged while
+        // handling it says which request it was for; each response is
+        // logged with its latency, at `warn` for server errors.
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(|req: &Request| {
+                    tracing::info_span!("request", method = %req.method(), path = %req.uri().path())
+                })
+                .on_request(())
+                .on_response(
+                    |resp: &Response, latency: std::time::Duration, _: &tracing::Span| {
+                        let (status, latency_ms) = (resp.status().as_u16(), latency.as_millis());
+                        if resp.status().is_server_error() {
+                            tracing::warn!(status, latency_ms, "request failed");
+                        } else {
+                            tracing::debug!(status, latency_ms, "request");
+                        }
+                    },
+                )
+                .on_body_chunk(())
+                .on_eos(())
+                .on_failure(())
+        )
 }
 
 /// Every background task, in the order the status panel lists them.
@@ -204,6 +296,17 @@ async fn prune_caches(app: AppState) {
             Arc::clone(&app.meta),
         );
         blocking(move || janitor::run(&lib, &thumbs, &meta)).await;
+    }
+}
+
+/// A positive count from the environment; unset or unparsable gives `default`.
+fn env_count(var: &str, default: usize) -> usize {
+    match std::env::var(var) {
+        Ok(v) => v.trim().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| {
+            tracing::warn!(var, value = %v, default, "ignoring invalid count");
+            default
+        }),
+        Err(_) => default,
     }
 }
 
@@ -374,18 +477,18 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
     let found = blocking(move || {
         let (path, kind) = lib.media_file(&r)?;
         let stat = std::fs::metadata(&path).ok()?;
-        let parent = r.rsplit_once('/').map_or("", |(p, _)| p);
-        let siblings = lib.siblings(parent)?;
+        // Not indexed yet (just added): no neighbours to link.
+        let around = lib.neighbours(&r).unwrap_or_default();
         Some((
             path,
             kind,
             stat.len(),
             meta::model::Stamp::of(&stat),
-            siblings,
+            around,
         ))
     })
     .await;
-    let Some((path, kind, size, stamp, siblings)) = found else {
+    let Some((path, kind, size, stamp, around)) = found else {
         tracing::debug!(path = %rel, "media view unavailable");
         return not_found();
     };
@@ -410,10 +513,8 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
         Lookup::Unsupported => views::ItemMeta::Unsupported,
     };
 
-    tracing::debug!(path = %rel, ?kind, size, siblings = siblings.len(), "media view resolved");
-    let idx = siblings.iter().position(|f| f.rel == rel);
-    let prev = idx.and_then(|i| i.checked_sub(1)).map(|i| &siblings[i]);
-    let next = idx.and_then(|i| siblings.get(i + 1));
+    tracing::debug!(path = %rel, ?kind, size, "media view resolved");
+    let (prev, next) = (around.prev.as_ref(), around.next.as_ref());
     let name = rel.rsplit('/').next().unwrap_or(&rel);
 
     views::item(&views::Item {
@@ -500,40 +601,77 @@ async fn preview(State(app): State<AppState>, Path(rel): Path<String>, req: Requ
 }
 
 async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) -> Response {
-    let lib = Arc::clone(&app.lib);
+    let (lib, thumbs, meta) = (
+        Arc::clone(&app.lib),
+        Arc::clone(&app.thumbs),
+        Arc::clone(&app.meta),
+    );
     let r = rel.clone();
-    let Some((path, kind)) = blocking(move || lib.media_file(&r)).await else {
+    // One trip off the async workers: resolve the file (its stamp comes from
+    // the catalogue), ask whether it has a stored cover, look in the cache.
+    let found = blocking(move || {
+        let (path, kind, stamp) = lib.media_entry(&r)?;
+        // A cover stored in the file (set through the editor) beats a
+        // generated frame. The metadata store says whether there is one
+        // (until the pass has read the file, a frame is used); its bytes
+        // are only read when a thumbnail has to be made.
+        let has_cover = kind == Kind::Video
+            && meta
+                .cache()
+                .get(r.trim_matches('/'))
+                .is_some_and(|r| matches!(&r.state, MetaState::Ready(s) if s.cover.is_some()));
+        let cached = thumbs.lookup(&path, stamp, kind, variant, has_cover);
+        Some((path, kind, stamp, has_cover, cached))
+    })
+    .await;
+    let Some((path, kind, stamp, has_cover, cached)) = found else {
         tracing::debug!(path = %rel, "thumbnail source unavailable");
         return not_found();
     };
-    // A cover stored in the file (set through the editor) beats a generated
-    // frame. The metadata store says whether there is one (until the pass
-    // has read the file, a frame is used); the bytes are only read from the
-    // file when a thumbnail has to be made.
-    let key = rel.trim_matches('/').to_owned();
-    let has_cover = kind == Kind::Video
-        && app
-            .meta
-            .cache()
-            .get(&key)
-            .is_some_and(|r| matches!(&r.state, MetaState::Ready(s) if s.cover.is_some()));
-    // Not made yet (the file was edited or replaced): show the last one while
-    // the new one is made, rather than an empty card.
-    if let Some(stale) = app.thumbs.stale(&path, kind, variant, has_cover).await {
-        if let Some(claim) = app.thumbs.refresh(&path, variant) {
-            let app = app.clone();
-            tokio::spawn(async move {
-                let _claim = claim;
-                make_thumbnail(&app, &key, &path, kind, variant, has_cover).await;
-            });
+    let source = Source {
+        key: rel.trim_matches('/').to_owned(),
+        path,
+        stamp,
+        kind,
+        variant,
+        has_cover,
+    };
+    let made = match cached {
+        thumbs::Lookup::Hit(out) => Some(out),
+        // Not made yet (the file was edited or replaced): show the last one
+        // while the new one is made, rather than an empty card.
+        thumbs::Lookup::Miss {
+            latest: Some(stale),
+        } => {
+            if let Some(claim) = app.thumbs.refresh(&source.path, variant) {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let _claim = claim;
+                    make_thumbnail(&app, source).await;
+                });
+            }
+            let mut resp = serve_path(&stale, req).await;
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return resp;
         }
-        let mut resp = serve_path(&stale, req).await;
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return resp;
-    }
-    let Some(cached) = make_thumbnail(app, &key, &path, kind, variant, has_cover).await else {
-        tracing::debug!(path = %path.display(), ?variant, "thumbnail unavailable");
+        thumbs::Lookup::Miss { latest: None } => make_thumbnail(app, source).await,
+        // A stored cover that can't be made into one shouldn't leave the
+        // card empty: the cover-less thumbnail may still work.
+        thumbs::Lookup::Failed if has_cover => {
+            make_thumbnail(
+                app,
+                Source {
+                    has_cover: false,
+                    ..source
+                },
+            )
+            .await
+        }
+        thumbs::Lookup::Failed => None,
+    };
+    let Some(cached) = made else {
+        tracing::debug!(path = %rel, ?variant, "thumbnail unavailable");
         return not_found();
     };
     // The URL stays the same when the file is edited or replaced, so the
@@ -547,30 +685,108 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
     resp
 }
 
-/// The thumbnail of `path`, made if need be from its stored cover (if
-/// `has_cover`), falling back to the video's own pictures.
-async fn make_thumbnail(
-    app: &AppState,
-    key: &str,
-    path: &FsPath,
+/// Which thumbnail of which file a request wants.
+struct Source {
+    /// Relative path, the metadata store's key.
+    key: String,
+    path: PathBuf,
+    stamp: meta::model::Stamp,
     kind: Kind,
     variant: Variant,
     has_cover: bool,
-) -> Option<PathBuf> {
-    let load_cover = async || match app.meta.cover(key, path).await {
-        Ok(Some((c, _))) => Some(c.bytes),
-        _ => None,
+}
+
+/// The thumbnail of `src`, made if need be from its stored cover (if
+/// `has_cover`), falling back to the video's own pictures.
+async fn make_thumbnail(app: &AppState, src: Source) -> Option<PathBuf> {
+    let loader: thumbs::CoverLoader = {
+        let (store, key, path) = (Arc::clone(&app.meta), src.key.clone(), src.path.clone());
+        Box::new(move || {
+            Box::pin(async move {
+                match store.cover(&key, &path).await {
+                    Ok(Some((c, _))) => Some(c.bytes),
+                    _ => None,
+                }
+            })
+        })
     };
-    let cached = app
+    let made = app
         .thumbs
-        .get_with(path, kind, variant, has_cover, load_cover)
+        .make(
+            &src.path,
+            src.stamp,
+            src.kind,
+            src.variant,
+            src.has_cover,
+            loader,
+        )
         .await;
-    if cached.is_some() || !has_cover {
-        return cached;
+    if made.is_some() || !src.has_cover {
+        return made;
     }
     // No stored cover after all, or an unreadable one: that shouldn't leave
     // the card empty.
     app.thumbs
-        .get_with(path, kind, variant, false, async || None)
+        .make(
+            &src.path,
+            src.stamp,
+            src.kind,
+            src.variant,
+            false,
+            thumbs::no_cover(),
+        )
         .await
+}
+
+#[cfg(test)]
+mod panic_hook_tests {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_panic_hook_logs_then_runs_the_previous_hook() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record = Arc::clone(&seen);
+        let previous = std::panic::take_hook();
+        // Stands in for the default hook, and still calls it, so panics in
+        // other tests keep their usual output while this one is installed.
+        std::panic::set_hook(super::logging_then(Box::new(move |info| {
+            if let Some(message) = info.payload().downcast_ref::<&str>() {
+                record.lock().unwrap().push((*message).to_owned());
+            }
+            previous(info);
+        })));
+
+        let log = Buffer::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let caught = tracing::subscriber::with_default(subscriber, || {
+            std::panic::catch_unwind(|| panic!("hook chain probe"))
+        });
+
+        assert!(caught.is_err(), "the panic still unwinds as before");
+        assert!(
+            seen.lock().unwrap().iter().any(|m| m == "hook chain probe"),
+            "the previous hook ran"
+        );
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("ERROR"), "{log}");
+        assert!(log.contains("panicked: hook chain probe"), "{log}");
+        assert!(log.contains("main.rs"), "the location is logged: {log}");
+    }
 }

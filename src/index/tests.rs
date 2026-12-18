@@ -660,7 +660,7 @@ fn publication_replaces_entire_snapshot() {
 }
 
 #[test]
-fn indexed_siblings_are_sorted_and_do_not_include_nested_files() {
+fn neighbours_are_by_name_and_skip_nested_files() {
     let (sender, _rx) = mpsc::channel();
     let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::SystemClock);
     let index = LibraryIndex {
@@ -668,13 +668,15 @@ fn indexed_siblings_are_sorted_and_do_not_include_nested_files() {
         tasks: IndexTasks::new(&clock, || false),
         _sender: sender,
     };
-    let siblings = index.siblings("pro/Studio").unwrap();
-    assert_eq!(
-        siblings.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
-        ["first.mp4", "second.png"]
-    );
-    assert!(index.siblings("pro/absent").is_none());
-    assert!(index.siblings("pro/Empty").unwrap().is_empty());
+    let name = |f: Option<FileEntry>| f.map(|f| f.name);
+    let first = index.neighbours("pro/Studio/first.mp4").unwrap();
+    assert_eq!(name(first.prev), None);
+    assert_eq!(name(first.next).as_deref(), Some("second.png"));
+    let second = index.neighbours("pro/Studio/second.png").unwrap();
+    assert_eq!(name(second.prev).as_deref(), Some("first.mp4"));
+    // Nested files are not neighbours.
+    assert_eq!(name(second.next), None);
+    assert!(index.neighbours("pro/Studio/absent.mp4").is_none());
     assert_eq!(index.stats("pro").items, 4);
     assert_eq!(index.stats("pro").groups, 2);
     assert_eq!(index.files().len(), 5);

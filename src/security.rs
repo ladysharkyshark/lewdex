@@ -23,11 +23,32 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::{net::IpAddr, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::IpAddr,
+    sync::{Arc, Mutex},
+};
 
 /// Hostnames accepted on top of IP literals and `localhost`.
 #[derive(Clone, Debug, Default)]
-pub struct AllowedHosts(Arc<[String]>);
+pub struct AllowedHosts(Arc<[String]>, Arc<Warned>);
+
+/// Hosts already warned about: one `warn` per host name, then `debug`, so a
+/// scanner can't flood the log.
+#[derive(Debug, Default)]
+struct Warned(Mutex<HashSet<String>>);
+
+/// Most distinct refused hosts remembered; past that, every refusal logs at
+/// `debug`.
+const WARN_HOSTS: usize = 256;
+
+impl Warned {
+    /// True the first time `host` is refused.
+    fn first(&self, host: &str) -> bool {
+        let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        seen.len() < WARN_HOSTS && seen.insert(host.to_owned())
+    }
+}
 
 impl AllowedHosts {
     /// Parses `ALLOWED_HOSTS`: comma-separated names, case-insensitive, a
@@ -38,12 +59,13 @@ impl AllowedHosts {
                 .map(|h| normalize(strip_port(h.trim())))
                 .filter(|h| !h.is_empty())
                 .collect(),
+            Arc::default(),
         )
     }
 
     pub fn from_env() -> AllowedHosts {
         let hosts = AllowedHosts::parse(&std::env::var("ALLOWED_HOSTS").unwrap_or_default());
-        tracing::debug!(hosts = ?hosts.0, "allowed host names");
+        tracing::info!(hosts = ?hosts.0, "host names allowed besides IP addresses and localhost");
         hosts
     }
 
@@ -87,7 +109,11 @@ pub async fn host_guard(State(allowed): State<AllowedHosts>, req: Request, next:
         None if !req.headers().contains_key(header::HOST) => next.run(req).await,
         Some(h) if allowed.permits(&h) => next.run(req).await,
         h => {
-            tracing::warn!(host = ?h, "refused request for an unknown host name; add it to ALLOWED_HOSTS if it is yours");
+            if allowed.1.first(h.as_deref().unwrap_or("")) {
+                tracing::warn!(host = ?h, "refused request for an unknown host name; add it to ALLOWED_HOSTS if it is yours (further refusals for it log at debug)");
+            } else {
+                tracing::debug!(host = ?h, "refused request for an unknown host name");
+            }
             (
                 StatusCode::MISDIRECTED_REQUEST,
                 "unknown host name: add it to ALLOWED_HOSTS",
@@ -97,13 +123,25 @@ pub async fn host_guard(State(allowed): State<AllowedHosts>, req: Request, next:
     }
 }
 
+/// Every script, stylesheet and image this app uses is its own file, so the
+/// browser is told to run and load nothing else: a value from a file's
+/// metadata that ever slipped past escaping still couldn't run a script.
+/// `data:` and `blob:` images are what the preview canvas and the cover
+/// editor make locally; scripts may still set styles through the DOM. Other
+/// sites embedding thumbnails and media (hotlinking) is unaffected: this
+/// governs what these pages load, not who loads these files.
+pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
+img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; \
+object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
 /// Headers every response gets:
 ///
 /// * `X-Content-Type-Options: nosniff`: the browser must believe the
 ///   `Content-Type` we send and never guess a script or stylesheet out of
 ///   something else;
-/// * `Content-Security-Policy: frame-ancestors 'none'`: no other site may show
-///   these pages in a frame, which rules out clickjacking the editor.
+/// * `Content-Security-Policy` ([`CSP`]): only this app's own scripts,
+///   styles and images, and no other site may show these pages in a frame,
+///   which rules out clickjacking the editor.
 pub async fn response_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
@@ -113,7 +151,7 @@ pub async fn response_headers(req: Request, next: Next) -> Response {
     );
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("frame-ancestors 'none'"),
+        HeaderValue::from_static(CSP),
     );
     resp
 }
@@ -137,6 +175,19 @@ mod tests {
         ] {
             assert!(a.permits(h), "{h}");
         }
+    }
+
+    #[test]
+    fn each_refused_host_is_warned_about_once() {
+        let w = Warned::default();
+        assert!(w.first("evil.example"));
+        assert!(!w.first("evil.example"));
+        assert!(w.first("other.example"));
+        // A flood of distinct names stops warning past the cap.
+        for i in 0..WARN_HOSTS {
+            w.first(&format!("h{i}.example"));
+        }
+        assert!(!w.first("late.example"));
     }
 
     #[test]

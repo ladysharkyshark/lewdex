@@ -302,6 +302,23 @@ impl Library {
         path.is_file().then_some((path, kind))
     }
 
+    /// [`Library::media_file`] plus the file's current stamp. Always from a
+    /// `stat`: the catalogue's stamp lags an edit until the watcher reports
+    /// it, and a lagging stamp names thumbnails that were carried over.
+    pub fn media_entry(&self, rel: &str) -> Option<(PathBuf, Kind, Stamp)> {
+        let key = rel.trim_matches('/');
+        let first = key.split('/').next()?;
+        if first != PRO && first != AMATEUR {
+            return None;
+        }
+        let path = self.safe_join(key)?;
+        let kind = Kind::from_path(&path)?;
+        let meta = std::fs::metadata(&path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)?;
+        Some((path, kind, Stamp::of(&meta)?))
+    }
+
     /// One page of a folder's contents; `None` if the folder isn't indexed.
     pub fn page(&self, rel: &str, request: &PageRequest) -> Option<Page> {
         self.safe_join(rel)?;
@@ -313,9 +330,10 @@ impl Library {
         &self.index
     }
 
-    pub fn siblings(&self, rel: &str) -> Option<Vec<FileEntry>> {
+    /// The files before and after `rel` in its folder, by name.
+    pub fn neighbours(&self, rel: &str) -> Option<crate::index::Neighbours> {
         self.safe_join(rel)?;
-        self.index.siblings(rel.trim_matches('/'))
+        self.index.neighbours(rel.trim_matches('/'))
     }
 
     /// The index's background work, for the status panel.

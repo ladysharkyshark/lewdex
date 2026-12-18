@@ -85,6 +85,13 @@ pub const CSRF_HEADER: &str = "x-pornvault-request";
 pub async fn guard(State(_policy): State<Policy>, mut req: Request, next: Next) -> Response {
     let mutating = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if mutating && !same_origin_request(req.headers()) {
+        tracing::warn!(
+            method = %req.method(),
+            path = %req.uri().path(),
+            origin = ?req.headers().get(header::ORIGIN),
+            has_header = req.headers().contains_key(CSRF_HEADER),
+            "refused a cross-site or malformed request"
+        );
         return (StatusCode::FORBIDDEN, "cross-site or malformed request").into_response();
     }
     req.extensions_mut().insert(Principal::Anonymous);

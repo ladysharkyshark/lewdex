@@ -60,6 +60,27 @@ pub struct SearchDoc<'a> {
 pub trait RecordSource {
     type Id: DocId;
     fn doc(&self, id: Self::Id) -> Option<SearchDoc<'_>>;
+
+    /// What sorting needs of a file: the same values as [`RecordSource::doc`]
+    /// gives, which sources can usually hand out without building a whole
+    /// document.
+    fn sort_fields(&self, id: Self::Id) -> Option<SortFields<'_>> {
+        self.doc(id).map(|d| SortFields {
+            name_key: d.name_key,
+            filename_key: d.filename_key,
+            added: d.added,
+            size: d.size,
+        })
+    }
+}
+
+/// The sort keys of one file; see [`RecordSource::sort_fields`].
+#[derive(Clone, Copy, Debug)]
+pub struct SortFields<'a> {
+    pub name_key: &'a [u8],
+    pub filename_key: &'a [u8],
+    pub added: i64,
+    pub size: u64,
 }
 
 /// Searchable fields. A posting records which of them a term occurs in.

@@ -6,12 +6,12 @@
 //! "More results" link pages; `static/search.js` adds the date picker,
 //! facet autocomplete and infinite scroll on top.
 
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc, time::Instant};
 
 use axum::{
     Json, Router,
     extract::{RawQuery, State},
-    http::header,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -41,6 +41,8 @@ pub const MAX_FACET_VALUES: usize = 16;
 pub const MAX_VALUE_CHARS: usize = 256;
 /// Suggestions per facet picker request.
 pub const FACET_SUGGESTIONS: usize = 20;
+/// Searches slower than this are logged as a warning.
+const SLOW_MS: u128 = 250;
 
 pub fn router(search: Arc<SearchService>) -> Router {
     Router::new()
@@ -215,16 +217,33 @@ async fn search_page(
         None
     } else {
         let p = params.clone();
-        let rendered = tokio::task::spawn_blocking(move || run(&search, &p, &query)).await;
+        let Some(_slot) = search.slot().await else {
+            return (StatusCode::SERVICE_UNAVAILABLE, views::not_found()).into_response();
+        };
+        let started = Instant::now();
+        let (terms, chars) = (query.terms.len(), p.q.chars().count());
+        let worker = Arc::clone(&search);
+        let rendered = tokio::task::spawn_blocking(move || run(&worker, &p, &query)).await;
+        let elapsed_ms = started.elapsed().as_millis();
         match rendered {
-            Ok(r) => Some(r),
+            Ok(r) => {
+                if elapsed_ms >= SLOW_MS {
+                    tracing::warn!(chars, terms, hits = r.total, elapsed_ms, sort = ?params.sort, "slow search");
+                } else {
+                    tracing::debug!(
+                        chars,
+                        terms,
+                        hits = r.total,
+                        elapsed_ms,
+                        partial = params.partial,
+                        "search"
+                    );
+                }
+                Some(r)
+            }
             Err(error) => {
-                tracing::error!(%error, "search failed");
-                return (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    views::not_found(),
-                )
-                    .into_response();
+                tracing::error!(%error, chars, terms, "search failed");
+                return (StatusCode::INTERNAL_SERVER_ERROR, views::not_found()).into_response();
             }
         }
     };
@@ -453,14 +472,19 @@ fn form(p: &Params) -> Html {
 async fn facets(State(search): State<Arc<SearchService>>, RawQuery(raw): RawQuery) -> Response {
     let params = Params::parse(raw.as_deref());
     let Some(field) = params.field else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "values": [] }))).into_response();
+    };
+    let Some(_slot) = search.slot().await else {
         return (
-            axum::http::StatusCode::BAD_REQUEST,
+            StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "values": [] })),
         )
             .into_response();
     };
+    let started = Instant::now();
+    let worker = Arc::clone(&search);
     let counted = tokio::task::spawn_blocking(move || {
-        let guard = search.read();
+        let guard = worker.read();
         guard.index.facet_counts(
             &guard.source,
             field,
@@ -470,8 +494,34 @@ async fn facets(State(search): State<Arc<SearchService>>, RawQuery(raw): RawQuer
             FACET_SUGGESTIONS,
         )
     })
-    .await
-    .unwrap_or_default();
+    .await;
+    let elapsed_ms = started.elapsed().as_millis();
+    let counted = match counted {
+        Ok(c) => c,
+        Err(error) => {
+            tracing::error!(%error, facet = field.param(), "facet counts failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "values": [] })),
+            )
+                .into_response();
+        }
+    };
+    if elapsed_ms >= SLOW_MS {
+        tracing::warn!(
+            facet = field.param(),
+            values = counted.len(),
+            elapsed_ms,
+            "slow facet counts"
+        );
+    } else {
+        tracing::trace!(
+            facet = field.param(),
+            values = counted.len(),
+            elapsed_ms,
+            "facet counts"
+        );
+    }
     let values: Vec<_> = counted
         .into_iter()
         .map(|c| json!({ "value": c.value, "count": c.count }))

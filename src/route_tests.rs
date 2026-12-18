@@ -175,6 +175,37 @@ async fn pages_cover_a_folder_once_in_natural_order() {
 }
 
 #[tokio::test]
+async fn the_view_page_links_its_neighbours_by_name() {
+    let app = app(&[
+        ("pro/S/b.mp4".to_owned(), 1),
+        ("pro/S/a.mp4".to_owned(), 1),
+        ("pro/S/c.mp4".to_owned(), 1),
+        ("pro/T/d.mp4".to_owned(), 1),
+    ]);
+    let links = |html: &str| -> Vec<String> {
+        let pager = &html[html.find("class=\"pager\"").unwrap()..];
+        let pager = &pager[..pager.find("</div>").unwrap()];
+        pager
+            .match_indices("href=\"")
+            .map(|(i, m)| {
+                let rest = &pager[i + m.len()..];
+                rest[..rest.find('"').unwrap()].to_owned()
+            })
+            .collect()
+    };
+    let (status, html, _) = get(&app, "/view/pro/S/b.mp4").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(links(&html), ["/view/pro/S/a.mp4", "/view/pro/S/c.mp4"]);
+    let (_, html, _) = get(&app, "/view/pro/S/a.mp4").await;
+    assert_eq!(links(&html), ["/view/pro/S/b.mp4"]);
+    // Neighbours never cross into another folder.
+    let (_, html, _) = get(&app, "/view/pro/S/c.mp4").await;
+    assert_eq!(links(&html), ["/view/pro/S/b.mp4"]);
+    let (_, html, _) = get(&app, "/view/pro/T/d.mp4").await;
+    assert!(links(&html).is_empty());
+}
+
+#[tokio::test]
 async fn sort_direction_and_folder_placement() {
     let app = app(&studio(5));
     let (seen, _) = all_pages(&app, "/pro/S", "?sort=size&dir=desc&folders=last").await;

@@ -48,6 +48,12 @@ pub const TASK_ID: TaskId = TaskId("metadata");
 
 /// How often the store is written while the worker is busy.
 const FLUSH_EVERY: Duration = Duration::from_secs(5);
+/// While busy, the store is written at most once per this many times the
+/// last write took: a large store isn't rewritten every few seconds for the
+/// whole of a first scan.
+const FLUSH_COST_FACTOR: u32 = 20;
+/// The longest gap between writes while busy.
+const FLUSH_AT_MOST: Duration = Duration::from_secs(5 * 60);
 
 /// Where metadata comes from. The real one is [`FsReader`]; tests use fakes.
 pub trait MetadataReader: Send + Sync {
@@ -170,6 +176,7 @@ impl MetadataWorker {
             unreadable: 0,
             failure: None,
             last_flush: Instant::now(),
+            flush_every: FLUSH_EVERY,
             #[cfg(test)]
             idle_waiters: Vec::new(),
         };
@@ -303,6 +310,8 @@ struct Run {
     /// Why the current scan could not run, if it couldn't.
     failure: Option<String>,
     last_flush: Instant,
+    /// Gap between writes while busy; see [`FLUSH_COST_FACTOR`].
+    flush_every: Duration,
     #[cfg(test)]
     idle_waiters: Vec<mpsc::Sender<()>>,
 }
@@ -314,7 +323,7 @@ impl Run {
                 self.accept(m);
             }
             if self.step() {
-                if self.last_flush.elapsed() >= FLUSH_EVERY {
+                if self.last_flush.elapsed() >= self.flush_every {
                     self.flush();
                 }
                 continue;
@@ -451,10 +460,24 @@ impl Run {
     }
 
     fn flush(&mut self) {
-        self.last_flush = Instant::now();
-        if let Err(error) = self.cache.flush() {
-            tracing::warn!(%error, "cannot write the metadata store");
+        let started = Instant::now();
+        match self.cache.flush() {
+            Ok(Some(bytes)) => {
+                let took = started.elapsed();
+                self.flush_every = took
+                    .saturating_mul(FLUSH_COST_FACTOR)
+                    .clamp(FLUSH_EVERY, FLUSH_AT_MOST);
+                tracing::debug!(
+                    bytes,
+                    elapsed_ms = took.as_millis(),
+                    next_s = self.flush_every.as_secs(),
+                    "metadata store written"
+                );
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "cannot write the metadata store"),
         }
+        self.last_flush = Instant::now();
     }
 
     fn added(&self, old: Option<&Record>, stat: &FileStat) -> SystemTime {
@@ -514,11 +537,15 @@ impl Run {
                 })
             });
         }
+        // The record as the read starts: an edit made meanwhile replaces it.
+        let before = self.cache.get(rel);
         let state = match self.reader.read(path) {
             Ok(s) => MetaState::Ready(Arc::new(s)),
             Err(MetaError::NotFound) => return,
             Err(error) => {
-                tracing::debug!(path = rel, %error, "metadata unreadable");
+                // Recorded with the file's stamp, so each version is
+                // reported once.
+                tracing::info!(path = rel, %error, "metadata unreadable");
                 self.unreadable += 1;
                 let why = match error {
                     MetaError::Parse(why) => why,
@@ -527,16 +554,20 @@ impl Run {
                 MetaState::Unreadable(why.into())
             }
         };
-        let reader = &self.reader;
-        let applied = self.cache.update_if(
-            rel,
-            || reader.stat(path).is_ok_and(|s| s.stamp == stat.stamp),
-            |old| Record {
-                stamp: Some(stat.stamp),
-                added: old.map_or(added, |r| r.added),
-                state,
-            },
-        );
+        // Stat outside the store's lock (handlers read it on the async
+        // workers, and a stat can be slow on a sleeping disk); under the
+        // lock, only check that no edit replaced the record meanwhile.
+        let unchanged = self.reader.stat(path).is_ok_and(|s| s.stamp == stat.stamp);
+        let applied = unchanged
+            && self.cache.update_if(
+                rel,
+                |current| current == before.as_ref(),
+                |old| Record {
+                    stamp: Some(stat.stamp),
+                    added: old.map_or(added, |r| r.added),
+                    state,
+                },
+            );
         if !applied {
             // Its change event brings it back.
             tracing::debug!(

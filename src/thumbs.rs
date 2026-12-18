@@ -29,19 +29,23 @@
 //!   current one is missing, that is served while the new one is made.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
+    pin::Pin,
     process::Stdio,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use image::ImageDecoder;
-use tokio::{process::Command, sync::Semaphore};
+use tokio::{
+    process::Command,
+    sync::{Semaphore, watch},
+};
 
 use crate::{
     cachekey::Key,
@@ -114,60 +118,189 @@ pub enum Variant {
     Animated,
 }
 
+/// Fetches the bytes of a stored cover, only once a thumbnail has to be made
+/// from it: reading a cover means parsing the container, which a cache hit
+/// should not pay for.
+pub type CoverLoader =
+    Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>> + Send>;
+
+/// A [`CoverLoader`] for thumbnails made without a stored cover.
+pub fn no_cover() -> CoverLoader {
+    Box::new(|| Box::pin(async { None }))
+}
+
+/// What the cache holds for one thumbnail; see [`Thumbs::lookup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    /// Made: serve this file.
+    Hit(PathBuf),
+    /// Making it failed recently (or there is nothing to make); not retried yet.
+    Failed,
+    /// Not made yet. `latest` is the last thumbnail made of the file in this
+    /// variant, if any: what to show while the current one is made.
+    Miss { latest: Option<PathBuf> },
+}
+
+/// The result of one generation job, shared by everyone waiting for it.
+/// `None` until the job ends.
+type JobResult = watch::Sender<Option<Option<PathBuf>>>;
+
 pub struct Thumbs {
+    shared: Arc<Shared>,
+}
+
+/// Everything a generation job needs once it runs detached from the request
+/// that started it.
+struct Shared {
     dir: PathBuf,
-    /// Bounds concurrent decodes/ffmpeg processes when a grid loads.
-    permits: Semaphore,
+    /// Bound concurrent decodes and ffmpeg processes when a grid loads.
+    /// Stills (one frame, or one image decode) and animated previews (many
+    /// short clips, up to [`ANIM_TIMEOUT`]) queue separately, so a page of
+    /// previews never holds up the cheap stills.
+    stills: Semaphore,
+    previews: Semaphore,
     /// Prefer a cover image embedded in a video over a generated frame.
     embedded: bool,
     /// What the status panel shows about generation.
     queue: Arc<ThumbQueue>,
     /// Thumbnails being made in the background while a stale one is served.
     refreshing: Mutex<HashSet<(PathBuf, Variant)>>,
+    /// Generation jobs by output file. A request that finds its thumbnail
+    /// already being made waits for that job instead of starting another.
+    jobs: Mutex<HashMap<PathBuf, Arc<JobResult>>>,
 }
 
 /// Held by a background refresh; see [`Thumbs::refresh`].
 pub struct Refresh {
-    thumbs: Arc<Thumbs>,
+    shared: Arc<Shared>,
     key: (PathBuf, Variant),
 }
 
 impl Drop for Refresh {
     fn drop(&mut self) {
-        self.thumbs.refreshing_set().remove(&self.key);
+        lock(&self.shared.refreshing).remove(&self.key);
     }
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Which thumbnail of which file, as one generation job sees it.
+#[derive(Clone, Debug)]
+struct Spec {
+    src: PathBuf,
+    stamp: Stamp,
+    kind: Kind,
+    variant: Variant,
+    /// Whether an embedded cover may be used (off for covers made to embed).
+    embedded: bool,
+    has_cover: bool,
+}
+
+impl Spec {
+    fn out(&self, dir: &Path) -> PathBuf {
+        dir.join(file_name(
+            &self.src,
+            self.stamp,
+            self.kind,
+            self.variant,
+            self.has_cover,
+            self.embedded,
+        ))
+    }
+}
+
+/// Concurrent generation jobs: stills by the machine's parallelism,
+/// previews by half of it (each runs a dozen decoders).
+pub fn default_jobs() -> (usize, usize) {
+    let n = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    (n, (n / 2).max(1))
+}
+
 impl Thumbs {
+    #[cfg(test)]
     pub fn new(dir: PathBuf, embedded: bool) -> std::io::Result<Self> {
-        std::fs::create_dir_all(&dir)?;
-        tracing::debug!(path = %dir.display(), embedded, "thumbnail cache initialized");
-        Ok(Self {
-            dir,
-            permits: Semaphore::new(4),
-            embedded,
-            queue: Arc::new(ThumbQueue::new(Arc::new(SystemClock))),
-            refreshing: Mutex::new(HashSet::new()),
-        })
+        let (stills, previews) = default_jobs();
+        Self::with_jobs(dir, embedded, stills, previews)
     }
 
-    fn refreshing_set(&self) -> std::sync::MutexGuard<'_, HashSet<(PathBuf, Variant)>> {
-        self.refreshing.lock().unwrap_or_else(|e| e.into_inner())
+    /// [`Thumbs::new`] with explicit limits on concurrent still and animated
+    /// preview jobs (at least one each).
+    pub fn with_jobs(
+        dir: PathBuf,
+        embedded: bool,
+        stills: usize,
+        previews: usize,
+    ) -> std::io::Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        let (stills, previews) = (stills.max(1), previews.max(1));
+        tracing::info!(path = %dir.display(), embedded, stills, previews, "thumbnail cache initialized");
+        Ok(Self {
+            shared: Arc::new(Shared {
+                dir,
+                stills: Semaphore::new(stills),
+                previews: Semaphore::new(previews),
+                embedded,
+                queue: Arc::new(ThumbQueue::new(Arc::new(SystemClock))),
+                refreshing: Mutex::new(HashSet::new()),
+                jobs: Mutex::new(HashMap::new()),
+            }),
+        })
     }
 
     /// Claims the background refresh of `src`'s `variant`; `None` if one is
     /// already running. Dropping the claim releases it.
-    pub fn refresh(self: &Arc<Self>, src: &Path, variant: Variant) -> Option<Refresh> {
+    pub fn refresh(&self, src: &Path, variant: Variant) -> Option<Refresh> {
         let key = (src.to_owned(), variant);
-        self.refreshing_set().insert(key.clone()).then(|| Refresh {
-            thumbs: Arc::clone(self),
-            key,
-        })
+        lock(&self.shared.refreshing)
+            .insert(key.clone())
+            .then(|| Refresh {
+                shared: Arc::clone(&self.shared),
+                key,
+            })
+    }
+
+    /// What the cache holds for `src`'s `variant` as it is at `stamp`, with a
+    /// stored cover if `has_cover`. Blocking: a few `stat`s.
+    pub fn lookup(
+        &self,
+        src: &Path,
+        stamp: Stamp,
+        kind: Kind,
+        variant: Variant,
+        has_cover: bool,
+    ) -> Lookup {
+        if variant == Variant::Animated && kind != Kind::Video {
+            return Lookup::Failed;
+        }
+        let spec = Spec {
+            src: src.to_owned(),
+            stamp,
+            kind,
+            variant,
+            embedded: self.shared.embedded,
+            has_cover,
+        };
+        let out = spec.out(&self.shared.dir);
+        match Cached::of(&out) {
+            Cached::Hit => Lookup::Hit(out),
+            Cached::Failed => Lookup::Failed,
+            Cached::Miss => {
+                let latest = self
+                    .shared
+                    .dir
+                    .join(latest_name(src, variant, self.shared.embedded));
+                Lookup::Miss {
+                    latest: latest.is_file().then_some(latest),
+                }
+            }
+        }
     }
 
     /// The last thumbnail made for `src`'s `variant`, if the current one (for
-    /// `has_cover`, see [`Thumbs::get_with`]) has not been made yet and has
-    /// not failed recently: what to show while it is made.
+    /// `has_cover`) has not been made yet and has not failed recently.
+    #[cfg(test)]
     pub async fn stale(
         &self,
         src: &Path,
@@ -175,19 +308,11 @@ impl Thumbs {
         variant: Variant,
         has_cover: bool,
     ) -> Option<PathBuf> {
-        if variant == Variant::Animated && kind != Kind::Video {
-            return None;
+        let stamp = stamp_of(src).await?;
+        match self.lookup(src, stamp, kind, variant, has_cover) {
+            Lookup::Miss { latest } => latest,
+            Lookup::Hit(_) | Lookup::Failed => None,
         }
-        let (dir, embedded, source) = (self.dir.clone(), self.embedded, src.to_owned());
-        blocking(move || {
-            let out = cache_path(&dir, embedded, &source, kind, variant, has_cover)?;
-            if !matches!(Cached::of(&out), Cached::Miss) {
-                return None;
-            }
-            let latest = dir.join(latest_name(&source, variant, embedded));
-            latest.is_file().then_some(latest)
-        })
-        .await?
     }
 
     /// Moves `video`'s thumbnails from `before` to `after`, after an edit
@@ -198,28 +323,30 @@ impl Thumbs {
         if before == after {
             return;
         }
+        let embedded = self.shared.embedded;
         let mut names = vec![(Variant::Animated, false, false)];
         if same_cover {
             names.extend([
-                (Variant::Still, false, self.embedded),
-                (Variant::Still, true, self.embedded),
-                (Variant::Animated, false, self.embedded),
-                (Variant::Animated, true, self.embedded),
+                (Variant::Still, false, embedded),
+                (Variant::Still, true, embedded),
+                (Variant::Animated, false, embedded),
+                (Variant::Animated, true, embedded),
             ]);
-        } else if !self.embedded {
+        } else if !embedded {
             names.push((Variant::Still, false, false));
         }
         let mut moved = 0;
         for (variant, cover, embedded) in names {
             let name = |stamp| file_name(video, stamp, Kind::Video, variant, cover, embedded);
-            let (from, to) = (self.dir.join(name(before)), self.dir.join(name(after)));
+            let dir = &self.shared.dir;
+            let (from, to) = (dir.join(name(before)), dir.join(name(after)));
             if from == to || !from.is_file() || to.exists() {
                 continue;
             }
             match std::fs::rename(&from, &to) {
                 Ok(()) => moved += 1,
                 Err(e) => {
-                    tracing::debug!(path = %from.display(), error = %e, "cannot carry a thumbnail over")
+                    tracing::debug!(path = %from.display(), error = %e, "cannot carry a thumbnail over");
                 }
             }
         }
@@ -228,30 +355,32 @@ impl Thumbs {
 
     /// The generation queue, for the status panel.
     pub fn queue(&self) -> Arc<ThumbQueue> {
-        Arc::clone(&self.queue)
+        Arc::clone(&self.shared.queue)
     }
 
     #[cfg(test)]
     /// Cache file for `src`.
     fn cache_path(&self, src: &Path, kind: Kind, variant: Variant, cover: bool) -> Option<PathBuf> {
-        cache_path(&self.dir, self.embedded, src, kind, variant, cover)
+        let stamp = Stamp::of(&std::fs::metadata(src).ok()?)?;
+        Some(self.shared.dir.join(file_name(
+            src,
+            stamp,
+            kind,
+            variant,
+            cover,
+            self.shared.embedded,
+        )))
     }
 
     /// Deletes every cache file that none of `files` maps to (see
     /// [`crate::janitor`]), expired failure markers, and abandoned temp files.
     pub fn prune(&self, files: &[(PathBuf, FileEntry)]) -> Swept {
+        let embedded = self.shared.embedded;
         let mut current = HashSet::new();
         for (path, f) in files {
             let Some(stamp) = f.stamp else { continue };
             let mut add = |variant, cover| {
-                current.insert(file_name(
-                    path,
-                    stamp,
-                    f.kind,
-                    variant,
-                    cover,
-                    self.embedded,
-                ));
+                current.insert(file_name(path, stamp, f.kind, variant, cover, embedded));
             };
             add(Variant::Still, false);
             if f.kind == Kind::Video {
@@ -261,13 +390,13 @@ impl Thumbs {
                 add(Variant::Animated, true);
             }
             // What is shown while the current ones are made.
-            current.insert(latest_name(path, Variant::Still, self.embedded));
+            current.insert(latest_name(path, Variant::Still, embedded));
             if f.kind == Kind::Video {
-                current.insert(latest_name(path, Variant::Animated, self.embedded));
+                current.insert(latest_name(path, Variant::Animated, embedded));
                 current.insert(latest_name(path, Variant::Animated, false));
             }
         }
-        janitor::sweep_dir(&self.dir, |name, age| {
+        janitor::sweep_dir(&self.shared.dir, |name, age| {
             if name.contains(".tmp.") {
                 return age > janitor::TEMP_GRACE;
             }
@@ -280,7 +409,8 @@ impl Thumbs {
         })
     }
 
-    /// [`Thumbs::get_with`] for callers that already hold the cover bytes.
+    /// [`Thumbs::make`] for a file as it is on disk now, for callers that
+    /// already hold the cover bytes.
     #[cfg(test)]
     pub async fn get(
         &self,
@@ -289,31 +419,48 @@ impl Thumbs {
         variant: Variant,
         cover: Option<&[u8]>,
     ) -> Option<PathBuf> {
-        self.get_with(src, kind, variant, cover.is_some(), async || {
-            cover.map(<[u8]>::to_vec)
-        })
-        .await
+        let stamp = stamp_of(src).await?;
+        let has_cover = cover.is_some();
+        let bytes = cover.map(<[u8]>::to_vec);
+        let loader: CoverLoader = Box::new(move || Box::pin(async move { bytes }));
+        self.make(src, stamp, kind, variant, has_cover, loader)
+            .await
     }
 
-    /// Returns the cached thumbnail path, generating it if necessary.
+    /// Returns the cached thumbnail of `src` as it is at `stamp`, making it if
+    /// need be.
     ///
     /// `has_cover` says whether a stored cover (PNG, JPEG or WebP, static or
     /// animated: the first frame is used) replaces the video's own image as
-    /// the still, or as the first frame of the animation. Its bytes are only
-    /// fetched, with `load_cover`, when the thumbnail has to be made: reading
-    /// a cover means parsing the container, which a cache hit should not pay
-    /// for. `None` if it cannot be made, if `load_cover` comes back empty, or
-    /// for [`Variant::Animated`] of a photo.
-    pub async fn get_with(
+    /// the still, or as the first frame of the animation; `load_cover` fetches
+    /// it only if the thumbnail has to be made. `None` if it cannot be made,
+    /// if the cover comes back empty, or for [`Variant::Animated`] of a photo.
+    ///
+    /// The work runs detached from the caller: if every caller waiting for
+    /// it goes away before it starts, it is dropped; once started, it
+    /// finishes and is cached, so a request cancelled mid-way (a card
+    /// scrolled out of view) does not throw the work away.
+    pub async fn make(
         &self,
         src: &Path,
+        stamp: Stamp,
         kind: Kind,
         variant: Variant,
         has_cover: bool,
-        load_cover: impl AsyncFnOnce() -> Option<Vec<u8>>,
+        load_cover: CoverLoader,
     ) -> Option<PathBuf> {
-        self.make(src, kind, variant, self.embedded, has_cover, load_cover)
-            .await
+        if variant == Variant::Animated && kind != Kind::Video {
+            return None;
+        }
+        let spec = Spec {
+            src: src.to_owned(),
+            stamp,
+            kind,
+            variant,
+            embedded: self.shared.embedded,
+            has_cover,
+        };
+        Arc::clone(&self.shared).join(spec, load_cover).await
     }
 
     /// A WebP of `video` made from its own pictures alone, ignoring any stored
@@ -327,28 +474,41 @@ impl Thumbs {
     pub async fn generated(&self, video: &Path, variant: Variant) -> Option<Vec<u8>> {
         let path = match variant {
             Variant::Animated => {
-                self.make(video, Kind::Video, variant, false, false, async || None)
-                    .await?
+                let spec = Spec {
+                    src: video.to_owned(),
+                    stamp: stamp_of(video).await?,
+                    kind: Kind::Video,
+                    variant,
+                    embedded: false,
+                    has_cover: false,
+                };
+                Arc::clone(&self.shared).join(spec, no_cover()).await?
             }
             Variant::Still => {
-                let waiting = self.queue.enter();
-                let _permit = self.permits.acquire().await.ok()?;
+                let shared = &self.shared;
+                let waiting = shared.queue.enter();
+                let _permit = shared.stills.acquire().await.ok()?;
                 let mut working = waiting.start();
                 let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let tmp = self.dir.join(format!("embed.{n}.tmp.webp"));
+                let tmp = shared.dir.join(format!("embed.{n}.tmp.webp"));
+                let started = Instant::now();
                 if video_thumb(video, &tmp, false, &WEBP_STILL_ARGS).await != Outcome::Done {
                     working.fail();
-                    remove_temp(&tmp);
+                    remove_temp_async(tmp).await;
                     return None;
                 }
-                let bytes = blocking({
-                    let tmp = tmp.clone();
-                    move || std::fs::read(&tmp)
+                let read = tmp.clone();
+                let bytes = blocking(move || {
+                    let bytes = std::fs::read(&read);
+                    remove_temp(&read);
+                    bytes
                 })
                 .await;
-                remove_temp(&tmp);
                 return match bytes {
-                    Some(Ok(b)) => Some(b),
+                    Some(Ok(b)) => {
+                        tracing::info!(path = %video.display(), elapsed_ms = started.elapsed().as_millis(), "cover still generated");
+                        Some(b)
+                    }
                     Some(Err(e)) => {
                         tracing::warn!(path = %tmp.display(), error = %e, "cannot read generated still");
                         working.fail();
@@ -369,67 +529,134 @@ impl Thumbs {
             }
         }
     }
+}
 
-    /// [`Thumbs::get_with`] with the embedded-cover preference given.
-    async fn make(
+/// `src`'s stamp now, off the async workers.
+async fn stamp_of(src: &Path) -> Option<Stamp> {
+    let src = src.to_owned();
+    blocking(move || match std::fs::metadata(&src) {
+        Ok(m) => Stamp::of(&m),
+        Err(e) => {
+            tracing::warn!(path = %src.display(), error = %e, "cannot read thumbnail source metadata");
+            None
+        }
+    })
+    .await
+    .flatten()
+}
+
+async fn remove_temp_async(tmp: PathBuf) {
+    blocking(move || remove_temp(&tmp)).await;
+}
+
+impl Shared {
+    /// Waits for the job making `spec`'s thumbnail, starting it if no one
+    /// has yet.
+    async fn join(self: Arc<Self>, spec: Spec, load_cover: CoverLoader) -> Option<PathBuf> {
+        let out = spec.out(&self.dir);
+        let mut rx = {
+            let mut jobs = lock(&self.jobs);
+            if let Some(tx) = jobs.get(&out) {
+                tx.subscribe()
+            } else {
+                let (tx, rx) = watch::channel(None);
+                let tx = Arc::new(tx);
+                jobs.insert(out.clone(), Arc::clone(&tx));
+                drop(jobs);
+                tokio::spawn(Arc::clone(&self).drive(spec, out, load_cover, tx));
+                rx
+            }
+        };
+        rx.wait_for(Option::is_some).await.ok()?.clone().flatten()
+    }
+
+    /// Runs one job to its end and tells everyone waiting.
+    async fn drive(
+        self: Arc<Self>,
+        spec: Spec,
+        out: PathBuf,
+        load_cover: CoverLoader,
+        tx: Arc<JobResult>,
+    ) {
+        let mut load_cover = Some(load_cover);
+        loop {
+            if let Some(result) = self.run(&spec, &out, &mut load_cover, &tx).await {
+                // Published before the job is forgotten: whoever subscribes in
+                // between sees the result straight away.
+                tx.send_replace(Some(result));
+                lock(&self.jobs).remove(&out);
+                return;
+            }
+            // Everyone left before it started. Someone may have joined since.
+            let mut jobs = lock(&self.jobs);
+            if tx.receiver_count() == 0 {
+                jobs.remove(&out);
+                tracing::trace!(path = %spec.src.display(), variant = ?spec.variant, "thumbnail no longer wanted");
+                return;
+            }
+        }
+    }
+
+    /// Makes the thumbnail unless it is cached. `None`: nobody was waiting
+    /// any more by the time a slot came free, so it was not started.
+    async fn run(
         &self,
-        src: &Path,
-        kind: Kind,
-        variant: Variant,
-        embedded: bool,
-        has_cover: bool,
-        load_cover: impl AsyncFnOnce() -> Option<Vec<u8>>,
-    ) -> Option<PathBuf> {
-        if variant == Variant::Animated && kind != Kind::Video {
-            return None;
+        spec: &Spec,
+        out: &Path,
+        load_cover: &mut Option<CoverLoader>,
+        tx: &JobResult,
+    ) -> Option<Option<PathBuf>> {
+        let src = spec.src.as_path();
+        let probe = out.to_owned();
+        match blocking(move || Cached::of(&probe)).await {
+            Some(Cached::Hit) => return Some(Some(out.to_owned())),
+            Some(Cached::Failed) | None => return Some(None),
+            Some(Cached::Miss) => {}
         }
-        let (dir, source) = (self.dir.clone(), src.to_owned());
-        let (out, state) = blocking(move || {
-            let out = cache_path(&dir, embedded, &source, kind, variant, has_cover)?;
-            let state = Cached::of(&out);
-            Some((out, state))
-        })
-        .await??;
-        match state {
-            Cached::Hit => {
-                tracing::trace!(path = %src.display(), ?variant, "thumbnail cache hit");
-                return Some(out);
-            }
-            Cached::Failed => {
-                tracing::trace!(path = %src.display(), ?variant, "thumbnail failed recently");
-                return None;
-            }
-            Cached::Miss => {}
-        }
-        tracing::debug!(path = %src.display(), ?kind, ?variant, "thumbnail cache miss");
+        tracing::debug!(path = %src.display(), kind = ?spec.kind, variant = ?spec.variant, "thumbnail cache miss");
         let waiting = self.queue.enter();
-        let _permit = self.permits.acquire().await.ok()?;
+        let permits = match spec.variant {
+            Variant::Still => &self.stills,
+            Variant::Animated => &self.previews,
+        };
+        let _permit = tokio::select! {
+            permit = permits.acquire() => permit.ok()?,
+            () = tx.closed() => return None,
+        };
         let mut working = waiting.start();
-        // Another request may have finished (or failed) while we waited.
-        let probe = out.clone();
-        match blocking(move || Cached::of(&probe)).await? {
-            Cached::Hit => return Some(out),
-            Cached::Failed => return None,
-            Cached::Miss => {}
+        // Another job may have finished (or failed) it while this one waited.
+        let probe = out.to_owned();
+        match blocking(move || Cached::of(&probe)).await {
+            Some(Cached::Hit) => return Some(Some(out.to_owned())),
+            Some(Cached::Failed) | None => return Some(None),
+            Some(Cached::Miss) => {}
         }
 
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let name = out
-            .file_name()?
+        let Some(name) = out.file_name() else {
+            return Some(None);
+        };
+        let name = name
             .to_string_lossy()
             .replacen('.', &format!(".{n}.tmp."), 1);
         let tmp = self.dir.join(name);
+        let started = Instant::now();
 
-        let cover = if has_cover {
-            let Some(bytes) = load_cover().await else {
+        let cover = if spec.has_cover {
+            let loaded = match load_cover.take() {
+                Some(load) => load().await,
+                None => None,
+            };
+            let Some(bytes) = loaded else {
                 tracing::debug!(path = %src.display(), "stored cover could not be read");
                 working.fail();
-                return None;
+                return Some(None);
             };
             Some(bytes)
         } else {
             None
         };
+        let (kind, variant, embedded) = (spec.kind, spec.variant, spec.embedded);
         let outcome = match (variant, kind, cover) {
             (Variant::Animated, _, cover) => animated(src, &tmp, embedded, cover.as_deref()).await,
             (Variant::Still, _, Some(bytes)) => {
@@ -446,35 +673,51 @@ impl Thumbs {
             }
         };
 
-        match outcome {
-            Outcome::Done => match std::fs::rename(&tmp, &out) {
-                Ok(()) => {
-                    tracing::info!(path = %src.display(), ?kind, ?variant, "thumbnail generated");
-                    remember(
-                        &self.dir,
-                        &out,
-                        &self.dir.join(latest_name(src, variant, embedded)),
-                    );
-                    return Some(out);
-                }
-                Err(e) => {
-                    tracing::error!(path = %out.display(), error = %e, "cannot publish thumbnail")
-                }
-            },
-            // Remember it, so a broken file doesn't cost an ffmpeg run (up to
-            // minutes, holding a permit) on every page load.
-            Outcome::Failed => {
-                if let Err(e) = std::fs::write(failure_marker(&out), b"") {
-                    tracing::debug!(path = %out.display(), error = %e, "cannot record thumbnail failure");
-                }
-            }
-            // Not the file's fault (no ffmpeg): try again next time.
-            Outcome::Unavailable => {}
+        let (dir, published, latest) = (
+            self.dir.clone(),
+            out.to_owned(),
+            self.dir.join(latest_name(src, variant, embedded)),
+        );
+        let made = blocking(move || publish(&dir, outcome, &tmp, &published, &latest))
+            .await
+            .unwrap_or(false);
+        let elapsed_ms = started.elapsed().as_millis();
+        if made {
+            tracing::debug!(path = %src.display(), ?kind, ?variant, elapsed_ms, "thumbnail generated");
+            self.queue.made(started.elapsed());
+            return Some(Some(out.to_owned()));
         }
+        tracing::debug!(path = %src.display(), ?kind, ?variant, elapsed_ms, "thumbnail not made");
         working.fail();
-        remove_temp(&tmp);
-        None
+        Some(None)
     }
+}
+
+/// Moves a finished thumbnail into place and records it as the file's latest,
+/// or records the failure. True if there is now a thumbnail. Blocking.
+fn publish(dir: &Path, outcome: Outcome, tmp: &Path, out: &Path, latest: &Path) -> bool {
+    match outcome {
+        Outcome::Done => match std::fs::rename(tmp, out) {
+            Ok(()) => {
+                remember(dir, out, latest);
+                return true;
+            }
+            Err(e) => {
+                tracing::error!(path = %out.display(), error = %e, "cannot publish thumbnail");
+            }
+        },
+        // Remember it, so a broken file doesn't cost an ffmpeg run (up to
+        // minutes, holding a slot) on every page load.
+        Outcome::Failed => {
+            if let Err(e) = std::fs::write(failure_marker(out), b"") {
+                tracing::debug!(path = %out.display(), error = %e, "cannot record thumbnail failure");
+            }
+        }
+        // Not the file's fault (no ffmpeg): try again next time.
+        Outcome::Unavailable => {}
+    }
+    remove_temp(tmp);
+    false
 }
 
 /// How long a failed thumbnail is not retried. Editing or replacing the
@@ -581,22 +824,6 @@ fn latest_name(src: &Path, variant: Variant, embedded: bool) -> String {
         .str(tag)
         .u64(embedded.into());
     format!("{}.{ext}", key.finish())
-}
-
-/// See [`Thumbs::cache_path`].
-fn cache_path(
-    dir: &Path,
-    embedded: bool,
-    src: &Path,
-    kind: Kind,
-    variant: Variant,
-    cover: bool,
-) -> Option<PathBuf> {
-    let meta = std::fs::metadata(src).map_err(|e| {
-        tracing::warn!(path = %src.display(), error = %e, "cannot read thumbnail source metadata");
-    }).ok()?;
-    let stamp = Stamp::of(&meta)?;
-    Some(dir.join(file_name(src, stamp, kind, variant, cover, embedded)))
 }
 
 /// The cache file name for one thumbnail of `src` as it is at `stamp`
@@ -750,7 +977,7 @@ fn parse_probe(out: &str) -> Probe {
 /// (missing binary, timeout, unreadable file) just yields an empty `Probe`,
 /// and the caller falls back to fixed seek offsets.
 async fn probe(src: &Path) -> Probe {
-    let run = Command::new("ffprobe")
+    let run = Command::new(&*FFPROBE)
         .args(["-v", "error"])
         .args([
             "-show_entries",
@@ -759,13 +986,14 @@ async fn probe(src: &Path) -> Probe {
         .args(["-of", "flat=s=_", "-i"])
         .arg(src)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .output();
     match tokio::time::timeout(FFPROBE_TIMEOUT, run).await {
         Ok(Ok(out)) if out.status.success() => parse_probe(&String::from_utf8_lossy(&out.stdout)),
         Ok(Ok(out)) => {
-            tracing::debug!(path = %src.display(), status = %out.status, "ffprobe failed; using fallback seeks");
+            let error = last_line(&out.stderr);
+            tracing::debug!(path = %src.display(), status = %out.status, %error, "ffprobe failed; using fallback seeks");
             Probe::default()
         }
         Ok(Err(e)) => {
@@ -773,7 +1001,7 @@ async fn probe(src: &Path) -> Probe {
             Probe::default()
         }
         Err(_) => {
-            tracing::warn!("ffprobe timed out on {}", src.display());
+            tracing::warn!(path = %src.display(), "ffprobe timed out");
             Probe::default()
         }
     }
@@ -798,34 +1026,75 @@ async fn ffmpeg(src: &Path, dst: &Path, input_args: &[&str], output_args: &[&str
 
 /// Runs `ffmpeg -nostdin -v error -y <args> dst`. `src` is only for logs.
 async fn run_ffmpeg(args: &[OsString], src: &Path, dst: &Path, timeout: Duration) -> Run {
-    let run = Command::new("ffmpeg")
+    let started = Instant::now();
+    let run = Command::new(&*FFMPEG)
         .args(["-nostdin", "-v", "error", "-y"])
         .args(args)
         .arg(dst)
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .status();
+        .output();
     match tokio::time::timeout(timeout, run).await {
-        Ok(Ok(status)) => {
-            let produced = std::fs::metadata(dst).map(|m| m.len() > 0).unwrap_or(false);
-            if status.success() && produced {
+        Ok(Ok(out)) => {
+            let produced = tokio::fs::metadata(dst).await.is_ok_and(|m| m.len() > 0);
+            let elapsed_ms = started.elapsed().as_millis();
+            if out.status.success() && produced {
+                tracing::trace!(path = %src.display(), elapsed_ms, "ffmpeg finished");
                 Run::Done
             } else {
-                tracing::debug!(path = %src.display(), %status, produced, "ffmpeg did not produce a thumbnail");
+                let error = last_line(&out.stderr);
+                tracing::debug!(path = %src.display(), status = %out.status, produced, elapsed_ms, %error, "ffmpeg did not produce a thumbnail");
                 Run::Failed
             }
         }
         Ok(Err(e)) => {
             tracing::warn!(
-                "could not run ffmpeg ({e}); video and AVIF thumbnails need ffmpeg on PATH"
+                program = %Path::new(&*FFMPEG).display(),
+                "could not run ffmpeg ({e}); video and AVIF thumbnails need ffmpeg on PATH or in FFMPEG"
             );
             Run::NoFfmpeg
         }
         Err(_) => {
-            tracing::warn!("ffmpeg timed out on {}", src.display());
+            tracing::warn!(path = %src.display(), timeout_s = timeout.as_secs(), "ffmpeg timed out");
             Run::Failed
         }
     }
+}
+
+/// The last non-empty line a tool wrote to stderr: with `-v error`, the
+/// reason it gave up.
+fn last_line(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
+        .chars()
+        .take(300)
+        .collect()
+}
+
+/// The ffmpeg and ffprobe binaries: `FFMPEG` / `FFPROBE` if set, else looked
+/// up on `PATH`.
+static FFMPEG: LazyLock<OsString> = LazyLock::new(|| tool("FFMPEG", "ffmpeg"));
+static FFPROBE: LazyLock<OsString> = LazyLock::new(|| tool("FFPROBE", "ffprobe"));
+
+fn tool(var: &str, default: &str) -> OsString {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.into())
+}
+
+/// Logs which ffmpeg and ffprobe will be used, once at startup.
+pub fn log_tools() {
+    tracing::info!(
+        ffmpeg = %Path::new(&*FFMPEG).display(),
+        ffprobe = %Path::new(&*FFPROBE).display(),
+        "thumbnail tools"
+    );
 }
 
 /// Video thumbnail: embedded cover if allowed and present, else a frame from
@@ -979,6 +1248,10 @@ fn preview_args(src: &Path, stream: Option<u32>, plan: &Plan, p: Preview) -> Vec
     let mut graph = String::new();
     for (i, (opts, file, stream, tail)) in inputs.iter().enumerate() {
         args.extend(opts.iter().map(OsString::from));
+        // A dozen inputs each pick a thread count of their own; for clips
+        // this short, one decoding thread each keeps four jobs from
+        // oversubscribing the cores and the memory of frame threading.
+        args.extend(["-threads".into(), "1".into()]);
         args.extend(["-i".into(), file.as_os_str().to_owned()]);
         graph.push_str(&format!("[{i}:{stream}]{tail}[c{i}];"));
     }
@@ -1193,7 +1466,12 @@ mod tests {
         let (_, graph) = args(Some(Poster::Embedded(2)));
         assert!(graph.starts_with("[0:2]trim=end_frame=1,"), "{graph}");
         let (a, graph) = args(Some(Poster::Image("c.png".into())));
-        assert_eq!(a[..2], ["-i", "c.png"]);
+        assert_eq!(a[..4], ["-threads", "1", "-i", "c.png"]);
+        // Every input decodes on one thread.
+        assert_eq!(
+            a.iter().filter(|a| *a == "-threads").count(),
+            a.iter().filter(|a| *a == "-i").count()
+        );
         assert!(graph.starts_with("[0:v:0]trim=end_frame=1,"), "{graph}");
         let (a, graph) = args(None);
         assert_eq!(a.iter().filter(|a| *a == "-i").count(), 12);
@@ -1633,6 +1911,87 @@ mod tests {
         assert!(thumbs.refresh(&clip, Variant::Animated).is_some());
         drop(claim);
         assert!(thumbs.refresh(&clip, Variant::Still).is_some());
+    }
+
+    #[tokio::test]
+    async fn requests_share_one_job_that_outlives_them() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let tmp = scratch();
+        let dir = tmp.path();
+        let clip = make_clip(dir);
+        let thumbs = Arc::new(Thumbs::new(dir.join("cache"), true).unwrap());
+        let request = || {
+            let (thumbs, clip) = (Arc::clone(&thumbs), clip.clone());
+            tokio::spawn(async move {
+                thumbs
+                    .get(&clip, Kind::Video, Variant::Animated, None)
+                    .await
+            })
+        };
+        let (a, b) = (request(), request());
+        let jobs = || lock(&thumbs.shared.jobs).len();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while jobs() == 0 {
+            assert!(Instant::now() < deadline, "no job started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(jobs(), 1, "both requests wait for one job");
+        // Both requests go away (the cards scrolled out of view)...
+        a.abort();
+        b.abort();
+        // ...and the preview is still made and cached.
+        let out = thumbs
+            .cache_path(&clip, Kind::Video, Variant::Animated, false)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !out.is_file() {
+            assert!(Instant::now() < deadline, "preview never finished");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        while jobs() > 0 {
+            assert!(Instant::now() < deadline, "job never forgotten");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_nobody_waits_for_any_more_is_not_started() {
+        let tmp = scratch();
+        let dir = tmp.path();
+        let photo = dir.join("p.png");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]))
+            .save(&photo)
+            .unwrap();
+        let thumbs = Arc::new(Thumbs::with_jobs(dir.join("cache"), true, 1, 1).unwrap());
+        // Every still slot is taken, so the request queues...
+        let busy = thumbs.shared.stills.acquire().await.unwrap();
+        let waiting = {
+            let (thumbs, photo) = (Arc::clone(&thumbs), photo.clone());
+            tokio::spawn(async move { thumbs.get(&photo, Kind::Photo, Variant::Still, None).await })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&thumbs.shared.jobs).is_empty() {
+            assert!(Instant::now() < deadline, "no job started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // ...and leaves before a slot frees up: the job is dropped unmade.
+        waiting.abort();
+        while !lock(&thumbs.shared.jobs).is_empty() {
+            assert!(Instant::now() < deadline, "job never dropped");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(busy);
+        let out = thumbs
+            .cache_path(&photo, Kind::Photo, Variant::Still, false)
+            .unwrap();
+        assert!(!out.exists());
+        // Asked again, it is made.
+        assert_eq!(
+            thumbs.get(&photo, Kind::Photo, Variant::Still, None).await,
+            Some(out)
+        );
     }
 
     #[tokio::test]
