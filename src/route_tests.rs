@@ -64,9 +64,11 @@ fn app(files: &[(String, usize)]) -> TestApp {
         MetadataWorker::start(Arc::clone(meta.cache()), Arc::new(FsReader), files).unwrap(),
     );
     lib.follow_metadata(&metadata).unwrap();
+    let thumbs = Arc::new(Thumbs::new(cache.join("thumbs"), false).unwrap());
     let state = AppState {
+        backfill: crate::thumb_jobs::backfill(Arc::clone(&clock), &lib, &meta, &thumbs),
         lib,
-        thumbs: Arc::new(Thumbs::new(cache.join("thumbs"), false).unwrap()),
+        thumbs,
         meta,
         metadata,
         policy: Policy { editing: false },
@@ -831,4 +833,67 @@ async fn cards_and_item_pages_show_titles_over_file_names() {
     assert_eq!(found, in_order(["b", "c", "a"]));
     let (_, body, _) = get(&app, "/search?q=mp4&sort=filename").await;
     assert_eq!(cards(&body), in_order(["a", "b", "c"]), "{body}");
+}
+
+#[tokio::test]
+async fn the_status_panel_generates_every_thumbnail_up_front() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let (mut app, _) = app_with_video().await;
+    app.state.policy = Policy { editing: true };
+    let run = "/api/tasks/thumbnail-backfill/run";
+    let task = |snapshot: &serde_json::Value| {
+        snapshot["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == "thumbnail-backfill")
+            .cloned()
+            .unwrap()
+    };
+    let backfill = Arc::clone(&app.state.backfill);
+    let finished = || {
+        matches!(
+            crate::tasks::BackgroundTask::status(&*backfill),
+            crate::tasks::TaskStatus::Finished { .. }
+        )
+    };
+
+    let (status, snapshot) = send(&app, "POST", run, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{snapshot}");
+    assert_eq!(task(&snapshot)["triggerable"], true);
+    eventually("the backfill", finished).await;
+    // The video's still and preview; the placeholder photo can't be decoded.
+    let (_, snapshot) = send(&app, "GET", "/api/status", None).await;
+    let t = task(&snapshot);
+    assert_eq!(t["detail"], "2 made, 0 already there, 1 failed", "{t}");
+    assert_eq!(t["error"], "1 thumbnail could not be made", "{t}");
+    for route in ["/thumb", "/preview"] {
+        let lookup = app.state.thumbs.lookup(
+            &app.media.join("pro/S/a.mkv"),
+            app.state.lib.media_entry("pro/S/a.mkv").unwrap().2,
+            crate::library::Kind::Video,
+            if route == "/thumb" {
+                crate::thumbs::Variant::Still
+            } else {
+                crate::thumbs::Variant::Animated
+            },
+            false,
+        );
+        assert!(
+            matches!(lookup, crate::thumbs::Lookup::Hit(_)),
+            "{route}: {lookup:?}"
+        );
+    }
+
+    // A second run finds them made, and doesn't retry the photo yet.
+    let (status, _) = send(&app, "POST", run, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    eventually("the second backfill", || {
+        finished()
+            && crate::tasks::BackgroundTask::detail(&*backfill).as_deref()
+                == Some("0 made, 2 already there, 1 failed")
+    })
+    .await;
 }

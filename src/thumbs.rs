@@ -42,10 +42,7 @@ use std::{
 };
 
 use image::ImageDecoder;
-use tokio::{
-    process::Command,
-    sync::{Semaphore, watch},
-};
+use tokio::{process::Command, sync::watch};
 
 use crate::{
     cachekey::Key,
@@ -56,6 +53,7 @@ use crate::{
         cover::{sniff_mime, webp_is_animated},
         model::Stamp,
     },
+    slots::{Permit, Priority, Slots},
     tasks::thumbs::ThumbQueue,
 };
 
@@ -141,9 +139,14 @@ pub enum Lookup {
     Miss { latest: Option<PathBuf> },
 }
 
-/// The result of one generation job, shared by everyone waiting for it.
-/// `None` until the job ends.
-type JobResult = watch::Sender<Option<Option<PathBuf>>>;
+/// One generation job, shared by everyone waiting for it.
+struct Job {
+    /// `None` until the job ends.
+    result: watch::Sender<Option<Option<PathBuf>>>,
+    /// Whether anyone waiting for it is viewing it. Rises when someone
+    /// viewing joins a background job, which then queues as viewed.
+    viewing: watch::Sender<bool>,
+}
 
 pub struct Thumbs {
     shared: Arc<Shared>,
@@ -156,9 +159,12 @@ struct Shared {
     /// Bound concurrent decodes and ffmpeg processes when a grid loads.
     /// Stills (one frame, or one image decode) and animated previews (many
     /// short clips, up to [`ANIM_TIMEOUT`]) queue separately, so a page of
-    /// previews never holds up the cheap stills.
-    stills: Semaphore,
-    previews: Semaphore,
+    /// previews never holds up the cheap stills. In each, what someone is
+    /// viewing goes before background work.
+    stills: Slots,
+    previews: Slots,
+    /// How many permits each of them has.
+    slots: (usize, usize),
     /// Prefer a cover image embedded in a video over a generated frame.
     embedded: bool,
     /// What the status panel shows about generation.
@@ -167,7 +173,7 @@ struct Shared {
     refreshing: Mutex<HashSet<(PathBuf, Variant)>>,
     /// Generation jobs by output file. A request that finds its thumbnail
     /// already being made waits for that job instead of starting another.
-    jobs: Mutex<HashMap<PathBuf, Arc<JobResult>>>,
+    jobs: Mutex<HashMap<PathBuf, Arc<Job>>>,
 }
 
 /// Held by a background refresh; see [`Thumbs::refresh`].
@@ -239,8 +245,9 @@ impl Thumbs {
         Ok(Self {
             shared: Arc::new(Shared {
                 dir,
-                stills: Semaphore::new(stills),
-                previews: Semaphore::new(previews),
+                stills: Slots::new(stills),
+                previews: Slots::new(previews),
+                slots: (stills, previews),
                 embedded,
                 queue: Arc::new(ThumbQueue::new(Arc::new(SystemClock))),
                 refreshing: Mutex::new(HashSet::new()),
@@ -353,6 +360,11 @@ impl Thumbs {
         tracing::debug!(path = %video.display(), moved, same_cover, "thumbnails carried over an edit");
     }
 
+    /// How many still and animated preview jobs run at once.
+    pub fn slots(&self) -> (usize, usize) {
+        self.shared.slots
+    }
+
     /// The generation queue, for the status panel.
     pub fn queue(&self) -> Arc<ThumbQueue> {
         Arc::clone(&self.shared.queue)
@@ -423,8 +435,16 @@ impl Thumbs {
         let has_cover = cover.is_some();
         let bytes = cover.map(<[u8]>::to_vec);
         let loader: CoverLoader = Box::new(move || Box::pin(async move { bytes }));
-        self.make(src, stamp, kind, variant, has_cover, loader)
-            .await
+        self.make(
+            src,
+            stamp,
+            kind,
+            variant,
+            has_cover,
+            loader,
+            Priority::Viewing,
+        )
+        .await
     }
 
     /// Returns the cached thumbnail of `src` as it is at `stamp`, making it if
@@ -439,7 +459,8 @@ impl Thumbs {
     /// The work runs detached from the caller: if every caller waiting for
     /// it goes away before it starts, it is dropped; once started, it
     /// finishes and is cached, so a request cancelled mid-way (a card
-    /// scrolled out of view) does not throw the work away.
+    /// scrolled out of view) does not throw the work away. A job waits for a
+    /// slot at the highest `priority` of those waiting for it.
     pub async fn make(
         &self,
         src: &Path,
@@ -448,6 +469,7 @@ impl Thumbs {
         variant: Variant,
         has_cover: bool,
         load_cover: CoverLoader,
+        priority: Priority,
     ) -> Option<PathBuf> {
         if variant == Variant::Animated && kind != Kind::Video {
             return None;
@@ -460,7 +482,9 @@ impl Thumbs {
             embedded: self.shared.embedded,
             has_cover,
         };
-        Arc::clone(&self.shared).join(spec, load_cover).await
+        Arc::clone(&self.shared)
+            .join(spec, load_cover, priority)
+            .await
     }
 
     /// A WebP of `video` made from its own pictures alone, ignoring any stored
@@ -482,12 +506,14 @@ impl Thumbs {
                     embedded: false,
                     has_cover: false,
                 };
-                Arc::clone(&self.shared).join(spec, no_cover()).await?
+                Arc::clone(&self.shared)
+                    .join(spec, no_cover(), Priority::Viewing)
+                    .await?
             }
             Variant::Still => {
                 let shared = &self.shared;
                 let waiting = shared.queue.enter();
-                let _permit = shared.stills.acquire().await.ok()?;
+                let _permit = shared.stills.acquire(Priority::Viewing).await;
                 let mut working = waiting.start();
                 let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
                 let tmp = shared.dir.join(format!("embed.{n}.tmp.webp"));
@@ -552,18 +578,31 @@ async fn remove_temp_async(tmp: PathBuf) {
 impl Shared {
     /// Waits for the job making `spec`'s thumbnail, starting it if no one
     /// has yet.
-    async fn join(self: Arc<Self>, spec: Spec, load_cover: CoverLoader) -> Option<PathBuf> {
+    async fn join(
+        self: Arc<Self>,
+        spec: Spec,
+        load_cover: CoverLoader,
+        priority: Priority,
+    ) -> Option<PathBuf> {
         let out = spec.out(&self.dir);
+        let viewing = priority == Priority::Viewing;
         let mut rx = {
             let mut jobs = lock(&self.jobs);
-            if let Some(tx) = jobs.get(&out) {
-                tx.subscribe()
+            if let Some(job) = jobs.get(&out) {
+                if viewing {
+                    job.viewing
+                        .send_if_modified(|v| !std::mem::replace(v, true));
+                }
+                job.result.subscribe()
             } else {
-                let (tx, rx) = watch::channel(None);
-                let tx = Arc::new(tx);
-                jobs.insert(out.clone(), Arc::clone(&tx));
+                let (result, rx) = watch::channel(None);
+                let job = Arc::new(Job {
+                    result,
+                    viewing: watch::Sender::new(viewing),
+                });
+                jobs.insert(out.clone(), Arc::clone(&job));
                 drop(jobs);
-                tokio::spawn(Arc::clone(&self).drive(spec, out, load_cover, tx));
+                tokio::spawn(Arc::clone(&self).drive(spec, out, load_cover, job));
                 rx
             }
         };
@@ -576,20 +615,20 @@ impl Shared {
         spec: Spec,
         out: PathBuf,
         load_cover: CoverLoader,
-        tx: Arc<JobResult>,
+        job: Arc<Job>,
     ) {
         let mut load_cover = Some(load_cover);
         loop {
-            if let Some(result) = self.run(&spec, &out, &mut load_cover, &tx).await {
+            if let Some(result) = self.run(&spec, &out, &mut load_cover, &job).await {
                 // Published before the job is forgotten: whoever subscribes in
                 // between sees the result straight away.
-                tx.send_replace(Some(result));
+                job.result.send_replace(Some(result));
                 lock(&self.jobs).remove(&out);
                 return;
             }
             // Everyone left before it started. Someone may have joined since.
             let mut jobs = lock(&self.jobs);
-            if tx.receiver_count() == 0 {
+            if job.result.receiver_count() == 0 {
                 jobs.remove(&out);
                 tracing::trace!(path = %spec.src.display(), variant = ?spec.variant, "thumbnail no longer wanted");
                 return;
@@ -604,7 +643,7 @@ impl Shared {
         spec: &Spec,
         out: &Path,
         load_cover: &mut Option<CoverLoader>,
-        tx: &JobResult,
+        job: &Job,
     ) -> Option<Option<PathBuf>> {
         let src = spec.src.as_path();
         let probe = out.to_owned();
@@ -615,13 +654,13 @@ impl Shared {
         }
         tracing::debug!(path = %src.display(), kind = ?spec.kind, variant = ?spec.variant, "thumbnail cache miss");
         let waiting = self.queue.enter();
-        let permits = match spec.variant {
+        let slots = match spec.variant {
             Variant::Still => &self.stills,
             Variant::Animated => &self.previews,
         };
         let _permit = tokio::select! {
-            permit = permits.acquire() => permit.ok()?,
-            () = tx.closed() => return None,
+            permit = slot(slots, job.viewing.subscribe()) => permit,
+            () = job.result.closed() => return None,
         };
         let mut working = waiting.start();
         // Another job may have finished (or failed) it while this one waited.
@@ -691,6 +730,18 @@ impl Shared {
         working.fail();
         Some(None)
     }
+}
+
+/// A slot from `slots`, queued as viewed once `viewing` is (or becomes) true.
+async fn slot(slots: &Slots, mut viewing: watch::Receiver<bool>) -> Permit<'_> {
+    if !*viewing.borrow_and_update() {
+        tokio::select! {
+            permit = slots.acquire(Priority::Background) => return permit,
+            // Gives up the place in the background queue.
+            _ = viewing.wait_for(|v| *v) => {}
+        }
+    }
+    slots.acquire(Priority::Viewing).await
 }
 
 /// Moves a finished thumbnail into place and records it as the file's latest,
@@ -1966,7 +2017,7 @@ mod tests {
             .unwrap();
         let thumbs = Arc::new(Thumbs::with_jobs(dir.join("cache"), true, 1, 1).unwrap());
         // Every still slot is taken, so the request queues...
-        let busy = thumbs.shared.stills.acquire().await.unwrap();
+        let busy = thumbs.shared.stills.acquire(Priority::Viewing).await;
         let waiting = {
             let (thumbs, photo) = (Arc::clone(&thumbs), photo.clone());
             tokio::spawn(async move { thumbs.get(&photo, Kind::Photo, Variant::Still, None).await })
@@ -1992,6 +2043,65 @@ mod tests {
             thumbs.get(&photo, Kind::Photo, Variant::Still, None).await,
             Some(out)
         );
+    }
+
+    #[tokio::test]
+    async fn viewed_thumbnails_queue_ahead_of_background_ones() {
+        let tmp = scratch();
+        let dir = tmp.path();
+        let photos: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|n| {
+                let p = dir.join(format!("{n}.png"));
+                image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]))
+                    .save(&p)
+                    .unwrap();
+                p
+            })
+            .collect();
+        let thumbs = Arc::new(Thumbs::with_jobs(dir.join("cache"), true, 1, 1).unwrap());
+        let busy = thumbs.shared.stills.acquire(Priority::Viewing).await;
+        let request = |photo: &PathBuf, priority| {
+            let (thumbs, photo) = (Arc::clone(&thumbs), photo.clone());
+            tokio::spawn(async move {
+                let stamp = stamp_of(&photo).await.unwrap();
+                let made = thumbs
+                    .make(
+                        &photo,
+                        stamp,
+                        Kind::Photo,
+                        Variant::Still,
+                        false,
+                        no_cover(),
+                        priority,
+                    )
+                    .await;
+                assert!(made.is_some());
+            })
+        };
+        let queued = async |want| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while thumbs.shared.stills.queued() != want {
+                assert!(Instant::now() < deadline, "never queued as {want:?}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let a = request(&photos[0], Priority::Background);
+        queued((0, 1)).await;
+        let b = request(&photos[1], Priority::Background);
+        queued((0, 2)).await;
+        let c = request(&photos[2], Priority::Viewing);
+        queued((1, 2)).await;
+        // Someone views `b`, which the backfill had queued: it moves up.
+        let b_viewed = request(&photos[1], Priority::Viewing);
+        queued((2, 1)).await;
+
+        // The slots' own tests cover the order slots are handed out in.
+        drop(busy);
+        for job in [a, b, c, b_viewed] {
+            job.await.unwrap();
+        }
+        assert_eq!(thumbs.shared.stills.queued(), (0, 0));
     }
 
     #[tokio::test]
