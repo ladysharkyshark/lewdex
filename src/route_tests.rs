@@ -256,8 +256,11 @@ async fn the_view_page_links_its_neighbours_by_name() {
         ("pro/T/d.mp4".to_owned(), 1),
     ]);
     let links = |html: &str| -> Vec<String> {
-        let pager = &html[html.find("class=\"pager\"").unwrap()..];
-        let pager = &pager[..pager.find("</div>").unwrap()];
+        let Some(start) = html.find("class=\"upnext\"") else {
+            return Vec::new();
+        };
+        let pager = &html[start..];
+        let pager = &pager[..pager.find("</aside>").unwrap()];
         pager
             .match_indices("href=\"")
             .map(|(i, m)| {
@@ -888,9 +891,15 @@ async fn cards_and_item_pages_show_titles_over_file_names() {
     );
     assert!(body.contains("a.mp4"), "the file line keeps the file name");
     // Prev/next follow the name sort: b.mp4, c.mp4, Zebra.
-    assert!(body.contains("← c.mp4"), "{body}");
+    assert!(
+        body.contains(r#"title="c.mp4">c.mp4</div><div class="sub">Previous</div>"#),
+        "{body}"
+    );
     let (_, body, _) = get(&app, &view("pro/S/b.mp4")).await;
-    assert!(body.contains("c.mp4 →"), "{body}");
+    assert!(
+        body.contains(r#"title="c.mp4">c.mp4</div><div class="sub">Next</div>"#),
+        "{body}"
+    );
     assert!(body.contains("<title>b.mp4 · PornVault</title>"), "{body}");
 
     // Name sorts by title, else file name; Filename by file name only.

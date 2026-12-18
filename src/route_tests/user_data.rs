@@ -91,9 +91,16 @@ async fn only_users_can_vote_and_totals_hide_below_the_minimum() {
 
     // An admin sees the raw count on the page; another user doesn't.
     let (_, page, _) = send(&app, &admin(), "GET", "/view/pro/S/a.mp4", None).await;
-    assert!(page.contains(r#"<span data-likes>1</span>"#), "{page}");
+    assert!(
+        page.contains(r#"<span class="count" data-likes>1</span>"#),
+        "{page}"
+    );
     let (_, page, _) = send(&app, &user(3), "GET", "/view/pro/S/a.mp4", None).await;
     assert!(page.contains("Ratings show after 2 votes"));
+    assert!(
+        page.contains(r#"<span class="count" data-likes></span>"#),
+        "{page}"
+    );
     assert!(page.contains(r#"data-vote="like" aria-pressed="false""#));
 
     let (_, r) = rate(&app, &user(2), "pro/S/a.mp4", "dislike").await;
@@ -102,7 +109,7 @@ async fn only_users_can_vote_and_totals_hide_below_the_minimum() {
         (Some(1), Some(1))
     );
     let (_, page, _) = send(&app, &user(3), "GET", "/view/pro/S/a.mp4", None).await;
-    assert!(page.contains(r#"<span data-likes>1</span>"#));
+    assert!(page.contains(r#"<span class="count" data-likes>1</span>"#));
     assert!(
         !page.contains(&format!("{:032x}", 1)),
         "a voter's ID leaked"
