@@ -107,10 +107,12 @@ fn status_panel() -> Html {
 /// the middle, the task icon and the account menu on the right. On narrow
 /// screens the search box folds into an icon (`static/header.js` opens it
 /// over the bar).
-fn top_bar(who: &Viewer) -> Html {
+fn top_bar(who: &Viewer, query: Option<&str>) -> Html {
     let browses = who.user || who.guest;
+    // On the search page the box holds the query (and is the page's own
+    // search box), so phones show it open.
     html! {
-        header.top #top {
+        header.top.searching[query.is_some()] #top {
             div.top-start {
                 a.brand href="/" { "PornVault" }
                 @if browses {
@@ -129,7 +131,8 @@ fn top_bar(who: &Viewer) -> Html {
                     button.iconbtn.search-close type="button" title="Close search" aria-label="Close search" data-search-close {
                         (icon(icons::ARROW_LEFT, 22))
                     }
-                    input type="search" name="q" maxlength="256" placeholder="Search" aria-label="Search";
+                    input type="search" name="q" maxlength="256" placeholder="Search" aria-label="Search"
+                        value=[query] autocomplete="off" autofocus[query == Some("")];
                     button.search-go type="submit" title="Search" aria-label="Search" { (icon(icons::SEARCH, 20)) }
                 }
             }
@@ -187,6 +190,15 @@ pub fn page(title: &str, body: Html) -> Html {
 
 /// [`page`] with extra `<head>` content (stylesheets, scripts).
 pub fn page_with(title: &str, head: Html, body: Html) -> Html {
+    page_full(title, head, body, None)
+}
+
+/// The search page: [`page_with`] whose header search box holds `query`.
+pub fn search_page(title: &str, head: Html, body: Html, query: &str) -> Html {
+    page_full(title, head, body, Some(query))
+}
+
+fn page_full(title: &str, head: Html, body: Html, query: Option<&str>) -> Html {
     let who = viewer();
     html! {
         (DOCTYPE)
@@ -203,7 +215,7 @@ pub fn page_with(title: &str, head: Html, body: Html) -> Html {
                 (head)
             }
             body {
-                (top_bar(&who))
+                (top_bar(&who, query))
                 main { (body) }
             }
         }
@@ -1304,6 +1316,31 @@ mod tests {
         let html = page("t", html! {}).into_string();
         assert!(!html.contains("status-button"));
         assert!(!html.contains("status.js"));
+    }
+
+    #[test]
+    fn the_search_page_query_lives_in_the_header() {
+        let user = Viewer {
+            user: true,
+            ..Viewer::default()
+        };
+        let out = VIEWER.sync_scope(user.clone(), || {
+            search_page("t", html! {}, html! {}, "a \"b\"").into_string()
+        });
+        assert!(out.contains(r#"class="top searching""#), "{out}");
+        assert!(out.contains(r#"value="a &quot;b&quot;""#), "{out}");
+        assert!(!out.contains("autofocus"));
+        let empty = VIEWER.sync_scope(user.clone(), || {
+            search_page("t", html! {}, html! {}, "").into_string()
+        });
+        assert!(empty.contains("autofocus"), "{empty}");
+        // Elsewhere the box starts empty and folded on phones.
+        let other = VIEWER.sync_scope(user, || page("t", html! {}).into_string());
+        assert!(
+            other.contains(r#"<header class="top" id="top">"#),
+            "{other}"
+        );
+        assert!(!other.contains("autofocus"));
     }
 
     #[test]

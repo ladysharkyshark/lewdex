@@ -2,13 +2,15 @@
    colour variables from style.css. */
 
 .search { display: grid; gap: .75rem; margin-bottom: 1.5rem; }
-.search .searchbar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.search .searchhead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; margin-bottom: .75rem; }
+.search .searchhead h1 { margin: 0; }
+.search .sortbar { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; color: var(--muted); font-size: .9rem; }
+.search .sortbar label { display: flex; align-items: center; gap: .4rem; }
 .search input[type=search], .search input[type=text], .search select {
   padding: .5rem .65rem;
   background: var(--bg); color: var(--text);
   border: 1px solid var(--border); border-radius: 8px; font: inherit;
 }
-.search input[type=search] { flex: 1 1 18rem; min-width: 0; font-size: 1.05rem; }
 .search input::placeholder { color: var(--muted); opacity: .8; }
 .search :is(input, select, button, summary, a):focus-visible {
   outline: 2px solid var(--accent); outline-offset: 1px;
