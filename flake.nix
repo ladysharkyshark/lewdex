@@ -1,45 +1,84 @@
 {
-  description = "Local Rust development shell";
+  description = "pornvault development shells";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+    }:
     let
       system = "x86_64-linux";
-      pkgs = nixpkgs.legacyPackages.${system};
+      pkgs = import nixpkgs {
+        inherit system;
+        overlays = [ rust-overlay.overlays.default ];
+      };
+
+      # Same components on both channels: rust-src for rust-analyzer,
+      # llvm-tools for cargo-llvm-cov (it must match rustc's LLVM).
+      extensions = [
+        "rust-src"
+        "rust-analyzer"
+        "llvm-tools-preview"
+      ];
+      stable = pkgs.rust-bin.stable.latest.default.override { inherit extensions; };
+      nightly = pkgs.rust-bin.selectLatestNightlyWith (
+        toolchain: toolchain.default.override { inherit extensions; }
+      );
+
+      mkDevShell =
+        toolchain: extra:
+        pkgs.mkShell {
+          # Toolchain (rustc, cargo, clippy, rustfmt, rust-analyzer) and build helpers.
+          nativeBuildInputs = [
+            toolchain
+            pkgs.pkg-config
+          ];
+
+          packages =
+            with pkgs;
+            [
+              # Runtime + tests: video/AVIF thumbnails and synthetic test clips.
+              ffmpeg
+              mediainfo
+
+              # Cargo subcommands used by the project.
+              cargo-llvm-cov # CI coverage job
+              cargo-insta # insta snapshot review
+              cargo-audit # RustSec advisories
+
+              # General helpers.
+              bacon
+              tokei
+              ripgrep
+              eza
+              repomix
+            ]
+            ++ extra;
+
+          # ffmpeg is on PATH here, so tests that need it fail instead of
+          # skipping (same as CI; see src/testutil.rs).
+          PORNVAULT_REQUIRE_FFMPEG = "1";
+        };
     in
     {
-      devShells.${system}.default = pkgs.mkShell {
-        # Tools needed at build/compile time (compilers, pkg-config, CLI helpers)
-        nativeBuildInputs = with pkgs; [
-          rustc
-          cargo
-          rust-analyzer
-          clippy
-          rustfmt
-          pkg-config
-        ];
+      devShells.${system} = {
+        # `nix develop` (or direnv): latest stable, like CI.
+        default = mkDevShell stable [ ];
 
-        packages = with pkgs; [
-          tokei
-          ripgrep
-          eza
-          mediainfo
-          bacon
-          repomix
-          cargo-audit
-        ];
-
-        # C/system libraries linked by crates (e.g., OpenSSL, SDL2, etc.)
-        buildInputs = with pkgs; [
-          # openssl
-        ];
-
-        # Optional environment setup when entering the shell
-        shellHook = "";
+        # `nix develop .#nightly`: fuzzing (crates/tagpatch/fuzz) and
+        # `cargo llvm-cov --branch`.
+        nightly = mkDevShell nightly [ pkgs.cargo-fuzz ];
       };
+
+      formatter.${system} = pkgs.nixfmt;
     };
 }

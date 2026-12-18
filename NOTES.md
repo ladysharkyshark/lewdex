@@ -48,6 +48,8 @@ Toolchain: rustc/cargo 1.97.0, edition 2024 (code uses let-chains: `if let … &
 
 System dependencies: `ffmpeg` and `ffprobe` on PATH (video and AVIF thumbnails; 8.1+ for AVIF rotation and tile grids). Re-run `cargo add`/`cargo update` to check for newer versions before assuming these are current.
 
+Dev shells (`flake.nix`, entered by direnv via `.envrc`): `nix develop` gives latest stable Rust (rust-overlay, with rust-src, rust-analyzer, llvm-tools), ffmpeg/ffprobe, mediainfo, cargo-llvm-cov, cargo-insta, cargo-audit, bacon, tokei, ripgrep, eza and repomix, and sets `PORNVAULT_REQUIRE_FFMPEG=1` like CI. `nix develop .#nightly` is the same on the latest nightly plus cargo-fuzz, for fuzzing and `cargo llvm-cov --branch`. Add any new dev tool to the flake.
+
 ### API facts verified from crate source (don't re-assume)
 
 - **maud 0.28**: the type is `maud::Html`. `Markup` is a *deprecated alias*; `PreEscaped` no longer exists. Raw HTML only via `Html::from_already_escaped(..)` / `from_already_escaped_const(..)` (avoided here; CSS is served as a separate file). `Html` implements axum `IntoResponse` (content-type `text/html; charset=utf-8`) under the `axum` feature. `(DOCTYPE)` is an `Html` const. Syntax used: `@if`, `@for`, `@let`, `@match`, class toggle `a.chip.active[cond]`.
@@ -248,4 +250,4 @@ Tags/Attachments/title writers, moved out of `src/meta/video`. Input `Read + See
 staged copy, others stream into a `create_new` file). mp4ameta stays the independent MP4 read-back check. Limits against
 hostile files: `MAX_CHILDREN` (4M boxes/elements per list), `MAX_PADDING` (1 GiB), `mem_limit` (512 MiB, a total budget
 for MKV). Tests: `cargo test -p tagpatch` (synthetic files + independent readers in `tests/common`, hostile inputs in
-`tests/hostile.rs`; fuzz targets in `crates/tagpatch/fuzz`, run with `cargo +nightly fuzz run mp4` or `mkv` from `crates/tagpatch`). Open: quick-xml 0.40 via xmpkit 0.1.6 has two DoS advisories (RUSTSEC-2026-0194/0195), no fixed xmpkit yet.
+`tests/hostile.rs`; fuzz targets in `crates/tagpatch/fuzz`, run with `cargo fuzz run mp4` or `mkv` from `crates/tagpatch` inside `nix develop .#nightly`, or `cargo +nightly fuzz run …` with rustup). Open: quick-xml 0.40 via xmpkit 0.1.6 has two DoS advisories (RUSTSEC-2026-0194/0195), no fixed xmpkit yet.
