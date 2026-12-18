@@ -98,7 +98,18 @@ async fn main() -> std::io::Result<()> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     // The metadata store loads before the library's first scan, so date
     // added is known as soon as there is anything to sort.
-    let meta = Arc::new(MetaStore::new(&cache_dir, Arc::clone(&clock))?.with_stager(stager));
+    let temp_dir = env_path("TEMP_DIR", "/tmp/pornvault");
+    tracing::info!(temp_dir = %temp_dir.display(), "edits stage their working copies here");
+    let meta = Arc::new(
+        MetaStore::new(&cache_dir, Arc::clone(&clock))?
+            .with_stager(stager)
+            .with_temp_dir(temp_dir)?,
+    );
+    meta.check_temp_dir(&[
+        media_root.clone(),
+        media_root.join(PRO),
+        media_root.join(AMATEUR),
+    ]);
     let lib = Arc::new(Library::with_metadata(media_root, &clock, meta.cache())?);
     let listing = Arc::clone(&lib);
     let files: FileList = Arc::new(move || {
@@ -220,39 +231,29 @@ fn router(
         // A handler that panics answers 500 instead of dropping the
         // connection; the panic hook has logged it.
         .layer(CatchPanicLayer::new())
-        .layer(request_tracing())
-}
-
-/// A span per request (method and path), so everything logged while
-/// handling it says which request it was for; each response is logged with
-/// its latency, at `warn` for server errors and `debug` otherwise.
-fn request_tracing() -> TraceLayer<
-    tower_http::classify::SharedClassifier<tower_http::classify::ServerErrorsAsFailures>,
-    impl Fn(&Request) -> tracing::Span + Clone,
-    (),
-    impl Fn(&Response, std::time::Duration, &tracing::Span) + Clone,
-    (),
-    (),
-    (),
-> {
-    TraceLayer::new_for_http()
-        .make_span_with(|req: &Request| {
-            tracing::info_span!("request", method = %req.method(), path = %req.uri().path())
-        })
-        .on_request(())
-        .on_response(
-            |resp: &Response, latency: std::time::Duration, _: &tracing::Span| {
-                let (status, latency_ms) = (resp.status().as_u16(), latency.as_millis());
-                if resp.status().is_server_error() {
-                    tracing::warn!(status, latency_ms, "request failed");
-                } else {
-                    tracing::debug!(status, latency_ms, "request");
-                }
-            },
+        // A span per request (method and path), so everything logged while
+        // handling it says which request it was for; each response is
+        // logged with its latency, at `warn` for server errors.
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(|req: &Request| {
+                    tracing::info_span!("request", method = %req.method(), path = %req.uri().path())
+                })
+                .on_request(())
+                .on_response(
+                    |resp: &Response, latency: std::time::Duration, _: &tracing::Span| {
+                        let (status, latency_ms) = (resp.status().as_u16(), latency.as_millis());
+                        if resp.status().is_server_error() {
+                            tracing::warn!(status, latency_ms, "request failed");
+                        } else {
+                            tracing::debug!(status, latency_ms, "request");
+                        }
+                    },
+                )
+                .on_body_chunk(())
+                .on_eos(())
+                .on_failure(())
         )
-        .on_body_chunk(())
-        .on_eos(())
-        .on_failure(())
 }
 
 /// Every background task, in the order the status panel lists them.

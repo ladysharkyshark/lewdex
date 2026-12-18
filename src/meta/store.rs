@@ -72,6 +72,10 @@ pub struct MetaStore {
     ingest_permits: Arc<tokio::sync::Semaphore>,
     stager: Stager,
     staged_dir: PathBuf,
+    /// Where edits write the new file before it replaces the old one: never
+    /// the media folder. Must be on the same filesystem as the media for the
+    /// final rename; see [`MetaStore::with_temp_dir`].
+    temp_dir: PathBuf,
 }
 
 impl MetaStore {
@@ -96,7 +100,41 @@ impl MetaStore {
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             stager: Stager::new(),
             staged_dir,
-        })
+            temp_dir: cache_dir.join("tmp"),
+        }
+        .with_temp_dir(cache_dir.join("tmp"))?)
+    }
+
+    /// Sets the folder edits write their working copies to (created if
+    /// need be, private to this user). An edit ends by renaming the copy over
+    /// the original, which only works within one filesystem: a file on
+    /// another filesystem than `dir` can't be edited, and
+    /// [`MetaStore::check_temp_dir`] warns about that at startup.
+    pub fn with_temp_dir(mut self, dir: PathBuf) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        self.temp_dir = dir;
+        Ok(self)
+    }
+
+    /// Warns about each of `roots` that is on another filesystem than the
+    /// temp folder: files under it can't be edited.
+    pub fn check_temp_dir(&self, roots: &[PathBuf]) {
+        let Ok(temp) = device(&self.temp_dir) else {
+            return;
+        };
+        for root in roots {
+            if device(root).is_ok_and(|d| d != temp) {
+                tracing::warn!(
+                    temp_dir = %self.temp_dir.display(),
+                    media = %root.display(),
+                    "TEMP_DIR is on another filesystem than this media folder, so its files can't be edited; set TEMP_DIR to a folder on the same drive"
+                );
+            }
+        }
     }
 
     /// Replaces how working copies are made (see `Stager::copy_only`).
@@ -173,13 +211,25 @@ impl MetaStore {
     ) -> Result<Edited, MetaError> {
         let (cache, rel, path) = (Arc::clone(&self.cache), rel.to_owned(), path.to_owned());
         let stager = self.stager;
+        let temp_dir = self.temp_dir.clone();
         let expected = expected_etag.map(str::to_owned);
         blocking(move || {
             let before = stamp_of(&path)?;
             if expected.as_deref().is_some_and(|e| e != before.etag()) {
                 return Err(MetaError::Conflict);
             }
-            let tmp = temp_path(&path);
+            let tmp = temp_path(&temp_dir, &path);
+            // The copy is renamed over the original at the end, which can't
+            // cross filesystems: refuse before doing any of the work.
+            if device(&temp_dir)? != device(&path)? {
+                return Err(MetaError::Io(std::io::Error::new(
+                    std::io::ErrorKind::CrossesDevices,
+                    format!(
+                        "TEMP_DIR ({}) is on another filesystem than this file; set TEMP_DIR to a folder on the same drive as the media to edit it",
+                        temp_dir.display()
+                    ),
+                )));
+            }
             let result = (|| {
                 let edit = edit_file(&path, &tmp, &metadata, &cover_edit, &stager)?;
                 if let Ok(m) = fs::metadata(&path) {
@@ -275,7 +325,12 @@ impl MetaStore {
             tracing::warn!(%error, "cannot write the metadata store");
         }
         let mut swept = sweep(&self.staged_dir);
-        swept.files += records;
+        // Working copies of edits that never finished (a crash mid-edit).
+        let temps = janitor::sweep_dir(&self.temp_dir, |name, age| {
+            name.contains(".pvtmp") && age > janitor::TEMP_GRACE
+        });
+        swept.files += records + temps.files;
+        swept.bytes += temps.bytes;
         swept
     }
 
@@ -363,13 +418,18 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .expect("blocking task panicked")
 }
 
-fn temp_path(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+/// A fresh working-copy path in `dir` for an edit of `target` (keeping its
+/// extension: some writers go by it).
+fn temp_path(dir: &Path, target: &Path) -> PathBuf {
+    let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("bin");
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    target.with_file_name(format!(".{name}.{}.{n}.pvtmp", std::process::id()))
+    dir.join(format!("edit.{}.{n}.pvtmp.{ext}", std::process::id()))
+}
+
+/// The filesystem `path` is on.
+fn device(path: &Path) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata(path).map(|m| m.dev())
 }
 
 fn valid_token(t: &str) -> bool {
@@ -416,15 +476,15 @@ mod tests {
     }
 
     #[test]
-    fn temp_files_are_hidden_siblings() {
-        let t = temp_path(Path::new("/media/pro/S/clip.mp4"));
-        assert_eq!(t.parent(), Some(Path::new("/media/pro/S")));
-        assert!(
-            t.file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with(".clip.mp4.")
+    fn working_copies_go_to_the_temp_dir_never_next_to_the_media() {
+        let t = temp_path(Path::new("/tmp/pv"), Path::new("/media/pro/S/clip.mp4"));
+        assert_eq!(t.parent(), Some(Path::new("/tmp/pv")));
+        let name = t.file_name().unwrap().to_str().unwrap();
+        assert!(name.contains(".pvtmp"), "{name}");
+        assert!(name.ends_with(".mp4"), "keeps the extension: {name}");
+        assert_ne!(
+            t,
+            temp_path(Path::new("/tmp/pv"), Path::new("/media/pro/S/clip.mp4"))
         );
     }
 
@@ -484,12 +544,13 @@ mod tests {
             assert!(st.success());
             out
         }
+        /// Working copies left in the media folder or the temp folder.
         fn leftovers(&self) -> Vec<String> {
-            fs::read_dir(&self.dir)
-                .unwrap()
-                .flatten()
+            [self.dir.clone(), self.dir.join("cache/tmp")]
+                .iter()
+                .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.ends_with(".pvtmp"))
+                .filter(|n| n.contains(".pvtmp"))
                 .collect()
         }
     }
@@ -646,6 +707,29 @@ mod tests {
         assert!(matches!(err, MetaError::Conflict));
         assert_eq!(fs::read(&path).unwrap(), before);
         assert!(sb.leftovers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_temp_dir_on_another_filesystem_refuses_the_edit() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let sb = Sandbox::new();
+        let path = sb.clip();
+        // Another filesystem than the media, if this machine has one.
+        let other = tempfile::tempdir_in("/dev/shm")
+            .ok()
+            .filter(|d| device(d.path()).ok() != device(&path).ok());
+        let Some(other) = other else { return };
+        let store = sb.store().with_temp_dir(other.path().join("pv")).unwrap();
+        let before = fs::read(&path).unwrap();
+        let err = store
+            .edit("clip.mp4", &path, None, md("X"), CoverEdit::Keep)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("TEMP_DIR"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(other.path().join("pv")).unwrap().count(), 0);
     }
 
     #[tokio::test]
