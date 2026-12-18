@@ -252,6 +252,25 @@ async fn facet_suggestions() {
 }
 
 #[tokio::test]
+async fn lists_every_performer() {
+    let (app, search) = app();
+    let (status, ctype, body) = get(&app, "/api/performers").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(ctype.starts_with("application/json"));
+    // Folder-derived (amateur/Ana) and metadata performers, most common first.
+    assert_eq!(
+        body,
+        r#"{"values":[{"count":2,"value":"Ana"},{"count":1,"value":"Jane Doe"},{"count":1,"value":"Kim Lee"}]}"#
+    );
+    // Edits show at once.
+    let mut m = meta();
+    m.set(BEACH, 5, Metadata::default());
+    search.apply(vec![(BEACH_ID, Some(m.record(BEACH, 900)))]);
+    let (_, _, body) = get(&app, "/api/performers").await;
+    assert_eq!(body, r#"{"values":[{"count":2,"value":"Ana"}]}"#);
+}
+
+#[tokio::test]
 async fn static_assets_are_served() {
     let (app, _) = app();
     for (path, ctype) in [
