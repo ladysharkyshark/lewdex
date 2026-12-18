@@ -262,6 +262,7 @@ fn router(
     let auth = state.auth.clone();
     let guard = meta::auth::Guard {
         users: auth.users().clone(),
+        links: auth.media_links().clone(),
     };
     let limiter = Arc::clone(&state.limiter);
     let app = Router::new()
@@ -277,6 +278,8 @@ fn router(
         .route("/download/{*path}", get(download))
         .route("/thumb/{*path}", get(thumb))
         .route("/preview/{*path}", get(preview))
+        .route("/share/{*path}", get(share))
+        .route("/static/share.js", get(share_js))
         .route("/static/editor.js", get(editor_js))
         .route("/static/preview.js", get(preview_js))
         .route("/static/status.js", get(status_js))
@@ -444,6 +447,13 @@ async fn css() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
         include_str!("../static/style.css"),
+    )
+}
+
+async fn share_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../static/share.js"),
     )
 }
 
@@ -629,6 +639,38 @@ async fn view(
         meta: item_meta,
     })
     .into_response()
+}
+
+/// Mints a signed link to one file for the logged-in user (#44). Minting
+/// stores nothing, so a plain `GET` is safe: a page that tricks a user into
+/// opening this can't read the answer.
+async fn share(
+    State(app): State<AppState>,
+    Extension(who): Extension<meta::auth::Principal>,
+    identity: vaultauth::Identity,
+    Path(rel): Path<String>,
+) -> Response {
+    let Some(user) = identity.user_id() else {
+        // Guests can't share: the page doesn't exist for them.
+        return not_found();
+    };
+    let lib = Arc::clone(&app.lib);
+    let r = rel.clone();
+    let exists = blocking(move || lib.media_file(&r).is_some()).await;
+    let key = rel.trim_matches('/');
+    if !exists || !who.can_view(key) {
+        return not_found();
+    }
+    let links = app.auth.media_links();
+    let minted = links.mint(key, user);
+    let link = format!("{}?{}", views::url("/file", key), minted.query);
+    tracing::debug!(user = %user, "signed media link minted");
+    let name = key.rsplit('/').next().unwrap_or(key);
+    let days = links.ttl().as_secs().div_ceil(86_400);
+    let mut resp = views::share(key, name, &link, days).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 // ---------------------------------------------------------------- files

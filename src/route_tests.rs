@@ -23,6 +23,7 @@ mod api;
 mod files;
 mod guards;
 mod limits;
+mod media;
 mod sidecars;
 use crate::{
     clock::{Clock, SystemClock},
