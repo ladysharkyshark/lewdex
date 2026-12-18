@@ -849,13 +849,24 @@ fn described(f: Field) -> String {
     format!("h-{k} e-{k}")
 }
 
-fn chip_field(s: &Snapshot, f: Field, values: &[String], placeholder: &str, hint: &str) -> Html {
+/// A list field edited as chips. With `suggest` (a JSON URL listing known
+/// values, like `/api/performers`) the input becomes a combobox and
+/// `editor.js` offers completions from that list.
+fn chip_field(
+    s: &Snapshot,
+    f: Field,
+    values: &[String],
+    placeholder: &str,
+    hint: &str,
+    suggest: Option<&str>,
+) -> Html {
     let k = field_key(f);
     let input_id = format!("f-{k}");
+    let list_id = format!("{input_id}-suggestions");
     html! {
         div.field data-field=(k) {
             (field_head(s, f, &input_id))
-            div.chipfield data-chipfield=(k) {
+            div.chipfield data-chipfield=(k) data-suggest=[suggest] {
                 ul.chiplist role="list" aria-label=(field_label(f)) {
                     @for v in values {
                         li.pill data-value=(v) {
@@ -864,8 +875,15 @@ fn chip_field(s: &Snapshot, f: Field, values: &[String], placeholder: &str, hint
                         }
                     }
                 }
-                input id=(input_id) type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
-                    placeholder=(placeholder) aria-describedby=(described(f));
+                @if suggest.is_some() {
+                    input id=(input_id) type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+                        placeholder=(placeholder) aria-describedby=(described(f))
+                        role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls=(list_id);
+                    ul.suggestions id=(list_id) role="listbox" aria-label=(format!("Suggested {}", field_label(f).to_lowercase())) hidden {}
+                } @else {
+                    input id=(input_id) type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+                        placeholder=(placeholder) aria-describedby=(described(f));
+                }
             }
             (field_foot(f, hint))
         }
@@ -911,9 +929,9 @@ fn editor_panel(i: &Item<'_>, s: &Snapshot) -> Html {
                 fieldset.plain id="meta-fields" {
                     legend.sr-only { "Metadata fields" }
                     (text_field(s, Field::Title, m.title.as_deref(), "text", "Untitled", ""))
-                    (chip_field(s, Field::Performers, &m.performers, "Add a performer", "Press Enter or comma to add. Pasting a list adds each entry."))
+                    (chip_field(s, Field::Performers, &m.performers, "Add a performer", "Press Enter or comma to add. Pasting a list adds each entry.", Some("/api/performers")))
                     (text_field(s, Field::Date, m.date.as_deref(), "text", "YYYY-MM-DD", "YYYY, YYYY-MM, YYYY-MM-DD or an RFC 3339 date-time."))
-                    (chip_field(s, Field::Tags, &m.tags, "Add a tag", "Lower-case, no commas. Press Enter or comma to add."))
+                    (chip_field(s, Field::Tags, &m.tags, "Add a tag", "Lower-case, no commas. Press Enter or comma to add.", None))
                     div.field data-field="description" {
                         (field_head(s, Field::Description, "f-description"))
                         textarea.control id="f-description" name="description" rows="5" aria-describedby=(described(Field::Description)) {
@@ -1145,6 +1163,10 @@ mod tests {
             assert!(out.contains("src=\"/static/editor.js\""));
             assert!(out.contains("data-etag="));
             assert!(out.contains("Remove P "));
+            // Performers complete from the server's list; tags don't.
+            assert!(out.contains(r#"data-chipfield="performers" data-suggest="/api/performers""#));
+            assert!(out.contains(r#"aria-controls="f-performers-suggestions""#));
+            assert!(!out.contains("f-tags-suggestions"));
             assert_eq!(
                 out.contains("data-cover-slot=\"preview\""),
                 kind == Kind::Video

@@ -256,7 +256,16 @@ h2 {
 textarea.control { resize: vertical; min-height: 6rem; }
 .control::placeholder, .chipfield input::placeholder { color: var(--muted); opacity: .8; }
 .has-error .control, .has-error .chipfield { border-color: var(--accent); }
-.chipfield { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; padding: .35rem .45rem; cursor: text; }
+.chipfield { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; padding: .35rem .45rem; cursor: text; }
+.chipfield .suggestions {
+  position: absolute; z-index: 4; left: -1px; right: -1px; top: 100%;
+  list-style: none; margin: .2rem 0 0; padding: .25rem 0;
+  max-height: 16rem; overflow-y: auto;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .25);
+}
+.chipfield .suggestions li { padding: .3rem .7rem; cursor: pointer; overflow-wrap: anywhere; }
+.chipfield .suggestions li:hover, .chipfield .suggestions li[aria-selected=true] { background: var(--panel2); }
 .chipfield input {
   flex: 1 1 8rem; min-width: 6rem; padding: .2rem .15rem;
   border: 0; outline: 0; background: transparent; color: inherit; font: inherit;
