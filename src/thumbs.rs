@@ -400,6 +400,15 @@ impl Thumbs {
                 add(Variant::Still, true);
                 add(Variant::Animated, false);
                 add(Variant::Animated, true);
+                // The preview generated to embed (see `Thumbs::generated`).
+                current.insert(file_name(
+                    path,
+                    stamp,
+                    f.kind,
+                    Variant::Animated,
+                    false,
+                    false,
+                ));
             }
             // What is shown while the current ones are made.
             current.insert(latest_name(path, Variant::Still, embedded));
@@ -652,6 +661,9 @@ impl Shared {
             Some(Cached::Failed) | None => return Some(None),
             Some(Cached::Miss) => {}
         }
+        if self.reuse_twin(spec, out).await {
+            return Some(Some(out.to_owned()));
+        }
         tracing::debug!(path = %src.display(), kind = ?spec.kind, variant = ?spec.variant, "thumbnail cache miss");
         let waiting = self.queue.enter();
         let slots = match spec.variant {
@@ -729,6 +741,53 @@ impl Shared {
         tracing::debug!(path = %src.display(), ?kind, ?variant, elapsed_ms, "thumbnail not made");
         working.fail();
         Some(None)
+    }
+}
+
+impl Shared {
+    /// An animated preview made without a stored cover only differs between
+    /// "embedded covers allowed" (the grid's) and "not allowed" (the one
+    /// generated to embed) when the video has a cover embedded. Without one,
+    /// the other one, if made, is this one: it is linked in rather than made
+    /// again. True if `out` now exists.
+    async fn reuse_twin(&self, spec: &Spec, out: &Path) -> bool {
+        if spec.variant != Variant::Animated || spec.kind != Kind::Video || spec.has_cover {
+            return false;
+        }
+        let twin = Spec {
+            embedded: !spec.embedded,
+            ..spec.clone()
+        }
+        .out(&self.dir);
+        let probe_twin = twin.clone();
+        if blocking(move || probe_twin.is_file()).await != Some(true) {
+            return false;
+        }
+        // Only on ffprobe's word: one that failed found no cover either.
+        let probed = probe(&spec.src).await;
+        if probed.video_stream.is_none() || probed.cover_stream.is_some() {
+            return false;
+        }
+        let (dir, out, latest) = (
+            self.dir.clone(),
+            out.to_owned(),
+            self.dir
+                .join(latest_name(&spec.src, spec.variant, spec.embedded)),
+        );
+        let src = spec.src.clone();
+        blocking(move || match link_into(&dir, &twin, &out) {
+            Ok(()) => {
+                tracing::debug!(path = %src.display(), "animated preview reused");
+                remember(&dir, &out, &latest);
+                true
+            }
+            Err(e) => {
+                tracing::debug!(path = %out.display(), error = %e, "cannot reuse an animated preview");
+                false
+            }
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 
@@ -852,15 +911,23 @@ fn remove_temp(tmp: &Path) {
 /// Links `latest` to the thumbnail just published at `out` (copying it where
 /// the cache's filesystem has no hard links), replacing the previous one.
 fn remember(dir: &Path, out: &Path, latest: &Path) {
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!("latest.{n}.tmp"));
-    let linked = std::fs::hard_link(out, &tmp)
-        .or_else(|_| std::fs::copy(out, &tmp).map(drop))
-        .and_then(|()| std::fs::rename(&tmp, latest));
-    if let Err(e) = linked {
+    if let Err(e) = link_into(dir, out, latest) {
         tracing::debug!(path = %latest.display(), error = %e, "cannot record the latest thumbnail");
+    }
+}
+
+/// Atomically puts `from` at `to` as well, as a hard link (a copy where the
+/// cache's filesystem has none), replacing whatever was there.
+fn link_into(dir: &Path, from: &Path, to: &Path) -> std::io::Result<()> {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("link.{n}.tmp"));
+    let linked = std::fs::hard_link(from, &tmp)
+        .or_else(|_| std::fs::copy(from, &tmp).map(drop))
+        .and_then(|()| std::fs::rename(&tmp, to));
+    if linked.is_err() {
         remove_temp(&tmp);
     }
+    linked
 }
 
 /// The name of the latest thumbnail of `src`'s `variant` made with
@@ -1643,6 +1710,51 @@ mod tests {
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
         assert!(!stray);
+    }
+
+    #[tokio::test]
+    async fn generated_preview_reuses_the_grid_one_without_an_embedded_cover() {
+        use std::os::unix::fs::MetadataExt as _;
+        if !have_ffmpeg() {
+            return;
+        }
+        let tmp = scratch();
+        let dir = tmp.path();
+        let clip = make_clip(dir);
+        let cache = dir.join("cache");
+        let thumbs = Thumbs::new(cache.clone(), true).unwrap();
+        let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
+
+        let grid = thumbs
+            .get(&clip, Kind::Video, Variant::Animated, None)
+            .await
+            .unwrap();
+        let anim = thumbs.generated(&clip, Variant::Animated).await.unwrap();
+        assert_eq!(anim, std::fs::read(&grid).unwrap());
+        let embed = |src: &Path| {
+            let stamp = Stamp::of(&std::fs::metadata(src).unwrap()).unwrap();
+            cache.join(file_name(
+                src,
+                stamp,
+                Kind::Video,
+                Variant::Animated,
+                false,
+                false,
+            ))
+        };
+        assert_eq!(ino(&embed(&clip)), ino(&grid), "linked, not made again");
+
+        // The other way round too: generated first, then the grid.
+        let sub = dir.join("b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let other = make_clip(&sub);
+        let anim = thumbs.generated(&other, Variant::Animated).await.unwrap();
+        let grid = thumbs
+            .get(&other, Kind::Video, Variant::Animated, None)
+            .await
+            .unwrap();
+        assert_eq!(anim, std::fs::read(&grid).unwrap());
+        assert_eq!(ino(&embed(&other)), ino(&grid), "linked, not made again");
     }
 
     #[test]
