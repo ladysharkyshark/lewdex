@@ -444,6 +444,18 @@ fn stco_becomes_co64_when_data_moves_past_4_gib() {
 }
 
 #[test]
+fn edits_after_the_co64_upgrade_are_in_place() {
+    let src = with_first_chunk_at(0xFFFF_FF00);
+    let once = edited(&src, &title(&"x".repeat(300)));
+    let p = plan(&once, &title("short")).unwrap();
+    assert!(p.is_in_place());
+    let twice = apply(&p, &once);
+    assert_eq!(&table_type(&twice), b"co64");
+    assert_eq!(chunk_offsets(&twice), chunk_offsets(&once));
+    assert_eq!(texts(&twice, "©nam"), ["short"]);
+}
+
+#[test]
 fn stco_is_kept_when_offsets_still_fit() {
     let src = with_first_chunk_at(0xFFFF_0000);
     let out = edited(&src, &title(&"x".repeat(300)));
