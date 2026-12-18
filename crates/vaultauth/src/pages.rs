@@ -192,7 +192,7 @@ pub(crate) fn admin_users(
                                 @else if a.password_hash.is_some() { "set" }
                                 @else { "none" }
                             }
-                            td.actions {
+                            td.row-actions {
                                 form method="post" action={ "/admin/users/" (id) "/reset" } {
                                     button type="submit" { "New setup link" }
                                 }
@@ -280,7 +280,7 @@ pub(crate) fn admin_passes(
                                 td { (p.label) }
                                 td { (at(p.created)) }
                                 td { (at(p.expires)) " (in " (span(std::time::Duration::from_secs(p.expires.saturating_sub(now)))) ")" }
-                                td.actions {
+                                td.row-actions {
                                     form method="post" action={ "/admin/passes/" (p.id) "/revoke" } {
                                         button type="submit" { "Revoke" }
                                     }
