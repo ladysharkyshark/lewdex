@@ -72,9 +72,10 @@ pub struct MetaStore {
     ingest_permits: Arc<tokio::sync::Semaphore>,
     stager: Stager,
     staged_dir: PathBuf,
-    /// Where edits write the new file before it replaces the old one: never
-    /// the media folder. Must be on the same filesystem as the media for the
-    /// final rename; see [`MetaStore::with_temp_dir`].
+    /// Where edits write the new file before it replaces the old one:
+    /// `CACHE_DIR/tmp`, never the media folder. Must be on the same
+    /// filesystem as the media for the final rename; see
+    /// [`MetaStore::with_temp_dir`].
     temp_dir: PathBuf,
 }
 
@@ -106,11 +107,11 @@ impl MetaStore {
     }
 
     /// Sets the folder edits write their working copies to (created if
-    /// need be, private to this user). An edit ends by renaming the copy over
+    /// need be, private to this user); `new` uses `CACHE_DIR/tmp`. An edit ends by renaming the copy over
     /// the original, which only works within one filesystem: a file on
     /// another filesystem than `dir` can't be edited, and
     /// [`MetaStore::check_temp_dir`] warns about that at startup.
-    pub fn with_temp_dir(mut self, dir: PathBuf) -> std::io::Result<Self> {
+    fn with_temp_dir(mut self, dir: PathBuf) -> std::io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt as _;
         fs::DirBuilder::new()
             .recursive(true)
@@ -131,7 +132,7 @@ impl MetaStore {
                 tracing::warn!(
                     temp_dir = %self.temp_dir.display(),
                     media = %root.display(),
-                    "TEMP_DIR is on another filesystem than this media folder, so its files can't be edited; set TEMP_DIR to a folder on the same drive"
+                    "CACHE_DIR is on another filesystem than this media folder, so its files can't be edited; put CACHE_DIR on the same drive"
                 );
             }
         }
@@ -225,7 +226,7 @@ impl MetaStore {
                 return Err(MetaError::Io(std::io::Error::new(
                     std::io::ErrorKind::CrossesDevices,
                     format!(
-                        "TEMP_DIR ({}) is on another filesystem than this file; set TEMP_DIR to a folder on the same drive as the media to edit it",
+                        "the cache's temp folder ({}) is on another filesystem than this file; put CACHE_DIR on the same drive as the media to edit it",
                         temp_dir.display()
                     ),
                 )));
@@ -518,6 +519,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_temp_dir_is_a_private_subfolder_of_the_cache() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = scratch();
+        let store = MetaStore::new(tmp.path(), Arc::new(crate::clock::SystemClock)).unwrap();
+        assert_eq!(store.temp_dir, tmp.path().join("tmp"));
+        let mode = fs::metadata(&store.temp_dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
     // ---- integration tests against real MP4 files (skipped without ffmpeg)
 
     struct Sandbox {
@@ -757,7 +768,7 @@ mod tests {
             .edit("clip.mp4", &path, None, md("X"), CoverEdit::Keep)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("TEMP_DIR"), "{err}");
+        assert!(err.to_string().contains("CACHE_DIR"), "{err}");
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(fs::read_dir(other.path().join("pv")).unwrap().count(), 0);
     }

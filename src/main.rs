@@ -99,13 +99,7 @@ async fn main() -> std::io::Result<()> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     // The metadata store loads before the library's first scan, so date
     // added is known as soon as there is anything to sort.
-    let temp_dir = env_path("TEMP_DIR", "/tmp/pornvault");
-    tracing::info!(temp_dir = %temp_dir.display(), "edits stage their working copies here");
-    let meta = Arc::new(
-        MetaStore::new(&cache_dir, Arc::clone(&clock))?
-            .with_stager(stager)
-            .with_temp_dir(temp_dir)?,
-    );
+    let meta = Arc::new(MetaStore::new(&cache_dir, Arc::clone(&clock))?.with_stager(stager));
     meta.check_temp_dir(&[
         media_root.clone(),
         media_root.join(PRO),
