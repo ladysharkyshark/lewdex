@@ -81,6 +81,9 @@ struct AppState {
     metadata: Arc<MetadataWorker>,
     /// Content-based media IDs and the pass that computes them.
     media_ids: Arc<MediaIds>,
+    /// Likes, dislikes and orgasm logs, per user.
+    user_data: Arc<userdata::http::UserData>,
+    clock: Arc<dyn Clock>,
     policy: Policy,
     /// Host names accepted besides IP literals and `localhost`.
     hosts: security::AllowedHosts,
@@ -167,6 +170,12 @@ async fn main() -> std::io::Result<()> {
         Arc::clone(&clock),
     )?);
     lib.follow_media_ids(&media_ids)?;
+    let user_data = open_user_data(&state_dir, rating_min_votes())?;
+    // A removed account takes its votes and its log with it.
+    auth.on_account_removed({
+        let data = Arc::clone(&user_data);
+        move |id| data.forget(id)
+    });
     let thumbs = Arc::new({
         let (stills, previews) = thumbs::default_jobs();
         Thumbs::with_jobs(
@@ -184,6 +193,8 @@ async fn main() -> std::io::Result<()> {
         meta,
         metadata,
         media_ids,
+        user_data,
+        clock: Arc::clone(&clock),
         policy: Policy::from_env(),
         hosts: security::AllowedHosts::from_env(),
         auth,
@@ -286,6 +297,12 @@ fn router(
         users: auth.users().clone(),
     };
     let limiter = Arc::clone(&state.limiter);
+    let user_routes = userdata::http::router(userdata::http::UserState {
+        lib: Arc::clone(&state.lib),
+        ids: Arc::clone(&state.media_ids),
+        data: Arc::clone(&state.user_data),
+        clock: Arc::clone(&state.clock),
+    });
     let app = Router::new()
         .route("/", get(home))
         .route("/static/style.css", get(css))
@@ -307,6 +324,7 @@ fn router(
         .with_state(state)
         .merge(api)
         .merge(status_api)
+        .merge(user_routes)
         .merge(search::http::router(search))
         .merge(auth.routes())
         // Every route, the login pages included, is behind the guard; the
@@ -409,6 +427,32 @@ fn open_state_dir(path: &FsPath, others: &[&FsPath]) -> std::io::Result<statedir
         }
     }
     Ok(state)
+}
+
+/// Ratings and orgasm logs, in `STATE_DIR/users`. Blocking (it reads every
+/// user's votes to build the totals).
+fn open_user_data(
+    state_dir: &statedir::StateDir,
+    min_votes: u32,
+) -> std::io::Result<Arc<userdata::http::UserData>> {
+    let users = state_dir.subdir(userdata::USERS)?;
+    Ok(Arc::new(userdata::http::UserData {
+        ratings: userdata::ratings::Ratings::open(users.clone(), min_votes)?,
+        log: userdata::orgasms::OrgasmLog::new(users),
+    }))
+}
+
+/// `RATING_MIN_VOTES`: how many votes a video needs before its totals are
+/// shown to anyone but admins. 0 shows them always.
+fn rating_min_votes() -> u32 {
+    let default = userdata::ratings::DEFAULT_MIN_VOTES;
+    match std::env::var("RATING_MIN_VOTES") {
+        Ok(v) => v.trim().parse().unwrap_or_else(|_| {
+            tracing::warn!(value = %v, default, "ignoring invalid RATING_MIN_VOTES");
+            default
+        }),
+        Err(_) => default,
+    }
 }
 
 /// A positive count from the environment; unset or unparsable gives `default`.
@@ -593,6 +637,7 @@ async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
 async fn view(
     State(app): State<AppState>,
     Extension(who): Extension<meta::auth::Principal>,
+    identity: vaultauth::Identity,
     Path(rel): Path<String>,
 ) -> Response {
     let lib = Arc::clone(&app.lib);
@@ -636,6 +681,27 @@ async fn view(
         Lookup::Unsupported => views::ItemMeta::Unsupported,
     };
 
+    // Totals and the rating and log buttons, for videos. A video the
+    // hashing pass hasn't reached yet goes to the front of its queue.
+    let user_bar = if kind == Kind::Video {
+        let id = app.media_ids.store().id_of(key, stamp);
+        if id.is_none() {
+            app.media_ids.notify(MetaChange::Seen {
+                rel: key.to_owned(),
+                path: app.lib.safe_join(key).unwrap_or_default(),
+            });
+        }
+        let state = userdata::http::UserState {
+            lib: Arc::clone(&app.lib),
+            ids: Arc::clone(&app.media_ids),
+            data: Arc::clone(&app.user_data),
+            clock: Arc::clone(&app.clock),
+        };
+        userdata::http::bar(&state, &identity, key, id)
+    } else {
+        maud::html! {}
+    };
+
     tracing::debug!(path = %rel, ?kind, size, "media view resolved");
     let (prev, next) = (around.prev.as_ref(), around.next.as_ref());
     let name = rel.rsplit('/').next().unwrap_or(&rel);
@@ -650,6 +716,7 @@ async fn view(
         editable: who.can_edit(&app.policy, &rel) && matches!(looked_up, Lookup::Ready(..)),
         sidecar: kind == Kind::Video && app.lib.index().still_of(&rel).is_some(),
         meta: item_meta,
+        user_bar,
     })
     .into_response()
 }

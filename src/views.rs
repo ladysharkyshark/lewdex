@@ -422,6 +422,8 @@ pub struct Item<'a> {
     pub editable: bool,
     /// Whether the video has a sidecar still the editor can offer as its cover.
     pub sidecar: bool,
+    /// Ratings and the orgasm log button (empty for photos).
+    pub user_bar: Html,
 }
 
 /// What the metadata pass knows about the file.
@@ -480,6 +482,7 @@ pub fn item(i: &Item<'_>) -> Html {
                 " · " (i.name)
             }
         }
+        (i.user_bar)
         div.pager {
             span {
                 @if let Some(p) = i.prev { a href=(url("/view", &p.rel)) { "← " (p.display_name()) } }
@@ -1124,6 +1127,7 @@ mod tests {
                 etag: "1\"2<x>-3",
             }),
             editable,
+            user_bar: html! {},
         })
         .into_string()
     }
@@ -1246,6 +1250,7 @@ mod tests {
             meta,
             editable: true,
             sidecar: false,
+            user_bar: html! {},
         })
         .into_string()
     }

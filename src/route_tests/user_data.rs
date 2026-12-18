@@ -1,0 +1,293 @@
+//! Likes, dislikes and the orgasm log over HTTP: who may do what, what
+//! leaks, and that everything follows the video's content.
+
+use super::*;
+use crate::mediaid::MediaId;
+use vaultauth::{Identity, UserId};
+
+fn user(n: u8) -> Identity {
+    Identity::User {
+        id: format!("{n:032x}").parse::<UserId>().unwrap(),
+        admin: false,
+    }
+}
+
+fn admin() -> Identity {
+    Identity::User {
+        id: format!("{:032x}", 0xadu8).parse::<UserId>().unwrap(),
+        admin: true,
+    }
+}
+
+async fn send(
+    app: &TestApp,
+    who: &Identity,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, String, axum::http::HeaderMap) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header(header::ORIGIN, "http://localhost")
+        .header("X-PornVault-Request", "1");
+    if body.is_some() {
+        req = req.header(header::CONTENT_TYPE, "application/json");
+    }
+    let mut req = req
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+        .unwrap();
+    req.extensions_mut().insert(who.clone());
+    let resp = call(app, req).await;
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap(), headers)
+}
+
+async fn rate(
+    app: &TestApp,
+    who: &Identity,
+    path: &str,
+    vote: &str,
+) -> (StatusCode, serde_json::Value) {
+    let (s, body, _) = send(
+        app,
+        who,
+        "POST",
+        "/api/rating",
+        Some(serde_json::json!({ "path": path, "vote": vote })),
+    )
+    .await;
+    (s, serde_json::from_str(&body).unwrap_or_default())
+}
+
+fn videos() -> TestApp {
+    app(&[
+        ("pro/S/a.mp4".to_owned(), 10),
+        ("pro/S/b.mp4".to_owned(), 20),
+        ("pro/S/photo.jpg".to_owned(), 30),
+    ])
+}
+
+#[tokio::test]
+async fn only_users_can_vote_and_totals_hide_below_the_minimum() {
+    let app = videos(); // RATING_MIN_VOTES is 2 in tests
+    for who in [Identity::Stranger] {
+        let (s, _) = rate(&app, &who, "pro/S/a.mp4", "like").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+    let (s, r) = rate(&app, &user(1), "pro/S/a.mp4", "like").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(r["vote"], "like");
+    assert!(r["likes"].is_null(), "one vote must not show a total: {r}");
+
+    // An admin sees the raw count on the page; a guest-ish stranger doesn't.
+    let (_, page, _) = send(&app, &admin(), "GET", "/view/pro/S/a.mp4", None).await;
+    assert!(page.contains(r#"<span data-likes>1</span>"#), "{page}");
+    let (_, page, _) = send(&app, &Identity::Stranger, "GET", "/view/pro/S/a.mp4", None).await;
+    assert!(page.contains("Ratings show after 2 votes"));
+    assert!(!page.contains("data-vote"), "strangers get no buttons");
+
+    let (_, r) = rate(&app, &user(2), "pro/S/a.mp4", "dislike").await;
+    assert_eq!(
+        (r["likes"].as_u64(), r["dislikes"].as_u64()),
+        (Some(1), Some(1))
+    );
+    let (_, page, _) = send(&app, &Identity::Stranger, "GET", "/view/pro/S/a.mp4", None).await;
+    assert!(page.contains(r#"<span data-likes>1</span>"#));
+    assert!(
+        !page.contains(&format!("{:032x}", 1)),
+        "a voter's ID leaked"
+    );
+
+    // Changing and taking back a vote.
+    let (_, r) = rate(&app, &user(2), "pro/S/a.mp4", "none").await;
+    assert_eq!(r["vote"], "none");
+    assert!(r["likes"].is_null());
+    let (s, _) = rate(&app, &user(1), "pro/S/a.mp4", "meh").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // Photos and unknown paths can't be rated.
+    for path in ["pro/S/photo.jpg", "pro/S/missing.mp4", "../etc/passwd"] {
+        assert_eq!(
+            rate(&app, &user(1), path, "like").await.0,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn votes_need_the_same_origin_header() {
+    let app = videos();
+    let mut req = Request::post("/api/rating")
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"path":"pro/S/a.mp4","vote":"like"}"#))
+        .unwrap();
+    req.extensions_mut().insert(user(1));
+    assert_eq!(call(&app, req).await.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn ratings_follow_the_video_through_a_move() {
+    let app = videos();
+    rate(&app, &user(1), "pro/S/a.mp4", "like").await;
+    std::fs::create_dir_all(app.media.join("pro/T")).unwrap();
+    std::fs::rename(
+        app.media.join("pro/S/a.mp4"),
+        app.media.join("pro/T/moved.mp4"),
+    )
+    .unwrap();
+    app.state.lib.tasks().rescan.trigger().unwrap();
+    let ids = Arc::clone(app.state.media_ids.store());
+    eventually("the move", || ids.get("pro/T/moved.mp4").is_some()).await;
+
+    let (_, liked, headers) = send(&app, &user(1), "GET", "/liked", None).await;
+    assert!(liked.contains("/view/pro/T/moved.mp4"), "{liked}");
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    let (_, page, _) = send(&app, &user(1), "GET", "/view/pro/T/moved.mp4", None).await;
+    assert!(
+        page.contains(r#"data-vote="like" aria-pressed="true""#),
+        "{page}"
+    );
+    // Someone else's list is their own.
+    let (_, other, _) = send(&app, &user(2), "GET", "/liked", None).await;
+    assert!(!other.contains("moved.mp4"));
+    assert_eq!(
+        send(&app, &Identity::Stranger, "GET", "/liked", None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn the_log_is_private_to_its_owner() {
+    let app = videos();
+    let came = |who: Identity, path: &'static str| {
+        let app = &app;
+        async move {
+            send(
+                app,
+                &who,
+                "POST",
+                "/api/came",
+                Some(serde_json::json!({ "path": path })),
+            )
+            .await
+        }
+    };
+    let (s, body, _) = came(user(1), "pro/S/a.mp4").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body, r#"{"count":1}"#);
+    let (_, body, _) = came(user(1), "pro/S/a.mp4").await;
+    assert_eq!(body, r#"{"count":2}"#);
+    came(user(1), "pro/S/b.mp4").await;
+    assert_eq!(
+        came(Identity::Stranger, "pro/S/a.mp4").await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let (s, mine, headers) = send(&app, &user(1), "GET", "/me/log", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert!(
+        mine.contains("/view/pro/S/a.mp4") && mine.contains("2×"),
+        "{mine}"
+    );
+    assert_eq!(mine.matches("data-delete-id").count(), 3);
+    // Not other users, not admins.
+    for who in [user(2), admin()] {
+        let (_, theirs, _) = send(&app, &who, "GET", "/me/log", None).await;
+        assert!(theirs.contains("Nothing logged yet"), "{theirs}");
+    }
+    assert_eq!(
+        send(&app, &Identity::Stranger, "GET", "/me/log", None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Delete one entry, then everything.
+    let id = mine
+        .split(r#"data-delete-id=""#)
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let at = mine
+        .split(r#"data-delete-at=""#)
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let del = serde_json::json!({ "id": id, "at": at });
+    assert_eq!(
+        send(
+            &app,
+            &user(2),
+            "POST",
+            "/api/came/delete",
+            Some(del.clone())
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND,
+        "not theirs to delete"
+    );
+    assert_eq!(
+        send(
+            &app,
+            &user(1),
+            "POST",
+            "/api/came/delete",
+            Some(del.clone())
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        send(&app, &user(1), "POST", "/api/came/delete", Some(del))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, mine, _) = send(&app, &user(1), "GET", "/me/log", None).await;
+    assert_eq!(mine.matches("data-delete-id").count(), 2);
+    assert_eq!(
+        send(&app, &user(1), "POST", "/api/came/clear", None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, mine, _) = send(&app, &user(1), "GET", "/me/log", None).await;
+    assert!(mine.contains("Nothing logged yet"));
+}
+
+#[tokio::test]
+async fn removing_an_account_removes_its_votes_and_log() {
+    let app = videos();
+    rate(&app, &user(1), "pro/S/a.mp4", "like").await;
+    rate(&app, &user(2), "pro/S/a.mp4", "like").await;
+    send(
+        &app,
+        &user(1),
+        "POST",
+        "/api/came",
+        Some(serde_json::json!({ "path": "pro/S/a.mp4" })),
+    )
+    .await;
+    let id = format!("{:032x}", 1).parse::<UserId>().unwrap();
+    app.state.user_data.forget(&id);
+    let a: MediaId = app.state.media_ids.store().get("pro/S/a.mp4").unwrap().1;
+    let totals = app.state.user_data.ratings.totals(a, true).unwrap();
+    assert_eq!(totals.likes, 1);
+    let (_, mine, _) = send(&app, &user(1), "GET", "/me/log", None).await;
+    assert!(mine.contains("Nothing logged yet"));
+}

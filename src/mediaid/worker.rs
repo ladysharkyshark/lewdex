@@ -90,10 +90,6 @@ pub struct MediaIds {
     tx: mpsc::Sender<Msg>,
     shared: Arc<Shared>,
     store: Arc<IdStore>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by ratings and the log (#48, #49)")
-    )]
     hasher: Arc<dyn Hasher>,
 }
 
@@ -147,11 +143,6 @@ impl MediaIds {
             hasher,
         })
     }
-
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by ratings and the log (#48, #49)")
-    )]
     pub fn store(&self) -> &Arc<IdStore> {
         &self.store
     }
@@ -168,10 +159,6 @@ impl MediaIds {
     /// The ID of `rel` as it is on disk now, hashing it on this thread if
     /// the pass hasn't got to it yet (or it changed since). Blocking; slow
     /// for a large file that isn't hashed yet.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by ratings and the log (#48, #49)")
-    )]
     pub fn ensure(&self, rel: &str, path: &Path) -> io::Result<MediaId> {
         let stamp = self.hasher.stamp(path)?;
         if let Some(id) = self.store.id_of(rel, Some(stamp)) {

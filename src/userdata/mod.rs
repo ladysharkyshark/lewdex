@@ -9,6 +9,7 @@
 //! Nothing here logs what a user rated or logged, or for which video: the
 //! log is private to its owner, and a rating is only ever shown as a total.
 
+pub mod http;
 pub mod orgasms;
 pub mod ratings;
 

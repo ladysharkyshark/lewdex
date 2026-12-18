@@ -29,6 +29,7 @@ cargo run --release
 | `MEDIA_ROOT` | `./media`        | Library root (`pro/` and `amateur/` are created if missing) |
 | `CACHE_DIR`  | `./cache`        | Thumbnails live in `<CACHE_DIR>/thumbs`, metadata snapshots in `<CACHE_DIR>/meta`; both are pruned hourly to what the library still holds |
 | `STATE_DIR`  | `./state`        | What can't be rebuilt from the media (accounts, guest passes, section visibility, ratings). Created with mode `0700`, files `0600`, written atomically; locked while the server runs. Must not be inside `CACHE_DIR` or `MEDIA_ROOT` (or contain them): the server refuses to start. Back it up |
+| `RATING_MIN_VOTES` | `3` | Votes a video needs before its like and dislike totals are shown (admins always see them). Keeps one person's vote from showing when only a few people use the server. `0` shows totals always |
 | `BIND`       | `127.0.0.1:3000` | Listen address                           |
 | `ALLOWED_HOSTS` | (none)        | Comma-separated host names the server answers to, besides IP addresses and `localhost` (e.g. `vault.home.arpa`) |
 | `THUMB_SIZE` | `480`             | Still thumbnails, in pixels: photos and covers fit within a square this size (never upscaled), frames from videos are this wide. 16 to 4096 |
@@ -244,6 +245,12 @@ gets a new one. Per-user data is keyed by it. A background pass ("Content IDs" i
 status panel) hashes every file once and keeps the results in `<CACHE_DIR>/ids.bin`;
 after that only new or changed files are read, and a moved file (same mtime and size)
 keeps its ID without being read again.
+
+Signed-in users can like or dislike a video (totals for everyone, never who voted)
+and see their liked videos at `/liked`. "I came" adds the video and the time to a
+private log at `/me/log` that only its owner can see, not other users and not
+admins; entries can be deleted one by one or all at once. Both are kept in
+`<STATE_DIR>/users/<user id>/` and go with the account when it is removed.
 
 ## Notes
 
