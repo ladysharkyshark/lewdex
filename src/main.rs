@@ -63,6 +63,9 @@ use tasks::{
 };
 use thumbs::{Thumbs, Variant};
 
+/// `RUST_LOG` when unset: this app and its own crates.
+const DEFAULT_LOG: &str = "pornvault=info,vaultauth=info,statedir=info";
+
 /// How often the status panel's event stream looks for changes.
 const STATUS_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -88,7 +91,7 @@ struct AppState {
 async fn main() -> std::io::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("pornvault=info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG)),
         )
         .init();
     log_panics();
@@ -185,6 +188,7 @@ async fn main() -> std::io::Result<()> {
     );
     tokio::spawn(prune_caches(state.clone()));
     let meta_for_shutdown = Arc::clone(&state.meta);
+    let state_auth = state.auth.clone();
     let app = router(state, registry, search);
 
     let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
@@ -192,6 +196,13 @@ async fn main() -> std::io::Result<()> {
         e
     })?;
     tracing::info!("listening on http://{bind}");
+    if let Some(token) = state_auth.bootstrap_token() {
+        // Logged at `error` so no RUST_LOG setting short of `off` hides it.
+        tracing::error!(
+            "no accounts yet: to create the first admin, open http://{}/setup/{token} on this machine (not through a proxy)",
+            local_address(&bind)
+        );
+    }
     server::serve(listener, app, server::signal(), server::Limits::default()).await;
     // Whatever the background pass read since its last write.
     let store = Arc::clone(&meta_for_shutdown);
@@ -202,6 +213,15 @@ async fn main() -> std::io::Result<()> {
     }
     tracing::info!("stopped");
     Ok(())
+}
+
+/// `BIND` as a browser on this machine would reach it: a wildcard address
+/// becomes `localhost`.
+fn local_address(bind: &str) -> String {
+    match bind.parse::<std::net::SocketAddr>() {
+        Ok(a) if a.ip().is_unspecified() => format!("localhost:{}", a.port()),
+        _ => bind.to_owned(),
+    }
 }
 
 /// Also sends every panic, on any thread, through tracing. The hook that was
@@ -763,6 +783,17 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
         HeaderValue::from_static("private, max-age=0, stale-while-revalidate=604800"),
     );
     resp
+}
+
+#[cfg(test)]
+mod local_address_tests {
+    #[test]
+    fn wildcards_become_localhost() {
+        assert_eq!(super::local_address("0.0.0.0:3000"), "localhost:3000");
+        assert_eq!(super::local_address("[::]:80"), "localhost:80");
+        assert_eq!(super::local_address("127.0.0.1:3000"), "127.0.0.1:3000");
+        assert_eq!(super::local_address("vault:3000"), "vault:3000");
+    }
 }
 
 #[cfg(test)]

@@ -46,7 +46,7 @@ Changing `THUMB_SIZE` or `PREVIEW_SIZE` makes new thumbnails as they are next
 viewed (or all at once with "Generate all thumbnails" in the status panel); the
 old ones are shown until then, and the hourly cache cleanup removes them.
 
-Logging uses `RUST_LOG` (default: `pornvault=info`). For detailed diagnostics,
+Logging uses `RUST_LOG` (default: `pornvault=info,vaultauth=info,statedir=info`). For detailed diagnostics,
 run `RUST_LOG=pornvault=debug cargo run`; use `pornvault=trace` for cache hits,
 or `pornvault=warn` for warnings and errors only. You can add crate-specific
 directives, e.g. `RUST_LOG=pornvault=debug,tower_http=warn`.
