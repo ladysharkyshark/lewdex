@@ -23,6 +23,10 @@ time = "0.3.55"
 tokio = { version = "1.54.2", features = ["sync", "rt", "time"] }
 tracing = "0.1.44"
 
+[features]
+# Lets the app's tests set a request's Identity directly (AssumeIdentity).
+test-support = []
+
 [dev-dependencies]
 http-body-util = "0.1.5"
 tempfile = "3.27.0"

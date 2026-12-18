@@ -112,6 +112,7 @@ impl Auth {
     async fn log_in(
         &self,
         session: &Session,
+        raw: &tower_sessions::Session,
         account: Account,
         headers: &HeaderMap,
     ) -> Result<(), Response> {
@@ -120,6 +121,22 @@ impl Auth {
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok()),
         );
+        // Always a fresh session ID: `axum-login` only rotates it for a
+        // session that never had a user, so a session planted by someone
+        // else (their own, or a revoked one) would otherwise carry over.
+        if let Some(old) = Auth::current(session).await {
+            self.inner.logins.end(&old.login, &old.account.id);
+        }
+        let reset = match session.logout().await {
+            // `flush` keeps the record's old ID for the next save; a new
+            // one has to be asked for.
+            Ok(_) => raw.cycle_id().await.map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(error) = reset {
+            tracing::error!(%error, "cannot reset the session before logging in");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
         let login = self
             .inner
             .logins
@@ -206,6 +223,7 @@ const WRONG: &str = "Wrong username or password.";
 async fn login(
     State(auth): State<Auth>,
     session: Session,
+    raw: tower_sessions::Session,
     Extension(client): Extension<Client>,
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
@@ -271,10 +289,7 @@ async fn login(
             ),
         );
     }
-    if let Some(old) = Auth::current(&session).await {
-        auth.inner.logins.end(&old.login, &old.account.id);
-    }
-    if let Err(resp) = auth.log_in(&session, account, &headers).await {
+    if let Err(resp) = auth.log_in(&session, &raw, account, &headers).await {
         return resp;
     }
     Redirect::to(&next).into_response()
@@ -358,6 +373,7 @@ struct SetupForm {
 async fn setup(
     State(auth): State<Auth>,
     session: Session,
+    raw: tower_sessions::Session,
     Extension(client): Extension<Client>,
     Path(token): Path<String>,
     headers: HeaderMap,
@@ -416,7 +432,7 @@ async fn setup(
         tracing::info!(user = %account.id, "first admin created");
     }
     auth.inner.logins.end_all(&account.id);
-    if let Err(resp) = auth.log_in(&session, account, &headers).await {
+    if let Err(resp) = auth.log_in(&session, &raw, account, &headers).await {
         return resp;
     }
     Redirect::to("/").into_response()
@@ -537,6 +553,7 @@ struct PasswordForm {
 async fn change_password(
     State(auth): State<Auth>,
     session: Session,
+    raw: tower_sessions::Session,
     headers: HeaderMap,
     Form(form): Form<PasswordForm>,
 ) -> Response {
@@ -591,7 +608,7 @@ async fn change_password(
     };
     // Every other session ended with the key change; this one goes on.
     auth.inner.logins.end_all(&account.id);
-    if let Err(resp) = auth.log_in(&session, account, &headers).await {
+    if let Err(resp) = auth.log_in(&session, &raw, account, &headers).await {
         return resp;
     }
     let Some(user) = Auth::current(&session).await else {

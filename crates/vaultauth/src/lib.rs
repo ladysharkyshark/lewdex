@@ -3,10 +3,10 @@
 //!
 //! The app sees three things:
 //!
-//! * [`Auth::apply`], which wraps the app's router: it adds this crate's
-//!   routes (`/login`, `/logout`, `/setup/{token}`, `/account`,
-//!   `/admin/users`) and the layers that put an [`Identity`] (and a
-//!   [`Client`]) into every request's extensions;
+//! * [`Auth::routes`] (`/login`, `/logout`, `/setup/{token}`, `/account`,
+//!   `/admin/users`) and [`Auth::wrap`], the layers that put an
+//!   [`Identity`] (and a [`Client`]) into every request's extensions;
+//!   [`Auth::apply`] does both;
 //! * [`Identity`], also an extractor: `Stranger`, `Guest { pass }` or
 //!   `User { id, admin }`;
 //! * [`Auth::users`], for asking whether an account still exists and what
@@ -165,11 +165,23 @@ impl Auth {
             .clone()
     }
 
-    /// `app` plus this crate's routes, with every request given an
-    /// [`Identity`] and a [`Client`]. Apply it outside the app's own access
-    /// guard (so the guard can read the identity) and inside anything that
-    /// must run first (host check, limits that set [`Client`]).
+    /// `app` plus [`Auth::routes`], wrapped by [`Auth::wrap`].
     pub fn apply(&self, app: Router) -> Router {
+        self.wrap(app.merge(self.routes()))
+    }
+
+    /// This crate's routes: `/login`, `/logout`, `/setup/{token}`,
+    /// `/account` and `/admin/users`. Their forms check `Origin`
+    /// themselves; strangers must be able to reach `/login` and `/setup`.
+    pub fn routes(&self) -> Router {
+        routes::router(self.clone())
+    }
+
+    /// Wraps `app` in the layers that give every request a [`Client`] and
+    /// an [`Identity`] (as request extensions). The app's own access guard
+    /// goes inside (it reads the identity); anything that sets [`Client`]
+    /// from trusted proxies goes outside.
+    pub fn wrap(&self, app: Router) -> Router {
         let session_layer = SessionManagerLayer::new(MemoryStore::default())
             .with_name(COOKIE)
             .with_http_only(true)
@@ -186,8 +198,7 @@ impl Auth {
             logins: Arc::clone(&self.inner.logins),
             now: Arc::clone(&self.inner.config.now),
         };
-        app.merge(routes::router(self.clone()))
-            .layer(middleware::from_fn_with_state(self.clone(), identify))
+        app.layer(middleware::from_fn_with_state(self.clone(), identify))
             .layer(AuthManagerLayerBuilder::new(backend, session_layer).build())
     }
 
@@ -195,6 +206,14 @@ impl Auth {
         (self.inner.config.now)()
     }
 }
+
+/// Test support (feature `test-support`, for the app's dev-dependency
+/// only): a request carrying this extension gets this identity instead of
+/// the one its session would give. Nothing outside the process can add an
+/// extension, and release builds don't have the type.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug)]
+pub struct AssumeIdentity(pub Identity);
 
 /// Fills in [`Client`] (unless an outer layer did) and [`Identity`].
 async fn identify(State(_auth): State<Auth>, mut req: Request, next: Next) -> Response {
@@ -205,6 +224,11 @@ async fn identify(State(_auth): State<Auth>, mut req: Request, next: Next) -> Re
             .map(|c| c.0.ip());
         let client = Client::from_peer(peer, req.headers());
         req.extensions_mut().insert(client);
+    }
+    #[cfg(feature = "test-support")]
+    if let Some(AssumeIdentity(identity)) = req.extensions().get::<AssumeIdentity>().cloned() {
+        req.extensions_mut().insert(identity);
+        return next.run(req).await;
     }
     let identity = match req.extensions().get::<AuthSession<sessions::Backend>>() {
         Some(session) => match session.user().await {
