@@ -27,13 +27,14 @@
 //! Padding: the `ilst` is followed by a `free` box. An edit that fits in the old
 //! `ilst` plus that padding moves nothing ([`Plan::is_in_place`]). One that does
 //! not fit grows `moov` by [`Options::padding`], which moves whatever follows
-//! `moov`; chunk offsets (`stco` / `co64`) are adjusted. When `moov` is the last
-//! box, it simply grows or shrinks at the end of the file.
+//! `moov`; chunk offsets (`stco` / `co64`) are adjusted, and `stco` tables are
+//! rewritten as `co64` when the data they point at moves past 4 GiB. When `moov`
+//! is the last box, it simply grows or shrinks at the end of the file.
 //!
 //! Refused rather than risked: a `moov` with a 64-bit size or larger than
 //! [`Options::mem_limit`], a QuickTime-style `meta` without version/flags,
 //! growing `moov` when something other than `mdat` / `free` / `skip` / `wide`
-//! follows it (fragments, `sidx`), and chunk offsets that would overflow `stco`.
+//! follows it (fragments, `sidx`).
 //!
 //! Reading tags is out of scope: [`read`] only locates and walks boxes. Parse
 //! the item list with a tag library, or with [`read::children`].

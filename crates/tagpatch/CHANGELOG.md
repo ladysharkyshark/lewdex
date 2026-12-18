@@ -6,6 +6,11 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- `mp4`: when growing `moov` pushes media data past 4 GiB, `stco` chunk offset
+  tables are rewritten as `co64` instead of the edit being refused.
+
 ## [0.1.0]
 
 Initial version.

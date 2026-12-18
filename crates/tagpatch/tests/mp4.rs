@@ -401,17 +401,55 @@ fn quicktime_meta_and_64_bit_moov_are_refused() {
     ));
 }
 
-#[test]
-fn stco_offsets_that_would_overflow_are_refused() {
+/// The `stco` offsets of a faststart file whose chunk 0 sits at `at`, as if
+/// `mdat` reached that far (the bytes there are not part of the test file).
+fn with_first_chunk_at(at: u32) -> Vec<u8> {
     let (mut src, _) = build_mp4(&Mp4Spec::default());
     let (stco_at, _) = find(
         &src,
         &[b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stco"],
     )
     .unwrap();
-    src[stco_at + 8..stco_at + 12].copy_from_slice(&0xFFFF_FF00u32.to_be_bytes());
-    let err = plan(&src, &title(&"x".repeat(100))).unwrap_err();
-    assert!(matches!(err, Error::Unsupported(_)), "{err}");
+    src[stco_at + 8..stco_at + 12].copy_from_slice(&at.to_be_bytes());
+    src
+}
+
+fn table_type(file: &[u8]) -> [u8; 4] {
+    let (_, stbl) = find(file, &[b"moov", b"trak", b"mdia", b"minf", b"stbl"]).unwrap();
+    boxes(stbl)
+        .into_iter()
+        .map(|(t, _, _)| t)
+        .find(|t| t == b"stco" || t == b"co64")
+        .unwrap()
+}
+
+#[test]
+fn stco_becomes_co64_when_data_moves_past_4_gib() {
+    let src = with_first_chunk_at(0xFFFF_FF00);
+    let n = chunk_offsets(&src).len();
+    let out = edited(&src, &title(&"x".repeat(300)));
+    assert_eq!(&table_type(&out), b"co64");
+    assert_eq!(chunk_offsets(&out).len(), n);
+    // moov grew by the new tag, its padding and 4 bytes per entry; every
+    // offset behind it moved by exactly that much
+    let d = (out.len() - src.len()) as u64;
+    assert_eq!(chunk_offsets(&out)[0], 0xFFFF_FF00 + d);
+    for (k, off) in chunk_offsets(&out).into_iter().enumerate().skip(1) {
+        let off = usize::try_from(off).unwrap();
+        assert_eq!(&out[off..off + 16], &marker(k), "chunk {k} moved");
+    }
+    assert_eq!(texts(&out, "©nam"), ["x".repeat(300)]);
+    // an independent reader accepts the result
+    mp4ameta::Tag::read_from(&mut Cursor::new(&out)).unwrap();
+}
+
+#[test]
+fn stco_is_kept_when_offsets_still_fit() {
+    let src = with_first_chunk_at(0xFFFF_0000);
+    let out = edited(&src, &title(&"x".repeat(300)));
+    assert_eq!(&table_type(&out), b"stco");
+    let d = (out.len() - src.len()) as u64;
+    assert_eq!(chunk_offsets(&out)[0], 0xFFFF_0000 + d);
 }
 
 #[test]
