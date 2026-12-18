@@ -24,8 +24,11 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod guest;
 mod identity;
+pub mod links;
 mod pages;
+pub mod passes;
 mod routes;
 mod secret;
 mod sessions;
@@ -40,6 +43,7 @@ use std::{
 use axum::{
     Router,
     extract::{ConnectInfo, Request, State},
+    http::header,
     middleware::{self, Next},
     response::Response,
 };
@@ -48,12 +52,18 @@ use maud::Html;
 use statedir::StateDir;
 use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer, cookie::SameSite};
 
-pub use config::{Config, PasswordLogin, parse_duration};
+pub use config::{Config, PassLifetimes, PasswordLogin, parse_duration};
 pub use identity::{Client, Identity, PassId, UserId};
+pub use links::{MediaLinks, Minted};
+pub use passes::{Pass, Passes};
 pub use users::{Account, Role, Users};
 
 /// Name of the session cookie.
 pub const COOKIE: &str = "pornvault_session";
+
+/// Name of the guest pass cookie: `<pass id>.<secret>`, set by the pass
+/// link and lasting until the pass expires.
+pub const GUEST_COOKIE: &str = "pornvault_guest";
 
 /// Renders a page: a title and the body. The app passes its own, so these
 /// pages share its header and stylesheet.
@@ -68,6 +78,8 @@ pub struct Auth {
 struct Inner {
     config: Config,
     users: Users,
+    passes: Passes,
+    links: MediaLinks,
     logins: Arc<sessions::Logins>,
     throttle: throttle::Throttle,
     /// The first-admin link's secret, while there are no accounts.
@@ -97,7 +109,14 @@ impl Auth {
     /// (see [`Client::local`]).
     pub fn open(state: &StateDir, config: Config, page: PageFn) -> std::io::Result<Auth> {
         let dir = state.subdir("auth")?;
-        let users = Users::open(dir, Arc::clone(&config.now))?;
+        let users = Users::open(dir.clone(), Arc::clone(&config.now))?;
+        let passes = Passes::open(dir.clone(), Arc::clone(&config.now))?;
+        let links = MediaLinks::open(
+            &dir,
+            users.clone(),
+            config.media_link_ttl,
+            Arc::clone(&config.now),
+        )?;
         let bootstrap = users.is_empty().then(|| {
             let token = secret::token();
             tracing::warn!(
@@ -115,6 +134,8 @@ impl Auth {
         Ok(Auth {
             inner: Arc::new(Inner {
                 users,
+                passes,
+                links,
                 logins: Arc::default(),
                 throttle: throttle::Throttle::default(),
                 bootstrap: Mutex::new(bootstrap),
@@ -129,6 +150,16 @@ impl Auth {
     /// The account store.
     pub fn users(&self) -> &Users {
         &self.inner.users
+    }
+
+    /// The guest pass store.
+    pub fn passes(&self) -> &Passes {
+        &self.inner.passes
+    }
+
+    /// Signed media links.
+    pub fn media_links(&self) -> &MediaLinks {
+        &self.inner.links
     }
 
     /// Runs `hook` whenever an account is removed, after the removal is
@@ -196,8 +227,10 @@ impl Auth {
     }
 }
 
-/// Fills in [`Client`] (unless an outer layer did) and [`Identity`].
-async fn identify(State(_auth): State<Auth>, mut req: Request, next: Next) -> Response {
+/// Fills in [`Client`] (unless an outer layer did) and [`Identity`]: a
+/// logged-in session wins, then a valid guest pass cookie. A guest cookie
+/// whose pass was revoked or has expired is cleared on the way out.
+async fn identify(State(auth): State<Auth>, mut req: Request, next: Next) -> Response {
     if req.extensions().get::<Client>().is_none() {
         let peer = req
             .extensions()
@@ -206,16 +239,32 @@ async fn identify(State(_auth): State<Auth>, mut req: Request, next: Next) -> Re
         let client = Client::from_peer(peer, req.headers());
         req.extensions_mut().insert(client);
     }
-    let identity = match req.extensions().get::<AuthSession<sessions::Backend>>() {
-        Some(session) => match session.user().await {
-            Some(user) => Identity::User {
-                id: user.account.id.clone(),
-                admin: user.account.is_admin(),
+    let user = match req.extensions().get::<AuthSession<sessions::Backend>>() {
+        Some(session) => session.user().await,
+        None => None,
+    };
+    let mut stale_guest = false;
+    let identity = match user {
+        Some(user) => Identity::User {
+            id: user.account.id.clone(),
+            admin: user.account.is_admin(),
+        },
+        None => match guest::presented(req.headers()) {
+            Some((id, secret)) => match auth.passes().check(&id, &secret) {
+                Some(pass) => Identity::Guest { pass: pass.id },
+                None => {
+                    stale_guest = true;
+                    Identity::Stranger
+                }
             },
             None => Identity::Stranger,
         },
-        None => Identity::Stranger,
     };
     req.extensions_mut().insert(identity);
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    if stale_guest {
+        resp.headers_mut()
+            .append(header::SET_COOKIE, auth.guest_cookie_removal());
+    }
+    resp
 }

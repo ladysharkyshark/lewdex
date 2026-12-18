@@ -16,6 +16,11 @@ pub(crate) fn token() -> String {
     URL_SAFE_NO_PAD.encode(bytes::<32>())
 }
 
+/// A 128-bit random ID, URL-safe base64 (22 characters).
+pub(crate) fn token16() -> String {
+    URL_SAFE_NO_PAD.encode(bytes::<16>())
+}
+
 /// Lowercase hex.
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
