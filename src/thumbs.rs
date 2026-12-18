@@ -11,12 +11,12 @@
 //!   (MP4/MOV `covr`, MKV cover attachment, anything ffmpeg exposes as an
 //!   `attached_pic` stream) unless embedded thumbnails are switched off, a
 //!   frame from the middle, or a frame from the very start.
-//! - [`Variant::Animated`], videos only: the grid thumbnail, an animated WebP
-//!   cropped to the grid's 16:10 cards. Its first frame is the static image,
-//!   chosen like the still's (cover, embedded cover, middle frame); evenly
-//!   spaced clips follow, which the client plays on hover. A stored cover
-//!   that is itself an animated WebP (such as a preview embedded through
-//!   the editor) is the preview: it is copied out of the file as it is.
+//! - [`Variant::Animated`], videos only: the grid's hover preview, an
+//!   animated WebP cropped to the grid's 16:10 cards, made of evenly spaced
+//!   clips. The grid shows the still first and plays this over it once it
+//!   has arrived, so it carries no cover of its own: stills and covers never
+//!   change it. An animated preview stored in the file (embedded through the
+//!   editor) is the preview: it is copied out of the file as it is.
 //!
 //! Editing a file changes its stamp, so its thumbnails get new keys. Two
 //! things keep that from costing a regeneration or a blank card:
@@ -67,7 +67,7 @@ const VIDEO_CACHE_VERSION: u32 = 2;
 const COVER_KEY_TAG: &str = "cover-v1";
 /// Cache-key component for animated previews. Bump when [`PREVIEW`] or the
 /// encoding changes.
-const ANIM_KEY_TAG: &str = "anim-v2";
+const ANIM_KEY_TAG: &str = "anim-v3";
 /// Animated previews decode many short clips, so they get a longer budget.
 const ANIM_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -400,15 +400,6 @@ impl Thumbs {
                 add(Variant::Still, true);
                 add(Variant::Animated, false);
                 add(Variant::Animated, true);
-                // The preview generated to embed (see `Thumbs::generated`).
-                current.insert(file_name(
-                    path,
-                    stamp,
-                    f.kind,
-                    Variant::Animated,
-                    false,
-                    false,
-                ));
             }
             // What is shown while the current ones are made.
             current.insert(latest_name(path, Variant::Still, embedded));
@@ -499,8 +490,8 @@ impl Thumbs {
     /// A WebP of `video` made from its own pictures alone, ignoring any stored
     /// or embedded cover, for writing into the file as its cover.
     ///
-    /// [`Variant::Animated`] is the grid preview as it would be without a
-    /// cover (and is cached like it). [`Variant::Still`] is the frame the
+    /// [`Variant::Animated`] is the grid preview of a video with no preview
+    /// stored in it: the very cache entry the grid uses. [`Variant::Still`] is the frame the
     /// still thumbnail uses (the middle of the video, else its start) at the
     /// same size, as a lossy WebP; it is made on each call, as it is wanted
     /// once.
@@ -661,9 +652,6 @@ impl Shared {
             Some(Cached::Failed) | None => return Some(None),
             Some(Cached::Miss) => {}
         }
-        if self.reuse_twin(spec, out).await {
-            return Some(Some(out.to_owned()));
-        }
         tracing::debug!(path = %src.display(), kind = ?spec.kind, variant = ?spec.variant, "thumbnail cache miss");
         let waiting = self.queue.enter();
         let slots = match spec.variant {
@@ -709,7 +697,7 @@ impl Shared {
         };
         let (kind, variant, embedded) = (spec.kind, spec.variant, spec.embedded);
         let outcome = match (variant, kind, cover) {
-            (Variant::Animated, _, cover) => animated(src, &tmp, embedded, cover.as_deref()).await,
+            (Variant::Animated, _, cover) => animated(src, &tmp, cover.as_deref()).await,
             (Variant::Still, _, Some(bytes)) => {
                 let t = tmp.clone();
                 image_job(src, "cover thumbnail", move || cover_thumb(&bytes, &t)).await
@@ -741,53 +729,6 @@ impl Shared {
         tracing::debug!(path = %src.display(), ?kind, ?variant, elapsed_ms, "thumbnail not made");
         working.fail();
         Some(None)
-    }
-}
-
-impl Shared {
-    /// An animated preview made without a stored cover only differs between
-    /// "embedded covers allowed" (the grid's) and "not allowed" (the one
-    /// generated to embed) when the video has a cover embedded. Without one,
-    /// the other one, if made, is this one: it is linked in rather than made
-    /// again. True if `out` now exists.
-    async fn reuse_twin(&self, spec: &Spec, out: &Path) -> bool {
-        if spec.variant != Variant::Animated || spec.kind != Kind::Video || spec.has_cover {
-            return false;
-        }
-        let twin = Spec {
-            embedded: !spec.embedded,
-            ..spec.clone()
-        }
-        .out(&self.dir);
-        let probe_twin = twin.clone();
-        if blocking(move || probe_twin.is_file()).await != Some(true) {
-            return false;
-        }
-        // Only on ffprobe's word: one that failed found no cover either.
-        let probed = probe(&spec.src).await;
-        if probed.video_stream.is_none() || probed.cover_stream.is_some() {
-            return false;
-        }
-        let (dir, out, latest) = (
-            self.dir.clone(),
-            out.to_owned(),
-            self.dir
-                .join(latest_name(&spec.src, spec.variant, spec.embedded)),
-        );
-        let src = spec.src.clone();
-        blocking(move || match link_into(&dir, &twin, &out) {
-            Ok(()) => {
-                tracing::debug!(path = %src.display(), "animated preview reused");
-                remember(&dir, &out, &latest);
-                true
-            }
-            Err(e) => {
-                tracing::debug!(path = %out.display(), error = %e, "cannot reuse an animated preview");
-                false
-            }
-        })
-        .await
-        .unwrap_or(false)
     }
 }
 
@@ -940,7 +881,7 @@ fn latest_name(src: &Path, variant: Variant, embedded: bool) -> String {
     let key = Key::new("thumb-latest")
         .os_str(src.as_os_str())
         .str(tag)
-        .u64(embedded.into());
+        .u64((embedded && variant == Variant::Still).into());
     format!("{}.{ext}", key.finish())
 }
 
@@ -970,10 +911,8 @@ pub fn file_name(
             "jpg",
         ),
         (Variant::Still, false) => (key.str("photo"), "jpg"),
-        (Variant::Animated, cover) => (
-            key.str(ANIM_KEY_TAG).u64(cover.into()).u64(embedded.into()),
-            "webp",
-        ),
+        // Embedded covers play no part in previews.
+        (Variant::Animated, cover) => (key.str(ANIM_KEY_TAG).u64(cover.into()), "webp"),
     };
     format!("{}.{ext}", key.finish())
 }
@@ -1281,23 +1220,9 @@ async fn video_thumb(src: &Path, dst: &Path, use_embedded: bool, encode: &[&str]
     Outcome::Failed
 }
 
-/// Where the first frame of an animated preview (its static image) comes from.
-#[derive(Debug, Clone, PartialEq)]
-enum Poster {
-    /// A cover image already written to this file.
-    Image(PathBuf),
-    /// The cover art embedded in the video, at this stream index.
-    Embedded(u32),
-    /// The video frame at this many seconds.
-    Seek(f64),
-}
-
 /// Which parts of a video an animated preview is made of.
 #[derive(Debug, PartialEq)]
 struct Plan {
-    /// Shown as a single frame before the clips. `None`: the first clip's
-    /// first frame is the static image.
-    poster: Option<Poster>,
     /// `(start, length)` in seconds of each clip, in order.
     clips: Vec<(f64, f64)>,
 }
@@ -1331,27 +1256,10 @@ fn preview_args(src: &Path, stream: Option<u32>, plan: &Plan, p: Preview) -> Vec
     let fill = format!(
         "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,format=yuv420p"
     );
-    // `fps` emits nothing for a lone frame (an attached picture has no
-    // duration), so the poster is doubled and stamped by hand instead: it
-    // shows for two frame times.
-    let poster_tail = format!("trim=end_frame=1,{fill},loop=loop=1:size=1,setpts=N/{fps}/TB");
     let clip_tail = format!("{fill},fps={fps},setpts=PTS-STARTPTS");
 
     // (input options, file, stream, filter) per concat segment.
     let mut inputs: Vec<(Vec<String>, &Path, String, &str)> = Vec::new();
-    match &plan.poster {
-        Some(Poster::Image(file)) => inputs.push((vec![], file, "v:0".into(), &poster_tail)),
-        Some(Poster::Embedded(idx)) => inputs.push((vec![], src, idx.to_string(), &poster_tail)),
-        Some(Poster::Seek(t)) => {
-            inputs.push((
-                vec!["-ss".into(), format!("{t:.3}")],
-                src,
-                video.clone(),
-                &poster_tail,
-            ));
-        }
-        None => {}
-    }
     for &(start, len) in &plan.clips {
         let opts = vec![
             "-ss".into(),
@@ -1404,19 +1312,11 @@ fn is_animated_webp(bytes: &[u8]) -> bool {
     sniff_mime(bytes) == Some("image/webp") && webp_is_animated(bytes)
 }
 
-/// Writes the first frame of `cover` filled and centre-cropped to the
-/// preview size as a PNG, for ffmpeg (which cannot decode animated WebP).
-fn cover_frame(cover: &[u8], dst: &Path, p: Preview) -> image::ImageResult<()> {
-    image::load_from_memory(cover)?
-        .resize_to_fill(p.width, p.height, image::imageops::FilterType::Triangle)
-        .into_rgb8()
-        .save_with_format(dst, image::ImageFormat::Png)
-}
-
-/// Animated preview of `src` at `dst`; see the module docs. If the planned
-/// clips fail (e.g. a broken index), falls back to one clip from the start
-/// with no separate poster.
-async fn animated(src: &Path, dst: &Path, use_embedded: bool, cover: Option<&[u8]>) -> Outcome {
+/// Animated preview of `src` at `dst`; see the module docs. A `cover` that
+/// is an animated WebP is the preview; any other is no business of it. If
+/// the planned clips fail (e.g. a broken index), falls back to one clip from
+/// the start.
+async fn animated(src: &Path, dst: &Path, cover: Option<&[u8]>) -> Outcome {
     if let Some(bytes) = cover.filter(|b| is_animated_webp(b)) {
         // Already a preview (the editor embeds them): nothing to make.
         let (bytes, out) = (bytes.to_vec(), dst.to_owned());
@@ -1430,34 +1330,11 @@ async fn animated(src: &Path, dst: &Path, use_embedded: bool, cover: Option<&[u8
         };
     }
     let probe = probe(src).await;
-    let cover_png = dst.with_extension("cover.png");
-    let poster = match cover {
-        Some(bytes) => {
-            let (bytes, png) = (bytes.to_vec(), cover_png.clone());
-            image_job(src, "preview cover", move || {
-                cover_frame(&bytes, &png, PREVIEW)
-            })
-            .await
-            .eq(&Outcome::Done)
-            .then(|| Poster::Image(cover_png.clone()))
-        }
-        None => None,
-    }
-    .or_else(|| {
-        probe
-            .cover_stream
-            .filter(|_| use_embedded)
-            .map(Poster::Embedded)
-    })
-    .or_else(|| probe.duration.map(|d| Poster::Seek(d / 2.0)));
-
     let plans = [
         Plan {
-            poster,
             clips: plan_clips(probe.duration, PREVIEW),
         },
         Plan {
-            poster: None,
             clips: plan_clips(None, PREVIEW),
         },
     ];
@@ -1475,9 +1352,6 @@ async fn animated(src: &Path, dst: &Path, use_embedded: bool, cover: Option<&[u8
             }
             Run::Failed => tracing::debug!(path = %src.display(), ?plan, "preview plan failed"),
         }
-    }
-    if cover.is_some() {
-        remove_temp(&cover_png);
     }
     if outcome == Outcome::Failed {
         tracing::warn!(path = %src.display(), "animated preview failed");
@@ -1559,40 +1433,20 @@ mod tests {
 
     #[test]
     fn preview_args_shape() {
-        let args = |poster| -> (Vec<String>, String) {
-            let plan = Plan {
-                poster,
-                clips: plan_clips(Some(100.0), PREVIEW),
-            };
-            let args: Vec<String> = preview_args(Path::new("a.mp4"), Some(1), &plan, PREVIEW)
-                .into_iter()
-                .map(|a| a.into_string().unwrap())
-                .collect();
-            let graph = args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1].clone();
-            (args, graph)
+        let plan = Plan {
+            clips: plan_clips(Some(100.0), PREVIEW),
         };
-        let (a, graph) = args(Some(Poster::Seek(50.0)));
-        assert_eq!(a.iter().filter(|a| *a == "-i").count(), 13);
-        assert_eq!(a.iter().filter(|a| *a == "-t").count(), 12);
-        assert!(
-            graph.starts_with("[0:1]trim=end_frame=1,scale=480:300:"),
-            "{graph}"
-        );
-        assert!(graph.contains("[12:1]scale=480:300:"), "{graph}");
-        assert!(graph.ends_with("concat=n=13:v=1:a=0[out]"), "{graph}");
-
-        let (_, graph) = args(Some(Poster::Embedded(2)));
-        assert!(graph.starts_with("[0:2]trim=end_frame=1,"), "{graph}");
-        let (a, graph) = args(Some(Poster::Image("c.png".into())));
-        assert_eq!(a[..4], ["-threads", "1", "-i", "c.png"]);
-        // Every input decodes on one thread.
-        assert_eq!(
-            a.iter().filter(|a| *a == "-threads").count(),
-            a.iter().filter(|a| *a == "-i").count()
-        );
-        assert!(graph.starts_with("[0:v:0]trim=end_frame=1,"), "{graph}");
-        let (a, graph) = args(None);
+        let a: Vec<String> = preview_args(Path::new("a.mp4"), Some(1), &plan, PREVIEW)
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        let graph = &a[a.iter().position(|a| a == "-filter_complex").unwrap() + 1];
         assert_eq!(a.iter().filter(|a| *a == "-i").count(), 12);
+        assert_eq!(a.iter().filter(|a| *a == "-t").count(), 12);
+        // Every input decodes on one thread.
+        assert_eq!(a.iter().filter(|a| *a == "-threads").count(), 12);
+        assert!(graph.starts_with("[0:1]scale=480:300:"), "{graph}");
+        assert!(graph.contains("[11:1]scale=480:300:"), "{graph}");
         assert!(graph.ends_with("concat=n=12:v=1:a=0[out]"), "{graph}");
     }
 
@@ -1625,7 +1479,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn animated_preview_starts_with_middle_frame() {
+    async fn animated_preview_is_clips_only() {
         if !have_ffmpeg() {
             return;
         }
@@ -1640,13 +1494,16 @@ mod tests {
         assert_eq!(out.extension().unwrap(), "webp");
         let frames = webp_frames(&out);
         // libwebp merges identical consecutive frames, so count time, not
-        // frames: one poster frame + 12 clips of 0.75 s, each rounded up to
-        // whole source frames (this clip is 10 fps).
+        // frames: 12 clips of 0.75 s, each rounded up to whole source frames
+        // (this clip is 10 fps).
         let total: f64 = frames.iter().map(|(_, ms)| ms).sum();
         assert!((8500.0..=11000.0).contains(&total), "{total} ms");
         let (first, _) = &frames[0];
         assert_eq!((first.width(), first.height()), (480, 300));
-        assert!(is_green(rgb_at_centre(first)), "poster should be green");
+        assert!(
+            rgb_at_centre(first)[0] > 200,
+            "the first clip, from the red start"
+        );
         // The clips cover all three colours.
         let reds = frames
             .iter()
@@ -1698,7 +1555,7 @@ mod tests {
         let frames = webp_frames(&path);
         assert!(frames.len() > 1);
         assert_eq!((frames[0].0.width(), frames[0].0.height()), (480, 300));
-        assert!(is_green(rgb_at_centre(&frames[0].0)), "no cover poster");
+        assert!(!is_magenta(rgb_at_centre(&frames[0].0)), "no cover");
         // ... which the stored-cover pipeline accepts untouched.
         assert_eq!(
             crate::meta::cover::ingest(anim.clone()).unwrap().bytes,
@@ -1713,48 +1570,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generated_preview_reuses_the_grid_one_without_an_embedded_cover() {
-        use std::os::unix::fs::MetadataExt as _;
+    async fn the_generated_preview_is_the_grids() {
         if !have_ffmpeg() {
             return;
         }
         let tmp = scratch();
         let dir = tmp.path();
         let clip = make_clip(dir);
+        // With an embedded cover too: previews never show covers.
+        let covered = add_cover(dir, &clip, "mkv");
         let cache = dir.join("cache");
         let thumbs = Thumbs::new(cache.clone(), true).unwrap();
-        let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
-
         let grid = thumbs
-            .get(&clip, Kind::Video, Variant::Animated, None)
+            .get(&covered, Kind::Video, Variant::Animated, None)
             .await
             .unwrap();
-        let anim = thumbs.generated(&clip, Variant::Animated).await.unwrap();
+        let anim = thumbs.generated(&covered, Variant::Animated).await.unwrap();
         assert_eq!(anim, std::fs::read(&grid).unwrap());
-        let embed = |src: &Path| {
-            let stamp = Stamp::of(&std::fs::metadata(src).unwrap()).unwrap();
-            cache.join(file_name(
-                src,
-                stamp,
-                Kind::Video,
-                Variant::Animated,
-                false,
-                false,
-            ))
-        };
-        assert_eq!(ino(&embed(&clip)), ino(&grid), "linked, not made again");
-
-        // The other way round too: generated first, then the grid.
-        let sub = dir.join("b");
-        std::fs::create_dir_all(&sub).unwrap();
-        let other = make_clip(&sub);
-        let anim = thumbs.generated(&other, Variant::Animated).await.unwrap();
-        let grid = thumbs
-            .get(&other, Kind::Video, Variant::Animated, None)
-            .await
-            .unwrap();
-        assert_eq!(anim, std::fs::read(&grid).unwrap());
-        assert_eq!(ino(&embed(&other)), ino(&grid), "linked, not made again");
+        let previews = std::fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".webp"))
+            .count();
+        assert_eq!(previews, 2, "the preview and its latest link, made once");
     }
 
     #[test]
@@ -1768,7 +1606,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn animated_preview_poster_is_the_cover() {
+    async fn static_covers_stay_out_of_previews() {
         if !have_ffmpeg() {
             return;
         }
@@ -1777,46 +1615,28 @@ mod tests {
         let clip = make_clip(dir);
         let first = |out: PathBuf| rgb_at_centre(&webp_frames(&out)[0].0);
 
-        // Embedded cover (portrait 201x301) becomes a 480x300 crop.
         let covered = add_cover(dir, &clip, "mp4");
-        let on = Thumbs::new(dir.join("on"), true).unwrap();
-        let out = on
+        let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
+        let out = thumbs
             .get(&covered, Kind::Video, Variant::Animated, None)
             .await
             .unwrap();
-        let (f0, _) = &webp_frames(&out)[0];
-        assert_eq!((f0.width(), f0.height()), (480, 300));
-        assert!(is_magenta(rgb_at_centre(f0)), "embedded cover first");
-        let off = Thumbs::new(dir.join("off"), false).unwrap();
-        let out = off
-            .get(&covered, Kind::Video, Variant::Animated, None)
-            .await
-            .unwrap();
-        assert!(is_green(first(out)), "embedded covers disabled");
+        assert!(!is_magenta(first(out)), "no embedded cover");
 
-        // A stored cover beats everything and gets its own cache entry.
+        // A stored still is no preview: the clips are made all the same.
         let cover = image::RgbaImage::from_pixel(300, 900, image::Rgba([255, 0, 255, 255]));
         let mut webp = std::io::Cursor::new(Vec::new());
         cover.write_to(&mut webp, image::ImageFormat::WebP).unwrap();
-        let stored = off
+        let stored = thumbs
             .get(&clip, Kind::Video, Variant::Animated, Some(webp.get_ref()))
             .await
             .unwrap();
-        let plain = off
-            .get(&clip, Kind::Video, Variant::Animated, None)
-            .await
-            .unwrap();
-        assert_ne!(stored, plain);
-        assert!(is_magenta(first(stored)));
-        assert!(is_green(first(plain)));
-
-        // A broken cover still yields a preview (without a poster) and leaves
-        // no temp files behind.
-        let junk = off
+        assert!(!is_magenta(first(stored)));
+        let junk = thumbs
             .get(&clip, Kind::Video, Variant::Animated, Some(b"junk"))
             .await;
         assert!(junk.is_some());
-        let stray = std::fs::read_dir(dir.join("off"))
+        let stray = std::fs::read_dir(dir.join("cache"))
             .unwrap()
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
@@ -2244,12 +2064,15 @@ mod tests {
             anim
         );
 
-        // A new cover: what may show the embedded one is not carried over,
-        // what is made from the video alone is.
+        // A new cover: the still, which may show the embedded one, is not
+        // carried over; the preview, made from the video alone, is.
         std::fs::write(&clip, b"edited again").unwrap();
         thumbs.carry_over(&clip, after, stamp(&clip), false);
         assert!(get(Variant::Still).await.is_none());
-        assert!(get(Variant::Animated).await.is_none());
+        assert_eq!(
+            std::fs::read(get(Variant::Animated).await.unwrap()).unwrap(),
+            anim
+        );
         assert_eq!(
             thumbs.generated(&clip, Variant::Animated).await.unwrap(),
             unembedded

@@ -609,11 +609,13 @@ async fn get_if(
     (parts.status, parts.headers, body.to_vec())
 }
 
-/// Saves `metadata` (and `cover`, an editor cover action) for `pro/S/a.mkv`.
+/// Saves `metadata` (and `action`, an editor cover action, for `slot`:
+/// `cover` for the still, `preview` for the animated one) for `pro/S/a.mkv`.
 async fn save_video(
     app: &TestApp,
     edit: impl FnOnce(&mut serde_json::Value),
-    cover: serde_json::Value,
+    slot: &str,
+    action: serde_json::Value,
 ) -> serde_json::Value {
     let (status, current) = send(app, "GET", "/api/meta/pro/S/a.mkv", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -626,7 +628,7 @@ async fn save_video(
         Some(serde_json::json!({
             "expected_etag": current["etag"],
             "metadata": metadata,
-            "cover": cover,
+            slot: action,
         })),
     )
     .await;
@@ -660,7 +662,7 @@ async fn generated_thumbnails_are_embedded_as_webp_covers() {
     let (status, _) = send(&app, "POST", "/api/cover-generate/other/pro/S/a.mkv", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    for (variant, animated) in [("still", false), ("animated", true)] {
+    for (variant, animated, slot) in [("still", false, "cover"), ("animated", true, "preview")] {
         let (status, staged) = send(
             &app,
             "POST",
@@ -673,8 +675,8 @@ async fn generated_thumbnails_are_embedded_as_webp_covers() {
         assert_eq!(staged["cover"]["animated"], animated);
 
         let cover = serde_json::json!({ "action": "set", "token": staged["token"] });
-        let saved = save_video(&app, |_| {}, cover).await;
-        assert_eq!(saved["snapshot"]["cover"], staged["cover"], "{variant}");
+        let saved = save_video(&app, |_| {}, slot, cover).await;
+        assert_eq!(saved["snapshot"][slot], staged["cover"], "{variant}");
     }
 }
 
@@ -704,7 +706,7 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     );
     assert!(body.is_empty());
 
-    // Embedding a preview as the cover: the grid serves those very bytes.
+    // Embedding a preview: the grid serves those very bytes.
     let (_, staged) = send(
         &app,
         "POST",
@@ -715,7 +717,7 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     let (status, _, embedded) = get_bytes(&app, staged["preview_url"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::OK);
     let cover = serde_json::json!({ "action": "set", "token": staged["token"] });
-    save_video(&app, |_| {}, cover).await;
+    save_video(&app, |_| {}, "preview", cover).await;
     // Until it is copied out, the one made before stands in for it.
     let (status, headers, body) = get_bytes(&app, preview).await;
     assert_eq!(status, StatusCode::OK);
@@ -741,6 +743,7 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     save_video(
         &app,
         |m| m["title"] = serde_json::json!("Renamed"),
+        "cover",
         serde_json::json!({ "action": "keep" }),
     )
     .await;

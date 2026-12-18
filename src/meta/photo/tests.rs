@@ -5,7 +5,7 @@ use std::path::Path;
 use super::testutil::*;
 use crate::meta::{
     self, Format, MetaError, format_for,
-    model::{CoverEdit, Field, Metadata, Snapshot},
+    model::{CoverEdit, CoverEdits, CoverSlot, Field, Metadata, Snapshot},
     read_snapshot, write_edited,
 };
 
@@ -24,7 +24,7 @@ fn edit(src: &Path, dst: &Path, f: impl FnOnce(&mut Metadata)) -> Result<(), Met
         src,
         dst,
         &want,
-        &CoverEdit::Keep,
+        &CoverEdits::KEEP,
         &crate::meta::stage::Stager::new(),
     )
     .map(drop)
@@ -222,7 +222,7 @@ fn check_write_roundtrip(name: &str, src_bytes: Vec<u8>, jpeg: bool) {
         &src,
         &dst,
         &want,
-        &CoverEdit::Keep,
+        &CoverEdits::KEEP,
         &crate::meta::stage::Stager::new(),
     )
     .unwrap();
@@ -400,7 +400,7 @@ fn unicode_and_xml_specials_survive() {
             &src,
             &dst,
             &want,
-            &CoverEdit::Keep,
+            &CoverEdits::KEEP,
             &crate::meta::stage::Stager::new(),
         )
         .unwrap();
@@ -643,13 +643,16 @@ fn photos_have_no_cover() {
     let src = d.file("a.png", &plain_png(8, 8));
     let f = format_for(&src).unwrap();
     assert!(!f.supports_cover());
-    assert!(f.cover(&src).unwrap().is_none());
+    assert!(f.cover(&src, CoverSlot::Still).unwrap().is_none());
     let dst = d.path("o.png");
     let cover = meta::model::Cover {
         mime: "image/png".into(),
         bytes: plain_png(4, 4),
     };
-    for c in [CoverEdit::Remove, CoverEdit::Set(cover)] {
+    for c in [
+        CoverEdits::still(CoverEdit::Remove),
+        CoverEdits::still(CoverEdit::Set(cover)),
+    ] {
         assert!(matches!(
             f.save(&src, &dst, &[], &c, &crate::meta::stage::Stager::new()),
             Err(MetaError::Invalid(_))
@@ -686,7 +689,7 @@ fn metadata_less_images_load_and_save() {
             &src,
             &nop,
             &Metadata::default(),
-            &CoverEdit::Keep,
+            &CoverEdits::KEEP,
             &crate::meta::stage::Stager::new(),
         )
         .unwrap();
@@ -721,7 +724,9 @@ fn webp_and_avif_are_declared_but_unimplemented() {
     Webp.schema().check().unwrap();
     Avif.schema().check().unwrap();
     assert!(std::panic::catch_unwind(|| Webp.load(Path::new("x.webp"))).is_err());
-    assert!(std::panic::catch_unwind(|| Avif.cover(Path::new("x.avif"))).is_err());
+    assert!(
+        std::panic::catch_unwind(|| Avif.cover(Path::new("x.avif"), CoverSlot::Still)).is_err()
+    );
     assert!(matches!(
         read_snapshot(Path::new("x.webp")),
         Err(MetaError::Unsupported(_))
