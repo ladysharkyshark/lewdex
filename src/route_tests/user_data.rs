@@ -38,7 +38,8 @@ async fn send(
     let mut req = req
         .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
         .unwrap();
-    req.extensions_mut().insert(who.clone());
+    req.extensions_mut()
+        .insert(vaultauth::AssumeIdentity(who.clone()));
     let resp = call(app, req).await;
     let (status, headers) = (resp.status(), resp.headers().clone());
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
@@ -75,28 +76,27 @@ fn videos() -> TestApp {
 #[tokio::test]
 async fn only_users_can_vote_and_totals_hide_below_the_minimum() {
     let app = videos(); // RATING_MIN_VOTES is 2 in tests
-    for who in [Identity::Stranger] {
-        let (s, _) = rate(&app, &who, "pro/S/a.mp4", "like").await;
-        assert_eq!(s, StatusCode::NOT_FOUND);
-    }
+    // Strangers don't get past the login guard.
+    let (s, _) = rate(&app, &Identity::Stranger, "pro/S/a.mp4", "like").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (s, r) = rate(&app, &user(1), "pro/S/a.mp4", "like").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(r["vote"], "like");
     assert!(r["likes"].is_null(), "one vote must not show a total: {r}");
 
-    // An admin sees the raw count on the page; a guest-ish stranger doesn't.
+    // An admin sees the raw count on the page; another user doesn't.
     let (_, page, _) = send(&app, &admin(), "GET", "/view/pro/S/a.mp4", None).await;
     assert!(page.contains(r#"<span data-likes>1</span>"#), "{page}");
-    let (_, page, _) = send(&app, &Identity::Stranger, "GET", "/view/pro/S/a.mp4", None).await;
+    let (_, page, _) = send(&app, &user(3), "GET", "/view/pro/S/a.mp4", None).await;
     assert!(page.contains("Ratings show after 2 votes"));
-    assert!(!page.contains("data-vote"), "strangers get no buttons");
+    assert!(page.contains(r#"data-vote="like" aria-pressed="false""#));
 
     let (_, r) = rate(&app, &user(2), "pro/S/a.mp4", "dislike").await;
     assert_eq!(
         (r["likes"].as_u64(), r["dislikes"].as_u64()),
         (Some(1), Some(1))
     );
-    let (_, page, _) = send(&app, &Identity::Stranger, "GET", "/view/pro/S/a.mp4", None).await;
+    let (_, page, _) = send(&app, &user(3), "GET", "/view/pro/S/a.mp4", None).await;
     assert!(page.contains(r#"<span data-likes>1</span>"#));
     assert!(
         !page.contains(&format!("{:032x}", 1)),
@@ -127,7 +127,8 @@ async fn votes_need_the_same_origin_header() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(r#"{"path":"pro/S/a.mp4","vote":"like"}"#))
         .unwrap();
-    req.extensions_mut().insert(user(1));
+    req.extensions_mut()
+        .insert(vaultauth::AssumeIdentity(user(1)));
     assert_eq!(call(&app, req).await.status(), StatusCode::FORBIDDEN);
 }
 
@@ -160,7 +161,7 @@ async fn ratings_follow_the_video_through_a_move() {
         send(&app, &Identity::Stranger, "GET", "/liked", None)
             .await
             .0,
-        StatusCode::NOT_FOUND
+        StatusCode::SEE_OTHER
     );
 }
 
@@ -188,7 +189,7 @@ async fn the_log_is_private_to_its_owner() {
     came(user(1), "pro/S/b.mp4").await;
     assert_eq!(
         came(Identity::Stranger, "pro/S/a.mp4").await.0,
-        StatusCode::NOT_FOUND
+        StatusCode::UNAUTHORIZED
     );
 
     let (s, mine, headers) = send(&app, &user(1), "GET", "/me/log", None).await;
@@ -208,7 +209,7 @@ async fn the_log_is_private_to_its_owner() {
         send(&app, &Identity::Stranger, "GET", "/me/log", None)
             .await
             .0,
-        StatusCode::NOT_FOUND
+        StatusCode::SEE_OTHER
     );
 
     // Delete one entry, then everything.
