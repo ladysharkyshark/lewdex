@@ -549,6 +549,7 @@ function init(form) {
       info: el("info"),
       choose: el("choose"),
       gen: el("gen"),
+      sidecar: el("sidecar"),
       remove: el("remove"),
       undo: el("undo"),
       file: el("file"),
@@ -606,6 +607,7 @@ function init(form) {
     const busy = state.saving || state.staging;
     slot.choose.disabled = busy;
     if (slot.gen) slot.gen.disabled = busy;
+    if (slot.sidecar) slot.sidecar.disabled = busy;
     slot.undo.disabled = state.saving;
     if (busy) slot.remove.disabled = true;
   }
@@ -662,7 +664,10 @@ function init(form) {
   async function stageGenerated(slot, variant) {
     if (!slot || state.staging || state.saving) return;
     clearError(slot.name);
-    const label = variant === "animated" ? "Generating preview\u2026 (this can take a minute)" : "Generating still\u2026";
+    const label = {
+      animated: "Generating preview\u2026 (this can take a minute)",
+      sidecar: "Loading sidecar image\u2026",
+    }[variant] ?? "Generating still\u2026";
     await staging(slot, -1, label, async () => {
       const resp = await fetch(`/api/cover-generate/${variant}${coverBase.replace(/^\/cover/, "")}`, {
         method: "POST",
@@ -718,6 +723,7 @@ function init(form) {
   for (const slot of allSlots) {
     slot.choose.addEventListener("click", () => slot.file.click());
     slot.gen?.addEventListener("click", () => stageGenerated(slot, slot.gen.dataset.generate));
+    slot.sidecar?.addEventListener("click", () => stageGenerated(slot, "sidecar"));
     slot.file.addEventListener("change", () => {
       const f = slot.file.files?.[0];
       slot.file.value = "";

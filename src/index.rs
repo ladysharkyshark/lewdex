@@ -18,7 +18,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::{
     clock::Clock,
-    library::{DirEntry, FileEntry, Kind, Stats},
+    library::{CardThumb, DirEntry, FileEntry, Kind, Stats},
     meta::model::Stamp,
     tasks::{Outcome, library::IndexTasks},
     text::SortKey,
@@ -26,6 +26,7 @@ use crate::{
 
 mod feed;
 mod page;
+mod sidecar;
 mod table;
 
 pub use feed::{Batch, Subscription};
@@ -35,6 +36,7 @@ pub use page::{
     SortBy, Tie,
 };
 pub(crate) use page::{newest_first, ordered_i64};
+pub use sidecar::{ScanRules, Sidecar};
 pub use table::{FileId, FileRecord, FileTable, MetaState};
 
 const MAX_DEPTH: usize = 16;
@@ -52,6 +54,8 @@ pub struct ScannedFile {
     pub stamp: Option<Stamp>,
     /// Birth time in nanoseconds since the Unix epoch, where the filesystem has one.
     pub btime_ns: Option<i64>,
+    /// A video's still image beside it (see [`sidecar`]).
+    pub still: Option<Sidecar>,
 }
 
 /// Decides the date added of a file the index hasn't seen before.
@@ -95,6 +99,16 @@ pub struct Neighbours {
 struct ScanNode {
     files: Vec<ScannedFile>,
     children: Vec<String>,
+    /// The folder's own `cover.*` image.
+    cover: Option<Sidecar>,
+}
+
+/// What a folder card shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Cover {
+    File(FileId),
+    /// The `cover.*` image of this folder (itself or a descendant).
+    Folder(Arc<str>),
 }
 
 #[derive(Clone, Debug)]
@@ -113,8 +127,11 @@ struct Node {
     videos: usize,
     /// Media files in this folder, recursively.
     count: usize,
-    /// First file by name, else the cover of the first non-empty child.
-    cover: Option<FileId>,
+    /// The folder's own `cover.*` image.
+    own_cover: Option<Sidecar>,
+    /// Its own cover image, else the first file by name, else the cover of
+    /// the first non-empty child.
+    cover: Option<Cover>,
     /// Newest date added inside, recursively.
     newest: Option<i64>,
     /// Total size inside, recursively.
@@ -144,7 +161,7 @@ fn depth(rel: &str) -> usize {
 }
 
 impl Node {
-    fn new(name: &str, children: Vec<String>) -> Node {
+    fn new(name: &str, children: Vec<String>, own_cover: Option<Sidecar>) -> Node {
         Node {
             name_key: SortKey::new(name),
             by_name: Vec::new(),
@@ -154,6 +171,7 @@ impl Node {
             children,
             videos: 0,
             count: 0,
+            own_cover,
             cover: None,
             newest: None,
             total: 0,
@@ -168,10 +186,13 @@ impl Catalogue {
             name: last_segment(rel).to_owned(),
             rel: rel.to_owned(),
             count: node.count,
-            cover: node
-                .cover
-                .and_then(|id| self.files.get(id))
-                .map(|r| r.rel.to_string()),
+            cover: node.cover.as_ref().and_then(|c| match c {
+                Cover::File(id) => self
+                    .files
+                    .get(*id)
+                    .map(|r| CardThumb::File(r.rel.to_string())),
+                Cover::Folder(rel) => Some(CardThumb::Folder(rel.to_string())),
+            }),
             total: node.total,
         })
     }
@@ -207,6 +228,21 @@ impl Catalogue {
             prev: entry(at.checked_sub(1)),
             next: entry(at.checked_add(1)),
         })
+    }
+
+    /// Whether `rel` is a sidecar image the scanner took out of its folder.
+    fn is_sidecar(&self, rel: &str) -> bool {
+        let Some(node) = self.nodes.get(parent_of(rel)) else {
+            return false;
+        };
+        let name = last_segment(rel);
+        node.own_cover.as_ref().is_some_and(|c| *c.name == *name)
+            || node.by_name.iter().any(|id| {
+                self.files
+                    .get(*id)
+                    .and_then(|r| r.still.as_ref())
+                    .is_some_and(|s| *s.name == *name)
+            })
     }
 
     /// Direct files of a folder, by name.
@@ -246,17 +282,18 @@ impl Catalogue {
         let mut paths = Vec::with_capacity(tree.nodes.len());
         for (path, scanned) in tree.nodes {
             debug_assert!(within(&path, rel), "{path} is outside {rel}");
-            let mut node = Node::new(last_segment(&path), scanned.children);
+            let mut node = Node::new(last_segment(&path), scanned.children, scanned.cover);
             for file in scanned.files {
                 let id = match self.files.id_of(&file.rel) {
                     Some(id) if old.remove(&id) => {
                         let record = self.files.get_mut(id).expect("indexed id is live");
-                        if (record.size, record.stamp, record.kind)
-                            != (file.size, file.stamp, file.kind)
+                        if (record.size, record.stamp, record.kind, &record.still)
+                            != (file.size, file.stamp, file.kind, &file.still)
                         {
                             record.size = file.size;
                             record.stamp = file.stamp;
                             record.kind = file.kind;
+                            record.still = file.still;
                             changes.push(Change::Changed(id));
                         }
                         id
@@ -272,6 +309,7 @@ impl Catalogue {
                             kind: file.kind,
                             size: file.size,
                             stamp: file.stamp,
+                            still: file.still,
                             meta: MetaState::Pending,
                         };
                         let id = self.files.insert(record);
@@ -335,7 +373,11 @@ impl Catalogue {
             return;
         };
         let mut count = node.by_name.len();
-        let mut cover = node.by_title.first().copied();
+        let mut cover = if node.own_cover.is_some() {
+            Some(Cover::Folder(rel.into()))
+        } else {
+            node.by_title.first().copied().map(Cover::File)
+        };
         let mut newest = node
             .by_added
             .last()
@@ -351,7 +393,7 @@ impl Catalogue {
             if let Some(sub) = self.nodes.get(child) {
                 count += sub.count;
                 if cover.is_none() {
-                    cover = sub.cover;
+                    cover.clone_from(&sub.cover);
                 }
                 newest = newest.max(sub.newest);
                 total = total.saturating_add(sub.total);
@@ -435,14 +477,21 @@ struct Shared {
     catalogue: RwLock<Catalogue>,
     feed: ChangeFeed,
     source: Box<dyn AddedSource>,
+    rules: ScanRules,
 }
 
 impl Shared {
+    #[cfg(test)]
     fn new(source: Box<dyn AddedSource>) -> Self {
+        Self::with_rules(source, ScanRules::default())
+    }
+
+    fn with_rules(source: Box<dyn AddedSource>, rules: ScanRules) -> Self {
         Self {
             catalogue: RwLock::new(Catalogue::default()),
             feed: ChangeFeed::default(),
             source,
+            rules,
         }
     }
 
@@ -492,6 +541,7 @@ impl LibraryIndex {
         root: PathBuf,
         clock: &Arc<dyn Clock>,
         source: Box<dyn AddedSource>,
+        rules: ScanRules,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let callback_tx = tx.clone();
@@ -524,9 +574,9 @@ impl LibraryIndex {
         // soon.
         let mut initial = ScanTree::default();
         let pass = tasks.scan.start("Initial scan");
-        let shared = Arc::new(Shared::new(source));
+        let shared = Arc::new(Shared::with_rules(source, rules));
         let started = Instant::now();
-        let retry_soon = match scan(&root, "", 0, &mut initial) {
+        let retry_soon = match scan(&root, "", 0, rules, &mut initial) {
             Ok(()) => {
                 shared.apply(vec![(String::new(), initial)]);
                 tracing::info!(
@@ -582,6 +632,47 @@ impl LibraryIndex {
     /// the file isn't indexed.
     pub fn neighbours(&self, rel: &str) -> Option<Neighbours> {
         self.shared.read().neighbours(rel)
+    }
+
+    /// Whether `rel` is a sidecar image (a folder cover or a video's still),
+    /// which is not a library file of its own.
+    pub fn is_sidecar(&self, rel: &str) -> bool {
+        self.shared.read().is_sidecar(rel)
+    }
+
+    /// The still image beside the video at `rel`, as last scanned.
+    pub fn still_of(&self, rel: &str) -> Option<Sidecar> {
+        let cat = self.shared.read();
+        cat.files.get(cat.files.id_of(rel)?)?.still.clone()
+    }
+
+    /// The `cover.*` image of the folder at `rel`, as last scanned.
+    pub fn folder_cover(&self, rel: &str) -> Option<Sidecar> {
+        self.shared.read().nodes.get(rel)?.own_cover.clone()
+    }
+
+    /// Every folder with a `cover.*` image, with that image.
+    pub fn folder_covers(&self) -> Vec<(String, Sidecar)> {
+        self.shared
+            .read()
+            .nodes
+            .iter()
+            .filter_map(|(rel, n)| Some((rel.clone(), n.own_cover.clone()?)))
+            .collect()
+    }
+
+    /// Every video still image, with the folder it is in.
+    pub fn video_stills(&self) -> Vec<(String, Sidecar)> {
+        let cat = self.shared.read();
+        let mut stills: Vec<_> = cat
+            .files
+            .iter()
+            .filter_map(|(_, r)| Some((r.parent().to_owned(), r.still.clone()?)))
+            .collect();
+        // Videos that share a stem share the image.
+        stills.sort_by(|a, b| (&a.0, &a.1.name).cmp(&(&b.0, &b.1.name)));
+        stills.dedup();
+        stills
     }
 
     /// One page of a folder's contents.
@@ -746,7 +837,7 @@ fn relative(path: &Path) -> Option<String> {
 fn reconcile(root: &Path, shared: &Shared) -> Outcome {
     let mut next = ScanTree::default();
     let started = Instant::now();
-    match scan(root, "", 0, &mut next) {
+    match scan(root, "", 0, shared.rules, &mut next) {
         Ok(()) => {
             let folders = next.nodes.len();
             shared.apply(vec![(String::new(), next)]);
@@ -799,7 +890,7 @@ fn refresh(root: &Path, shared: &Shared, dirty: HashSet<String>) -> Outcome {
             }
             let path = root.join(&rel);
             let mut replacement = ScanTree::default();
-            match scan(&path, &rel, depth(&rel), &mut replacement) {
+            match scan(&path, &rel, depth(&rel), shared.rules, &mut replacement) {
                 Ok(()) => {
                     // Only a successful ancestor scan can supersede prepared children.
                     replacements.retain(|(path, _)| !within(path, &rel));
@@ -828,8 +919,14 @@ fn refresh(root: &Path, shared: &Shared, dirty: HashSet<String>) -> Outcome {
     }
 }
 
-fn scan(path: &Path, rel: &str, depth: usize, out: &mut ScanTree) -> io::Result<()> {
-    scan_dir(path, rel, depth, out, &mut Vec::new()).map(drop)
+fn scan(
+    path: &Path,
+    rel: &str,
+    depth: usize,
+    rules: ScanRules,
+    out: &mut ScanTree,
+) -> io::Result<()> {
+    scan_dir(path, rel, depth, rules, out, &mut Vec::new()).map(drop)
 }
 
 /// The identity of a directory (device and inode, symlinks followed), to
@@ -855,6 +952,7 @@ fn scan_dir(
     path: &Path,
     rel: &str,
     depth: usize,
+    rules: ScanRules,
     out: &mut ScanTree,
     ancestors: &mut Vec<(u64, u64)>,
 ) -> io::Result<bool> {
@@ -867,7 +965,7 @@ fn scan_dir(
         return Ok(false);
     }
     ancestors.push(id);
-    let walked = walk(path, rel, depth, out, ancestors);
+    let walked = walk(path, rel, depth, rules, out, ancestors);
     ancestors.pop();
     walked.map(|()| true)
 }
@@ -876,6 +974,7 @@ fn walk(
     path: &Path,
     rel: &str,
     depth: usize,
+    rules: ScanRules,
     out: &mut ScanTree,
     ancestors: &mut Vec<(u64, u64)>,
 ) -> io::Result<()> {
@@ -909,7 +1008,7 @@ fn walk(
                 tracing::warn!(path = %path.display(), max = MAX_DEPTH, "folder nested too deep; skipped");
                 continue;
             }
-            match scan_dir(&path, &child, depth + 1, out, ancestors) {
+            match scan_dir(&path, &child, depth + 1, rules, out, ancestors) {
                 Ok(true) => node.children.push(child),
                 Ok(false) => {}
                 // Permanent, and nothing in it could be listed before either.
@@ -927,9 +1026,11 @@ fn walk(
                 size: meta.len(),
                 stamp: Stamp::of(&meta),
                 btime_ns: meta.created().ok().and_then(epoch_ns),
+                still: None,
             });
         }
     }
+    node.cover = sidecar::split(&mut node.files, rules);
     out.nodes.insert(rel.to_owned(), node);
     Ok(())
 }
@@ -940,7 +1041,7 @@ mod tests {
 
     fn shared_from(base: &Path) -> Shared {
         let mut tree = ScanTree::default();
-        scan(base, "", 0, &mut tree).unwrap();
+        scan(base, "", 0, ScanRules::default(), &mut tree).unwrap();
         let shared = Shared::new(Box::new(FirstSeen(Arc::new(crate::clock::SystemClock))));
         shared.apply(vec![(String::new(), tree)]);
         shared
@@ -957,12 +1058,70 @@ mod tests {
         let cat = shared.read();
         assert_eq!(cat.stats(crate::library::PRO).items, 1);
         assert_eq!(
-            cat.dir_entry("pro/studio").unwrap().cover.as_deref(),
+            cat.dir_entry("pro/studio")
+                .unwrap()
+                .cover
+                .as_ref()
+                .map(CardThumb::rel),
             Some("pro/studio/a.mp4")
         );
         assert_eq!(cat.files_in("pro/studio").unwrap().len(), 1);
         let a = cat.files.id_of("pro/studio/a.mp4").unwrap();
         assert!(cat.files.get(a).unwrap().added != 0);
+    }
+
+    #[test]
+    fn sidecars_cover_folders_and_follow_their_videos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        std::fs::create_dir_all(base.join("pro/studio/set")).unwrap();
+        std::fs::write(base.join("pro/studio/a.mp4"), b"a").unwrap();
+        std::fs::write(base.join("pro/studio/set/cover.jpg"), b"c").unwrap();
+        std::fs::write(base.join("pro/studio/set/b.mkv"), b"b").unwrap();
+        std::fs::write(base.join("pro/studio/set/b.png"), b"s").unwrap();
+        let shared = shared_from(base);
+        {
+            let cat = shared.read();
+            assert_eq!(cat.files.len(), 2, "sidecars are not files");
+            assert!(cat.is_sidecar("pro/studio/set/cover.jpg"));
+            assert!(cat.is_sidecar("pro/studio/set/b.png"));
+            assert!(!cat.is_sidecar("pro/studio/set/b.mkv"));
+            assert_eq!(
+                cat.dir_entry("pro/studio/set").unwrap().cover,
+                Some(CardThumb::Folder("pro/studio/set".into()))
+            );
+            // A folder with files of its own uses them before a child's cover.
+            assert_eq!(
+                cat.dir_entry("pro/studio").unwrap().cover,
+                Some(CardThumb::File("pro/studio/a.mp4".into()))
+            );
+            // One without takes its first child's: here, the file.
+            assert_eq!(
+                cat.dir_entry("pro").unwrap().cover,
+                Some(CardThumb::File("pro/studio/a.mp4".into()))
+            );
+        }
+
+        // Replacing the still changes the video.
+        let mut sub = shared.feed.subscribe_holding_ids();
+        std::fs::write(base.join("pro/studio/set/b.png"), b"longer").unwrap();
+        refresh(base, &shared, HashSet::from(["pro/studio/set".to_owned()]));
+        let b = shared.read().files.id_of("pro/studio/set/b.mkv").unwrap();
+        let batch = sub.try_recv().expect("a batch");
+        assert_eq!(*batch.changes, [Change::Changed(b)]);
+
+        // Without its video, a still is a photo again.
+        std::fs::remove_file(base.join("pro/studio/set/b.mkv")).unwrap();
+        refresh(base, &shared, HashSet::from(["pro/studio/set".to_owned()]));
+        assert!(shared.read().files.id_of("pro/studio/set/b.png").is_some());
+
+        // A child's cover image passes up to a folder with no files.
+        std::fs::remove_file(base.join("pro/studio/a.mp4")).unwrap();
+        refresh(base, &shared, HashSet::from(["pro/studio".to_owned()]));
+        assert_eq!(
+            shared.read().dir_entry("pro").unwrap().cover,
+            Some(CardThumb::Folder("pro/studio/set".into()))
+        );
     }
 
     #[test]
@@ -1028,7 +1187,8 @@ mod tests {
                 .dir_entry("pro/studio")
                 .unwrap()
                 .cover
-                .as_deref(),
+                .as_ref()
+                .map(CardThumb::rel),
             Some("pro/studio/new.mp4")
         );
         std::fs::remove_file(base.join("pro/studio/new.mp4")).unwrap();
@@ -1118,6 +1278,7 @@ mod task_tests {
             tmp.path().to_owned(),
             &clock,
             Box::new(FirstSeen(Arc::clone(&clock))),
+            ScanRules::default(),
         )
         .unwrap();
         let tasks = index.tasks();

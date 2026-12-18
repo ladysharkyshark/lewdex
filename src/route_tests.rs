@@ -21,6 +21,7 @@ use crate::security::AllowedHosts;
 mod api;
 mod files;
 mod guards;
+mod sidecars;
 use crate::{
     clock::{Clock, SystemClock},
     meta::worker::{FileList, FsReader, MetadataWorker},
@@ -51,7 +52,15 @@ fn app(files: &[(String, usize)]) -> TestApp {
     }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let meta = Arc::new(MetaStore::new(&cache, Arc::clone(&clock)).unwrap());
-    let lib = Arc::new(Library::with_metadata(media.clone(), &clock, meta.cache()).unwrap());
+    let lib = Arc::new(
+        Library::with_metadata(
+            media.clone(),
+            &clock,
+            meta.cache(),
+            crate::index::ScanRules::default(),
+        )
+        .unwrap(),
+    );
     let listing = Arc::clone(&lib);
     let files: FileList = Arc::new(move || {
         listing
@@ -530,7 +539,8 @@ fn the_initial_scan_uses_remembered_dates_added() {
         added: from_ns(42),
         state: MetaState::Pending,
     });
-    let lib = Library::with_metadata(media, &clock, &cache).unwrap();
+    let lib =
+        Library::with_metadata(media, &clock, &cache, crate::index::ScanRules::default()).unwrap();
     let added = |rel: &str| {
         lib.index()
             .with_files(|t| t.get(t.id_of(rel).unwrap()).unwrap().added)

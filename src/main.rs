@@ -48,6 +48,7 @@ use tower_http::{catch_panic::CatchPanicLayer, services::ServeFile, trace::Trace
 use tracing_subscriber::EnvFilter;
 
 use clock::{Clock, SystemClock};
+use index::ScanRules;
 use library::{AMATEUR, Kind, Library, PRO};
 use meta::{
     api::ApiState,
@@ -91,13 +92,16 @@ async fn main() -> std::io::Result<()> {
     let cache_dir = env_path("CACHE_DIR", "cache");
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
     let embedded = env_bool("EMBEDDED_THUMBS", true);
+    let rules = ScanRules {
+        video_stills: env_bool("SIDECAR_STILLS", true),
+    };
     let stager = if env_bool("REFLINK", true) {
         meta::stage::Stager::new()
     } else {
         meta::stage::Stager::copy_only()
     };
 
-    tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), embedded_thumbs = embedded, "starting PornVault");
+    tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), embedded_thumbs = embedded, sidecar_stills = rules.video_stills, "starting PornVault");
     thumbs::log_tools();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     // The metadata store loads before the library's first scan, so date
@@ -108,7 +112,12 @@ async fn main() -> std::io::Result<()> {
         media_root.join(PRO),
         media_root.join(AMATEUR),
     ]);
-    let lib = Arc::new(Library::with_metadata(media_root, &clock, meta.cache())?);
+    let lib = Arc::new(Library::with_metadata(
+        media_root,
+        &clock,
+        meta.cache(),
+        rules,
+    )?);
     let listing = Arc::clone(&lib);
     let files: FileList = Arc::new(move || {
         listing
@@ -529,6 +538,7 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
         prev,
         next,
         editable: app.policy.editing && matches!(looked_up, Lookup::Ready(..)),
+        sidecar: kind == Kind::Video && app.lib.index().still_of(&rel).is_some(),
         meta: item_meta,
     })
     .into_response()

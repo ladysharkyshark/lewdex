@@ -12,7 +12,7 @@ use crate::{
     clock::Clock,
     index::{
         AddedSource, Change, FileId, FirstSeen, LibraryIndex, MetaState, Page, PageRequest,
-        RecordUpdate, ScannedFile,
+        RecordUpdate, ScanRules, ScannedFile, Sidecar,
     },
     meta::{
         cache::{self, MetaCache},
@@ -85,10 +85,28 @@ pub struct DirEntry {
     pub rel: String,
     /// Media files in this directory, recursively.
     pub count: usize,
-    /// Relative path of a media file to use as the card thumbnail.
-    pub cover: Option<String>,
+    /// What the card shows.
+    pub cover: Option<CardThumb>,
     /// Total size of the media inside, recursively.
     pub total: u64,
+}
+
+/// The picture of a folder card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CardThumb {
+    /// A media file's thumbnail; its path relative to the media root.
+    File(String),
+    /// The `cover.*` image of this folder (relative to the media root).
+    Folder(String),
+}
+
+impl CardThumb {
+    /// The path its `/thumb` URL takes.
+    pub fn rel(&self) -> &str {
+        match self {
+            CardThumb::File(rel) | CardThumb::Folder(rel) => rel,
+        }
+    }
 }
 
 pub struct Stats {
@@ -128,6 +146,14 @@ fn stored_updates(cache: &MetaCache, ids: Vec<(FileId, String)>) -> Vec<RecordUp
         .collect()
 }
 
+/// A regular file's current stamp.
+fn stat(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
+    Stamp::of(&meta)
+}
+
 pub struct Library {
     root: PathBuf,
     index: LibraryIndex,
@@ -142,24 +168,26 @@ impl Library {
         root: PathBuf,
         clock: &Arc<dyn Clock>,
         cache: &Arc<MetaCache>,
+        rules: ScanRules,
     ) -> std::io::Result<Self> {
         let source = StoredAdded {
             cache: Arc::clone(cache),
             fallback: FirstSeen(Arc::clone(clock)),
         };
-        Self::with_added(root, clock, Box::new(source))
+        Self::with_added(root, clock, Box::new(source), rules)
     }
 
     fn with_added(
         root: PathBuf,
         clock: &Arc<dyn Clock>,
         added: Box<dyn AddedSource>,
+        rules: ScanRules,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(root.join(PRO))?;
         std::fs::create_dir_all(root.join(AMATEUR))?;
         let root = root.canonicalize()?;
         tracing::debug!(path = %root.display(), "library initialized");
-        let index = LibraryIndex::start_with(root.clone(), clock, added)?;
+        let index = LibraryIndex::start_with(root.clone(), clock, added, rules)?;
         Ok(Self { root, index })
     }
 
@@ -299,6 +327,9 @@ impl Library {
         }
         let path = self.safe_join(rel)?;
         let kind = Kind::from_path(&path)?;
+        if self.index.is_sidecar(rel.trim_matches('/')) {
+            return None;
+        }
         path.is_file().then_some((path, kind))
     }
 
@@ -313,10 +344,73 @@ impl Library {
         }
         let path = self.safe_join(key)?;
         let kind = Kind::from_path(&path)?;
-        let meta = std::fs::metadata(&path)
-            .ok()
-            .filter(std::fs::Metadata::is_file)?;
-        Some((path, kind, Stamp::of(&meta)?))
+        if self.index.is_sidecar(key) {
+            return None;
+        }
+        Some((path.clone(), kind, stat(&path)?))
+    }
+
+    /// The still image beside the video at `rel` (a same-name image)
+    /// and its current stamp.
+    pub fn video_still(&self, rel: &str) -> Option<(PathBuf, Stamp)> {
+        let key = rel.trim_matches('/');
+        let still = self.index.still_of(key)?;
+        let path = self.safe_join(key)?.with_file_name(&*still.name);
+        let stamp = stat(&path)?;
+        Some((path, stamp))
+    }
+
+    /// The `cover.*` image of the folder at `rel` and its current stamp.
+    pub fn folder_cover(&self, rel: &str) -> Option<(PathBuf, Stamp)> {
+        let key = rel.trim_matches('/');
+        let cover = self.index.folder_cover(key)?;
+        let path = self.safe_join(key)?.join(&*cover.name);
+        let stamp = stat(&path)?;
+        Some((path, stamp))
+    }
+
+    /// Every folder's `cover.*` image as the photo it is, with its path on
+    /// disk; the entry's `rel` is the folder's, which its thumbnail is asked
+    /// for by.
+    pub fn folder_covers(&self) -> Vec<(PathBuf, FileEntry)> {
+        self.pictures(self.index.folder_covers(), |folder, _| folder.to_owned())
+    }
+
+    /// Every sidecar image (folder covers and video stills) as the photo it
+    /// is, with its path on disk: what the thumbnail cache keeps besides
+    /// [`Library::files`].
+    pub fn sidecar_images(&self) -> Vec<(PathBuf, FileEntry)> {
+        let mut all = self.folder_covers();
+        all.extend(self.pictures(self.index.video_stills(), |folder, name| {
+            if folder.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{folder}/{name}")
+            }
+        }));
+        all
+    }
+
+    fn pictures(
+        &self,
+        found: Vec<(String, Sidecar)>,
+        rel: impl Fn(&str, &str) -> String,
+    ) -> Vec<(PathBuf, FileEntry)> {
+        found
+            .into_iter()
+            .filter_map(|(folder, c)| {
+                let path = self.safe_join(&folder)?.join(&*c.name);
+                let entry = FileEntry {
+                    rel: rel(&folder, &c.name),
+                    name: c.name.into(),
+                    title: None,
+                    kind: Kind::Photo,
+                    size: c.stamp.map_or(0, |s| s.size),
+                    stamp: c.stamp,
+                };
+                Some((path, entry))
+            })
+            .collect()
     }
 
     /// One page of a folder's contents; `None` if the folder isn't indexed.

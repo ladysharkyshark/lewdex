@@ -5,7 +5,7 @@ use maud::{DOCTYPE, Html, html};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::index::{self, Direction, FolderPlacement, Order, Page, SortBy};
-use crate::library::{AMATEUR, FileEntry, Kind, PRO, Stats};
+use crate::library::{AMATEUR, CardThumb, FileEntry, Kind, PRO, Stats};
 use crate::meta::{
     derived::PathAttrs,
     model::{CoverInfo, CoverSlot, Field, FileInfo, Metadata, Snapshot, StreamInfo, StreamKind},
@@ -269,7 +269,7 @@ fn item_card(item: &index::Item) -> Html {
     match item {
         index::Item::Dir(d) => card(
             &url("", &d.rel),
-            d.cover.as_deref(),
+            d.cover.as_ref().map(CardThumb::rel),
             &d.name,
             &format!("{} items · {}", d.count, human(d.total)),
             false,
@@ -400,6 +400,8 @@ pub struct Item<'a> {
     /// Whether the editor controls are rendered (otherwise a read-only
     /// summary). Only honoured when the metadata is ready.
     pub editable: bool,
+    /// Whether the video has a sidecar still the editor can offer as its cover.
+    pub sidecar: bool,
 }
 
 /// What the metadata pass knows about the file.
@@ -1001,6 +1003,9 @@ fn cover_slot(i: &Item<'_>, slot: CoverSlot, info: Option<&CoverInfo>) -> Html {
             div.cover-actions {
                 button.btn.secondary.small type="button" id=(id("choose")) { (choose) }
                 button.btn.secondary.small type="button" id=(id("gen")) data-generate=(generate) { (generate_label) }
+                @if slot == CoverSlot::Still && i.sidecar {
+                    button.btn.secondary.small type="button" id=(id("sidecar")) data-generate="sidecar" { "Use sidecar image" }
+                }
                 button.btn.secondary.small type="button" id=(id("remove")) disabled[!has] { "Remove" }
                 button.btn.secondary.small type="button" id=(id("undo")) hidden { "Undo" }
                 input type="file" id=(id("file")) accept=(if slot == CoverSlot::Preview { "image/webp" } else { "image/*" }) hidden aria-label=(format!("{title} file"));
@@ -1093,6 +1098,7 @@ mod tests {
             size: 10,
             prev: Some(&prev),
             next: None,
+            sidecar: false,
             meta: snap.map_or(ItemMeta::Unsupported, |snapshot| ItemMeta::Ready {
                 snapshot,
                 etag: "1\"2<x>-3",
@@ -1219,6 +1225,7 @@ mod tests {
             next: None,
             meta,
             editable: true,
+            sidecar: false,
         })
         .into_string()
     }

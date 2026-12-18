@@ -6,8 +6,8 @@
 //!                                     cover (the still) and preview (the animated one), each
 //!                                     {"action":"keep"} | {"action":"remove"} | {"action":"set","token":"..."}
 //! POST   /api/cover-stage          <- raw image bytes (up to 128 MiB)  -> { token, cover, preview_url }
-//! POST   /api/cover-generate/{still|animated}/{path}                  -> { token, cover, preview_url }
-//!                                     stages a WebP made from the video itself (see below)
+//! POST   /api/cover-generate/{still|animated|sidecar}/{path}          -> { token, cover, preview_url }
+//!                                     stages a WebP made from the video itself, or its sidecar image (see below)
 //! GET    /api/cover-stage/{token}  -> the staged (already transcoded) image
 //! GET    /cover/{path}             -> the stored still (ETag, 304 aware)
 //! GET    /cover-preview/{path}     -> the stored animated preview (ETag, 304 aware)
@@ -22,7 +22,9 @@
 //! for a video, built from the video's own frames (any stored or embedded
 //! cover is ignored): `still`, the middle frame as a WebP, or `animated`, the
 //! animated WebP grid preview. Saving it with `{"action":"set"}` in `cover`
-//! (a still) or `preview` (an animated one) embeds it.
+//! (a still) or `preview` (an animated one) embeds it. `sidecar` stages the
+//! image beside the video (`clip.jpg` for `clip.mp4`, see `SIDECAR_STILLS`),
+//! 404 if it has none.
 //! Videos only; photos get 415.
 //!
 //! Mutating requests need the `X-PornVault-Request: 1` header (see `auth`).
@@ -298,6 +300,8 @@ async fn stage_cover(
 enum Generated {
     Still,
     Animated,
+    /// Not generated: the video's sidecar still, as it is.
+    Sidecar,
 }
 
 async fn stage_generated(
@@ -321,12 +325,28 @@ async fn stage_generated(
     let variant = match which {
         Generated::Still => Variant::Still,
         Generated::Animated => Variant::Animated,
+        Generated::Sidecar => {
+            let lib = Arc::clone(&state.lib);
+            let read = tokio::task::spawn_blocking(move || {
+                let (still, _) = lib.video_still(&rel).ok_or(MetaError::NotFound)?;
+                std::fs::read(still).map_err(|_| MetaError::NotFound)
+            });
+            let bytes = read
+                .await
+                .map_err(|e| MetaError::Io(std::io::Error::other(e)))??;
+            return staged(&state, bytes).await;
+        }
     };
     let bytes = state
         .thumbs
         .generated(&path, variant)
         .await
         .ok_or_else(|| MetaError::Parse("could not generate a thumbnail from this video".into()))?;
+    staged(&state, bytes).await
+}
+
+/// Stages `bytes` as a picture for the editor to save.
+async fn staged(state: &ApiState, bytes: Vec<u8>) -> Result<Json<Staged>, ApiError> {
     let (token, cover) = state.store.stage(bytes).await?;
     Ok(Json(Staged {
         preview_url: format!("/api/cover-stage/{token}"),

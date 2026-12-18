@@ -56,7 +56,10 @@ pub fn run(lib: &Library, thumbs: &Thumbs, meta: &MetaStore) {
         tracing::info!("library is empty (media drive not mounted?); not pruning caches");
         return;
     }
-    let thumbs_swept = thumbs.prune(&files);
+    // Sidecar images aren't library files, but their thumbnails are current.
+    let mut pictures = files.clone();
+    pictures.extend(lib.sidecar_images());
+    let thumbs_swept = thumbs.prune(&pictures);
     let meta_swept = meta.prune(&files);
     tracing::info!(
         files = files.len(),
@@ -164,7 +167,13 @@ mod tests {
         let clock: std::sync::Arc<dyn crate::clock::Clock> =
             std::sync::Arc::new(crate::clock::SystemClock);
         let meta = MetaStore::new(&cache, std::sync::Arc::clone(&clock)).unwrap();
-        let lib = Library::with_metadata(media, &clock, meta.cache()).unwrap();
+        let lib = Library::with_metadata(
+            media,
+            &clock,
+            meta.cache(),
+            crate::index::ScanRules::default(),
+        )
+        .unwrap();
         let thumbs = Thumbs::new(cache.join("thumbs"), true).unwrap();
         Caches {
             _tmp: tmp,

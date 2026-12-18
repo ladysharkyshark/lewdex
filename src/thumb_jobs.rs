@@ -32,7 +32,8 @@ pub struct Source {
 }
 
 /// Resolves `rel` and looks its `variant` up in the cache. `None` if it is
-/// not a media file of the library. Blocking: a few `stat`s.
+/// not a media file of the library, or (for a still) a folder with a
+/// `cover.*` image. Blocking: a few `stat`s.
 pub fn locate(
     lib: &Library,
     meta: &MetaStore,
@@ -41,7 +42,15 @@ pub fn locate(
     variant: Variant,
 ) -> Option<(Source, Lookup)> {
     let key = rel.trim_matches('/');
-    let (path, kind, stamp) = lib.media_entry(key)?;
+    let (path, kind, stamp) = match lib.media_entry(key) {
+        Some(found) => found,
+        // A folder card's picture is the still of its cover image.
+        None if variant == Variant::Still => {
+            let (path, stamp) = lib.folder_cover(key)?;
+            (path, Kind::Photo, stamp)
+        }
+        None => return None,
+    };
     // A picture stored in the file (set through the editor) beats a
     // generated one: the still for the still, the animated preview for the
     // preview. The metadata store says
@@ -55,6 +64,16 @@ pub fn locate(
             },
             _ => false,
         });
+    // Without one, a video's still is the image beside it (`clip.jpg` for
+    // `clip.mp4`), if there is one, made and cached like that photo's.
+    let (path, kind, stamp) = match (kind, variant, has_cover) {
+        (Kind::Video, Variant::Still, false) => lib
+            .video_still(key)
+            .map_or((path, kind, stamp), |(path, stamp)| {
+                (path, Kind::Photo, stamp)
+            }),
+        _ => (path, kind, stamp),
+    };
     let cached = thumbs.lookup(&path, stamp, kind, variant, has_cover);
     let source = Source {
         key: key.to_owned(),
@@ -168,8 +187,10 @@ impl Backfill {
     async fn run(&self, run: &BackfillRun<'_>) {
         let lib = Arc::clone(&self.lib);
         let (stills, previews): (Vec<_>, Vec<_>) = blocking(move || {
+            let covers = lib.folder_covers().into_iter();
             lib.files()
                 .into_iter()
+                .chain(covers)
                 .flat_map(|(_, f)| {
                     let animated =
                         (f.kind == Kind::Video).then(|| (f.rel.clone(), Variant::Animated));
