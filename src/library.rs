@@ -14,7 +14,6 @@ use crate::{
         AddedSource, Change, FileId, FirstSeen, LibraryIndex, MetaState, Page, PageRequest,
         RecordUpdate, ScanRules, ScannedFile, Sidecar,
     },
-    mediaid::worker::MediaIds,
     meta::{
         cache::{self, MetaCache},
         model::Stamp,
@@ -55,18 +54,6 @@ impl Kind {
             Kind::Photo => "Photo",
             Kind::Video => "Video",
         }
-    }
-}
-
-/// A background pass that follows the catalogue's changes (see
-/// [`Library::follow_metadata`], [`Library::follow_media_ids`]).
-pub trait ChangeSink: Send + Sync {
-    fn notify(&self, change: MetaChange);
-}
-
-impl ChangeSink for MetadataWorker {
-    fn notify(&self, change: MetaChange) {
-        MetadataWorker::notify(self, change);
     }
 }
 
@@ -240,48 +227,27 @@ impl Library {
             })?;
 
         // Catalogue → worker.
-        self.feed_changes("index-to-metadata", worker)
-    }
-
-    /// Keeps the background hashing pass in step with the catalogue: files
-    /// added or changed on disk are queued for hashing, removed ones are
-    /// dropped from the ID store. Stops once the library or the worker is
-    /// dropped.
-    pub fn follow_media_ids(self: &Arc<Self>, worker: &Arc<MediaIds>) -> std::io::Result<()> {
-        self.feed_changes("index-to-media-ids", worker)
-    }
-
-    /// Sends every catalogue change `sink` needs to hear about, on a thread
-    /// named `name`, until the library or the sink is dropped.
-    fn feed_changes<S: ChangeSink + 'static>(
-        self: &Arc<Self>,
-        name: &str,
-        sink: &Arc<S>,
-    ) -> std::io::Result<()> {
         let (mut feed, mut known) = self.index.subscribe_with(|t| {
             t.iter()
                 .map(|(id, r)| (id, (Arc::clone(&r.rel), r.stamp)))
                 .collect::<HashMap<_, _>>()
         });
-        let (lib, sink): (Weak<Library>, Weak<S>) = (Arc::downgrade(self), Arc::downgrade(sink));
-        thread::Builder::new().name(name.into()).spawn(move || {
-            while let Some(batch) = feed.blocking_recv() {
-                let (Some(lib), Some(sink)) = (lib.upgrade(), sink.upgrade()) else {
-                    break;
-                };
-                // Removals first: the hashing pass then finds a moved
-                // file's old ID when the new path arrives in the same batch.
-                let (gone, seen): (Vec<_>, Vec<_>) = lib
-                    .changes_for_metadata(&batch.changes, &mut known)
-                    .into_iter()
-                    .partition(|c| matches!(c, MetaChange::Gone { .. }));
-                for change in gone.into_iter().chain(seen) {
-                    sink.notify(change);
+        let (lib, worker): (Weak<Library>, Weak<MetadataWorker>) =
+            (Arc::downgrade(self), Arc::downgrade(worker));
+        thread::Builder::new()
+            .name("index-to-metadata".into())
+            .spawn(move || {
+                while let Some(batch) = feed.blocking_recv() {
+                    let (Some(lib), Some(worker)) = (lib.upgrade(), worker.upgrade()) else {
+                        break;
+                    };
+                    for change in lib.changes_for_metadata(&batch.changes, &mut known) {
+                        worker.notify(change);
+                    }
+                    // The removed ids are forgotten: they may be reused now.
+                    feed.ack(batch.generation);
                 }
-                // The removed ids are forgotten: they may be reused now.
-                feed.ack(batch.generation);
-            }
-        })?;
+            })?;
         Ok(())
     }
 

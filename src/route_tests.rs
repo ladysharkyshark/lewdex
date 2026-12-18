@@ -16,10 +16,6 @@ use tower::ServiceExt;
 use crate::testutil::have_ffmpeg;
 
 use super::{AppState, Library, MetaStore, Policy, Thumbs, router, task_registry, views};
-use crate::mediaid::{
-    store::IdStore,
-    worker::{FsHasher, MediaIds},
-};
 use crate::security::AllowedHosts;
 
 mod access;
@@ -28,9 +24,7 @@ mod files;
 mod guards;
 mod limits;
 mod media;
-mod media_ids;
 mod sidecars;
-mod user_data;
 use crate::{
     clock::{Clock, SystemClock},
     meta::worker::{FileList, FsReader, MetadataWorker},
@@ -40,7 +34,6 @@ use crate::{
 
 struct TestApp {
     _dir: tempfile::TempDir,
-    _state: statedir::StateDir,
     media: PathBuf,
     state: AppState,
     registry: Arc<TaskRegistry>,
@@ -84,36 +77,17 @@ fn app(files: &[(String, usize)]) -> TestApp {
             .collect()
     });
     let metadata = Arc::new(
-        MetadataWorker::start(
-            Arc::clone(meta.cache()),
-            Arc::new(FsReader),
-            Arc::clone(&files),
-        )
-        .unwrap(),
+        MetadataWorker::start(Arc::clone(meta.cache()), Arc::new(FsReader), files).unwrap(),
     );
     lib.follow_metadata(&metadata).unwrap();
-    let media_ids = Arc::new(
-        MediaIds::start(
-            Arc::new(IdStore::open(&cache).unwrap()),
-            Arc::new(FsHasher),
-            files,
-            Arc::clone(&clock),
-        )
-        .unwrap(),
-    );
-    lib.follow_media_ids(&media_ids).unwrap();
-    let state_dir = statedir::StateDir::open(dir.path().join("state")).unwrap();
-    let user_data = super::open_user_data(&state_dir, 2).unwrap();
     let thumbs = Arc::new(Thumbs::new(cache.join("thumbs"), false).unwrap());
+    let state_dir = statedir::StateDir::open(dir.path().join("state")).unwrap();
     let state = AppState {
         backfill: crate::thumb_jobs::backfill(Arc::clone(&clock), &lib, &meta, &thumbs),
         lib,
         thumbs,
         meta,
         metadata,
-        media_ids,
-        user_data,
-        clock: Arc::clone(&clock),
         policy: Policy { editing: false },
         hosts: AllowedHosts::parse("vault.example"),
         auth: vaultauth::Auth::open(
@@ -128,7 +102,7 @@ fn app(files: &[(String, usize)]) -> TestApp {
         )),
         // As a fresh install: new sections are for admins only.
         sections: crate::sections::Sections::open(
-            state_dir.clone(),
+            state_dir,
             crate::sections::Visibility::Admins,
             &[crate::library::PRO, crate::library::AMATEUR],
         )
@@ -138,7 +112,6 @@ fn app(files: &[(String, usize)]) -> TestApp {
     search.follow(&state.lib).unwrap();
     let registry = Arc::new(task_registry(&state, &search));
     TestApp {
-        _state: state_dir,
         _dir: dir,
         media,
         state,
