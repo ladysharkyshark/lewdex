@@ -16,6 +16,10 @@ use tower::ServiceExt;
 use crate::testutil::have_ffmpeg;
 
 use super::{AppState, Library, MetaStore, Policy, Thumbs, router, task_registry, views};
+use crate::mediaid::{
+    store::IdStore,
+    worker::{FsHasher, MediaIds},
+};
 use crate::security::AllowedHosts;
 
 mod access;
@@ -24,6 +28,7 @@ mod files;
 mod guards;
 mod limits;
 mod media;
+mod media_ids;
 mod sidecars;
 use crate::{
     clock::{Clock, SystemClock},
@@ -77,9 +82,24 @@ fn app(files: &[(String, usize)]) -> TestApp {
             .collect()
     });
     let metadata = Arc::new(
-        MetadataWorker::start(Arc::clone(meta.cache()), Arc::new(FsReader), files).unwrap(),
+        MetadataWorker::start(
+            Arc::clone(meta.cache()),
+            Arc::new(FsReader),
+            Arc::clone(&files),
+        )
+        .unwrap(),
     );
     lib.follow_metadata(&metadata).unwrap();
+    let media_ids = Arc::new(
+        MediaIds::start(
+            Arc::new(IdStore::open(&cache).unwrap()),
+            Arc::new(FsHasher),
+            files,
+            Arc::clone(&clock),
+        )
+        .unwrap(),
+    );
+    lib.follow_media_ids(&media_ids).unwrap();
     let thumbs = Arc::new(Thumbs::new(cache.join("thumbs"), false).unwrap());
     let state_dir = statedir::StateDir::open(dir.path().join("state")).unwrap();
     let state = AppState {
@@ -88,6 +108,7 @@ fn app(files: &[(String, usize)]) -> TestApp {
         thumbs,
         meta,
         metadata,
+        media_ids,
         policy: Policy { editing: false },
         hosts: AllowedHosts::parse("vault.example"),
         auth: vaultauth::Auth::open(

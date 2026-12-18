@@ -266,6 +266,14 @@ error). Pages never read files for metadata: until the pass reaches a new or cha
 file, its page says "metadata pending". Date added is the file's birth time (else its
 mtime) when the library first sees it, and edits keep it.
 
+Every file also gets a content ID: XXH3-128 of its media payload (MP4/MOV `mdat`,
+MKV/WebM Cluster contents, JPEG scan data, PNG `IDAT`/`fdAT`; the whole file for
+other formats), so tag edits, renames and moves keep it while a re-encode or remux
+gets a new one. Per-user data is keyed by it. A background pass ("Content IDs" in the
+status panel) hashes every file once and keeps the results in `<CACHE_DIR>/ids.bin`;
+after that only new or changed files are read, and a moved file (same mtime and size)
+keeps its ID without being read again.
+
 ## Notes
 
 - Thumbnails: photos via the `image` crate (EXIF rotation honoured). Videos use,
