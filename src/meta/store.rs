@@ -95,14 +95,14 @@ impl MetaStore {
                 }
             }
         }
-        Ok(Self {
+        Self {
             cache: Arc::new(MetaCache::open(cache_dir.join(cache::FILE_NAME), clock)?),
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             stager: Stager::new(),
             staged_dir,
             temp_dir: cache_dir.join("tmp"),
         }
-        .with_temp_dir(cache_dir.join("tmp"))?)
+        .with_temp_dir(cache_dir.join("tmp"))
     }
 
     /// Sets the folder edits write their working copies to (created if
