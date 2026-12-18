@@ -302,8 +302,9 @@ impl Library {
         path.is_file().then_some((path, kind))
     }
 
-    /// [`Library::media_file`] plus the file's stamp, from the catalogue when
-    /// it knows the file (no filesystem access), else from a `stat`.
+    /// [`Library::media_file`] plus the file's current stamp. Always from a
+    /// `stat`: the catalogue's stamp lags an edit until the watcher reports
+    /// it, and a lagging stamp names thumbnails that were carried over.
     pub fn media_entry(&self, rel: &str) -> Option<(PathBuf, Kind, Stamp)> {
         let key = rel.trim_matches('/');
         let first = key.split('/').next()?;
@@ -312,12 +313,6 @@ impl Library {
         }
         let path = self.safe_join(key)?;
         let kind = Kind::from_path(&path)?;
-        let known = self
-            .index
-            .with_files(|t| t.id_of(key).and_then(|id| t.get(id)).and_then(|r| r.stamp));
-        if let Some(stamp) = known {
-            return Some((path, kind, stamp));
-        }
         let meta = std::fs::metadata(&path)
             .ok()
             .filter(std::fs::Metadata::is_file)?;
