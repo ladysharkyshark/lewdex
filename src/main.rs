@@ -169,12 +169,20 @@ async fn main() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Sends every panic, on any thread, through tracing (with a backtrace when
-/// `RUST_BACKTRACE` asks for one) instead of raw stderr. What a panic does
-/// is unchanged: a task's panic is still caught by tokio, a thread's still
-/// ends the thread.
+/// Also sends every panic, on any thread, through tracing. The hook that was
+/// installed before still runs after it, so stderr output and backtraces are
+/// as before, and what a panic does is unchanged: a task's panic is still
+/// caught by tokio, a thread's still ends the thread.
 fn log_panics() {
-    std::panic::set_hook(Box::new(|info| {
+    std::panic::set_hook(logging_then(std::panic::take_hook()));
+}
+
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+/// A hook that logs the panic through tracing, then runs `previous`, so the
+/// default message on stderr and RUST_BACKTRACE output are unchanged.
+fn logging_then(previous: PanicHook) -> PanicHook {
+    Box::new(move |info| {
         let thread = std::thread::current();
         let payload = info.payload();
         let message = payload
@@ -186,17 +194,13 @@ fn log_panics() {
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_default();
-        let backtrace = std::backtrace::Backtrace::capture();
-        let backtrace = match backtrace.status() {
-            std::backtrace::BacktraceStatus::Captured => format!("\n{backtrace}"),
-            _ => String::new(),
-        };
         tracing::error!(
             thread = thread.name().unwrap_or("unnamed"),
             location,
-            "panicked: {message}{backtrace}"
+            "panicked: {message}"
         );
-    }));
+        previous(info);
+    })
 }
 
 /// Every route, with the security layers.
@@ -732,4 +736,57 @@ async fn make_thumbnail(app: &AppState, src: Source) -> Option<PathBuf> {
             thumbs::no_cover(),
         )
         .await
+}
+
+#[cfg(test)]
+mod panic_hook_tests {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_panic_hook_logs_then_runs_the_previous_hook() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record = Arc::clone(&seen);
+        let previous = std::panic::take_hook();
+        // Stands in for the default hook, and still calls it, so panics in
+        // other tests keep their usual output while this one is installed.
+        std::panic::set_hook(super::logging_then(Box::new(move |info| {
+            if let Some(message) = info.payload().downcast_ref::<&str>() {
+                record.lock().unwrap().push((*message).to_owned());
+            }
+            previous(info);
+        })));
+
+        let log = Buffer::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let caught = tracing::subscriber::with_default(subscriber, || {
+            std::panic::catch_unwind(|| panic!("hook chain probe"))
+        });
+
+        assert!(caught.is_err(), "the panic still unwinds as before");
+        assert!(
+            seen.lock().unwrap().iter().any(|m| m == "hook chain probe"),
+            "the previous hook ran"
+        );
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("ERROR"), "{log}");
+        assert!(log.contains("panicked: hook chain probe"), "{log}");
+        assert!(log.contains("main.rs"), "the location is logged: {log}");
+    }
 }
