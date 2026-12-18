@@ -22,6 +22,7 @@ mod access;
 mod api;
 mod files;
 mod guards;
+mod limits;
 mod sidecars;
 use crate::{
     clock::{Clock, SystemClock},
@@ -93,6 +94,10 @@ fn app(files: &[(String, usize)]) -> TestApp {
             Arc::new(views::page),
         )
         .unwrap(),
+        limiter: Arc::new(crate::limits::Limiter::new(
+            crate::limits::Config::default(),
+            Arc::new(crate::clock::TokioTicker::new()),
+        )),
     };
     let search = Arc::new(SearchService::new(clock));
     search.follow(&state.lib).unwrap();

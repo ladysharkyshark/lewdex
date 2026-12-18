@@ -386,6 +386,46 @@ pub struct FileInfo {
     pub extra: BTreeMap<String, String>,
 }
 
+impl FileInfo {
+    /// Average bits a second: the container's overall rate, else size over
+    /// duration. `None` when neither is known (or makes sense).
+    pub fn average_bit_rate(&self) -> Option<u64> {
+        self.bit_rate.filter(|b| *b > 0).or_else(|| {
+            let secs = self.duration_secs.filter(|d| d.is_finite() && *d > 0.0)?;
+            let rate = (self.size as f64 * 8.0 / secs).round();
+            (rate >= 1.0 && rate < u64::MAX as f64).then_some(rate as u64)
+        })
+    }
+}
+
+#[cfg(test)]
+mod bit_rate_tests {
+    use super::FileInfo;
+
+    #[test]
+    fn the_average_bit_rate_prefers_the_container_then_derives_it() {
+        let info = |bit_rate, size, duration_secs| FileInfo {
+            bit_rate,
+            size,
+            duration_secs,
+            ..FileInfo::default()
+        };
+        assert_eq!(
+            info(Some(5_000), 1_000, Some(1.0)).average_bit_rate(),
+            Some(5_000)
+        );
+        assert_eq!(info(None, 1_000, Some(2.0)).average_bit_rate(), Some(4_000));
+        assert_eq!(
+            info(Some(0), 1_000, Some(2.0)).average_bit_rate(),
+            Some(4_000)
+        );
+        assert_eq!(info(None, 1_000, None).average_bit_rate(), None);
+        assert_eq!(info(None, 1_000, Some(0.0)).average_bit_rate(), None);
+        assert_eq!(info(None, 1_000, Some(f64::NAN)).average_bit_rate(), None);
+        assert_eq!(info(None, 0, Some(10.0)).average_bit_rate(), None);
+    }
+}
+
 // ------------------------------------------------------------------ snapshot
 
 /// `(mtime, size)` of the file a snapshot was made from.
