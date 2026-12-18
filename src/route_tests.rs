@@ -705,14 +705,14 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         headers[header::CACHE_CONTROL],
-        "max-age=0, stale-while-revalidate=604800"
+        "private, max-age=0, stale-while-revalidate=604800"
     );
     let etag = headers[header::ETAG].clone();
     let (status, headers, body) = get_if(&app, preview, Some(&etag)).await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert_eq!(
         headers[header::CACHE_CONTROL],
-        "max-age=0, stale-while-revalidate=604800"
+        "private, max-age=0, stale-while-revalidate=604800"
     );
     assert!(body.is_empty());
 
@@ -761,7 +761,7 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         headers[header::CACHE_CONTROL],
-        "max-age=0, stale-while-revalidate=604800"
+        "private, max-age=0, stale-while-revalidate=604800"
     );
     assert_eq!(body, embedded);
     // Carried over, it is the same file: a browser holding it keeps it.
@@ -773,7 +773,7 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         headers[header::CACHE_CONTROL],
-        "max-age=0, stale-while-revalidate=604800"
+        "private, max-age=0, stale-while-revalidate=604800"
     );
 }
 
@@ -921,4 +921,15 @@ async fn the_status_panel_generates_every_thumbnail_up_front() {
                 == Some("0 made, 2 already there, 1 failed")
     })
     .await;
+}
+
+#[tokio::test]
+async fn media_files_may_not_be_stored_by_shared_caches() {
+    let app = app(&[("pro/S/a.mp4".to_owned(), 16)]);
+    for uri in ["/file/pro/S/a.mp4", "/download/pro/S/a.mp4"] {
+        let (status, headers, body) = get_bytes(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(headers[header::CACHE_CONTROL], "private", "{uri}");
+        assert_eq!(body.len(), 16, "{uri}");
+    }
 }

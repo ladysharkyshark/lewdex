@@ -548,6 +548,12 @@ async fn view(State(app): State<AppState>, Path(rel): Path<String>) -> Response 
 // ---------------------------------------------------------------- files
 
 /// Serves one file with Range / conditional-request support (seekable video).
+/// `Cache-Control` for media files. Browsers still cache them; `private`
+/// only forbids shared caches (a proxy or CDN in front of the server) from
+/// storing them, so a response one visitor was allowed to see is never
+/// handed to another who isn't, once access depends on who is asking.
+const PRIVATE: HeaderValue = HeaderValue::from_static("private");
+
 async fn serve_path(path: &FsPath, req: Request) -> Response {
     match ServeFile::new(path).oneshot(req).await {
         Ok(resp) => {
@@ -567,7 +573,9 @@ async fn file(State(app): State<AppState>, Path(rel): Path<String>, req: Request
         tracing::debug!(path = %rel, "requested media file unavailable");
         return not_found();
     };
-    serve_path(&path, req).await
+    let mut resp = serve_path(&path, req).await;
+    resp.headers_mut().insert(header::CACHE_CONTROL, PRIVATE);
+    resp
 }
 
 async fn download(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
@@ -578,6 +586,7 @@ async fn download(State(app): State<AppState>, Path(rel): Path<String>, req: Req
         return not_found();
     };
     let mut resp = serve_path(&path, req).await;
+    resp.headers_mut().insert(header::CACHE_CONTROL, PRIVATE);
     if let Some(name) = path.file_name().and_then(|n| n.to_str())
         && let Some(value) = attachment(name)
     {
@@ -672,11 +681,12 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
     // browser must ask each time: `ServeFile` tags the cached thumbnail by its
     // size and mtime and answers 304 while it is the one the browser holds.
     // A new thumbnail is a new file (a carried-over one is the same file), so
-    // its tag changes exactly when the picture may have.
+    // its tag changes exactly when the picture may have. `private`: see
+    // [`PRIVATE`].
     let mut resp = serve_path(&cached, req).await;
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("max-age=0, stale-while-revalidate=604800"),
+        HeaderValue::from_static("private, max-age=0, stale-while-revalidate=604800"),
     );
     resp
 }
