@@ -80,6 +80,7 @@ fn app(files: &[(String, usize)]) -> TestApp {
     );
     lib.follow_metadata(&metadata).unwrap();
     let thumbs = Arc::new(Thumbs::new(cache.join("thumbs"), false).unwrap());
+    let state_dir = statedir::StateDir::open(dir.path().join("state")).unwrap();
     let state = AppState {
         backfill: crate::thumb_jobs::backfill(Arc::clone(&clock), &lib, &meta, &thumbs),
         lib,
@@ -89,9 +90,16 @@ fn app(files: &[(String, usize)]) -> TestApp {
         policy: Policy { editing: false },
         hosts: AllowedHosts::parse("vault.example"),
         auth: vaultauth::Auth::open(
-            &statedir::StateDir::open(dir.path().join("state")).unwrap(),
+            &state_dir,
             vaultauth::Config::default(),
             Arc::new(views::page),
+        )
+        .unwrap(),
+        // As a fresh install: new sections are for admins only.
+        sections: crate::sections::Sections::open(
+            state_dir,
+            crate::sections::Visibility::Admins,
+            &[crate::library::PRO, crate::library::AMATEUR],
         )
         .unwrap(),
     };

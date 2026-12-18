@@ -32,6 +32,8 @@ impl DocId for FileId {
 #[derive(Clone, Debug)]
 pub struct SearchDoc<'a> {
     pub kind: Kind,
+    /// The top-level section (`pro`, `amateur`): who may see the file.
+    pub section: &'a str,
     /// The file name with its extension, as on disk.
     pub filename: &'a str,
     pub title: Option<&'a str>,

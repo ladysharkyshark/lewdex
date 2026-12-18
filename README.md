@@ -41,6 +41,7 @@ cargo run --release
 | `GUEST_PASS_DEFAULT` | `14d`    | Lifetime pre-filled when an admin makes a guest pass |
 | `GUEST_PASS_MIN` / `GUEST_PASS_MAX` | `1h` / `90d` | Bounds on a guest pass's lifetime; anything outside is brought within |
 | `MEDIA_LINK_TTL` | `7d`         | How long a signed media link (the "Share link" button) works |
+| `NEW_SECTION_VISIBILITY` | `admins` | Who may see a section the first time the server sees it: `guests`, `users` or `admins` |
 | `REFLINK`    | `1`              | Try a reflink (instant copy-on-write clone) when staging an edit; `0`/`false`/`no`/`off` always copies |
 | `SIDECAR_STILLS` | `1`          | Treat an image with a video's file name (`clip.jpg` beside `clip.mp4`) as that video's still, hidden from the library; `0`/`false`/`no`/`off` lists it as a photo |
 
@@ -101,6 +102,15 @@ and manage accounts; **users** browse and watch.
   button, plus "Log out everywhere" and a password change (which logs out the
   other sessions).
 
+**Sections.** Each top-level section (`pro`, `amateur`) is visible to
+`guests` (guest passes and accounts), `users` (accounts) or `admins`, set at
+`/admin/sections` and kept in `STATE_DIR/sections.json`. A section the server
+sees for the first time gets `NEW_SECTION_VISIBILITY` (default `admins`), so on
+a fresh install, or after upgrading, only admins see anything until a section
+is opened up. Anything in a section someone may not see answers 404, never 403,
+and is left out of every listing: the home page, the header, search results,
+facet counts and the performer list.
+
 Passwords are hashed with Argon2id (`password-auth`). Failed logins are
 slowed down per account and per client address (no delay for the first
 three, then 1 s, doubling, up to 15 minutes; never a lockout), and an
@@ -130,6 +140,7 @@ random ID only.
 | `/setup/<token>`           | One-time link: choose a password (or create the first admin) |
 | `/account`                 | Your sessions and password                                |
 | `/admin/users`             | Accounts (admins only; 404 for everyone else)             |
+| `/admin/sections`          | Who may see each section (admins only)                    |
 
 ## Background tasks
 

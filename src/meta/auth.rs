@@ -18,22 +18,37 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
 };
+use std::sync::Arc;
+
 use vaultauth::{Identity, MediaLinks, UserId, Users};
 
-use crate::views::{self, Viewer};
+use crate::{
+    sections::{self, Sections},
+    views::{self, Viewer},
+};
 
 /// The identity of a request, and what it may do.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct Principal(Identity);
+#[derive(Clone, Debug)]
+pub struct Principal(Identity, Arc<Sections>);
 
 impl Principal {
-    pub fn new(identity: Identity) -> Principal {
-        Principal(identity)
+    pub fn new(identity: Identity, sections: Arc<Sections>) -> Principal {
+        Principal(identity, sections)
+    }
+
+    pub fn identity(&self) -> &Identity {
+        &self.0
     }
 
     /// May this principal see `rel` (a library path) and its metadata?
-    pub fn can_view(&self, _rel: &str) -> bool {
-        !self.0.is_stranger()
+    /// Decided by the visibility of its section (first segment).
+    pub fn can_view(&self, rel: &str) -> bool {
+        sections::section_of(rel).is_some_and(|s| self.1.get(s).admits(&self.0))
+    }
+
+    /// The sections this principal may see, or `None` for all of them.
+    pub fn visible_sections(&self) -> Option<Vec<String>> {
+        self.1.visible_to(&self.0)
     }
 
     /// May this principal modify metadata for `rel`? Admins, while editing
@@ -89,6 +104,7 @@ pub struct Guard {
     /// For the name in the page header, and whether a signed link's user
     /// still exists and what they may see.
     pub users: Users,
+    pub sections: Arc<Sections>,
     /// Checks signed media links.
     pub links: MediaLinks,
 }
@@ -97,7 +113,7 @@ pub struct Guard {
 fn auth_form(path: &str) -> bool {
     matches!(
         path,
-        "/login" | "/logout" | "/account" | "/admin/users" | "/admin/passes"
+        "/login" | "/logout" | "/account" | "/admin/users" | "/admin/sections" | "/admin/passes"
     ) || ["/setup/", "/account/", "/admin/users/", "/admin/passes/"]
         .iter()
         .any(|p| path.starts_with(p))
@@ -151,7 +167,7 @@ fn signed_media(g: &Guard, req: &Request) -> Option<Identity> {
         admin: account.is_admin(),
         id: user,
     };
-    Principal::new(minter.clone())
+    Principal::new(minter.clone(), Arc::clone(&g.sections))
         .can_view(rel.trim_matches('/'))
         .then_some(minter)
 }
@@ -164,6 +180,48 @@ fn login_redirect(uri: &Uri) -> Response {
     }
     let next: String = form_urlencoded::byte_serialize(back.as_bytes()).collect();
     Redirect::to(&format!("/login?next={next}")).into_response()
+}
+
+/// Routes whose path after a prefix is a library path.
+const PATH_ROUTES: [&str; 9] = [
+    "/view/",
+    "/share/",
+    "/file/",
+    "/download/",
+    "/thumb/",
+    "/preview/",
+    "/cover/",
+    "/cover-preview/",
+    "/api/meta/",
+];
+
+/// The library path a request is about, still percent-encoded: the rest of
+/// a [`PATH_ROUTES`] path, the path after a variant segment for
+/// `/api/cover-generate/<variant>/`, or the browse path itself
+/// (`/pro/...`). Other routes (`/`, `/search`, `/api/status`, ...) have
+/// none, and filter what they list themselves.
+fn library_path(path: &str) -> Option<&str> {
+    if let Some(rest) = PATH_ROUTES.iter().find_map(|p| path.strip_prefix(p)) {
+        return Some(rest);
+    }
+    if let Some(rest) = path.strip_prefix("/api/cover-generate/") {
+        return Some(rest.split_once('/').map_or("", |(_, rel)| rel));
+    }
+    let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
+    matches!(first, crate::library::PRO | crate::library::AMATEUR).then_some(path)
+}
+
+/// Whether `identity` may see the section of `rel` (percent-encoded). A
+/// path whose section can't be decoded or named is refused: the route
+/// would find nothing there anyway.
+fn section_visible(sections: &Sections, identity: &Identity, rel: &str) -> bool {
+    let Some(first) = rel.split('/').find(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(decoded) = percent_encoding::percent_decode_str(first).decode_utf8() else {
+        return false;
+    };
+    sections::section_of(&decoded).is_some_and(|s| sections.get(s).admits(identity))
 }
 
 /// Middleware for the whole router.
@@ -192,12 +250,9 @@ pub async fn guard(State(g): State<Guard>, mut req: Request, next: Next) -> Resp
         // The request is answered for the link's user, so the handlers'
         // visibility checks are theirs; the `Identity` extension stays
         // `Stranger`, so anything that limits strangers still does.
-        req.extensions_mut().insert(Principal::new(minter));
+        req.extensions_mut()
+            .insert(Principal::new(minter, Arc::clone(&g.sections)));
         return views::VIEWER.scope(Viewer::default(), next.run(req)).await;
-    }
-    if path.starts_with(DOWNLOAD) && !identity.is_user() && !identity.is_stranger() {
-        // Guests browse and stream; downloading is for accounts.
-        return (StatusCode::FORBIDDEN, "downloads need an account").into_response();
     }
     if identity.is_stranger() && !stranger_may(&req) {
         // Pages send the browser to log in; the API and writes just refuse.
@@ -207,6 +262,17 @@ pub async fn guard(State(g): State<Guard>, mut req: Request, next: Next) -> Resp
             login_redirect(req.uri())
         };
     }
+    if let Some(rel) = library_path(&path)
+        && !section_visible(&g.sections, &identity, rel)
+    {
+        tracing::debug!(path = %path, "hidden section");
+        return (StatusCode::NOT_FOUND, views::not_found()).into_response();
+    }
+    // After the section check, so a hidden file is a 404 here too.
+    if path.starts_with(DOWNLOAD) && !identity.is_user() && !identity.is_stranger() {
+        // Guests browse and stream; downloading is for accounts.
+        return (StatusCode::FORBIDDEN, "downloads need an account").into_response();
+    }
     let viewer = Viewer {
         user: identity.is_user(),
         name: identity
@@ -215,8 +281,10 @@ pub async fn guard(State(g): State<Guard>, mut req: Request, next: Next) -> Resp
             .map(|a| a.username),
         admin: identity.is_admin(),
         guest: matches!(identity, Identity::Guest { .. }),
+        sections: g.sections.visible_to(&identity),
     };
-    req.extensions_mut().insert(Principal::new(identity));
+    req.extensions_mut()
+        .insert(Principal::new(identity, Arc::clone(&g.sections)));
     views::VIEWER.scope(viewer, next.run(req)).await
 }
 
@@ -283,24 +351,58 @@ mod tests {
         }
     }
 
+    fn sections(pro: sections::Visibility) -> (tempfile::TempDir, Arc<Sections>) {
+        let tmp = crate::testutil::scratch();
+        let dir = statedir::StateDir::open(tmp.path()).unwrap();
+        let s = Sections::open(dir, sections::Visibility::Users, &["pro", "amateur"]).unwrap();
+        s.set("pro", pro).unwrap();
+        (tmp, s)
+    }
+
     #[test]
     fn only_admins_edit_and_manage_tasks() {
+        let (_tmp, s) = sections(sections::Visibility::Users);
         let on = Policy { editing: true };
         let off = Policy { editing: false };
-        let admin = Principal::new(Identity::User {
-            id: "0".repeat(32).parse().unwrap(),
-            admin: true,
-        });
-        let user = Principal::new(Identity::User {
-            id: "1".repeat(32).parse().unwrap(),
-            admin: false,
-        });
-        let stranger = Principal::default();
+        let admin = Principal::new(crate::testutil::member(true), Arc::clone(&s));
+        let user = Principal::new(crate::testutil::member(false), Arc::clone(&s));
+        let stranger = Principal::new(Identity::Stranger, s);
         assert!(admin.can_edit(&on, "pro/x.mp4") && admin.can_manage_tasks());
         assert!(!admin.can_edit(&off, "pro/x.mp4"));
         assert!(!user.can_edit(&on, "pro/x.mp4") && !user.can_manage_tasks());
         assert!(user.can_view("pro/x.mp4"));
         assert!(!stranger.can_view("pro/x.mp4") && !stranger.can_manage_tasks());
+    }
+
+    #[test]
+    fn hidden_sections_are_hidden_from_paths_however_spelled() {
+        let (_tmp, s) = sections(sections::Visibility::Admins);
+        let user = crate::testutil::member(false);
+        let admin = crate::testutil::member(true);
+        for rel in [
+            "pro/S/a.mp4",
+            "pr%6f/S/a.mp4",
+            "%70ro/x",
+            "//pro/x",
+            "pro",
+            "",
+            "..%2fpro",
+            "%2e%2e/pro/x",
+            "%ff/x",
+        ] {
+            assert!(!section_visible(&s, &user, rel), "{rel}");
+        }
+        assert!(section_visible(&s, &user, "amateur/P/b.jpg"));
+        assert!(section_visible(&s, &admin, "pr%6f/S/a.mp4"));
+        assert_eq!(library_path("/pro/S"), Some("/pro/S"));
+        assert_eq!(library_path("/file/pro/S/a.mp4"), Some("pro/S/a.mp4"));
+        assert_eq!(
+            library_path("/api/cover-generate/still/pro/a.mp4"),
+            Some("pro/a.mp4")
+        );
+        assert_eq!(library_path("/search"), None);
+        assert_eq!(library_path("/"), None);
+        assert_eq!(library_path("/api/status"), None);
     }
 
     #[test]

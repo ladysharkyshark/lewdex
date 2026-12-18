@@ -5,15 +5,25 @@
 use axum::http::Method;
 use vaultauth::{Identity, Role, UserId};
 
+use crate::sections::Visibility;
+
 use super::*;
 use crate::{meta::auth::CSRF_HEADER, testutil::member};
 
 fn library() -> TestApp {
-    app(&[
+    open_to_guests(app(&[
         ("pro/S/a.mp4".to_owned(), 3),
         ("pro/S/other.mp4".to_owned(), 3),
         ("amateur/P/b.jpg".to_owned(), 3),
-    ])
+    ]))
+}
+
+/// Fresh state shows sections to admins only; these tests open both.
+fn open_to_guests(app: TestApp) -> TestApp {
+    for s in [crate::library::PRO, crate::library::AMATEUR] {
+        app.state.sections.set(s, Visibility::Guests).unwrap();
+    }
+    app
 }
 
 /// Sends a request with `cookie` and no assumed identity: the cookie
@@ -314,7 +324,10 @@ async fn removing_the_user_ends_their_links() {
 
 #[tokio::test]
 async fn a_link_with_query_characters_in_the_path_works() {
-    let (mut app, _) = as_new_user(app(&[("pro/S/a #1 & b?.mp4".to_owned(), 3)]));
+    let (mut app, _) = as_new_user(open_to_guests(app(&[(
+        "pro/S/a #1 & b?.mp4".to_owned(),
+        3,
+    )])));
     let link = share(&app, "pro/S/a #1 & b?.mp4").await;
     assert!(
         link.starts_with("/file/pro/S/a%20%231%20%26%20b%3F.mp4?exp="),
@@ -331,4 +344,68 @@ async fn the_share_page_is_not_cached() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(get(&app, "/static/share.js").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_link_never_shows_more_than_its_user_can_see() {
+    let (mut app, _) = as_new_user(library());
+    let link = share(&app, "pro/S/a.mp4").await;
+    let thumb = link.replacen("/file/", "/thumb/", 1);
+    app.identity = Some(Identity::Stranger);
+    assert_eq!(get_bytes(&app, &link).await.0, StatusCode::OK);
+    // Hidden from users: the user who shared it can't see it now, so
+    // neither can the link's holder.
+    app.state
+        .sections
+        .set(crate::library::PRO, Visibility::Admins)
+        .unwrap();
+    for uri in [&link, &thumb] {
+        let (status, _, _) = get_bytes(&app, uri).await;
+        assert!(
+            matches!(status, StatusCode::SEE_OTHER | StatusCode::NOT_FOUND),
+            "{uri}: {status}"
+        );
+    }
+    // Users can't share what they can't see either.
+    app.identity = Some(Identity::User {
+        id: app.state.auth.users().by_name("friend").unwrap().id,
+        admin: false,
+    });
+    assert_eq!(
+        get(&app, "/share/pro/S/a.mp4").await.0,
+        StatusCode::NOT_FOUND
+    );
+    // Opening it to users again revives the link.
+    app.state
+        .sections
+        .set(crate::library::PRO, Visibility::Users)
+        .unwrap();
+    app.identity = Some(Identity::Stranger);
+    assert_eq!(get_bytes(&app, &link).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn guests_only_see_sections_open_to_guests() {
+    let mut app = library();
+    app.state
+        .sections
+        .set(crate::library::PRO, Visibility::Users)
+        .unwrap();
+    app.identity = None;
+    let guest = guest_cookie(&app).await;
+    for uri in [
+        "/pro/S",
+        "/view/pro/S/a.mp4",
+        "/file/pro/S/a.mp4",
+        "/download/pro/S/a.mp4",
+    ] {
+        let status = with_cookie(&app, Method::GET, uri, Some(&guest))
+            .await
+            .status();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+    let status = with_cookie(&app, Method::GET, "/amateur/P", Some(&guest))
+        .await
+        .status();
+    assert_eq!(status, StatusCode::OK);
 }
