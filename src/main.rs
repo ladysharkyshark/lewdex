@@ -8,6 +8,7 @@ mod library;
 mod meta;
 mod search;
 mod security;
+mod server;
 mod tasks;
 #[cfg_attr(
     not(test),
@@ -148,6 +149,7 @@ async fn main() -> std::io::Result<()> {
     tracing::info!(editing = state.policy.editing, "metadata editing");
     views::enable_status_panel(meta::auth::Principal::Anonymous.can_manage_tasks(&state.policy));
     tokio::spawn(prune_caches(state.clone()));
+    let meta_for_shutdown = Arc::clone(&state.meta);
     let app = router(state, registry, search);
 
     let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
@@ -155,7 +157,16 @@ async fn main() -> std::io::Result<()> {
         e
     })?;
     tracing::info!("listening on http://{bind}");
-    axum::serve(listener, app).await
+    server::serve(listener, app, server::signal(), server::Limits::default()).await;
+    // Whatever the background pass read since its last write.
+    let store = Arc::clone(&meta_for_shutdown);
+    match blocking(move || store.cache().flush()).await {
+        Ok(Some(bytes)) => tracing::info!(bytes, "metadata store written"),
+        Ok(None) => {}
+        Err(error) => tracing::error!(%error, "cannot write the metadata store on shutdown"),
+    }
+    tracing::info!("stopped");
+    Ok(())
 }
 
 /// Sends every panic, on any thread, through tracing (with a backtrace when

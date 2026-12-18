@@ -123,13 +123,25 @@ pub async fn host_guard(State(allowed): State<AllowedHosts>, req: Request, next:
     }
 }
 
+/// Every script, stylesheet and image this app uses is its own file, so the
+/// browser is told to run and load nothing else: a value from a file's
+/// metadata that ever slipped past escaping still couldn't run a script.
+/// `data:` and `blob:` images are what the preview canvas and the cover
+/// editor make locally; scripts may still set styles through the DOM. Other
+/// sites embedding thumbnails and media (hotlinking) is unaffected: this
+/// governs what these pages load, not who loads these files.
+pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
+img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; \
+object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
 /// Headers every response gets:
 ///
 /// * `X-Content-Type-Options: nosniff`: the browser must believe the
 ///   `Content-Type` we send and never guess a script or stylesheet out of
 ///   something else;
-/// * `Content-Security-Policy: frame-ancestors 'none'`: no other site may show
-///   these pages in a frame, which rules out clickjacking the editor.
+/// * `Content-Security-Policy` ([`CSP`]): only this app's own scripts,
+///   styles and images, and no other site may show these pages in a frame,
+///   which rules out clickjacking the editor.
 pub async fn response_headers(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
@@ -139,7 +151,7 @@ pub async fn response_headers(req: Request, next: Next) -> Response {
     );
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("frame-ancestors 'none'"),
+        HeaderValue::from_static(CSP),
     );
     resp
 }

@@ -154,7 +154,7 @@ async fn every_response_carries_the_security_headers() {
         assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{what}");
         assert_eq!(
             headers[header::CONTENT_SECURITY_POLICY],
-            "frame-ancestors 'none'",
+            crate::security::CSP,
             "{what}"
         );
     };
@@ -254,4 +254,40 @@ async fn edits_are_refused_while_editing_is_off() {
     );
     let (status, _, _) = get_bytes(&app, "/api/cover-stage/0123456789abcdef0123456789abcdef").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// The policy only allows the app's own files, so a page with an inline
+/// script, an inline style or an event-handler attribute would silently
+/// break under it.
+#[tokio::test]
+async fn pages_have_nothing_inline_the_csp_would_block() {
+    let app = hostile_app();
+    for uri in [
+        "/",
+        "/pro",
+        "/pro/S",
+        "/view/pro/S/a.mp4",
+        "/view/amateur/P/b.jpg",
+        "/search?q=a",
+        "/search",
+        "/no/such/page",
+    ] {
+        let (_, _, body) = get_bytes(&app, uri).await;
+        let html = String::from_utf8_lossy(&body).to_ascii_lowercase();
+        for (at, _) in html.match_indices("<script") {
+            let tag = &html[at..at + html[at..].find('>').unwrap()];
+            assert!(tag.contains(" src="), "{uri}: inline script {tag}");
+        }
+        assert!(!html.contains("<style"), "{uri}: inline style element");
+        assert!(!html.contains(" style="), "{uri}: style attribute");
+        assert!(!html.contains("javascript:"), "{uri}: javascript: URL");
+        for (at, _) in html.match_indices(" on") {
+            let rest = &html[at + 3..];
+            let name: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
+            assert!(
+                !(rest[name.len()..].starts_with('=') && !name.is_empty()),
+                "{uri}: event handler attribute on{name}"
+            );
+        }
+    }
 }
