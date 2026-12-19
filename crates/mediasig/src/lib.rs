@@ -114,7 +114,7 @@ use layout::{AUDIO, CONTAINER, PRESENCE, VISUAL};
 /// API: anything here may change without notice.
 #[doc(hidden)]
 pub mod internals {
-    pub use crate::audio::hann;
+    pub use crate::audio::{Onsets, Spectrum, hann};
     pub use crate::colour::{histogram, hsv_bin, layout, ycbcr};
     pub use crate::edges::{edges, orientation_bin, sobel};
     pub use crate::mel::{MelBank, hz, mel};

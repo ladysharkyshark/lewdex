@@ -83,7 +83,7 @@ impl Framer {
 }
 
 /// A 512-point real FFT with its buffers, planned once.
-pub(crate) struct Spectrum {
+pub struct Spectrum {
     fft: Arc<dyn RealToComplex<f32>>,
     input: Vec<f32>,
     output: Vec<Complex<f32>>,
@@ -103,7 +103,9 @@ impl Clone for Spectrum {
 }
 
 impl Spectrum {
-    pub(crate) fn new() -> Self {
+    /// Plans the FFT and makes its buffers.
+    #[must_use]
+    pub fn new() -> Self {
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(WINDOW);
         let input = fft.make_input_vec();
         let output = fft.make_output_vec();
@@ -133,8 +135,7 @@ impl Spectrum {
     }
 
     /// The power spectrum of `samples` under `window`.
-    #[cfg(test)]
-    pub(crate) fn power(
+    pub fn power(
         &mut self,
         samples: &[f32; WINDOW],
         window: &[f32; WINDOW],
@@ -147,7 +148,7 @@ impl Spectrum {
     }
 
     /// The power and magnitude spectra of `samples` under `window`.
-    pub(crate) fn power_and_magnitude(
+    pub fn power_and_magnitude(
         &mut self,
         samples: &[f32; WINDOW],
         window: &[f32; WINDOW],
@@ -169,7 +170,7 @@ const ONSET_FLOOR: f32 = 0.1;
 
 /// Spectral-flux onset detection.
 #[derive(Clone)]
-pub(crate) struct Onsets {
+pub struct Onsets {
     prev: [f32; BINS],
     recent: [f32; RECENT],
     recent_len: usize,
@@ -189,7 +190,9 @@ impl fmt::Debug for Onsets {
 }
 
 impl Onsets {
-    pub(crate) const fn new() -> Self {
+    /// No windows seen.
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             prev: [0.0; BINS],
             recent: [0.0; RECENT],
@@ -203,7 +206,7 @@ impl Onsets {
 
     /// Takes the next window's magnitudes (`None` for a silent window, as if
     /// all zero). Returns true when the window before it was an onset.
-    pub(crate) fn push(&mut self, mags: Option<&[f32; BINS]>) -> bool {
+    pub fn push(&mut self, mags: Option<&[f32; BINS]>) -> bool {
         let flux = match mags {
             Some(mags) => {
                 let flux = mags
