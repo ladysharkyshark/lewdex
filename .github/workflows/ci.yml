@@ -35,6 +35,10 @@ jobs:
           # The runner's own rustc is not the one we build with.
           key: ${{ hashFiles('flake.lock') }}
       - run: nix develop --command cargo test --workspace --locked
+      # Benchmarks aren't timed in CI (shared runners are too noisy), but they
+      # must keep compiling. Same dev profile as the tests, so it reuses
+      # their build.
+      - run: nix develop --command cargo test --workspace --locked --benches --no-run
 
   coverage:
     name: Coverage report
