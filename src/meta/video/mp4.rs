@@ -196,12 +196,9 @@ fn save(
         freeform_covers(&read_tag(src)?)
     };
     let edit = edit_for(writes, covers, ours);
-    let plan = tagpatch::mp4::plan(
-        &mut File::open(src)?,
-        &edit,
-        &tagpatch::mp4::Options::default(),
-    )?;
-    stage.execute(&plan, src, dst)
+    let mut source = File::open(src)?;
+    let plan = tagpatch::mp4::plan(&mut source, &edit, &tagpatch::mp4::Options::default())?;
+    stage.execute(&plan, &mut source, src, dst)
 }
 
 /// The pictures in our freeform atoms, the preview's first.
@@ -556,7 +553,8 @@ mod tests {
             &tagpatch::mp4::Options::default(),
         )
         .unwrap();
-        st.execute(&plan, &src, &old).unwrap();
+        st.execute(&plan, &mut std::fs::File::open(&src).unwrap(), &src, &old)
+            .unwrap();
         let loaded = Mp4.load(&old).unwrap();
         assert!(loaded.cover.is_none());
         assert!(loaded.preview.unwrap().animated);

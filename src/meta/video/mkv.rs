@@ -213,8 +213,9 @@ impl Format for Mkv {
             Some(self.covers(src)?.after(covers))
         };
         let edit = edit_for(writes, after.as_ref())?;
-        let plan = tp::plan(&mut File::open(src)?, &edit, &tp::Options::default())?;
-        stage.execute(&plan, src, dst)
+        let mut source = File::open(src)?;
+        let plan = tp::plan(&mut source, &edit, &tp::Options::default())?;
+        stage.execute(&plan, &mut source, src, dst)
     }
 }
 
@@ -1301,7 +1302,8 @@ mod tests {
         )
         .unwrap();
         let old = d.path().join("old.mkv");
-        st.execute(&plan, &src, &old).unwrap();
+        st.execute(&plan, &mut std::fs::File::open(&src).unwrap(), &src, &old)
+            .unwrap();
         let snap = read_snapshot(&old).unwrap();
         assert!(snap.cover.is_none());
         assert!(snap.preview.unwrap().animated);

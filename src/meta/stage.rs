@@ -103,12 +103,20 @@ impl Stager {
         Ok(())
     }
 
-    /// Writes the output of `plan` (made from `src`) to `dst`, which must not
-    /// exist yet. A plan that keeps every source byte at its offset is applied
-    /// as a patch of a staged copy; any other plan is streamed into a new file.
-    pub fn execute(&self, plan: &Plan, src: &Path, dst: &Path) -> Result<(), MetaError> {
+    /// Writes the output of `plan` to `dst`, which must not exist yet. `src` is
+    /// the handle the plan was made from and `src_path` its path. A plan that
+    /// keeps every source byte at its offset is applied as a patch of a staged
+    /// copy of `src_path`; any other plan is streamed from `src`, so a rename
+    /// over `src_path` meanwhile can't swap the bytes under it (#139).
+    pub fn execute(
+        &self,
+        plan: &Plan,
+        src: &mut fs::File,
+        src_path: &Path,
+        dst: &Path,
+    ) -> Result<(), MetaError> {
         if plan.is_in_place() {
-            self.stage_copy(src, dst)?;
+            self.stage_copy(src_path, dst)?;
             let mut w = fs::OpenOptions::new().read(true).write(true).open(dst)?;
             // The copy must be the file the plan was made from.
             if w.metadata()?.len() != plan.source_len() {
@@ -123,9 +131,8 @@ impl Stager {
             return Ok(());
         }
         self.ensure_space(dst, plan.len())?;
-        let mut r = fs::File::open(src)?;
         let mut w = io::BufWriter::with_capacity(1 << 20, fs::File::create_new(dst)?);
-        plan.write_to(&mut r, &mut w)?;
+        plan.write_to(src, &mut w)?;
         w.flush()?;
         Ok(())
     }
@@ -315,11 +322,15 @@ mod tests {
                 .unwrap();
             for st in [Stager::new(), Stager::copy_only()] {
                 let dst = d.join(format!("out{i}-{}", st.reflink));
-                st.execute(&plan, &src, &dst).unwrap();
+                st.execute(&plan, &mut open(&src), &src, &dst).unwrap();
                 assert_eq!(fs::read(&dst).unwrap(), want, "case {i}");
             }
         }
         assert_eq!(fs::read(&src).unwrap(), orig, "the source is never written");
+    }
+
+    fn open(p: &Path) -> fs::File {
+        fs::File::open(p).unwrap()
     }
 
     #[test]
@@ -332,14 +343,13 @@ mod tests {
         let moved = Plan::new(vec![bytes(b"ab"), piece(0, 1000)], 1000).unwrap();
         fs::write(&src, vec![7u8; 999]).unwrap();
         assert!(matches!(
-            Stager::copy_only().execute(&in_place, &src, &d.join("a")),
+            Stager::copy_only().execute(&in_place, &mut open(&src), &src, &d.join("a")),
             Err(MetaError::Conflict)
         ));
-        assert!(
-            Stager::copy_only()
-                .execute(&moved, &src, &d.join("b"))
-                .is_err()
-        );
+        assert!(matches!(
+            Stager::copy_only().execute(&moved, &mut open(&src), &src, &d.join("b")),
+            Err(MetaError::Conflict)
+        ));
     }
 
     #[test]
@@ -353,7 +363,7 @@ mod tests {
         let in_place = Plan::new(vec![bytes(b"x"), piece(1, 9)], 10).unwrap();
         for plan in [&moved, &in_place] {
             for st in [Stager::new(), Stager::copy_only()] {
-                assert!(st.execute(plan, &src, &dst).is_err());
+                assert!(st.execute(plan, &mut open(&src), &src, &dst).is_err());
                 assert_eq!(fs::read(&dst).unwrap(), b"keep");
             }
         }
