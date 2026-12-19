@@ -315,6 +315,8 @@ can see, not other users and not admins; entries can be deleted one by one or al
 
 ## Notes
 
+- UI: server-rendered HTML styled by Beer CSS (vendored, no build step, no
+  CDN). Which Beer element to use for what: [docs/ui-conventions.md](docs/ui-conventions.md).
 - Thumbnails: photos via the `image` crate (EXIF rotation honoured). Videos use,
   in order: the cover image embedded in the file (MP4/MOV cover art, MKV cover
   attachment; disable with `EMBEDDED_THUMBS=0`), else a frame from the middle of
