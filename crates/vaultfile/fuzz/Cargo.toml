@@ -1,0 +1,32 @@
+[package]
+name = "vaultfile-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1.5.0", features = ["derive"] }
+libfuzzer-sys = "0.4.13"
+serde = { version = "1.0.230", features = ["derive"] }
+vaultfile = { path = ".." }
+xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }
+
+# Not part of the main workspace: it needs a nightly toolchain.
+[workspace]
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "damage"
+path = "fuzz_targets/damage.rs"
+test = false
+doc = false
+bench = false

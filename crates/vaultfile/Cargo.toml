@@ -1,0 +1,29 @@
+[package]
+name = "vaultfile"
+version = "0.1.0"
+description = "Pornvault's on-disk format: checksummed snapshot files and append-only logs of serde values"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+readme = "README.md"
+include = ["/src", "/tests", "/benches", "/README.md", "/CHANGELOG.md"]
+publish = false
+
+[dependencies]
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+serde = "1.0.230"
+tempfile = "3.27.0"
+xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }
+
+[dev-dependencies]
+divan = "0.1.21"
+proptest = "1.12.0"
+xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }
+serde = { version = "1.0.230", features = ["derive"] }
+
+[[bench]]
+name = "vaultfile"
+harness = false
+
+[lints]
+workspace = true
