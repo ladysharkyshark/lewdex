@@ -208,9 +208,10 @@ async fn get(app: &TestApp, uri: &str) -> (StatusCode, String, Option<String>) {
 
 /// The `href`s of the cards in a page or fragment, in order.
 fn cards(html: &str) -> Vec<String> {
-    html.split(r#"<a class="card" href=""#)
+    html.split(r#"<article class="card no-padding "#)
         .skip(1)
-        .map(|s| s[..s.find('"').unwrap()].to_owned())
+        .filter_map(|s| s.split_once(r#"<a href=""#)?.1.split('"').next())
+        .map(str::to_owned)
         .collect()
 }
 
@@ -426,7 +427,7 @@ async fn full_page_has_controls_and_a_no_js_next_link() {
     let (status, body, ctype) = get(&app, "/pro/S?sort=added&kind=video").await;
     assert_eq!(status, StatusCode::OK);
     assert!(ctype.unwrap().starts_with("text/html"));
-    assert!(body.contains("<form class=\"browsebar\" method=\"get\" data-browse"));
+    assert!(body.contains("<form class=\"row browsebar\" method=\"get\" data-browse"));
     assert!(body.contains(r#"<option value="added" selected>"#));
     assert!(body.contains(r#"<option value="desc" selected>"#));
     assert!(body.contains(r#"<input type="hidden" name="kind" value="video">"#));
