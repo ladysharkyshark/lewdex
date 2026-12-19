@@ -53,13 +53,48 @@
 //! assert_eq!(best.len(), 2);
 //! ```
 //!
+//! # Layout
+//!
+//! | Bytes | Values |
+//! |---|---|
+//! | 0–51 | colour histogram: 4 grey bins, then 8 hues × 2 saturations × 3 values (√ of the fraction of pixels) |
+//! | 52–99 | colour layout: mean Y, Cb, Cr of each cell of a 4×4 grid, in reading order |
+//! | 100–107 | edge orientation histogram, bins centred on 0°, 22.5°, …, 157.5° (√ of the magnitude share) |
+//! | 108 | edge density |
+//! | 109–111 | brightness, contrast, saturation (means over frames) |
+//! | 112–114 | their spreads over frames |
+//! | 115–120 | ln aspect, portrait, ln(1 + seconds), fps / 60, motion ratio, keyframe-gap CV |
+//! | 121–133 | MFCC c1–c13 means |
+//! | 134–138 | centroid, rolloff, flatness, zero-crossing rate, level (means) |
+//! | 139–156 | spreads of the 18 values above, in the same order |
+//! | 157 | silence fraction |
+//! | 158 | onsets per non-silent second |
+//! | 159 | presence: bit 0 visual, bit 1 container, bit 2 audio |
+//!
+//! Each value is mapped into 0–255 over a fixed range. Ranges, order and
+//! computations are versioned by [`LAYOUT_VERSION`]; recompute stored
+//! signatures when it changes.
+//!
 //! # Performance
 //!
 //! Every per-frame and per-window buffer is a fixed-size array, set up once
-//! per extractor; after the first file, extracting allocates nothing. Ranking
-//! is one pass over the rows with a precomputed `f32` weight per byte and a
-//! fixed-size heap. Nothing runs in parallel; the caller decides about
-//! threads.
+//! per extractor; after the first file, extracting allocates nothing (a test
+//! checks this). Ranking is one pass over the rows with precomputed `f32`
+//! weights and a fixed-size heap. Nothing runs in parallel; the caller
+//! decides about threads.
+//!
+//! Measured on one core of a shared x86-64 machine, built for the baseline
+//! target (`cargo bench -p mediasig`):
+//!
+//! | Work | Time |
+//! |---|---|
+//! | one minute of 16 kHz audio | about 5 ms |
+//! | 128 frames | about 4.3 ms |
+//! | building an index of 100,000 signatures | about 21 ms |
+//! | ranking 100,000 signatures | about 6 ms |
+//!
+//! Ranking is limited by converting bytes to floats rather than by memory;
+//! building with `-C target-cpu=native` roughly halves that part.
 //!
 //! The maths behind every value is explained, with diagrams, in the
 //! project's "mediasig: the math" document.

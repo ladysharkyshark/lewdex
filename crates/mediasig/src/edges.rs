@@ -76,7 +76,7 @@ const SPAN: usize = FRAME_WIDTH - 2;
 
 /// The magnitude-weighted orientation histogram (summing to 1, or all 0 for
 /// a flat frame) followed by the fraction of interior pixels whose magnitude
-/// is above [`DENSITY_THRESHOLD`]. `luma` must be one 64×40 plane; anything
+/// is above 10% of the largest possible (`4·255·√2`). `luma` must be one 64×40 plane; anything
 /// else gives all zeros.
 ///
 /// Works a row at a time: the gradients of a row are computed from three

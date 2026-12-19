@@ -44,7 +44,9 @@ impl std::error::Error for FrameSizeError {}
 /// Summarises a video's frames (or a photo, as one frame) as 115 bytes.
 ///
 /// Every frame must be [`FRAME_WIDTH`] × [`FRAME_HEIGHT`] packed RGB, as
-/// `ffmpeg -vf scale=64:40 -pix_fmt rgb24 -f rawvideo` writes it. Which frames
+/// `ffmpeg -vf scale=64:40 -pix_fmt rgb24 -f rawvideo` writes it (add
+/// `-skip_frame nokey` before `-i` and `-fps_mode passthrough` after it to
+/// decode keyframes only). Which frames
 /// to sample is up to the caller (the app takes one keyframe every 20 s, at
 /// least 32 and at most 128, spread over the whole file).
 ///
