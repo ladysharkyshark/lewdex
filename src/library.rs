@@ -122,6 +122,7 @@ impl CardThumb {
     }
 }
 
+#[cfg(test)]
 pub struct Stats {
     pub items: usize,
     pub groups: usize,
@@ -470,6 +471,7 @@ impl Library {
         self.index.tasks()
     }
 
+    #[cfg(test)]
     pub fn stats(&self, section: &str) -> Stats {
         self.index.stats(section)
     }

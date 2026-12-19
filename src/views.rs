@@ -6,7 +6,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::beer;
 use crate::index::{self, Direction, FolderPlacement, Order, Page, SortBy};
-use crate::library::{AMATEUR, CardThumb, FileEntry, Kind, PRO, Stats};
+use crate::library::{AMATEUR, CardThumb, FileEntry, Kind, PRO};
 use crate::meta::{
     derived::PathAttrs,
     model::{CoverInfo, CoverSlot, Field, FileInfo, Metadata, Snapshot, StreamInfo, StreamKind},
@@ -267,23 +267,80 @@ pub fn not_found() -> Html {
     )
 }
 
-/// The section tiles; a section the viewer may not see is `None` and left
-/// out.
-pub fn home(pro: Option<&Stats>, amateur: Option<&Stats>) -> Html {
+/// One For you section: the files to show, best first.
+pub struct ForYou<'a> {
+    pub kind: Kind,
+    pub files: &'a [FileEntry],
+    /// Newest additions rather than recommendations (guests, and users
+    /// with no likes, dislikes or log entries of this kind).
+    pub newest: bool,
+    /// Whether there are more than shown (the home sections link to their
+    /// own page then).
+    pub more: bool,
+}
+
+/// `/for-you/videos` or `/for-you/photos`.
+pub fn for_you_href(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Video => "/for-you/videos",
+        Kind::Photo => "/for-you/photos",
+    }
+}
+
+fn kind_heading(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Video => "Videos",
+        Kind::Photo => "Photos",
+    }
+}
+
+fn for_you_card(f: &FileEntry) -> Html {
+    card(
+        &url("/view", &f.rel),
+        Some(&f.rel),
+        f.display_name(),
+        origin_name(&f.rel),
+        f.kind == Kind::Video,
+    )
+}
+
+fn for_you_note(newest: bool) -> Html {
+    html! {
+        p.small-text {
+            @if newest { "The newest additions. Like or log what you watch to get recommendations." }
+            @else { "Picked for you from what you liked and logged." }
+        }
+    }
+}
+
+/// The home page: For you, a section of videos and one of photos.
+/// `sections` holds only kinds with something to show; `open` is whether
+/// the viewer may see any section of the library at all.
+pub fn home(sections: &[ForYou<'_>], open: bool) -> Html {
     page(
-        "Home",
+        "For you",
         html! {
-            @if pro.is_none() && amateur.is_none() {
+            h1 { "For you" }
+            @if !open {
                 p.empty { "Nothing here is open to you yet." }
-            } @else {
-                div.grid.tiles {
-                    @if let Some(pro) = pro {
-                        (tile("/pro", "movie", "Pro", "Browse studio releases by studio and sub-studio.",
-                            &format!("{} items · {} studios", pro.items, pro.groups)))
+            } @else if sections.is_empty() {
+                p.empty { "There are no videos or photos yet." }
+            }
+            @for s in sections {
+                @let id = format!("for-you-{}", kind_param(s.kind));
+                section.for-you id=(id) {
+                    h2 { (kind_heading(s.kind)) }
+                    (for_you_note(s.newest))
+                    div.grid {
+                        @for f in s.files { (for_you_card(f)) }
                     }
-                    @if let Some(amateur) = amateur {
-                        (tile("/amateur", "photo_camera", "Amateur", "Photos and videos grouped by the person featured.",
-                            &format!("{} items · {} people", amateur.items, amateur.groups)))
+                    @if s.more {
+                        nav.right-align {
+                            a.button.border href=(for_you_href(s.kind)) {
+                                span { "More " (kind_heading(s.kind).to_lowercase()) }
+                                (beer::icon("arrow_forward"))
+                            }
+                        }
                     }
                 }
             }
@@ -291,18 +348,70 @@ pub fn home(pro: Option<&Stats>, amateur: Option<&Stats>) -> Html {
     )
 }
 
-/// A home page section: a Beer card, the whole of it one link. The icon is
-/// the one the menu bar uses for the section.
-fn tile(href: &str, icon_name: &str, name: &str, blurb: &str, stat: &str) -> Html {
+/// One kind's whole For you list, a page at a time.
+pub struct ForYouPage<'a> {
+    pub section: ForYou<'a>,
+    /// The next page's `after` value, if there is one.
+    pub next: Option<String>,
+    /// The list was rebuilt since the page the viewer came from, so this
+    /// starts over from the top.
+    pub restarted: bool,
+}
+
+fn for_you_more(p: &ForYouPage<'_>) -> Html {
     html! {
-        article.tile.no-padding.s12.m6 {
-            a href=(href) {
-                h2 { (beer::icon(icon_name)) (name) }
-                p { (blurb) }
-                span.stat { (stat) }
-            }
+        @if let Some(next) = &p.next {
+            a.more.button.border data-next href=(format!("{}?after={next}", for_you_href(p.section.kind))) { "Load more" }
         }
     }
+}
+
+/// The cards of one page and the link to the next; also the whole answer
+/// to a `partial=1` request (static/scroll.js).
+pub fn for_you_items(p: &ForYouPage<'_>) -> Html {
+    html! {
+        @for f in p.section.files { (for_you_card(f)) }
+        (for_you_more(p))
+    }
+}
+
+/// The answer to a `partial=1` request whose list has been rebuilt: no
+/// more cards (they would repeat or skip some), but a way to start over.
+pub fn for_you_restart(kind: Kind) -> Html {
+    html! {
+        p.restart.s12 {
+            "Your recommendations have been updated. "
+            a.link href=(for_you_href(kind)) { "Start again from the top" }
+            "."
+        }
+    }
+}
+
+pub fn for_you_page(p: &ForYouPage<'_>) -> Html {
+    let heading = kind_heading(p.section.kind);
+    page_with(
+        &format!("For you: {heading}"),
+        html! { script type="module" src="/static/foryou.js" {} },
+        html! {
+            nav.crumbs id="crumbs" {
+                a href="/" { "For you" }
+                span.sep { "/" }
+                span.here { (heading) }
+            }
+            h1 { (heading) " for you" }
+            (for_you_note(p.section.newest))
+            @if p.restarted {
+                p.small-text { "Your recommendations have been updated, so this list starts again from the top." }
+            }
+            @if p.section.files.is_empty() {
+                p.empty { "Nothing to show yet." }
+            }
+            div.grid id="items" {
+                @for f in p.section.files { (for_you_card(f)) }
+            }
+            (for_you_more(p))
+        },
+    )
 }
 
 /// `tail` is the current item (a file); without it the last folder is current.

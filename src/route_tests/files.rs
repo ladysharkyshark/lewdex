@@ -159,18 +159,16 @@ fn attachment_names_cannot_break_out_of_the_header() {
 }
 
 #[tokio::test]
-async fn home_page_counts_each_section_and_assets_have_their_types() {
+async fn assets_have_their_types() {
     let app = app(&[
         ("pro/S1/a.mp4".to_owned(), 1),
         ("pro/S1/b.mp4".to_owned(), 1),
         ("pro/S2/c.jpg".to_owned(), 1),
         ("amateur/P/d.jpg".to_owned(), 1),
     ]);
-    let (status, body, ctype) = get(&app, "/").await;
+    let (status, _, ctype) = get(&app, "/").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ctype.as_deref(), Some("text/html; charset=utf-8"));
-    assert!(body.contains("3 items · 2 studios"), "{body}");
-    assert!(body.contains("1 items · 1 people"), "{body}");
 
     for (uri, ctype, needle) in [
         ("/static/style.css", "text/css; charset=utf-8", "{"),
@@ -188,6 +186,11 @@ async fn home_page_counts_each_section_and_assets_have_their_types() {
             "/static/browse.js",
             "text/javascript; charset=utf-8",
             "function",
+        ),
+        (
+            "/static/foryou.js",
+            "text/javascript; charset=utf-8",
+            "infiniteScroll",
         ),
         (
             "/static/preview.js",

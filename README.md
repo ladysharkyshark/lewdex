@@ -188,11 +188,47 @@ rest are the files after this one in its own folder.
 Weights are finite numbers of at least 0, not all 0; only ratios matter. A
 value that can't be read stops the server at startup, naming the variable.
 
+## For you
+
+The home page is **For you**: a Videos section and a Photos section of 24
+cards each, with a link to the rest of each list on its own page. Videos are
+ranked only from your video signals and photos only from your photo signals.
+
+Your taste is the files you liked (+1), disliked (−1.5) and logged (+3 per
+entry), each fading to half after 120 days. Every file you may see is scored
+against it with the same blend as More like this. Then files you disliked are
+dropped, files you liked or logged in the last 14 days are pushed down (×0.5),
+every fifth card is a recent addition you haven't voted on or logged that
+scores above the median (picked fresh each day), and no page of 24 holds more
+than 3 cards of one performer or one top-level studio. Guests, and anyone with
+no likes, dislikes or log entries of a kind yet, see the newest additions.
+Nothing here is collaborative: one user's signals never reach another's page.
+
+Your list is kept for 10 minutes, or until you vote or log something or the
+library changes. A page that scrolls past a rebuilt list offers to start over
+instead of repeating or skipping cards.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `REC_W_LOG` | `3` | Weight of each orgasm-log entry |
+| `REC_W_LIKE` | `1` | Weight of a like |
+| `REC_W_DISLIKE` | `-1.5` | Weight of a dislike |
+| `REC_HALF_LIFE_DAYS` | `120` | Days after which a signal counts half (above 0) |
+| `REC_RECENT_DAYS` | `14` | Files logged this recently are pushed down |
+| `REC_RECENT_FACTOR` | `0.5` | What their score is multiplied by (0 to 1) |
+| `REC_LIKED_FACTOR` | `0.5` | What a liked file's score is multiplied by (0 to 1) |
+| `REC_EXPLORE` | `0.2` | Share of cards used for discovery (0 to 1) |
+| `REC_MAX_PER_SOURCE` | `3` | Cards per performer or top-level studio on a page of 24 |
+
+As with the weights above, a value that can't be read stops the server at
+startup, naming the variable.
+
 ## Routes
 
 | Path                       | What it does                                              |
 |----------------------------|-----------------------------------------------------------|
-| `/`                        | Section picker                                            |
+| `/`                        | For you: 24 videos and 24 photos                          |
+| `/for-you/videos`, `/for-you/photos` | One kind's whole For you list, infinite scroll (`?after=<list>.<offset>`, `partial=1` for the next cards) |
 | `/pro`, `/pro/<studio>/…`  | Studio / sub-studio browser + content grid, sorted by name, date added, release date or size (`?sort=…&dir=asc\|desc&folders=first\|last\|mixed`), 60 cards at a time with infinite scroll |
 | `/amateur`, `/amateur/<person>` | People grid, then a person's photos and videos (`?kind=video\|photo` filters) |
 | `/view/<path>`             | Player / image viewer, download button, prev/next         |

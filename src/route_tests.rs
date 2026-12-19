@@ -25,6 +25,7 @@ use crate::security::AllowedHosts;
 mod access;
 mod api;
 mod files;
+mod for_you;
 mod guards;
 mod limits;
 mod media;

@@ -86,6 +86,27 @@ struct Entry {
     terms: Box<[(TermId, f32)]>,
 }
 
+/// A user's taste in the metadata family, from [`MetaVectors::profile`].
+#[derive(Clone, Default)]
+pub struct MetaProfile {
+    terms: HashMap<TermId, f32>,
+    norm: f32,
+}
+
+impl MetaProfile {
+    /// Whether the profile points anywhere (some signal file had features).
+    pub fn is_empty(&self) -> bool {
+        self.norm <= 0.0
+    }
+}
+
+impl std::fmt::Debug for MetaProfile {
+    // A profile is built from private signals: never print it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MetaProfile(..)")
+    }
+}
+
 /// Every file's metadata vector, with the library statistics (document
 /// frequencies, IDF) that weigh them.
 ///
@@ -239,6 +260,60 @@ impl MetaVectors {
             let n = self.norm(other);
             if n > 0.0 {
                 *dot = (*dot / (qn * n)).clamp(0.0, 1.0);
+            }
+            n > 0.0
+        });
+        dots
+    }
+
+    /// A taste profile: the weighted sum of the given files' vectors, each
+    /// first scaled to unit length so no file counts for more just by
+    /// having more features. Weights may be negative (a dislike points
+    /// away). Files without a usable vector add nothing.
+    pub fn profile(&self, files: impl IntoIterator<Item = (FileId, f32)>) -> MetaProfile {
+        let mut terms: HashMap<TermId, f32> = HashMap::new();
+        for (id, w) in files {
+            let n = self.norm(id);
+            let Some(entry) = self.entry(id) else {
+                continue;
+            };
+            if n <= 0.0 || !w.is_finite() || w == 0.0 {
+                continue;
+            }
+            for &(t, tw) in &entry.terms {
+                let idf = self.idf_of(t);
+                if idf > 0.0 {
+                    *terms.entry(t).or_default() += w * tw * idf / n;
+                }
+            }
+        }
+        terms.retain(|_, v| *v != 0.0);
+        let norm = terms.values().map(|v| v * v).sum::<f32>().sqrt();
+        MetaProfile { terms, norm }
+    }
+
+    /// The cosine of `profile` with every file that shares a feature with
+    /// it, in `[-1, 1]` (all others score 0). Unordered.
+    pub fn profile_scores(&self, profile: &MetaProfile) -> HashMap<FileId, f32> {
+        let mut dots: HashMap<FileId, f32> = HashMap::new();
+        if profile.norm <= 0.0 {
+            return dots;
+        }
+        for (&t, &p) in &profile.terms {
+            let idf = self.idf_of(t);
+            let Some(posting) = self.postings.get(t as usize) else {
+                continue;
+            };
+            for &file in posting {
+                if let Some(w) = self.weight_in(file, t) {
+                    *dots.entry(file).or_default() += p * w * idf;
+                }
+            }
+        }
+        dots.retain(|&file, dot| {
+            let n = self.norm(file);
+            if n > 0.0 {
+                *dot = (*dot / (profile.norm * n)).clamp(-1.0, 1.0);
             }
             n > 0.0
         });

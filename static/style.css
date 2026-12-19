@@ -138,20 +138,12 @@ h2 {
 .crumbs { flex-wrap: wrap; gap: .4rem; color: var(--on-surface-variant); font-size: .9rem; }
 .crumbs a:hover, .crumbs .here { color: var(--on-surface); }
 
-/* ------------------------------------------------------------------ home, browse, cards (#87) */
+/* ------------------------------------------------------------------ home, browse, cards (#87, #66) */
 
-/* home: one Beer card per section, the whole card a link */
-.tiles { margin-block-start: 1.5rem; }
-.tile { background-color: var(--surface-container); transition: box-shadow var(--speed2); }
-.tile:hover { box-shadow: var(--elevate2); }
-.tile > a { display: block; padding: 1.5rem; border-radius: inherit; }
-.tile h2 {
-  display: flex; align-items: center; gap: .75rem; margin: 0;
-  font-size: 1.5rem; font-weight: 500; color: var(--on-surface); text-transform: none; letter-spacing: 0;
-}
-.tile h2 > i { color: var(--primary); }
-.tile p { color: var(--on-surface-variant); margin: .5rem 0 1rem; }
-.tile .stat { color: var(--primary); font-weight: 500; }
+/* home: For you (#66), a Videos and a Photos section, each a card grid */
+.for-you { margin-block-start: 1.5rem; }
+.for-you > .grid { margin-block-start: .75rem; }
+.for-you > nav.right-align { margin-block-start: 1rem; }
 
 /* browse: sort fields, then the kind chips */
 .groupbar { justify-content: space-between; flex-wrap: wrap; gap: .75rem 1rem; margin-block-end: 1rem; }

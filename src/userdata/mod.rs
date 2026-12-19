@@ -14,7 +14,9 @@ pub mod orgasms;
 pub mod ratings;
 
 use std::{
+    collections::HashMap,
     fmt, fs, io,
+    sync::Mutex,
     time::{Duration, SystemTime},
 };
 
@@ -49,6 +51,24 @@ impl UserKey {
 impl fmt::Debug for UserKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "UserKey({})", self.0)
+    }
+}
+
+/// A counter per user, bumped on every change to what they keep, so that
+/// things derived from it (their For you list) know when to rebuild.
+#[derive(Default)]
+struct Revisions(Mutex<HashMap<UserKey, u64>>);
+
+impl Revisions {
+    fn bump(&self, user: &UserKey) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let r = m.entry(user.clone()).or_default();
+        *r = r.wrapping_add(1);
+    }
+
+    fn of(&self, user: &UserKey) -> u64 {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(user).copied().unwrap_or(0)
     }
 }
 
@@ -151,6 +171,72 @@ mod tests {
         assert_eq!(log.entries(&a).unwrap(), []);
         // Nothing to forget is fine too.
         forget_user(&r, &log, &a).unwrap();
+    }
+
+    #[test]
+    fn every_change_moves_the_revision_and_shows_in_the_signals() {
+        use crate::recommend::{Event, Signal};
+        let dir = scratch();
+        let state = StateDir::open(dir.path().join("state")).unwrap();
+        let users = state.subdir(USERS).unwrap();
+        let data = http::UserData {
+            ratings: ratings::Ratings::open(users.clone(), 1).unwrap(),
+            log: orgasms::OrgasmLog::new(users),
+        };
+        let (a, b) = (UserKey::new("a").unwrap(), UserKey::new("b").unwrap());
+        let mut seen = vec![data.revision(&a)];
+        let mut moved = |what: &str| {
+            let r = data.revision(&a);
+            assert!(!seen.contains(&r), "{what} kept the revision");
+            seen.push(r);
+        };
+        data.ratings
+            .vote(&a, id(1), Some(ratings::Vote::Like), at(1))
+            .unwrap();
+        moved("a like");
+        data.ratings
+            .vote(&a, id(2), Some(ratings::Vote::Dislike), at(2))
+            .unwrap();
+        moved("a dislike");
+        data.log.append(&a, id(3), at(3)).unwrap();
+        moved("a log entry");
+        let mut got = data.signals(&a);
+        got.sort_by_key(|e| e.at);
+        assert_eq!(
+            got,
+            [
+                Event {
+                    id: id(1),
+                    signal: Signal::Like,
+                    at: at(1)
+                },
+                Event {
+                    id: id(2),
+                    signal: Signal::Dislike,
+                    at: at(2)
+                },
+                Event {
+                    id: id(3),
+                    signal: Signal::Log,
+                    at: at(3)
+                },
+            ]
+        );
+        assert!(data.signals(&b).is_empty(), "signals are per user");
+        let b_before = data.revision(&b);
+        data.log.delete(&a, id(3), at(3)).unwrap();
+        moved("deleting an entry");
+        data.ratings.vote(&a, id(1), None, at(4)).unwrap();
+        moved("taking a vote back");
+        data.log.clear(&a).unwrap();
+        moved("clearing the log");
+        data.ratings
+            .vote(&a, id(5), Some(ratings::Vote::Like), at(5))
+            .unwrap();
+        moved("another like");
+        forget_user(&data.ratings, &data.log, &a).unwrap();
+        moved("deleting the account");
+        assert_eq!(data.revision(&b), b_before, "other users keep theirs");
     }
 
     #[test]

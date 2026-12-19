@@ -11,9 +11,11 @@
 //!
 //! [`Recommender`] follows the catalogue like search does and answers
 //! "More like this" for the item page, cached per file until the library,
-//! the content IDs or the signatures change.
+//! the content IDs or the signatures change, and For you ([`foryou`]) for
+//! the home page, cached per user and kind.
 
 pub mod blend;
+pub mod foryou;
 pub mod metadata;
 pub mod ranker;
 pub mod source;
@@ -28,6 +30,7 @@ use std::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 
 use crate::{
@@ -38,6 +41,7 @@ use crate::{
 };
 
 pub use blend::Weights;
+pub use foryou::{Event, Signal, Tuning};
 pub use metadata::FieldWeights;
 pub use ranker::{ContentIds, ContentRanker, Corpus, Ranker};
 pub use source::{NoSignatures, SignatureSource};
@@ -57,6 +61,9 @@ pub struct Config {
     /// `REC_FIELD_WEIGHTS`: tags, performers, studios, collections, title
     /// words, description words.
     pub fields: FieldWeights,
+    /// For you: signal weights, fading, push-downs, discovery and the
+    /// per-source cap (`REC_W_LOG` and the rest, see [`Tuning`]).
+    pub tuning: Tuning,
 }
 
 /// A recommender setting that is set but unusable.
@@ -93,6 +100,7 @@ impl Config {
                 why,
             })?;
         }
+        c.tuning = Tuning::from_vars(&get)?;
         Ok(c)
     }
 }
@@ -114,6 +122,39 @@ struct Cache {
     answers: HashMap<CacheKey, Arc<[Arc<str>]>>,
 }
 
+/// Who For you is for.
+pub struct Viewer<'a> {
+    /// The account, as a stable key (never shown or logged).
+    pub user: &'a str,
+    /// Changes whenever the user's votes or log change, so their list is
+    /// rebuilt.
+    pub revision: u64,
+    /// Reads the user's signals; only called when the list is rebuilt.
+    pub signals: &'a dyn Fn() -> Vec<Event>,
+}
+
+/// One ranked For you list.
+#[derive(Debug)]
+pub struct Ranked {
+    /// Different for every list built, so a page cursor can tell whether
+    /// the list it came from is still the one being served.
+    pub token: u64,
+    /// Whether this is the newest-first list rather than a personal one.
+    pub newest: bool,
+    pub files: Box<[Arc<str>]>,
+}
+
+/// A For you query: the user (`None`: newest), kind, and visible sections.
+type ListKey = (Option<String>, crate::library::Kind, Option<Vec<String>>);
+
+#[derive(Debug)]
+struct Listed {
+    versions: Versions,
+    revision: u64,
+    built: SystemTime,
+    ranked: Arc<Ranked>,
+}
+
 /// The running app's recommender.
 pub struct Recommender {
     corpus: RwLock<Corpus>,
@@ -122,7 +163,10 @@ pub struct Recommender {
     signatures: Arc<dyn SignatureSource>,
     ids: Arc<dyn ContentIds>,
     weights: Weights,
+    tuning: Tuning,
     cache: Mutex<Cache>,
+    lists: Mutex<HashMap<ListKey, Listed>>,
+    next_token: AtomicU64,
 }
 
 impl fmt::Debug for Recommender {
@@ -146,7 +190,10 @@ impl Recommender {
             signatures,
             ids,
             weights: config.families,
+            tuning: config.tuning,
             cache: Mutex::default(),
+            lists: Mutex::default(),
+            next_token: AtomicU64::new(1),
         }
     }
 
@@ -251,5 +298,84 @@ impl Recommender {
             cache.answers.insert(key, Arc::clone(&answer));
         }
         answer
+    }
+
+    /// For you: every file of `kind` in the sections in `visible` (`None`:
+    /// every section), ranked for `viewer`, or newest first for guests and
+    /// for users with no signals of that kind.
+    ///
+    /// A personal list is kept until the library, the content IDs, the
+    /// signatures or the user's signals change, or for [`foryou::TTL`]
+    /// (so discovery and fading move on); a newest list until the library
+    /// changes.
+    pub fn for_you(
+        &self,
+        viewer: Option<&Viewer<'_>>,
+        kind: crate::library::Kind,
+        visible: Option<&[String]>,
+        now: SystemTime,
+    ) -> Arc<Ranked> {
+        let versions = self.versions();
+        let revision = viewer.map_or(0, |v| v.revision);
+        let key: ListKey = (
+            viewer.map(|v| v.user.to_owned()),
+            kind,
+            visible.map(<[String]>::to_vec),
+        );
+        {
+            let lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(l) = lists.get(&key) {
+                let fresh = now
+                    .duration_since(l.built)
+                    .map_or(true, |age| age < foryou::TTL);
+                if l.versions == versions && l.revision == revision && (l.ranked.newest || fresh) {
+                    return Arc::clone(&l.ranked);
+                }
+            }
+        }
+        let allow = |r: &str| {
+            visible.is_none_or(|v| section_of(r).is_some_and(|s| v.iter().any(|x| x == s)))
+        };
+        let corpus = self.corpus.read().unwrap_or_else(|e| e.into_inner());
+        let signatures = self.signatures.snapshot(kind);
+        let inputs = foryou::Inputs {
+            corpus: &corpus,
+            kind,
+            allow: &allow,
+            signatures: signatures.as_deref(),
+            ids: &*self.ids,
+            weights: &self.weights,
+            tuning: &self.tuning,
+        };
+        let personal = viewer.and_then(|v| {
+            let events = (v.signals)();
+            inputs.personal(&events, now, foryou::seed(v.user, now))
+        });
+        let newest = personal.is_none();
+        let files: Box<[Arc<str>]> = personal
+            .unwrap_or_else(|| inputs.newest())
+            .into_iter()
+            .filter_map(|f| corpus.rel(f).cloned())
+            .collect();
+        drop(corpus);
+        let ranked = Arc::new(Ranked {
+            token: self.next_token.fetch_add(1, Ordering::Relaxed),
+            newest,
+            files,
+        });
+        let mut lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        if lists.len() >= CACHE_CAP {
+            lists.clear();
+        }
+        lists.insert(
+            key,
+            Listed {
+                versions,
+                revision,
+                built: now,
+                ranked: Arc::clone(&ranked),
+            },
+        );
+        ranked
     }
 }

@@ -28,7 +28,7 @@ use statedir::StateDir;
 
 use crate::mediaid::MediaId;
 
-use super::{UserKey, from_ns, to_ns, user_dir, users_on_disk};
+use super::{Revisions, UserKey, from_ns, to_ns, user_dir, users_on_disk};
 
 const FILE: &str = "ratings";
 const MAGIC: [u8; 8] = *b"PVRATE\0\0";
@@ -98,6 +98,7 @@ pub struct Ratings {
     users: StateDir,
     min_votes: u32,
     inner: Mutex<Inner>,
+    revisions: Revisions,
 }
 
 impl std::fmt::Debug for Ratings {
@@ -138,6 +139,7 @@ impl Ratings {
             users,
             min_votes,
             inner: Mutex::new(inner),
+            revisions: Revisions::default(),
         })
     }
 
@@ -186,7 +188,25 @@ impl Ratings {
             inner.totals.remove(&id);
         }
         inner.by_user.insert(user.clone(), mine);
+        self.revisions.bump(user);
         Ok(())
+    }
+
+    /// Changes whenever `user`'s votes do.
+    pub fn revision(&self, user: &UserKey) -> u64 {
+        self.revisions.of(user)
+    }
+
+    /// Every vote `user` cast, with when, in no particular order.
+    pub fn votes(&self, user: &UserKey) -> Vec<(MediaId, Vote, SystemTime)> {
+        let inner = self.lock();
+        inner
+            .by_user
+            .get(user)
+            .into_iter()
+            .flatten()
+            .map(|(id, (v, at))| (*id, *v, from_ns(*at)))
+            .collect()
     }
 
     /// `user`'s own vote on `id`.
@@ -223,6 +243,7 @@ impl Ratings {
         if dir.is_dir() {
             user_dir(&self.users, user)?.remove(FILE)?;
         }
+        self.revisions.bump(user);
         if let Some(mine) = inner.by_user.remove(user) {
             for (id, (vote, _)) in mine {
                 let tally = inner.totals.entry(id).or_default();
