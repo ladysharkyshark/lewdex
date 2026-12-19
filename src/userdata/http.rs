@@ -23,8 +23,8 @@ use vaultauth::Identity;
 use crate::meta::auth::Principal;
 
 use crate::{
+    beer,
     clock::Clock,
-    icons::{self, icon},
     library::{Kind, Library},
     mediaid::{MediaId, worker::MediaIds},
     views,
@@ -550,24 +550,24 @@ pub fn bar(
     };
     html! {
         div.userbar data-path=(rel) data-kind=(noun) data-min-votes=(min) {
-            div.ratepill role="group" aria-label="Rating" data-totals title=[totals.is_none().then_some(&hidden_note)] {
+            // A Beer connected button group. The pressed vote is styled
+            // from `aria-pressed` (`static/userdata.js` flips it).
+            nav.group.connected.rating role="group" aria-label="Rating" data-totals title=[totals.is_none().then_some(&hidden_note)] {
                 @if user.is_some() {
                     button.rate type="button" data-vote="like" aria-pressed=(pressed(Vote::Like)) title=(tip("Like")) aria-label="Like" {
-                        (icon(icons::THUMBS_UP, 20)) span.count data-likes { (likes) }
+                        (beer::icon("thumb_up")) span.count data-likes { (likes) }
                     }
-                    span.ratesep aria-hidden="true" {}
                     button.rate type="button" data-vote="dislike" aria-pressed=(pressed(Vote::Dislike)) title=(tip("Dislike")) aria-label="Dislike" {
-                        (icon(icons::THUMBS_DOWN, 20)) span.count data-dislikes { (dislikes) }
+                        (beer::icon("thumb_down")) span.count data-dislikes { (dislikes) }
                     }
                 } @else {
-                    span.rate title=(tip("Likes")) { (icon(icons::THUMBS_UP, 20)) span.count data-likes { (likes) } }
-                    span.ratesep aria-hidden="true" {}
-                    span.rate title=(tip("Dislikes")) { (icon(icons::THUMBS_DOWN, 20)) span.count data-dislikes { (dislikes) } }
+                    span.button.rate.static title=(tip("Likes")) { (beer::icon("thumb_up")) span.count data-likes { (likes) } }
+                    span.button.rate.static title=(tip("Dislikes")) { (beer::icon("thumb_down")) span.count data-dislikes { (dislikes) } }
                 }
             }
             @if user.is_some() {
-                button.pillbtn.came type="button" data-came title=(format!("I came (adds this {noun} to your private log)")) aria-label="I came" {
-                    (icon(icons::DROPLETS, 20)) span.count data-came-count {}
+                button.circle.fill.came type="button" data-came title=(format!("I came (adds this {noun} to your private log)")) aria-label="I came" {
+                    (beer::icon("water_drop")) span.count data-came-count {}
                 }
             }
         }

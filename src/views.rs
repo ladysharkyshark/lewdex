@@ -5,7 +5,6 @@ use maud::{DOCTYPE, Html, html};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::beer;
-use crate::icons::{self, icon};
 use crate::index::{self, Direction, FolderPlacement, Order, Page, SortBy};
 use crate::library::{AMATEUR, CardThumb, FileEntry, Kind, PRO, Stats};
 use crate::meta::{
@@ -248,10 +247,10 @@ pub fn share(rel: &str, name: &str, link: &str, days: u64) -> Html {
                     (days) @if days == 1 { " day" } @else { " days" }
                     ". It stops working sooner if your account is removed or the file's section is hidden from you. It doesn't allow downloading the rest of the library."
                 }
-                p { a.share-link href=(link) rel="noreferrer" { (link) } }
-                p {
-                    button.btn type="button" data-copy=(link) hidden { "Copy link" }
-                    a.btn href=(url("/view", rel)) { "Back" }
+                p.wrapany { a.link href=(link) rel="noreferrer" { (link) } }
+                nav.share-actions {
+                    button type="button" data-copy=(link) hidden { (beer::icon("content_copy")) span { "Copy link" } }
+                    a.button.border href=(url("/view", rel)) { (beer::icon("arrow_back")) span { "Back" } }
                 }
             }
         },
@@ -617,11 +616,11 @@ pub fn item(i: &Item<'_>) -> Html {
                         div.watch-actions {
                             (i.user_bar)
                             @if user {
-                                a.pillbtn href=(url("/download", i.rel)) title="Download" aria-label="Download" {
-                                    (icon(icons::DOWNLOAD, 20))
+                                a.button.circle.fill href=(url("/download", i.rel)) title="Download" aria-label="Download" {
+                                    (beer::icon("download"))
                                 }
-                                a.pillbtn href=(url("/share", i.rel)) rel="nofollow" title="Share link" aria-label="Share link" {
-                                    (icon(icons::SHARE_2, 20))
+                                a.button.circle.fill href=(url("/share", i.rel)) rel="nofollow" title="Share link" aria-label="Share link" {
+                                    (beer::icon("share"))
                                 }
                             }
                         }
@@ -724,20 +723,20 @@ fn details_panel(i: &Item<'_>) -> Html {
     let snap = i.snapshot();
     let editable = i.editable && snap.is_some();
     html! {
-        section.panel.details id="details" aria-labelledby="details-h" {
+        article.border.details id="details" aria-labelledby="details-h" {
             div.details-head {
                 h2 id="details-h" { "Details" }
                 @if editable {
-                    button.iconbtn #edit-toggle type="button" title="Edit metadata" aria-label="Edit metadata"
+                    button.circle.transparent #edit-toggle type="button" title="Edit metadata" aria-label="Edit metadata"
                         aria-expanded="false" aria-controls="editor" {
-                        (icon(icons::PENCIL, 20))
+                        (beer::icon("edit"))
                     }
                 }
             }
             @if let (true, Some(s)) = (editable, snap) { (editor_panel(i, s)) }
             (meta_view(i))
             @if let Some(s) = snap {
-                hr.divider;
+                hr.medium;
                 (info_panel(&s.info, i.size, i.name))
             }
         }
@@ -988,9 +987,9 @@ fn meta_view(i: &Item<'_>) -> Html {
                     @if !performers.is_empty() {
                         dt { "Performers" }
                         dd {
-                            ul.pills role="list" {
+                            ul.chipset role="list" {
                                 @for p in &performers {
-                                    li { a.pill.linkpill href=(filter_href("performer", p)) title=(format!("Everything with {p}")) { (p) } }
+                                    li { a.chip href=(filter_href("performer", p)) title=(format!("Everything with {p}")) { (p) } }
                                 }
                             }
                         }
@@ -1001,9 +1000,9 @@ fn meta_view(i: &Item<'_>) -> Html {
                     @if !m.tags.is_empty() {
                         dt { "Tags" }
                         dd {
-                            ul.pills role="list" {
+                            ul.chipset role="list" {
                                 @for t in &m.tags {
-                                    li { a.pill.linkpill href=(filter_href("tag", t)) { (t) } }
+                                    li { a.chip href=(filter_href("tag", t)) { (t) } }
                                 }
                             }
                         }
@@ -1021,13 +1020,13 @@ fn meta_view(i: &Item<'_>) -> Html {
             @if let Some(d) = description { p.description.prewrap { (d) } }
             @match i.meta {
                 ItemMeta::Pending => {
-                    p.none data-meta="pending" { "Metadata pending. It's read in the background; reload in a moment." }
+                    p.meta-empty data-meta="pending" { "Metadata pending. It's read in the background; reload in a moment." }
                 }
                 ItemMeta::Unreadable(why) => {
-                    p.none data-meta="unreadable" { "This file's metadata couldn't be read: " (why) }
+                    p.meta-empty data-meta="unreadable" { "This file's metadata couldn't be read: " (why) }
                 }
                 _ if nothing => {
-                    p.none { "No details yet." @if i.editable { " Use the pencil to add some." } }
+                    p.meta-empty { "No details yet." @if i.editable { " Use the pencil to add some." } }
                 }
                 _ => {}
             }
@@ -1037,25 +1036,27 @@ fn meta_view(i: &Item<'_>) -> Html {
 
 // ---- editor
 
-fn field_head(s: &Snapshot, f: Field, input_id: &str) -> Html {
+/// What the server knows about where a field's value lives: the raw key
+/// it was read from (when that's a fallback) and the key a save writes.
+fn field_meta(s: &Snapshot, f: Field) -> Html {
     html! {
-        div.fieldhead {
-            label for=(input_id) { (field_label(f)) }
-            span.fieldmeta {
-                (prov_hint(s, f))
-                @if let Some(t) = s.write_targets.get(&f) {
-                    span.writes { "writes to " code { (t) } }
-                }
+        div.fieldmeta {
+            (prov_hint(s, f))
+            @if let Some(t) = s.write_targets.get(&f) {
+                span.writes { "writes to " code { (t) } }
             }
         }
     }
 }
 
+/// The supporting text under a Beer field: the hint, and the error that
+/// `static/editor.js` fills in (it marks the `.field` `invalid`, which
+/// swaps the hint for the error).
 fn field_foot(f: Field, hint: &str) -> Html {
     let k = field_key(f);
     html! {
-        p.hint id=(format!("h-{k}")) { (hint) }
-        p.field-error id=(format!("e-{k}")) data-error-for=(k) role="alert" hidden {}
+        output id=(format!("h-{k}")) { (hint) }
+        output.invalid id=(format!("e-{k}")) data-error-for=(k) role="alert" hidden {}
     }
 }
 
@@ -1066,7 +1067,8 @@ fn described(f: Field) -> String {
 
 /// A list field edited as chips. With `suggest` (a JSON URL listing known
 /// values, like `/api/performers`) the input becomes a combobox and
-/// `editor.js` offers completions from that list.
+/// `editor.js` offers completions from that list. Drawn as a Beer outlined
+/// field, the chips and the input inside the outline.
 fn chip_field(
     s: &Snapshot,
     f: Field,
@@ -1079,28 +1081,31 @@ fn chip_field(
     let input_id = format!("f-{k}");
     let list_id = format!("{input_id}-suggestions");
     html! {
-        div.field data-field=(k) {
-            (field_head(s, f, &input_id))
-            div.chipfield data-chipfield=(k) data-suggest=[suggest] {
-                ul.chiplist role="list" aria-label=(field_label(f)) {
-                    @for v in values {
-                        li.pill data-value=(v) {
-                            span.pilltext { (v) }
-                            button.pillx type="button" aria-label=(format!("Remove {v}")) { "×" }
+        div.editfield data-field=(k) {
+            div.field.label.border.chip-input {
+                div.chipfield data-chipfield=(k) data-suggest=[suggest] {
+                    ul.chiplist role="list" aria-label=(field_label(f)) {
+                        @for v in values {
+                            li.chip data-value=(v) {
+                                span.chiptext { (v) }
+                                button.transparent.circle.chip-x type="button" aria-label=(format!("Remove {v}")) { (beer::icon("close")) }
+                            }
                         }
                     }
+                    @if suggest.is_some() {
+                        input id=(input_id) type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+                            placeholder=(placeholder) aria-describedby=(described(f))
+                            role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls=(list_id);
+                        ul.suggestions id=(list_id) role="listbox" aria-label=(format!("Suggested {}", field_label(f).to_lowercase())) hidden {}
+                    } @else {
+                        input id=(input_id) type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+                            placeholder=(placeholder) aria-describedby=(described(f));
+                    }
                 }
-                @if suggest.is_some() {
-                    input id=(input_id) type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
-                        placeholder=(placeholder) aria-describedby=(described(f))
-                        role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls=(list_id);
-                    ul.suggestions id=(list_id) role="listbox" aria-label=(format!("Suggested {}", field_label(f).to_lowercase())) hidden {}
-                } @else {
-                    input id=(input_id) type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
-                        placeholder=(placeholder) aria-describedby=(described(f));
-                }
+                label.active for=(input_id) { (field_label(f)) }
+                (field_foot(f, hint))
             }
-            (field_foot(f, hint))
+            (field_meta(s, f))
         }
     }
 }
@@ -1116,11 +1121,16 @@ fn text_field(
     let k = field_key(f);
     let id = format!("f-{k}");
     html! {
-        div.field data-field=(k) {
-            (field_head(s, f, &id))
-            input.control id=(id) name=(k) type=(kind) value=(value.unwrap_or(""))
-                placeholder=(placeholder) autocomplete="off" aria-describedby=(described(f));
-            (field_foot(f, hint))
+        div.editfield data-field=(k) {
+            div.field.label.border {
+                // `.active` keeps Beer's outline open around the raised label
+                // even while the placeholder shows.
+                input.active id=(id) name=(k) type=(kind) value=(value.unwrap_or(""))
+                    placeholder=(placeholder) autocomplete="off" aria-describedby=(described(f));
+                label.active for=(id) { (field_label(f)) }
+                (field_foot(f, hint))
+            }
+            (field_meta(s, f))
         }
     }
 }
@@ -1130,9 +1140,9 @@ fn editor_panel(i: &Item<'_>, s: &Snapshot) -> Html {
     let supports_cover = i.kind == Kind::Video;
     html! {
         div.editor id="editor" {
-            div.banner id="conflict-banner" role="alert" hidden {
+            div.banner.error-container id="conflict-banner" role="alert" hidden {
                 span { "This file changed on disk. Your edits were not saved; reload to see the current version." }
-                button.btn.small type="button" id="conflict-reload" { "Reload" }
+                button.small type="button" id="conflict-reload" { "Reload" }
             }
             form id="meta-form" novalidate autocomplete="off"
                 data-api=(url("/api/meta", i.rel))
@@ -1146,19 +1156,22 @@ fn editor_panel(i: &Item<'_>, s: &Snapshot) -> Html {
                     (chip_field(s, Field::Performers, &m.performers, "Add a performer", "Press Enter or comma to add. Pasting a list adds each entry.", Some("/api/performers")))
                     (text_field(s, Field::Date, m.date.as_deref(), "text", "YYYY-MM-DD", "YYYY, YYYY-MM, YYYY-MM-DD or an RFC 3339 date-time."))
                     (chip_field(s, Field::Tags, &m.tags, "Add a tag", "Lower-case, no commas. Press Enter or comma to add.", None))
-                    div.field data-field="description" {
-                        (field_head(s, Field::Description, "f-description"))
-                        textarea.control id="f-description" name="description" rows="5" aria-describedby=(described(Field::Description)) {
-                            (m.description.as_deref().unwrap_or(""))
+                    div.editfield data-field="description" {
+                        div.field.label.border.textarea {
+                            textarea.active id="f-description" name="description" aria-describedby=(described(Field::Description)) {
+                                (m.description.as_deref().unwrap_or(""))
+                            }
+                            label.active for="f-description" { (field_label(Field::Description)) }
+                            (field_foot(Field::Description, ""))
                         }
-                        (field_foot(Field::Description, ""))
+                        (field_meta(s, Field::Description))
                     }
                     (text_field(s, Field::Source, m.source.as_deref(), "url", "https://", "An http:// or https:// URL."))
                     @if supports_cover { (cover_editor(i, s)) }
                 }
                 div.editor-actions {
-                    button.btn type="submit" id="save-btn" disabled { "Save" }
-                    button.btn.subtle type="button" id="revert-btn" disabled { "Revert" }
+                    button type="submit" id="save-btn" disabled { "Save" }
+                    button.border type="button" id="revert-btn" disabled { "Revert" }
                     span.hint id="save-status" { "No changes" }
                 }
             }
@@ -1203,7 +1216,7 @@ fn cover_slot(i: &Item<'_>, slot: CoverSlot, info: Option<&CoverInfo>) -> Html {
     let id = |part: &str| format!("{p}-{part}");
     html! {
         section.cover id=(id("section")) data-cover-slot=(p) data-has-cover=(has) aria-labelledby=(id("h")) {
-            div.fieldhead { h3.subhead id=(id("h")) { (title) } }
+            h3.subhead id=(id("h")) { (title) }
             div.cover-frame {
                 img id=(id("img")) alt=(format!("Current {}", title.to_lowercase())) hidden[!has] src=[has.then(|| cover_url(route, i.rel, i.etag()))];
                 div.cover-empty id=(id("empty")) hidden[has] { (none) }
@@ -1217,16 +1230,16 @@ fn cover_slot(i: &Item<'_>, slot: CoverSlot, info: Option<&CoverInfo>) -> Html {
                 span.hint id=(id("progress-text")) {}
             }
             div.cover-actions {
-                button.btn.subtle.small type="button" id=(id("choose")) { (choose) }
-                button.btn.subtle.small type="button" id=(id("gen")) data-generate=(generate) { (generate_label) }
+                button.border.small type="button" id=(id("choose")) { (choose) }
+                button.border.small type="button" id=(id("gen")) data-generate=(generate) { (generate_label) }
                 @if slot == CoverSlot::Still && i.sidecar {
-                    button.btn.subtle.small type="button" id=(id("sidecar")) data-generate="sidecar" { "Use sidecar image" }
+                    button.border.small type="button" id=(id("sidecar")) data-generate="sidecar" { "Use sidecar image" }
                 }
-                button.btn.subtle.small type="button" id=(id("remove")) disabled[!has] { "Remove" }
-                button.btn.subtle.small type="button" id=(id("undo")) hidden { "Undo" }
+                button.border.small type="button" id=(id("remove")) disabled[!has] { "Remove" }
+                button.border.small type="button" id=(id("undo")) hidden { "Undo" }
                 input type="file" id=(id("file")) accept=(if slot == CoverSlot::Preview { "image/webp" } else { "image/*" }) hidden aria-label=(format!("{title} file"));
             }
-            p.field-error id=(format!("e-{p}")) data-error-for=(p) role="alert" hidden {}
+            p.field-error.error-text id=(format!("e-{p}")) data-error-for=(p) role="alert" hidden {}
         }
     }
 }
@@ -1466,6 +1479,37 @@ mod tests {
             assert!(out.contains("48 kHz"), "sample rate");
             assert!(out.contains("117.7 MB"), "size");
         }
+    }
+
+    /// #88: every editor field is a Beer outlined field whose error output
+    /// is the one `editor.js` fills (it marks the `.field` `invalid`), and
+    /// the inputs keep Beer's outline open around the raised label.
+    #[test]
+    fn editor_fields_are_beer_fields() {
+        let snap = hostile_snapshot(true);
+        let out = render(Kind::Video, Some(&snap), true);
+        for f in Field::ALL {
+            let k = field_key(f);
+            assert!(
+                out.contains(&format!(r#"<output class="invalid" id="e-{k}" data-error-for="{k}" role="alert" hidden>"#)),
+                "{k}: {out}"
+            );
+        }
+        assert_eq!(
+            out.matches(r#"<div class="field label border"#).count(),
+            Field::ALL.len()
+        );
+        assert!(
+            out.contains(r#"<input class="active" id="f-title""#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"<textarea class="active" id="f-description""#),
+            "{out}"
+        );
+        // Lucide is gone from the page; icons are Material Symbols.
+        assert!(!out.contains("<svg"), "{out}");
+        assert!(out.contains(r#"<i aria-hidden="true">edit</i>"#), "{out}");
     }
 
     #[test]

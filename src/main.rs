@@ -3,7 +3,6 @@
 mod beer;
 mod cachekey;
 mod clock;
-mod icons;
 mod index;
 mod janitor;
 mod library;
