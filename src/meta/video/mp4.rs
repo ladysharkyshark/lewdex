@@ -251,7 +251,7 @@ mod tests {
     use super::*;
     use crate::meta::stage::PATCH_BLOCK;
     use crate::testutil::{have_ffmpeg, scratch};
-    use std::{fs, process::Command};
+    use std::fs;
 
     /// A box with a 32-bit size.
     fn put_box(typ: &[u8; 4], body: &[u8]) -> Option<Vec<u8>> {
@@ -261,54 +261,17 @@ mod tests {
         Some(v)
     }
 
-    struct Dir(tempfile::TempDir);
-    impl Dir {
-        fn new() -> Dir {
-            Dir(scratch())
-        }
-        fn p(&self, n: &str) -> std::path::PathBuf {
-            self.0.path().join(n)
-        }
-    }
-
-    /// 6 s of noisy video so mdat is a few MB, with or without faststart and tags.
+    /// 3 s of noisy video at 3 Mb/s, so mdat is about a MB, with or without
+    /// faststart and tags.
     fn clip(out: &Path, faststart: bool, tags: bool) {
-        let mut c = Command::new("ffmpeg");
-        c.args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=320x180:rate=15,noise=alls=40:allf=t",
-        ])
-        .args([
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=duration=6",
-            "-t",
-            "6",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-b:v",
-            "3M",
-        ])
-        .args(["-c:a", "aac", "-pix_fmt", "yuv420p"])
-        .args([
-            "-movflags",
-            if faststart {
-                "+faststart"
-            } else {
-                "-faststart"
-            },
-        ]);
+        let movflags = if faststart {
+            "+faststart"
+        } else {
+            "-faststart"
+        };
+        let mut extra = vec!["-b:v", "3M", "-movflags", movflags];
         if tags {
-            c.args([
+            extra.extend([
                 "-metadata",
                 "title=Old",
                 "-metadata",
@@ -317,7 +280,7 @@ mod tests {
                 "comment=old note",
             ]);
         } else {
-            c.args([
+            extra.extend([
                 "-map_metadata",
                 "-1",
                 "-fflags",
@@ -328,16 +291,7 @@ mod tests {
                 "+bitexact",
             ]);
         }
-        assert!(c.arg(out).status().unwrap().success());
-    }
-
-    fn decodes(p: &Path) -> bool {
-        Command::new("ffmpeg")
-            .args(["-v", "error", "-i"])
-            .arg(p)
-            .args(["-f", "null", "-"])
-            .output()
-            .is_ok_and(|o| o.status.success() && o.stderr.is_empty())
+        crate::testutil::clip(out, &extra);
     }
 
     fn rw(key: &'static str, v: &[&str]) -> RawWrite {
@@ -381,12 +335,19 @@ mod tests {
             return;
         }
         for st in [Stager::new(), Stager::copy_only()] {
-            let d = Dir::new();
-            let (a, b, c) = (d.p("a.mp4"), d.p("b.mp4"), d.p("c.mp4"));
+            let d = scratch();
+            let (a, b, c) = (
+                d.path().join("a.mp4"),
+                d.path().join("b.mp4"),
+                d.path().join("c.mp4"),
+            );
             clip(&a, true, true);
             let long = "A rather longer title than the one before, so the tag atom has to grow";
             edit(&a, &b, &[rw("©nam", &[long])], &CoverEdits::KEEP, &st);
-            assert!(decodes(&b), "chunk offsets must still point at the samples");
+            assert!(
+                crate::testutil::decodes_cleanly(&b),
+                "chunk offsets must still point at the samples"
+            );
             assert_eq!(title(&b).as_deref(), Some(long));
             // the artist and comment that were there before are untouched
             let tag = mp4ameta::Tag::read_from_path(&b).unwrap();
@@ -396,7 +357,7 @@ mod tests {
 
             // second edit: different text, fits the padding -> same size, a block or two differ
             edit(&b, &c, &[rw("©nam", &["Short"])], &CoverEdits::KEEP, &st);
-            assert!(decodes(&c));
+            assert!(crate::testutil::decodes_cleanly(&c));
             assert_eq!(title(&c).as_deref(), Some("Short"));
             assert_eq!(
                 fs::metadata(&b).unwrap().len(),
@@ -413,8 +374,8 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let d = Dir::new();
-        let (a, b) = (d.p("a.mp4"), d.p("b.mp4"));
+        let d = scratch();
+        let (a, b) = (d.path().join("a.mp4"), d.path().join("b.mp4"));
         clip(&a, false, true);
         let tops = tagpatch::mp4::top_level_boxes(&mut File::open(&a).unwrap()).unwrap();
         assert_eq!(
@@ -430,7 +391,7 @@ mod tests {
             &CoverEdits::KEEP,
             &Stager::new(),
         );
-        assert!(decodes(&b));
+        assert!(crate::testutil::decodes_cleanly(&b));
         assert_eq!(title(&b).as_deref(), Some(long.as_str()));
         let moov_blocks = (tops.last().unwrap().size / PATCH_BLOCK) as usize + 3;
         assert!(
@@ -445,8 +406,8 @@ mod tests {
             return;
         }
         for fast in [true, false] {
-            let d = Dir::new();
-            let (a, b) = (d.p("a.mp4"), d.p("b.mp4"));
+            let d = scratch();
+            let (a, b) = (d.path().join("a.mp4"), d.path().join("b.mp4"));
             clip(&a, fast, false);
             assert!(mp4ameta::Tag::read_from_path(&a).unwrap().title().is_none());
             edit(
@@ -456,7 +417,7 @@ mod tests {
                 &CoverEdits::KEEP,
                 &Stager::new(),
             );
-            assert!(decodes(&b));
+            assert!(crate::testutil::decodes_cleanly(&b));
             let t = mp4ameta::Tag::read_from_path(&b).unwrap();
             assert_eq!(t.title(), Some("Brand new"));
             assert_eq!(t.description(), Some("d"));
@@ -468,8 +429,13 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let d = Dir::new();
-        let (a, b, c, e) = (d.p("a.mp4"), d.p("b.mp4"), d.p("c.mp4"), d.p("e.mp4"));
+        let d = scratch();
+        let (a, b, c, e) = (
+            d.path().join("a.mp4"),
+            d.path().join("b.mp4"),
+            d.path().join("c.mp4"),
+            d.path().join("e.mp4"),
+        );
         clip(&a, true, true);
         let cover = crate::meta::model::Cover {
             mime: "image/webp".into(),
@@ -485,7 +451,7 @@ mod tests {
             &CoverEdits::still(CoverEdit::Set(cover.clone())),
             &Stager::new(),
         );
-        assert!(decodes(&b));
+        assert!(crate::testutil::decodes_cleanly(&b));
         let t = mp4ameta::Tag::read_from_path(&b).unwrap();
         assert_eq!(t.artists().collect::<Vec<_>>(), ["Ann", "Bo"]);
         let ours = mp4ameta::DataIdent::freeform("com.pornvault", "source");
@@ -512,7 +478,7 @@ mod tests {
             &CoverEdits::still(CoverEdit::Remove),
             &Stager::new(),
         );
-        assert!(decodes(&c));
+        assert!(crate::testutil::decodes_cleanly(&c));
         let t = mp4ameta::Tag::read_from_path(&c).unwrap();
         assert!(t.comment().is_none());
         assert!(t.data_of(&cov).next().is_none());
@@ -528,18 +494,19 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
-        let d = Dir::new();
-        let src = d.p("a.mp4");
+        let d = scratch();
+        let src = d.path().join("a.mp4");
         clip(&src, true, true);
-        let anim = d.p("anim.webp");
-        let made = Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
-            .arg("testsrc=duration=1:size=64x48:rate=5")
-            .args(["-loop", "0"])
-            .arg(&anim)
-            .status()
-            .unwrap();
-        assert!(made.success());
+        let anim = d.path().join("anim.webp");
+        crate::testutil::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=64x48:rate=5",
+            "-loop",
+            "0",
+            anim.to_str().unwrap(),
+        ]);
         let preview = Cover {
             mime: "image/webp".into(),
             bytes: fs::read(&anim).unwrap(),
@@ -551,7 +518,11 @@ mod tests {
         };
         let st = Stager::new();
 
-        let (b, c, e) = (d.p("b.mp4"), d.p("c.mp4"), d.p("e.mp4"));
+        let (b, c, e) = (
+            d.path().join("b.mp4"),
+            d.path().join("c.mp4"),
+            d.path().join("e.mp4"),
+        );
         edit(
             &src,
             &b,
@@ -566,7 +537,7 @@ mod tests {
             &CoverEdits::still(CoverEdit::Set(still.clone())),
             &st,
         );
-        assert!(decodes(&c));
+        assert!(crate::testutil::decodes_cleanly(&c));
         let covers = Mp4.covers(&c).unwrap();
         assert_eq!(covers.still.unwrap().bytes, still.bytes);
         assert_eq!(covers.preview.unwrap().bytes, preview.bytes);
@@ -576,7 +547,7 @@ mod tests {
         assert!(covers.preview.is_none());
 
         // Older versions stored the preview in the cover atom.
-        let (old, moved) = (d.p("old.mp4"), d.p("moved.mp4"));
+        let (old, moved) = (d.path().join("old.mp4"), d.path().join("moved.mp4"));
         let mut legacy = tagpatch::mp4::Edit::new();
         legacy.set_binary(COVER_KEY, preview.bytes.clone());
         let plan = tagpatch::mp4::plan(
@@ -607,8 +578,8 @@ mod tests {
 
     #[test]
     fn unsupported_layouts_are_refused_instead_of_corrupted() {
-        let d = Dir::new();
-        let p = d.p("x.mp4");
+        let d = scratch();
+        let p = d.path().join("x.mp4");
         // ftyp, moov(empty), moof, mdat: growing moov would invalidate moof offsets
         let mut v = put_box(b"ftyp", b"isom\0\0\0\0isom").unwrap();
         v.extend(put_box(b"moov", &[]).unwrap());
@@ -617,13 +588,13 @@ mod tests {
         fs::write(&p, v).unwrap();
         let err = save(
             &p,
-            &d.p("y.mp4"),
+            &d.path().join("y.mp4"),
             &[rw("©nam", &["t"])],
             &CoverEdits::KEEP,
             &Stager::new(),
         )
         .unwrap_err();
         assert!(matches!(err, MetaError::Unsupported(_)), "{err}");
-        assert!(!d.p("y.mp4").exists());
+        assert!(!d.path().join("y.mp4").exists());
     }
 }

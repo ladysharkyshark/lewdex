@@ -123,18 +123,12 @@ fn no_allocations_after_set_up() {
         .collect();
     let index = Index::new(rows, Default::default());
     let n = allocations(|| {
-        let q = index.query(&sig);
-        let top = index.rank::<24>(&q, |r| r == 3);
-        assert_eq!(top.len(), 24);
         let p = index.profile(index.signatures().iter().take(10).map(|s| (s, 1.0)));
         let best = index
             .scores(&p)
             .filter_map(|s| s.visual)
             .fold(f32::MIN, f32::max);
         assert!(best > 0.0);
-        for (score, row) in top.into_sorted() {
-            assert!(score <= 1.0 && row < 500);
-        }
     });
     assert_eq!(n, 0, "querying allocated {n} times");
 }

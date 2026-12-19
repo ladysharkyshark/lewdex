@@ -66,7 +66,7 @@ pub trait MetadataReader: Send + Sync {
 
     /// Whether [`Self::read`] can do anything with this file.
     fn supports(&self, path: &Path) -> bool {
-        super::is_implemented(path)
+        super::format_for(path).is_some()
     }
 }
 
@@ -195,44 +195,6 @@ impl MetadataWorker {
     /// Queues one change, ahead of any scan in progress.
     pub fn notify(&self, change: MetaChange) {
         let _ = self.tx.send(Msg::Change(change));
-    }
-
-    /// Brings the store in line with a listing of the library, sending only
-    /// what differs: files whose record is missing, pending or for another
-    /// stamp, and records of files no longer listed. Memory only; cheap
-    /// enough to run every few seconds.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "superseded by the catalogue's change feed (Library::follow_metadata)"
-        )
-    )]
-    pub fn sync_with(&self, files: &[(String, PathBuf, Option<Stamp>)]) {
-        if files.is_empty() {
-            return;
-        }
-        let mut listed = HashSet::with_capacity(files.len());
-        for (rel, path, stamp) in files {
-            listed.insert(rel.as_str());
-            let stale = match self.cache.get(rel) {
-                None => true,
-                Some(r) => {
-                    matches!(r.state, MetaState::Pending) || (stamp.is_some() && r.stamp != *stamp)
-                }
-            };
-            if stale {
-                self.notify(MetaChange::Seen {
-                    rel: rel.clone(),
-                    path: path.clone(),
-                });
-            }
-        }
-        for rel in self.cache.rels() {
-            if !listed.contains(rel.as_str()) {
-                self.notify(MetaChange::Gone { rel });
-            }
-        }
     }
 
     fn start_scan(&self, manual: bool) -> Result<(), AlreadyRunning> {
@@ -591,14 +553,6 @@ mod tests {
     use super::*;
     use crate::{clock::Clock, meta::model::Metadata};
 
-    /// A clock tests move by hand.
-    struct FakeClock(Mutex<SystemTime>);
-    impl Clock for FakeClock {
-        fn now(&self) -> SystemTime {
-            *self.0.lock().unwrap()
-        }
-    }
-
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
     }
@@ -686,24 +640,24 @@ mod tests {
 
     struct Rig {
         _dir: tempfile::TempDir,
-        clock: Arc<FakeClock>,
+        clock: Arc<crate::clock::ManualClock>,
         reader: Arc<FakeReader>,
         worker: MetadataWorker,
     }
 
     impl Rig {
         fn new(setup: impl FnOnce(&FakeReader)) -> Rig {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::testutil::scratch();
             Self::in_dir(dir, setup)
         }
 
         fn in_dir(dir: tempfile::TempDir, setup: impl FnOnce(&FakeReader)) -> Rig {
-            let clock = Arc::new(FakeClock(Mutex::new(at(1_000))));
+            let clock = Arc::new(crate::clock::ManualClock::at_secs(1_000));
             let reader = Arc::new(FakeReader::default());
             setup(&reader);
             let cache = Arc::new(
                 MetaCache::open(dir.path().join("meta.json"), {
-                    let c: Arc<dyn Clock> = Arc::<FakeClock>::clone(&clock);
+                    let c: Arc<dyn Clock> = Arc::<crate::clock::ManualClock>::clone(&clock);
                     c
                 })
                 .unwrap(),
@@ -941,7 +895,7 @@ mod tests {
             panic!("not finished: {:?}", rig.worker.status());
         };
         assert_eq!(when, at(1_000));
-        *rig.clock.0.lock().unwrap() = at(2_000);
+        rig.clock.advance(Duration::from_secs(1_000));
         rig.worker.trigger().unwrap();
         rig.worker.wait_idle();
         assert!(
@@ -951,45 +905,8 @@ mod tests {
     }
 
     #[test]
-    fn sync_with_sends_only_differences() {
-        let rig = Rig::new(|r| {
-            r.put("pro/a.mp4", 1, Some(1), Ok("A"));
-            r.put("pro/b.mp4", 1, Some(1), Ok("B"));
-        });
-        rig.worker.wait_idle();
-        rig.reader.reads();
-        let st = |n| {
-            Some(Stamp {
-                mtime_ns: n,
-                size: 1,
-            })
-        };
-        rig.reader.put("pro/b.mp4", 2, Some(1), Ok("B2"));
-        rig.reader.put("pro/c.mp4", 1, Some(1), Ok("C"));
-        rig.reader.delete("pro/a.mp4");
-        rig.worker.sync_with(&[
-            ("pro/b.mp4".into(), "pro/b.mp4".into(), st(2)),
-            ("pro/c.mp4".into(), "pro/c.mp4".into(), st(1)),
-        ]);
-        rig.worker.wait_idle();
-        let mut reads = rig.reader.reads();
-        reads.sort();
-        assert_eq!(reads, ["pro/b.mp4", "pro/c.mp4"]);
-        assert!(rig.record("pro/a.mp4").is_none());
-        assert_eq!(rig.title("pro/b.mp4").as_deref(), Some("B2"));
-
-        // Up to date: nothing is sent, nothing read.
-        rig.worker.sync_with(&[
-            ("pro/b.mp4".into(), "pro/b.mp4".into(), st(2)),
-            ("pro/c.mp4".into(), "pro/c.mp4".into(), st(1)),
-        ]);
-        rig.worker.wait_idle();
-        assert!(rig.reader.reads().is_empty());
-    }
-
-    #[test]
     fn the_store_survives_a_restart_and_nothing_is_read_again() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::scratch();
         let path = dir.path().to_owned();
         let setup = |r: &FakeReader| {
             r.put("pro/a.mp4", 1, Some(7), Ok("A"));

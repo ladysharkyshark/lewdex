@@ -1,24 +1,18 @@
-//! Comparing signatures: library statistics, queries, scores and top-k.
-
-use std::cmp::Ordering;
+//! Comparing signatures: library statistics, queries and scores.
 
 use crate::lanes;
 use crate::layout::{AUDIO, CONTAINER, DIMS, GROUP_OF, Group, PRESENCE, SIGNATURE_LEN, VISUAL};
 use crate::{Family, Signature};
 
-/// How much each group of dimensions and each family counts.
+/// How much each group of dimensions counts.
 ///
 /// A group's weight is shared evenly by its dimensions, so the 52 histogram
-/// bins don't outvote the 9 edge values just by being more numerous. Family
-/// weights blend the per-family cosines into one score.
+/// bins don't outvote the 9 edge values just by being more numerous.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Weights {
     /// The weight of each group, indexed by `Group as usize`. Only ratios
     /// within a family matter.
     pub groups: [f32; Group::ALL.len()],
-    /// The weight of each family's cosine in the blended score, indexed by
-    /// `Family as usize`.
-    pub families: [f32; Family::ALL.len()],
 }
 
 impl Default for Weights {
@@ -27,7 +21,6 @@ impl Default for Weights {
     fn default() -> Self {
         Self {
             groups: [1.0; Group::ALL.len()],
-            families: [0.2, 0.05, 0.15],
         }
     }
 }
@@ -51,15 +44,6 @@ impl Weights {
                 0.0
             }
         })
-    }
-
-    fn family(&self, f: Family) -> f32 {
-        self.families
-            .get(f as usize)
-            .copied()
-            .filter(|w| w.is_finite())
-            .unwrap_or(0.0)
-            .max(0.0)
     }
 }
 
@@ -105,21 +89,6 @@ impl Scores {
             Family::Audio => self.audio,
         }
     }
-
-    /// The weighted mean of the families both sides have, in `[-1, 1]`, or
-    /// `None` if they share none (or all shared families weigh 0).
-    #[must_use]
-    pub fn blend(&self, weights: &Weights) -> Option<f32> {
-        let (mut sum, mut total) = (0.0, 0.0);
-        for f in Family::ALL {
-            if let Some(s) = self.get(f) {
-                let w = weights.family(f);
-                sum += w * s;
-                total += w;
-            }
-        }
-        (total > 0.0).then(|| sum / total)
-    }
 }
 
 /// A set of signatures of one kind (videos, or photos) with the statistics
@@ -140,9 +109,8 @@ impl Scores {
 /// # let sigs = vec![Signature::EMPTY; 3];
 /// let index: Index = sigs.into_iter().collect();
 /// let query = index.query(&index.signatures()[0]);
-/// let best = index.rank::<20>(&query, |row| row == 0);
-/// for (score, row) in best.into_sorted() {
-///     println!("row {row}: {score}");
+/// for (row, scores) in index.scores(&query).enumerate() {
+///     println!("row {row}: {scores:?}");
 /// }
 /// ```
 #[derive(Debug, Clone)]
@@ -346,36 +314,6 @@ impl Index {
             .zip(&self.inv_norms)
             .map(move |(row, inv)| query.score(row, inv))
     }
-
-    /// The `K` rows with the highest blended score (see [`Scores::blend`]),
-    /// leaving out rows for which `skip` returns true and rows that share no
-    /// family with the query.
-    pub fn rank<const K: usize>(
-        &self,
-        query: &Query,
-        mut skip: impl FnMut(u32) -> bool,
-    ) -> TopK<K> {
-        let fw = Family::ALL.map(|f| self.weights.family(f));
-        let mut top = TopK::new();
-        for ((row, sig), inv) in (0u32..).zip(&self.rows).zip(&self.inv_norms) {
-            if skip(row) {
-                continue;
-            }
-            let bytes = sig.as_bytes();
-            let presence = bytes.get(PRESENCE).copied().unwrap_or(0);
-            let (mut sum, mut total) = (0.0f32, 0.0f32);
-            for ((&f, &w), &inv_n) in Family::ALL.iter().zip(&fw).zip(inv) {
-                if let Some(cos) = query.cosine(f, bytes, presence, inv_n) {
-                    sum += w * cos;
-                    total += w;
-                }
-            }
-            if total > 0.0 {
-                top.offer(sum / total, row);
-            }
-        }
-        top
-    }
 }
 
 impl FromIterator<Signature> for Index {
@@ -489,145 +427,6 @@ impl Query {
     }
 }
 
-/// The `K` best `(score, row)` pairs seen, without allocating.
-///
-/// Kept as a min-heap whose root is the weakest pair kept, so a candidate
-/// that doesn't beat it costs one comparison. Higher scores are better; equal
-/// scores prefer the lower row, so results never depend on order of arrival
-/// beyond that. NaN scores are ignored.
-#[derive(Debug, Clone)]
-pub struct TopK<const K: usize> {
-    items: [(f32, u32); K],
-    len: usize,
-}
-
-/// True if `a` ranks above `b`.
-fn better(a: (f32, u32), b: (f32, u32)) -> bool {
-    match a.0.total_cmp(&b.0) {
-        Ordering::Greater => true,
-        Ordering::Less => false,
-        Ordering::Equal => a.1 < b.1,
-    }
-}
-
-impl<const K: usize> Default for TopK<K> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<const K: usize> TopK<K> {
-    /// Empty.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            items: [(0.0, 0); K],
-            len: 0,
-        }
-    }
-
-    /// The number of pairs kept, at most `K`.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// True if nothing was kept.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// The weakest score kept once `K` are kept: anything not above it would
-    /// be turned away.
-    #[must_use]
-    pub fn threshold(&self) -> Option<f32> {
-        (self.len == K && K > 0).then(|| self.items.first().map_or(f32::NEG_INFINITY, |i| i.0))
-    }
-
-    /// Considers one pair.
-    pub fn offer(&mut self, score: f32, row: u32) {
-        if score.is_nan() {
-            return;
-        }
-        let item = (score, row);
-        if self.len < K {
-            if let Some(slot) = self.items.get_mut(self.len) {
-                *slot = item;
-            }
-            self.sift_up(self.len);
-            self.len = self.len.saturating_add(1);
-        } else if let Some(root) = self.items.first_mut()
-            && better(item, *root)
-        {
-            *root = item;
-            self.sift_down(0);
-        }
-    }
-
-    #[expect(clippy::arithmetic_side_effects, reason = "0 < i < K")]
-    fn sift_up(&mut self, mut i: usize) {
-        while i > 0 {
-            let parent = (i - 1) / 2;
-            match (self.items.get(i).copied(), self.items.get(parent).copied()) {
-                (Some(child), Some(up)) if better(up, child) => {
-                    self.items.swap(i, parent);
-                    i = parent;
-                }
-                _ => break,
-            }
-        }
-    }
-
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "i < K, so 2i + 2 cannot overflow"
-    )]
-    fn sift_down(&mut self, mut i: usize) {
-        loop {
-            let (l, r) = (2 * i + 1, 2 * i + 2);
-            let mut worst = i;
-            for c in [l, r] {
-                if c < self.len
-                    && let (Some(&ci), Some(&wi)) = (self.items.get(c), self.items.get(worst))
-                    && better(wi, ci)
-                {
-                    worst = c;
-                }
-            }
-            if worst == i {
-                break;
-            }
-            self.items.swap(i, worst);
-            i = worst;
-        }
-    }
-
-    /// The kept pairs, best first.
-    #[must_use]
-    pub fn into_sorted(mut self) -> impl ExactSizeIterator<Item = (f32, u32)> {
-        let kept = self.items.get_mut(..self.len).unwrap_or_default();
-        kept.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        self.items.into_iter().take(self.len)
-    }
-}
-
-impl<const K: usize> Extend<(f32, u32)> for TopK<K> {
-    fn extend<I: IntoIterator<Item = (f32, u32)>>(&mut self, iter: I) {
-        for (score, row) in iter {
-            self.offer(score, row);
-        }
-    }
-}
-
-impl<const K: usize> FromIterator<(f32, u32)> for TopK<K> {
-    fn from_iter<I: IntoIterator<Item = (f32, u32)>>(iter: I) -> Self {
-        let mut top = Self::new();
-        top.extend(iter);
-        top
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,16 +490,6 @@ mod tests {
             }
         }
 
-        #[test]
-        fn top_k_equals_sorting(scores in proptest::collection::vec(-10i32..10, 0..60)) {
-            let pairs: Vec<(f32, u32)> = scores.iter().zip(0u32..).map(|(&s, r)| (s as f32, r)).collect();
-            let mut want = pairs.clone();
-            want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            want.truncate(5);
-            // Arrival order must not matter.
-            let top: TopK<5> = pairs.iter().rev().copied().collect();
-            prop_assert_eq!(top.into_sorted().collect::<Vec<_>>(), want);
-        }
     }
 
     #[test]
@@ -713,7 +502,6 @@ mod tests {
             assert!((s[0].get(f).unwrap() - 1.0).abs() < 1e-5, "{f:?}");
             assert!((s[1].get(f).unwrap() + 1.0).abs() < 1e-5, "{f:?}");
         }
-        assert!((s[0].blend(index.weights()).unwrap() - 1.0).abs() < 1e-5);
     }
 
     #[test]
@@ -729,8 +517,6 @@ mod tests {
         let s: Vec<Scores> = index.scores(&q).collect();
         assert!(s[2].visual.is_some());
         assert!(s[2].audio.is_none() && s[2].container.is_none());
-        // The blend uses only what both have.
-        assert!((s[2].blend(index.weights()).unwrap() - s[2].visual.unwrap()).abs() < 1e-6);
         let silent_query = index.query(&mute);
         assert!(!silent_query.has(Family::Audio));
         assert!(index.scores(&silent_query).all(|s| s.audio.is_none()));
@@ -753,8 +539,6 @@ mod tests {
     fn empty_and_degenerate() {
         let index: Index = std::iter::empty().collect();
         assert!(index.is_empty());
-        let q = index.query(&Signature::EMPTY);
-        assert_eq!(index.rank::<3>(&q, |_| false).len(), 0);
         // One row: every spread is 0, so nothing can be compared.
         let one: Index = [sig(&[9; DIMS], 0b111)].into_iter().collect();
         let q = one.query(&one.signatures()[0]);
@@ -779,84 +563,9 @@ mod tests {
                 assert!((x.get(f).unwrap() - y.get(f).unwrap()).abs() < 1e-5);
             }
         }
-        // Liking one file and disliking another ranks the liked one first
-        // and the disliked one last.
-        let p = index.profile([(&rows[1], 1.0), (&rows[4], -1.0)]);
-        let ranked: Vec<u32> = index
-            .rank::<6>(&p, |_| false)
-            .into_sorted()
-            .map(|(_, r)| r)
-            .collect();
-        assert_eq!(ranked.first(), Some(&1));
-        assert_eq!(ranked.last(), Some(&4));
         // Zero and NaN weights are ignored.
         let none = index.profile([(&rows[1], 0.0), (&rows[2], f32::NAN)]);
         assert!(Family::ALL.iter().all(|&f| !none.has(f)));
-    }
-
-    proptest! {
-        #[test]
-        fn rank_equals_scores_then_blend(rows in proptest::collection::vec(arb_sig(), 2..40), q in arb_sig()) {
-            let index = Index::new(rows, Weights::default());
-            let query = index.query(&q);
-            let mut want: Vec<(f32, u32)> = index
-                .scores(&query)
-                .zip(0u32..)
-                .filter_map(|(s, r)| s.blend(index.weights()).map(|b| (b, r)))
-                .collect();
-            want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            want.truncate(8);
-            let got: Vec<(f32, u32)> = index.rank::<8>(&query, |_| false).into_sorted().collect();
-            prop_assert_eq!(got.len(), want.len());
-            for (g, w) in got.iter().zip(&want) {
-                // Same rows, unless two scores tie within rounding.
-                prop_assert!((g.0 - w.0).abs() < 1e-5, "{g:?} vs {w:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn rank_skips() {
-        let rows: Vec<Signature> = (0..10u8)
-            .map(|k| {
-                sig(
-                    &std::array::from_fn(|i| (i as u8).wrapping_mul(k + 1)),
-                    0b111,
-                )
-            })
-            .collect();
-        let index: Index = rows.iter().copied().collect();
-        let q = index.query(&rows[3]);
-        let top: Vec<(f32, u32)> = index.rank::<4>(&q, |_| false).into_sorted().collect();
-        assert_eq!(top[0].1, 3);
-        assert!((top[0].0 - 1.0).abs() < 1e-5);
-        let top: Vec<u32> = index
-            .rank::<4>(&q, |r| r == 3)
-            .into_sorted()
-            .map(|(_, r)| r)
-            .collect();
-        assert!(!top.contains(&3));
-        assert_eq!(top.len(), 4);
-    }
-
-    #[test]
-    fn top_k_edges() {
-        let mut t = TopK::<3>::new();
-        assert_eq!(t.threshold(), None);
-        t.extend([(1.0, 0), (f32::NAN, 1), (3.0, 2)]);
-        assert_eq!(t.len(), 2);
-        t.offer(2.0, 3);
-        assert_eq!(t.threshold(), Some(1.0));
-        t.offer(2.0, 1);
-        assert_eq!(
-            t.clone().into_sorted().collect::<Vec<_>>(),
-            [(3.0, 2), (2.0, 1), (2.0, 3)]
-        );
-        t.offer(0.5, 9);
-        assert_eq!(t.threshold(), Some(2.0));
-        let zero: TopK<0> = [(1.0, 1)].into_iter().collect();
-        assert!(zero.is_empty());
-        assert_eq!(zero.threshold(), None);
     }
 
     #[test]
@@ -870,13 +579,5 @@ mod tests {
         let w = bad.per_dim();
         assert_eq!(w[0], 0.0);
         assert_eq!(w[52], 0.0);
-        let s = Scores {
-            visual: Some(1.0),
-            container: None,
-            audio: Some(-1.0),
-        };
-        let b = s.blend(&Weights::default()).unwrap();
-        assert!((b - (0.2 - 0.15) / 0.35).abs() < 1e-6);
-        assert_eq!(Scores::default().blend(&Weights::default()), None);
     }
 }

@@ -6,10 +6,10 @@
 //! order, through an unbounded channel that works from async code and from
 //! plain threads.
 //!
-//! Subscribers that store [`FileId`]s (the search index) subscribe with
-//! [`ChangeFeed::subscribe_holding_ids`] and [`Subscription::ack`] each
-//! generation once they have applied it. A removed id is only reused after
-//! every such subscriber has acknowledged the removal.
+//! Every subscriber keeps [`FileId`]s, so it subscribes with
+//! [`ChangeFeed::subscribe_holding_ids`] and [`Subscription::ack`]s each
+//! generation once it has applied it. A removed id is only reused after
+//! every subscriber has acknowledged the removal.
 
 use std::sync::{
     Arc, Mutex,
@@ -48,7 +48,7 @@ struct Inner {
 
 struct Subscriber {
     tx: mpsc::UnboundedSender<Batch>,
-    ack: Option<Arc<AtomicU64>>,
+    ack: Arc<AtomicU64>,
 }
 
 impl ChangeFeed {
@@ -57,33 +57,17 @@ impl ChangeFeed {
         self.lock().generation
     }
 
-    /// Receives every batch published from now on.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the app's followers hold ids (LibraryIndex::subscribe_with)"
-        )
-    )]
-    pub fn subscribe(&self) -> Subscription {
-        self.add(false)
-    }
-
-    /// Like [`ChangeFeed::subscribe`], for consumers that keep [`FileId`]s:
-    /// removed ids stay reserved until this subscription acknowledges the
-    /// batch that removed them (or is dropped).
+    /// Receives every batch published from now on. Removed ids stay reserved
+    /// until this subscription acknowledges the batch that removed them (or
+    /// is dropped).
     pub fn subscribe_holding_ids(&self) -> Subscription {
-        self.add(true)
-    }
-
-    fn add(&self, holds_ids: bool) -> Subscription {
         let mut inner = self.lock();
         let (tx, rx) = mpsc::unbounded_channel();
         // Ids retired before now were never seen by this subscriber.
-        let ack = holds_ids.then(|| Arc::new(AtomicU64::new(inner.generation)));
+        let ack = Arc::new(AtomicU64::new(inner.generation));
         inner.subscribers.push(Subscriber {
             tx,
-            ack: ack.clone(),
+            ack: Arc::clone(&ack),
         });
         Subscription { rx, ack }
     }
@@ -107,7 +91,7 @@ impl ChangeFeed {
         inner.generation
     }
 
-    /// The newest generation every id-holding subscriber has acknowledged.
+    /// The newest generation every subscriber has acknowledged.
     pub(super) fn acked(&self) -> u64 {
         let mut inner = self.lock();
         inner.subscribers.retain(|s| !s.tx.is_closed());
@@ -115,8 +99,7 @@ impl ChangeFeed {
         inner
             .subscribers
             .iter()
-            .filter_map(|s| s.ack.as_ref())
-            .map(|a| a.load(Ordering::Acquire))
+            .map(|s| s.ack.load(Ordering::Acquire))
             .fold(generation, u64::min)
     }
 
@@ -127,7 +110,7 @@ impl ChangeFeed {
 
 pub struct Subscription {
     rx: mpsc::UnboundedReceiver<Batch>,
-    ack: Option<Arc<AtomicU64>>,
+    ack: Arc<AtomicU64>,
 }
 
 impl Subscription {
@@ -140,12 +123,9 @@ impl Subscription {
         self.rx.try_recv().ok()
     }
 
-    /// Declares every batch up to `generation` applied. A no-op for
-    /// subscriptions that don't hold ids.
+    /// Declares every batch up to `generation` applied.
     pub fn ack(&self, generation: u64) {
-        if let Some(ack) = &self.ack {
-            ack.fetch_max(generation, Ordering::Release);
-        }
+        self.ack.fetch_max(generation, Ordering::Release);
     }
 }
 
@@ -156,7 +136,7 @@ mod tests {
     #[test]
     fn batches_arrive_in_order_with_generations() {
         let feed = ChangeFeed::default();
-        let mut sub = feed.subscribe();
+        let mut sub = feed.subscribe_holding_ids();
         assert_eq!(feed.publish(vec![Change::Added(FileId(1))]), 1);
         assert_eq!(feed.publish(Vec::new()), 1);
         assert_eq!(feed.publish(vec![Change::Removed(FileId(1))]), 2);
@@ -168,27 +148,35 @@ mod tests {
     }
 
     #[test]
-    fn acknowledgement_gates_only_on_id_holders() {
+    fn acknowledgement_gates_on_every_subscriber() {
         let feed = ChangeFeed::default();
-        let _plain = feed.subscribe();
+        let first = feed.subscribe_holding_ids();
         feed.publish(vec![Change::Added(FileId(0))]);
+        assert_eq!(feed.acked(), 0);
+        first.ack(1);
         assert_eq!(feed.acked(), 1);
-        let holder = feed.subscribe_holding_ids();
-        assert_eq!(feed.acked(), 1, "a new holder never saw older removals");
+        let second = feed.subscribe_holding_ids();
+        assert_eq!(feed.acked(), 1, "a new subscriber never saw older removals");
         feed.publish(vec![Change::Removed(FileId(0))]);
-        assert_eq!(feed.acked(), 1);
-        holder.ack(2);
+        first.ack(2);
+        assert_eq!(feed.acked(), 1, "the slowest subscriber gates reuse");
+        second.ack(2);
         assert_eq!(feed.acked(), 2);
         feed.publish(vec![Change::Added(FileId(0))]);
-        drop(holder);
-        assert_eq!(feed.acked(), 3, "a dropped holder no longer blocks reuse");
+        first.ack(3);
+        drop(second);
+        assert_eq!(
+            feed.acked(),
+            3,
+            "a dropped subscriber no longer blocks reuse"
+        );
     }
 
     #[test]
     fn late_subscribers_miss_earlier_batches() {
         let feed = ChangeFeed::default();
         feed.publish(vec![Change::Added(FileId(0))]);
-        let mut sub = feed.subscribe();
+        let mut sub = feed.subscribe_holding_ids();
         assert!(sub.try_recv().is_none());
         assert_eq!(feed.generation(), 1);
     }

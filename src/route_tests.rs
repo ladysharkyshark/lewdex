@@ -64,7 +64,7 @@ fn app(files: &[(String, usize)]) -> TestApp {
 }
 
 fn app_with(files: &[(String, usize)], rec_config: crate::recommend::Config) -> TestApp {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::testutil::scratch();
     let media = dir.path().join("media");
     let cache = dir.path().join("cache");
     for (rel, len) in files {
@@ -670,7 +670,7 @@ async fn stored_metadata_drives_release_and_added_sorting() {
 fn the_initial_scan_uses_remembered_dates_added() {
     use crate::meta::cache::{MetaCache, MetaState, Record, from_ns, to_ns};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::testutil::scratch();
     let media = dir.path().join("media");
     write(&media, "pro/old.mp4", 1);
     write(&media, "pro/new.mp4", 1);
@@ -721,14 +721,15 @@ async fn app_with_video() -> (TestApp, PathBuf) {
     let app = app(&[("amateur/x/photo.jpg".to_owned(), 10)]);
     let video = app.media.join("pro/S/a.mkv");
     std::fs::create_dir_all(video.parent().unwrap()).unwrap();
-    let made = std::process::Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg("testsrc2=size=320x240:rate=12:duration=3")
-        .args(["-pix_fmt", "yuv420p"])
-        .arg(&video)
-        .status()
-        .unwrap();
-    assert!(made.success());
+    crate::testutil::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x240:rate=12:duration=3",
+        "-pix_fmt",
+        "yuv420p",
+        video.to_str().unwrap(),
+    ]);
     app.state.lib.tasks().rescan.trigger().unwrap();
     let cache = Arc::clone(app.state.meta.cache());
     eventually("the video to be read", || {

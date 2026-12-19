@@ -685,17 +685,6 @@ impl LibraryIndex {
         f(&self.shared.read().files)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "tests watch the feed directly; the app uses subscribe_with"
-        )
-    )]
-    pub fn feed(&self) -> &ChangeFeed {
-        &self.shared.feed
-    }
-
     /// Stores metadata and dates added (in one batch) and announces the
     /// files that changed. Returns how many did.
     pub fn update_records(&self, updates: Vec<RecordUpdate>) -> usize {
@@ -1048,7 +1037,7 @@ mod tests {
 
     #[test]
     fn aggregates_and_navigates() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::scratch();
         let base = tmp.path();
         std::fs::create_dir_all(base.join("pro/studio")).unwrap();
         std::fs::write(base.join("pro/studio/a.mp4"), b"a").unwrap();
@@ -1071,7 +1060,7 @@ mod tests {
 
     #[test]
     fn sidecars_cover_folders_and_follow_their_videos() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::scratch();
         let base = tmp.path();
         std::fs::create_dir_all(base.join("pro/studio/set")).unwrap();
         std::fs::write(base.join("pro/studio/a.mp4"), b"a").unwrap();
@@ -1125,7 +1114,7 @@ mod tests {
 
     #[test]
     fn unreadable_entries_are_skipped_not_fatal() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::scratch();
         let base = tmp.path();
         std::fs::create_dir_all(base.join("pro/studio")).unwrap();
         std::fs::write(base.join("pro/studio/a.mp4"), b"a").unwrap();
@@ -1142,7 +1131,7 @@ mod tests {
 
     #[test]
     fn symlink_loops_are_walked_once() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::scratch();
         let base = tmp.path();
         std::fs::create_dir_all(base.join("pro/studio/sub")).unwrap();
         std::fs::write(base.join("pro/studio/a.mp4"), b"a").unwrap();
@@ -1172,7 +1161,7 @@ mod tests {
 
     #[test]
     fn refresh_updates_ancestor_counts_and_covers() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::scratch();
         let base = tmp.path();
         std::fs::create_dir_all(base.join("pro/studio")).unwrap();
         let shared = shared_from(base);
@@ -1197,14 +1186,14 @@ mod tests {
 
     #[test]
     fn rescans_keep_ids_and_report_changes() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::scratch();
         let base = tmp.path();
         std::fs::create_dir_all(base.join("pro")).unwrap();
         std::fs::write(base.join("pro/keep.mp4"), b"1").unwrap();
         std::fs::write(base.join("pro/grow.mp4"), b"1").unwrap();
         std::fs::write(base.join("pro/gone.mp4"), b"1").unwrap();
         let shared = shared_from(base);
-        let mut sub = shared.feed.subscribe();
+        let mut sub = shared.feed.subscribe_holding_ids();
         let id = |rel: &str| shared.read().files.id_of(rel);
         let (keep, grow, gone) = (
             id("pro/keep.mp4").unwrap(),
@@ -1236,7 +1225,7 @@ mod tests {
 
     #[test]
     fn removing_directory_refreshes_parent_without_leaving_orphans() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::scratch();
         let base = tmp.path();
         std::fs::create_dir_all(base.join("pro/studio/collection")).unwrap();
         std::fs::write(base.join("pro/studio/collection/a.mp4"), b"a").unwrap();
@@ -1252,7 +1241,7 @@ mod tests {
 
     #[test]
     fn failed_reconciliation_keeps_last_good_snapshot() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::scratch();
         let base = tmp.path().join("media");
         std::fs::create_dir_all(base.join("pro")).unwrap();
         std::fs::write(base.join("pro/a.mp4"), b"video").unwrap();
@@ -1270,7 +1259,7 @@ mod task_tests {
 
     #[test]
     fn triggered_rescan_runs_on_the_worker_and_reports_back() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::testutil::scratch();
         std::fs::create_dir_all(tmp.path().join("pro")).unwrap();
         let clock: Arc<dyn Clock> = Arc::new(crate::clock::SystemClock);
         let index = LibraryIndex::start_with(

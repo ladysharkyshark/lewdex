@@ -64,6 +64,9 @@ const FFPROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bump when the way video thumbnails are chosen changes, so stale ones are
 /// regenerated. (Photo thumbnails are unaffected and keep their cache keys.)
 const VIDEO_CACHE_VERSION: u32 = 2;
+/// The root of every thumbnail's cache key. Bump when the key's layout
+/// changes, so no name made the old way is reused.
+const THUMB_KEY_TAG: &str = "thumb-v2";
 /// Cache-key component for thumbnails made from a stored cover image.
 const COVER_KEY_TAG: &str = "cover-v1";
 /// Cache-key component for animated previews. Bump when [`PREVIEW`] or the
@@ -1020,22 +1023,16 @@ pub fn file_name(
     embedded: bool,
     sizes: Sizes,
 ) -> String {
-    let key = Key::new("thumb")
+    let key = Key::new(THUMB_KEY_TAG)
         .os_str(src.as_os_str())
         .i64(stamp.mtime_ns)
         .u64(stamp.size);
-    // Only a size other than the default is keyed, so the default keeps the
-    // names thumbnails had before sizes were configurable.
-    let default = Sizes::default();
     let key = match variant {
-        Variant::Still if sizes.still != default.still => {
-            key.str("still-px").u64(sizes.still.into())
-        }
-        Variant::Animated if sizes.preview != default.preview => key
+        Variant::Still => key.str("still-px").u64(sizes.still.into()),
+        Variant::Animated => key
             .str("preview-px")
             .u64(sizes.preview.0.into())
             .u64(sizes.preview.1.into()),
-        Variant::Still | Variant::Animated => key,
     };
     let (key, ext) = match (variant, cover) {
         (Variant::Still, true) => (key.str(COVER_KEY_TAG), "jpg"),
@@ -1691,7 +1688,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_non_default_size_changes_the_key() {
+    fn each_size_keys_its_own_variant() {
         let src = Path::new("/m/a.mp4");
         let stamp = Stamp {
             mtime_ns: 1,
@@ -1707,21 +1704,6 @@ mod tests {
             preview: (640, 400),
             ..default
         };
-        // The default is keyed as before sizes were configurable.
-        assert_eq!(
-            name(Variant::Still, default),
-            format!(
-                "{}.jpg",
-                Key::new("thumb")
-                    .os_str(src.as_os_str())
-                    .i64(1)
-                    .u64(2)
-                    .str("video")
-                    .u64(VIDEO_CACHE_VERSION.into())
-                    .u64(1)
-                    .finish()
-            )
-        );
         assert_ne!(
             name(Variant::Still, big_still),
             name(Variant::Still, default)
@@ -1902,12 +1884,7 @@ mod tests {
     // ---- end-to-end, against real ffmpeg (skipped when it is not installed)
 
     fn ff(args: &[&str]) {
-        let st = std::process::Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-y"])
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(st.success(), "ffmpeg {args:?} failed");
+        crate::testutil::ffmpeg(args);
     }
 
     /// 20s clip: red 0-8s, green 8-12s, blue 12-20s. The middle (10s) is green;
@@ -2543,11 +2520,7 @@ mod tests {
 
     /// The first AV1 encoder ffmpeg has, for writing AVIF test images.
     fn av1_encoder() -> Option<&'static str> {
-        let out = std::process::Command::new("ffmpeg")
-            .args(["-hide_banner", "-encoders"])
-            .output()
-            .ok()?;
-        let list = String::from_utf8_lossy(&out.stdout).into_owned();
+        let list = crate::testutil::ffmpeg_stdout(&["-encoders"]);
         ["libaom-av1", "libsvtav1", "librav1e"]
             .into_iter()
             .find(|e| {

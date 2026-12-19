@@ -13,8 +13,8 @@ use mediasig::Family;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Weights {
     pub metadata: f32,
-    /// The visual, container and audio weights, and mediasig's own group
-    /// weights within each.
+    pub families: [f32; 3],
+    /// Mediasig's own dimension weights within each family.
     pub signatures: mediasig::Weights,
 }
 
@@ -33,10 +33,8 @@ impl Weights {
     pub fn from_families(metadata: f32, visual: f32, audio: f32) -> Self {
         Self {
             metadata,
-            signatures: mediasig::Weights {
-                families: [visual * 0.8, visual * 0.2, audio],
-                ..mediasig::Weights::default()
-            },
+            families: [visual * 0.8, visual * 0.2, audio],
+            signatures: mediasig::Weights::default(),
         }
     }
 
@@ -48,11 +46,7 @@ impl Weights {
     }
 
     pub(super) fn signature(&self, f: Family) -> f32 {
-        self.signatures
-            .families
-            .get(f as usize)
-            .copied()
-            .unwrap_or(0.0)
+        self.families.get(f as usize).copied().unwrap_or(0.0)
     }
 }
 
@@ -125,7 +119,7 @@ mod tests {
     fn defaults_are_the_plan_weights() {
         let w = Weights::default();
         assert!(close(w.metadata, 0.6));
-        let [v, c, a] = w.signatures.families;
+        let [v, c, a] = w.families;
         assert!(close(v + c, 0.25), "visual and container share 0.25");
         assert!(close(a, 0.15));
         assert!(close(v, 0.2) && close(c, 0.05), "mediasig's own split");
@@ -195,11 +189,8 @@ mod tests {
     fn parses_family_weights() {
         let w = Weights::parse(" 1, 0.5 ,0").unwrap();
         assert!(close(w.metadata, 1.0));
-        assert!(close(
-            w.signatures.families[0] + w.signatures.families[1],
-            0.5
-        ));
-        assert!(close(w.signatures.families[2], 0.0));
+        assert!(close(w.families[0] + w.families[1], 0.5));
+        assert!(close(w.families[2], 0.0));
         for bad in [
             "", "1,2", "1,2,3,4", "a,1,1", "-1,1,1", "inf,1,1", "NaN,1,1", "0,0,0",
         ] {

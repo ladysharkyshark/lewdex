@@ -1,5 +1,3 @@
-use std::process::Command;
-
 use mediasig::Family;
 
 use super::*;
@@ -93,12 +91,7 @@ fn video_args_select_buckets() {
 }
 
 fn ffmpeg(args: &[&str]) {
-    let st = Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-y"])
-        .args(args)
-        .status()
-        .unwrap();
-    assert!(st.success(), "ffmpeg {args:?}");
+    crate::testutil::ffmpeg(args);
 }
 
 fn extract(dir: &Path, file: &Path, kind: Kind) -> Result<Signature, ExtractError> {

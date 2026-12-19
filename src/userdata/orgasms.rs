@@ -100,7 +100,7 @@ impl OrgasmLog {
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
-            .mode(statedir::FILE_MODE)
+            .mode(vaultfile::PRIVATE)
             .open(&path)?;
         let len = f.metadata()?.len();
         if len < HEADER as u64 {

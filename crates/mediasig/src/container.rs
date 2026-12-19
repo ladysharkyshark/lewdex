@@ -2,7 +2,7 @@
 
 use crate::layout::{CONTAINER_LEN, CONTAINER_RANGES};
 use crate::quant::quantise;
-use crate::stats::Running;
+use crate::stats::RunningSet;
 
 /// Six numbers about a video that come from its container, not its pixels:
 /// aspect, orientation, duration, frame rate, a motion proxy and a cut proxy.
@@ -43,9 +43,9 @@ use crate::stats::Running;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ContainerStats {
     geometry: Option<[f64; 4]>,
-    key_size: Running,
-    other_size: Running,
-    gaps: Running,
+    key_size: RunningSet<1>,
+    other_size: RunningSet<1>,
+    gaps: RunningSet<1>,
     last_key: Option<f64>,
 }
 
@@ -55,9 +55,9 @@ impl ContainerStats {
     pub const fn new() -> Self {
         Self {
             geometry: None,
-            key_size: Running::EMPTY,
-            other_size: Running::EMPTY,
-            gaps: Running::EMPTY,
+            key_size: RunningSet::new(),
+            other_size: RunningSet::new(),
+            gaps: RunningSet::new(),
             last_key: None,
         }
     }
@@ -83,18 +83,18 @@ impl ContainerStats {
     /// a keyframe that goes backwards in time is not counted as a gap.
     pub fn packet(&mut self, size: u32, key: bool, time: f64) {
         if key {
-            self.key_size.push(f64::from(size));
+            self.key_size.push(&[f64::from(size)]);
             if let Some(last) = self.last_key {
                 let gap = time - last;
                 if gap.is_finite() && gap > 0.0 {
-                    self.gaps.push(gap);
+                    self.gaps.push(&[gap]);
                 }
             }
             if time.is_finite() {
                 self.last_key = Some(time);
             }
         } else {
-            self.other_size.push(f64::from(size));
+            self.other_size.push(&[f64::from(size)]);
         }
     }
 
@@ -112,14 +112,14 @@ impl ContainerStats {
         let duration = seconds.ln_1p();
         let motion = if self.key_size.count() > 0
             && self.other_size.count() > 0
-            && self.key_size.mean() > 0.0
+            && self.key_size.means()[0] > 0.0
         {
-            self.other_size.mean() / self.key_size.mean()
+            self.other_size.means()[0] / self.key_size.means()[0]
         } else {
             0.0
         };
-        let cuts = if self.gaps.count() > 0 && self.gaps.mean() > 0.0 {
-            self.gaps.spread() / self.gaps.mean()
+        let cuts = if self.gaps.count() > 0 && self.gaps.means()[0] > 0.0 {
+            self.gaps.spreads()[0] / self.gaps.means()[0]
         } else {
             0.0
         };

@@ -21,7 +21,7 @@
 //! # Example
 //!
 //! ```
-//! use mediasig::{AudioExtractor, ContainerStats, FRAME_BYTES, Index, Signature, VisualExtractor};
+//! use mediasig::{AudioExtractor, ContainerStats, FRAME_BYTES, Index, Scores, Signature, VisualExtractor};
 //!
 //! // Extract: one extractor of each kind, reused across files.
 //! let mut visual = VisualExtractor::new();
@@ -49,8 +49,8 @@
 //! // Compare: build the index once, then query it as often as needed.
 //! let index: Index = library.into_iter().collect();
 //! let query = index.query(&index.signatures()[1]);
-//! let best: Vec<(f32, u32)> = index.rank::<2>(&query, |row| row == 1).into_sorted().collect();
-//! assert_eq!(best.len(), 2);
+//! let scores: Vec<Scores> = index.scores(&query).collect();
+//! assert_eq!(scores.len(), 4);
 //! ```
 //!
 //! # Layout
@@ -141,7 +141,7 @@ mod testsig;
 pub use audio::{AudioExtractor, SAMPLE_RATE};
 pub use container::ContainerStats;
 pub use layout::{Group, LAYOUT_VERSION, SIGNATURE_LEN};
-pub use sim::{Index, Query, Scores, TopK, Weights};
+pub use sim::{Index, Query, Scores, Weights};
 pub use visual::{FRAME_BYTES, FRAME_HEIGHT, FRAME_WIDTH, FrameSizeError, VisualExtractor};
 
 use layout::{AUDIO, CONTAINER, PRESENCE, VISUAL};
@@ -156,7 +156,7 @@ pub mod internals {
     pub use crate::mel::{MelBank, hz, mel};
     pub use crate::quant::{Range, Shape, dequantise, quantise};
     pub use crate::spectral::{centroid, flatness, level_dbfs, rolloff, zero_crossing_rate};
-    pub use crate::stats::{Running, RunningSet};
+    pub use crate::stats::RunningSet;
 }
 
 /// A part of a signature that can be present or missing on its own.

@@ -180,10 +180,13 @@ fn similar_clips_rank_first() {
         assert!(Family::ALL.iter().all(|&f| sig.has(f)), "{sig:?}");
     }
     let index: Index = sigs.iter().copied().collect();
-    let best: Vec<(f32, u32)> = index
-        .rank::<5>(&index.query(&sigs[0]), |r| r == 0)
-        .into_sorted()
+    let mut best: Vec<(f32, u32)> = index
+        .scores(&index.query(&sigs[0]))
+        .zip(0u32..)
+        .skip(1)
+        .map(|(scores, row)| (scores.visual.unwrap_or(0.0), row))
         .collect();
+    best.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     assert_eq!(
         best[0].1, 1,
         "the re-encode of clip a should rank first: {best:?}"

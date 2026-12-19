@@ -714,7 +714,7 @@ fn metadata_and_date_added_updates_are_announced() {
         tasks: IndexTasks::new(&clock, || false),
         _sender: sender,
     };
-    let mut sub = index.feed().subscribe();
+    let (mut sub, ()) = index.subscribe_with(|_| ());
     let first = index
         .with_files(|t| t.id_of("pro/Studio/first.mp4"))
         .unwrap();
