@@ -40,11 +40,20 @@ fn triangle(lo: f32, peak: f32, hi: f32, f: f32) -> f32 {
     }
 }
 
+/// Room for the widest triangle (the top band touches 47 bins).
+const MAX_WIDTH: usize = 64;
+
 /// The 26 triangular mel filters and the DCT-II table, built once.
+///
+/// Each triangle covers only a few bins, so a band is stored as its first
+/// bin and a fixed-size run of weights: about 500 multiply-adds per window
+/// instead of 26 × 257.
 #[derive(Debug, Clone)]
 pub struct MelBank {
-    /// `weights[b][k]`: height of band `b`'s triangle at bin `k`.
-    weights: Box<[[f32; BINS]; BANDS]>,
+    /// `(first bin, number of bins)` per band.
+    spans: [(usize, usize); BANDS],
+    /// Band `b`'s weights for bins `spans[b].0 ..`, zero-padded.
+    weights: [[f32; MAX_WIDTH]; BANDS],
     /// `cos[i][b] = cos(pi * (i + 1) * (b + 0.5) / 26)`.
     cos: [[f32; BANDS]; MFCCS],
 }
@@ -60,14 +69,20 @@ impl MelBank {
     #[must_use]
     pub fn new() -> Self {
         let p = points();
-        let mut weights = Box::new([[0.0; BINS]; BANDS]);
-        for (row, edges) in weights.iter_mut().zip(p.windows(3)) {
-            if let &[lo, peak, hi] = edges {
-                for (k, w) in row.iter_mut().enumerate() {
-                    #[expect(clippy::cast_precision_loss, reason = "k <= 256")]
-                    let f = k as f32 * BIN_HZ;
-                    *w = triangle(lo, peak, hi, f);
-                }
+        let mut spans = [(0, 0); BANDS];
+        let mut weights = [[0.0; MAX_WIDTH]; BANDS];
+        for ((span, row), edges) in spans.iter_mut().zip(&mut weights).zip(p.windows(3)) {
+            let &[lo, peak, hi] = edges else { continue };
+            #[expect(clippy::cast_precision_loss, reason = "k <= 256")]
+            let mut bins = (0..BINS).filter(|&k| triangle(lo, peak, hi, k as f32 * BIN_HZ) > 0.0);
+            let Some(first) = bins.next() else { continue };
+            let last = bins.next_back().unwrap_or(first);
+            let len = last.saturating_sub(first).saturating_add(1).min(MAX_WIDTH);
+            *span = (first, len);
+            for (k, w) in (first..).zip(row.iter_mut().take(len)) {
+                #[expect(clippy::cast_precision_loss, reason = "k <= 256")]
+                let f = k as f32 * BIN_HZ;
+                *w = triangle(lo, peak, hi, f);
             }
         }
         #[expect(
@@ -78,13 +93,18 @@ impl MelBank {
         let cos = std::array::from_fn(|i| {
             std::array::from_fn(|b| (PI * (i + 1) as f32 * (b as f32 + 0.5) / BANDS as f32).cos())
         });
-        Self { weights, cos }
+        Self {
+            spans,
+            weights,
+            cos,
+        }
     }
 
     /// The natural log of each band's energy.
     pub fn log_energies(&self, power: &[f32; BINS], out: &mut [f32; BANDS]) {
-        for (o, row) in out.iter_mut().zip(self.weights.iter()) {
-            let e: f32 = row.iter().zip(power).map(|(w, p)| w * p).sum();
+        for ((o, &(first, len)), row) in out.iter_mut().zip(&self.spans).zip(&self.weights) {
+            let bins = power.get(first..).unwrap_or_default();
+            let e: f32 = row.iter().take(len).zip(bins).map(|(w, p)| w * p).sum();
             *o = (e + crate::spectral::EPSILON).ln();
         }
     }
@@ -96,10 +116,15 @@ impl MelBank {
         }
     }
 
-    /// The number of non-zero filter weights.
+    /// Band `b`'s weight at bin `k`.
     #[cfg(test)]
-    fn non_zero(&self) -> usize {
-        self.weights.iter().flatten().filter(|w| **w != 0.0).count()
+    fn weight(&self, b: usize, k: usize) -> f32 {
+        let (first, len) = self.spans[b];
+        if k >= first && k < first + len {
+            self.weights[b][k - first]
+        } else {
+            0.0
+        }
     }
 }
 
@@ -131,15 +156,41 @@ mod tests {
         let p = points();
         for k in 0..BINS {
             let f = k as f32 * BIN_HZ;
-            let sum: f32 = bank.weights.iter().map(|row| row[k]).sum();
+            let sum: f32 = (0..BANDS).map(|b| bank.weight(b, k)).sum();
             if f > p[1] && f < p[BANDS] {
                 assert!((sum - 1.0).abs() < 1e-4, "bin {k}: {sum}");
             }
             assert!(sum <= 1.0 + 1e-4);
         }
-        assert!(bank.non_zero() < 600, "{}", bank.non_zero());
-        // Every band touches at least one bin.
-        assert!(bank.weights.iter().all(|row| row.iter().any(|w| *w > 0.0)));
+        // Every band touches at least one bin, and no band was cut short.
+        for (b, &(_, len)) in bank.spans.iter().enumerate() {
+            assert!(len > 0 && len < MAX_WIDTH, "band {b}: {len}");
+        }
+        let non_zero: usize = bank.spans.iter().map(|s| s.1).sum();
+        assert!(non_zero < 600, "{non_zero}");
+    }
+
+    /// The plain dense version: every band against every bin.
+    fn dense_log_energies(power: &[f32; BINS]) -> [f32; BANDS] {
+        let p = points();
+        std::array::from_fn(|b| {
+            let e: f32 = (0..BINS)
+                .map(|k| triangle(p[b], p[b + 1], p[b + 2], k as f32 * BIN_HZ) * power[k])
+                .sum();
+            (e + 1e-10).ln()
+        })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn sparse_equals_dense(power in proptest::collection::vec(0f32..1e4, BINS)) {
+            let power: [f32; BINS] = power.try_into().unwrap();
+            let mut fast = [0.0; BANDS];
+            MelBank::new().log_energies(&power, &mut fast);
+            for (a, b) in fast.iter().zip(dense_log_energies(&power)) {
+                proptest::prop_assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+            }
+        }
     }
 
     #[test]

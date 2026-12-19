@@ -102,6 +102,12 @@ impl Clone for Spectrum {
     }
 }
 
+impl Default for Spectrum {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Spectrum {
     /// Plans the FFT and makes its buffers.
     #[must_use]
@@ -186,6 +192,12 @@ impl fmt::Debug for Onsets {
         f.debug_struct("Onsets")
             .field("seen", &self.seen)
             .finish_non_exhaustive()
+    }
+}
+
+impl Default for Onsets {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -703,7 +715,10 @@ mod tests {
                 if *name == "clicks" && i == 37 {
                     continue;
                 }
-                assert!((r.lo..=r.hi).contains(v), "{name}: value {i} = {v} outside {r:?}");
+                assert!(
+                    (r.lo..=r.hi).contains(v),
+                    "{name}: value {i} = {v} outside {r:?}"
+                );
             }
         }
     }

@@ -27,7 +27,10 @@ fn main() {
 static CLIP: LazyLock<Vec<f32>> = LazyLock::new(|| fx::mixed_clip(60.0));
 /// 128 frames of a moving scene: the most a video is sampled at.
 static FRAMES: LazyLock<Vec<[u8; FRAME_BYTES]>> = LazyLock::new(|| {
-    fx::video(128, 7).into_iter().map(|f| f.try_into().unwrap()).collect()
+    fx::video(128, 7)
+        .into_iter()
+        .map(|f| f.try_into().unwrap())
+        .collect()
 });
 /// 100,000 signatures: the size of library the design targets.
 static ROWS: LazyLock<Vec<Signature>> = LazyLock::new(|| {
@@ -125,7 +128,11 @@ mod audio_stage {
         let p = power();
         b.bench(|| {
             let p = black_box(&p);
-            (internals::centroid(p), internals::rolloff(p), internals::flatness(p))
+            (
+                internals::centroid(p),
+                internals::rolloff(p),
+                internals::flatness(p),
+            )
         });
     }
 
@@ -179,7 +186,10 @@ mod visual_stage {
     }
 
     fn luma() -> Vec<u8> {
-        frame().chunks_exact(3).map(|p| internals::ycbcr(p[0], p[1], p[2]).0).collect()
+        frame()
+            .chunks_exact(3)
+            .map(|p| internals::ycbcr(p[0], p[1], p[2]).0)
+            .collect()
     }
 
     #[divan::bench]
@@ -229,7 +239,11 @@ mod container {
             c.geometry(1920, 1080, 30.0, 3600.0);
             for i in 0..108_000u32 {
                 let key = i % 60 == 0;
-                c.packet(if key { 60_000 } else { 4_000 + i % 997 }, key, f64::from(i) / 30.0);
+                c.packet(
+                    if key { 60_000 } else { 4_000 + i % 997 },
+                    key,
+                    f64::from(i) / 30.0,
+                );
             }
             c.values()
         });
@@ -242,7 +256,8 @@ mod scoring {
     /// Statistics and norms over 100,000 rows.
     #[divan::bench(sample_count = 20)]
     fn build_index_100k(b: Bencher<'_, '_>) {
-        b.counter(ItemsCount::new(ROWS.len())).bench(|| Index::new(black_box(ROWS.clone()), Default::default()));
+        b.counter(ItemsCount::new(ROWS.len()))
+            .bench(|| Index::new(black_box(ROWS.clone()), Default::default()));
     }
 
     #[divan::bench]
@@ -255,7 +270,13 @@ mod scoring {
     #[divan::bench]
     fn profile_50(b: Bencher<'_, '_>) {
         let index = &*INDEX;
-        b.bench(|| index.profile(ROWS.iter().take(50).zip((0..).map(|i| if i % 5 == 0 { -1.5 } else { 1.0 }))));
+        b.bench(|| {
+            index.profile(
+                ROWS.iter()
+                    .take(50)
+                    .zip((0..).map(|i| if i % 5 == 0 { -1.5 } else { 1.0 })),
+            )
+        });
     }
 
     /// The top 24 of 100,000 rows.
@@ -263,6 +284,7 @@ mod scoring {
     fn rank_100k(b: Bencher<'_, '_>) {
         let index = &*INDEX;
         let q = index.query(&ROWS[5]);
-        b.counter(ItemsCount::new(ROWS.len())).bench(|| index.rank::<24>(black_box(&q), |r| r == 5));
+        b.counter(ItemsCount::new(ROWS.len()))
+            .bench(|| index.rank::<24>(black_box(&q), |r| r == 5));
     }
 }
