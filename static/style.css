@@ -120,38 +120,33 @@ menu.account-menu:popover-open {
 .iconbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .icon { display: block; flex: none; }
 
-/* background task icon (top right) and its popover */
-.status-button {
-  display: grid; place-items: center;
-  width: 2.5rem; height: 2.5rem; padding: 0;
-  background: none; border: 1px solid transparent; border-radius: 50%;
-  color: var(--muted); cursor: pointer;
-}
-.status-button:hover, .status-button:focus-visible { color: var(--text); background: var(--panel2); }
-.status-button .ring { stroke-dasharray: 0 100; }
-.status-button.busy { color: var(--accent); }
-.status-button.busy .ring { stroke-dasharray: 14 43; transform-origin: center; animation: status-spin 1s linear infinite; }
-@keyframes status-spin { to { transform: rotate(360deg); } }
+/* background tasks (admins): an icon button whose Beer `progress.circle`
+   ring shows while a task runs (`aria-busy`, set by status.js), and a Beer
+   dialog shown as a popover under it, holding a Beer `list` of tasks. */
+.status-button { position: relative; }
+.status-button > progress { position: absolute; inset: 0; margin: auto; }
+/* `.transparent` forces `color: inherit !important` on the button itself */
+#status-button[aria-busy="true"] > * { color: var(--primary); }
+.status-button:not([aria-busy="true"]) > progress { display: none; }
 @media (prefers-reduced-motion: reduce) {
-  .status-button.busy .ring { animation: none; stroke-dasharray: none; }
+  /* a still, whole ring; indeterminate bars stay full instead of sliding */
+  #status-button > progress { animation: none; --_value: 100; }
+  .status-task progress:not([value])::after { animation: none; }
 }
-.status-panel {
-  position: fixed; inset: 3.4rem .75rem auto auto; margin: 0;
-  width: min(24rem, calc(100vw - 2rem)); max-height: calc(100vh - 5rem); overflow: auto;
-  padding: 1rem; background: var(--panel); color: var(--text);
-  border: 1px solid var(--border); border-radius: 12px;
-  box-shadow: 0 12px 32px rgb(0 0 0 / .25);
+dialog.status-panel, dialog.status-panel:popover-open {
+  --_padding: 1rem; inset: 3.75rem .75rem auto auto; margin: 0; transform: none;
+  inline-size: min(24rem, calc(100vw - 1.5rem)); min-inline-size: 0;
+  max-block-size: calc(100dvh - 5rem); border-radius: 1rem;
 }
-.status-panel h2 { margin-bottom: .75rem; }
-.status-panel ul { list-style: none; margin: 0; padding: 0; display: grid; gap: .75rem; }
-.status-task { display: grid; gap: .2rem; padding-bottom: .75rem; border-bottom: 1px solid var(--border); }
-.status-task:last-child { padding-bottom: 0; border-bottom: 0; }
-.status-head { display: flex; justify-content: space-between; align-items: center; gap: .5rem; }
-.status-name { font-weight: 600; }
-.status-state, .status-detail, .status-empty { color: var(--muted); font-size: .85rem; }
-.status-task[data-state="running"] .status-state { color: var(--accent); }
-.status-error { color: var(--accent); font-size: .85rem; overflow-wrap: anywhere; }
-.status-task progress { width: 100%; height: .4rem; accent-color: var(--accent); }
+/* a dropdown, not a modal: no dimmed page behind it (Beer's backdrop rule
+   is `!important`) */
+dialog.status-panel::backdrop { display: none !important; }
+.status-panel > h2 { padding-inline: 1rem; color: inherit; font-weight: 400; text-transform: none; letter-spacing: normal; }
+.status-panel > .list > li { cursor: default; white-space: normal; padding-inline: 1rem; }
+.status-task > .max { display: grid; gap: .25rem; min-inline-size: 0; }
+.status-state, .status-detail, .status-empty { color: var(--on-surface-variant); }
+.status-task[data-state="running"] .status-state { color: var(--primary); }
+.status-error { overflow-wrap: anywhere; }
 .status-task [hidden] { display: none; }
 
 main { inline-size: min(100%, 1400px); justify-self: center; padding: 1.5rem; }

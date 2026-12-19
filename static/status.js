@@ -1,4 +1,6 @@
 // Background task icon and popover. Vanilla ES2022, no dependencies.
+// Beer CSS markup: see `views::status_panel`; `aria-busy` on the button
+// shows its ring.
 //
 // The server renders the icon only for clients allowed to manage tasks.
 // While the page is visible this listens on /api/status/events (one JSON
@@ -60,29 +62,38 @@ function showMessage(text) {
   list.replaceChildren(el("li", "status-empty", text));
 }
 
+// One Beer list item per task: the text column (name, state, progress bar,
+// detail, error) and, for tasks that can be started by hand, a Run button.
 function row(task) {
   let r = rows.get(task.id);
   if (r) return r;
   r = {
     li: el("li", "status-task"),
-    name: el("span", "status-name"),
-    state: el("span", "status-state"),
+    name: el("span", "bold"),
+    state: el("span", "status-state medium-text"),
     progress: el("progress"),
-    detail: el("span", "status-detail"),
-    error: el("span", "status-error"),
+    detail: el("span", "status-detail medium-text"),
+    error: el("span", "status-error medium-text error-text"),
     run: null,
   };
-  const head = el("div", "status-head");
-  head.append(r.name);
+  const text = el("div", "max");
+  text.append(r.name, r.state, r.progress, r.detail, r.error);
+  r.li.append(text);
   if (task.triggerable) {
-    r.run = el("button", "btn small subtle", "Run");
+    r.run = el("button", "small border");
     r.run.type = "button";
+    r.run.append(icon("play_arrow"), el("span", null, "Run"));
     r.run.addEventListener("click", () => trigger(task.id, r));
-    head.append(r.run);
+    r.li.append(r.run);
   }
-  r.li.append(head, r.state, r.progress, r.detail, r.error);
   rows.set(task.id, r);
   return r;
+}
+
+function icon(name) {
+  const i = el("i", null, name);
+  i.setAttribute("aria-hidden", "true");
+  return i;
 }
 
 function update(r, task) {
@@ -118,7 +129,6 @@ function update(r, task) {
 
 function render(snapshot) {
   last = snapshot;
-  button.classList.toggle("busy", snapshot.busy);
   button.setAttribute("aria-busy", String(snapshot.busy));
   button.title = snapshot.busy ? "Background tasks: working" : "Background tasks";
   if (snapshot.tasks.length === 0) {
