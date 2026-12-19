@@ -19,7 +19,7 @@
 
 use std::{
     fs::{self, File, Permissions},
-    io::{self, Write},
+    io,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -32,7 +32,7 @@ pub const FILE_MODE: u32 = 0o600;
 /// Name of the lock file in the root.
 pub const LOCK_FILE: &str = ".lock";
 /// Prefix of the temporary files [`StateDir::write`] renames into place.
-const TEMP_PREFIX: &str = ".tmp-";
+const TEMP_PREFIX: &str = vaultfile::TEMP_PREFIX;
 
 /// A directory of lasting state. Cheap to clone; the root's lock is released
 /// when the last clone of the root and of every subdirectory is dropped.
@@ -98,19 +98,10 @@ impl StateDir {
         }
     }
 
-    /// Replaces the file `name` with `bytes`, atomically, mode `0600`.
-    /// Blocking: it waits for the disk.
+    /// Replaces the file `name` with `bytes`, atomically, mode `0600`
+    /// (see [`vaultfile::write_atomic`]). Blocking: it waits for the disk.
     pub fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        let target = self.dir.join(checked(name)?);
-        let mut tmp = tempfile::Builder::new()
-            .prefix(TEMP_PREFIX)
-            .permissions(Permissions::from_mode(FILE_MODE))
-            .tempfile_in(&self.dir)?;
-        tmp.write_all(bytes)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(&target).map_err(|e| e.error)?;
-        // The rename itself is only durable once the directory is.
-        File::open(&self.dir)?.sync_all()
+        vaultfile::write_atomic(self.dir.join(checked(name)?), bytes, FILE_MODE)
     }
 
     /// Removes the file `name`; a missing file is not an error.

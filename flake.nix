@@ -74,7 +74,7 @@
         # `nix develop` (or direnv): latest stable, like CI.
         default = mkDevShell stable [ ];
 
-        # `nix develop .#nightly`: fuzzing (crates/tagpatch/fuzz) and
+        # `nix develop .#nightly`: fuzzing (crates/{tagpatch,vaultfile}/fuzz) and
         # `cargo llvm-cov --branch`.
         nightly = mkDevShell nightly [ pkgs.cargo-fuzz ];
       };
