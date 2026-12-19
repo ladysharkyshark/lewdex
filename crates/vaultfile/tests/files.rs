@@ -232,3 +232,40 @@ fn an_encoding_error_writes_nothing() {
         Err(Error::Encode(_))
     ));
 }
+
+#[test]
+fn scratch_files_go_away_unless_persisted_and_remove_temps_sweeps_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let dropped = vaultfile::scratch(dir.path(), ".webp").unwrap();
+    assert!(
+        dropped
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with(".webp")
+    );
+    drop(dropped);
+    assert!(leftovers(dir.path()).is_empty());
+
+    let kept = vaultfile::scratch(dir.path(), "").unwrap();
+    fs::write(&kept, b"made elsewhere").unwrap();
+    vaultfile::persist(kept, dir.path().join("out")).unwrap();
+    assert_eq!(fs::read(dir.path().join("out")).unwrap(), b"made elsewhere");
+    assert!(leftovers(dir.path()).is_empty());
+
+    // What a crash leaves, at any depth; everything else stays.
+    let deep = dir.path().join("a/b");
+    fs::create_dir_all(&deep).unwrap();
+    for d in [dir.path(), &deep] {
+        fs::write(d.join(format!("{TEMP_PREFIX}x")), b"").unwrap();
+        fs::write(d.join("keep"), b"").unwrap();
+    }
+    assert_eq!(vaultfile::remove_temps(dir.path()).unwrap(), 2);
+    assert!(leftovers(dir.path()).is_empty() && leftovers(&deep).is_empty());
+    assert!(dir.path().join("keep").exists() && deep.join("keep").exists());
+    assert_eq!(
+        vaultfile::remove_temps(dir.path().join("missing")).unwrap(),
+        0
+    );
+}

@@ -13,7 +13,9 @@
 //! a file written for one store, or for an older version of it, is refused
 //! with a typed [`Error`] instead of being decoded into nonsense.
 //!
-//! The crate also owns the one way files are replaced: [`write_atomic`].
+//! The crate also owns the one way files are replaced: [`write_atomic`] for
+//! bytes in memory, [`scratch`] then [`persist`] for a file something else
+//! writes, and [`remove_temps`] for what a crash leaves behind.
 //!
 //! [postcard]: https://postcard.jamesmunns.com/wire-format
 //!
@@ -177,8 +179,9 @@ mod header;
 pub mod log;
 pub mod snapshot;
 
-pub use atomic::{TEMP_PREFIX, write_atomic};
+pub use atomic::{TEMP_PREFIX, persist, remove_temps, scratch, write_atomic};
 pub use header::{HEADER_LEN, Kind};
+pub use tempfile::TempPath;
 
 /// The container format revision written to, and required in, every header.
 pub const REVISION: u16 = 1;

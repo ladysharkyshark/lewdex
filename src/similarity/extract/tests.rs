@@ -227,16 +227,6 @@ fn garbage_fails_and_missing_is_gone() {
     ));
 }
 
-#[test]
-fn leftover_scratch_files_are_cleared() {
-    let tmp = scratch();
-    let dir = tmp.path().join("scratch");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("old.rgb"), b"x").unwrap();
-    Ffmpeg::new(dir.clone()).unwrap();
-    assert_eq!(fs_count(&dir), 0);
-}
-
 fn fs_count(dir: &Path) -> usize {
     std::fs::read_dir(dir).map_or(0, |d| d.count())
 }

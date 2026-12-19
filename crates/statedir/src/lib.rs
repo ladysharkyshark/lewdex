@@ -6,7 +6,8 @@
 //! * Files are written atomically with mode `0600`: a temporary file in the
 //!   same directory, `fsync`, rename over the old file, `fsync` the
 //!   directory. A crash at any point leaves either the old file or the new
-//!   one, never a torn one.
+//!   one, never a torn one. It may also leave a `.tmp-*` file
+//!   ([`vaultfile::TEMP_PREFIX`]), which the server removes at startup.
 //! * The root holds an exclusive lock for as long as the [`StateDir`] lives,
 //!   so a second server started on the same directory fails at startup
 //!   instead of overwriting the first one's files.
@@ -34,11 +35,8 @@ use std::{
 
 /// Mode of every directory.
 pub const DIR_MODE: u32 = 0o700;
-/// Mode of every file.
 /// Name of the lock file in the root.
 pub const LOCK_FILE: &str = ".lock";
-/// Prefix of the temporary files [`StateDir::write`] renames into place.
-const TEMP_PREFIX: &str = vaultfile::TEMP_PREFIX;
 
 /// A directory of lasting state. Cheap to clone; the root's lock is released
 /// when the last clone of the root and of every subdirectory is dropped.
@@ -74,7 +72,6 @@ impl StateDir {
             dir,
             _lock: Arc::new(lock),
         };
-        state.remove_leftovers();
         Ok(state)
     }
 
@@ -91,7 +88,6 @@ impl StateDir {
             dir,
             _lock: Arc::clone(&self._lock),
         };
-        sub.remove_leftovers();
         Ok(sub)
     }
 
@@ -116,31 +112,6 @@ impl StateDir {
             Ok(()) => File::open(&self.dir)?.sync_all(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
-        }
-    }
-
-    /// Temp files left by a crash mid-write. Only this process writes here
-    /// (it holds the lock), and none of its writes have started yet.
-    fn remove_leftovers(&self) {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with(TEMP_PREFIX))
-            {
-                let path = entry.path();
-                match fs::remove_file(&path) {
-                    Ok(()) => {
-                        tracing::info!(path = %path.display(), "removed a half-written state file")
-                    }
-                    Err(error) => {
-                        tracing::warn!(path = %path.display(), %error, "cannot remove a half-written state file")
-                    }
-                }
-            }
         }
     }
 }
@@ -260,20 +231,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::ResourceBusy, "{err}");
         drop(sub);
         StateDir::open(tmp.path()).unwrap();
-    }
-
-    #[test]
-    fn leftovers_from_a_crash_are_removed() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(tmp.path().join("auth")).unwrap();
-        fs::write(tmp.path().join(".tmp-abc"), b"torn").unwrap();
-        fs::write(tmp.path().join("auth/.tmp-def"), b"torn").unwrap();
-        fs::write(tmp.path().join("auth/users.json"), b"[]").unwrap();
-        let state = StateDir::open(tmp.path()).unwrap();
-        assert!(!tmp.path().join(".tmp-abc").exists());
-        state.subdir("auth").unwrap();
-        assert!(!tmp.path().join("auth/.tmp-def").exists());
-        assert!(tmp.path().join("auth/users.json").exists());
     }
 
     #[test]

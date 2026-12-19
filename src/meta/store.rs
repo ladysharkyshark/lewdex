@@ -25,7 +25,6 @@
 
 use std::{
     fs,
-    io::Write as _,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -62,7 +61,6 @@ pub enum Lookup {
     Unsupported,
 }
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const STAGED_TTL: Duration = Duration::from_secs(60 * 60);
 
 pub struct MetaStore {
@@ -206,7 +204,9 @@ impl MetaStore {
             if expected.as_deref().is_some_and(|e| e != before.etag()) {
                 return Err(MetaError::Conflict);
             }
-            let tmp = temp_path(&temp_dir, &path);
+            // Some writers go by the extension.
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+            let tmp = vaultfile::scratch(&temp_dir, &format!(".{ext}"))?;
             // The copy is renamed over the original at the end, which can't
             // cross filesystems: refuse before doing any of the work.
             if device(&temp_dir)? != device(&path)? {
@@ -228,17 +228,9 @@ impl MetaStore {
                 if stamp_of(&path)? != before {
                     return Err(MetaError::Conflict);
                 }
-                fs::rename(&tmp, &path)?;
-                if let Some(dir) = path.parent()
-                    && let Ok(d) = fs::File::open(dir)
-                {
-                    let _ = d.sync_all();
-                }
+                vaultfile::persist(tmp, &path)?;
                 Ok(edit)
             })();
-            if result.is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
             let edit = match result {
                 Ok(edit) => edit,
                 Err(MetaError::Conflict) => {
@@ -302,11 +294,11 @@ impl MetaStore {
             let info = cover::info_of(&cover.bytes)
                 .ok_or_else(|| MetaError::Invalid("unrecognised image".into()))?;
             let token = new_token();
-            let tmp = dir.join(format!("{token}.tmp"));
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(&cover.bytes)?;
-            f.sync_all()?;
-            fs::rename(&tmp, dir.join(format!("{token}.img")))?;
+            vaultfile::write_atomic(
+                dir.join(format!("{token}.img")),
+                &cover.bytes,
+                vaultfile::PRIVATE,
+            )?;
             Ok((token, info))
         })
         .await
@@ -321,13 +313,10 @@ impl MetaStore {
         if let Err(error) = self.cache.flush() {
             tracing::warn!(%error, "cannot write the metadata store");
         }
+        // Working copies of edits that never finished are left to the
+        // startup sweep (`vaultfile::remove_temps`).
         let mut swept = sweep(&self.staged_dir);
-        // Working copies of edits that never finished (a crash mid-edit).
-        let temps = janitor::sweep_dir(&self.temp_dir, |name, age| {
-            name.contains(".pvtmp") && age > janitor::TEMP_GRACE
-        });
-        swept.files += records + temps.files;
-        swept.bytes += temps.bytes;
+        swept.files += records;
         swept
     }
 
@@ -424,14 +413,6 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .expect("blocking task panicked")
 }
 
-/// A fresh working-copy path in `dir` for an edit of `target` (keeping its
-/// extension: some writers go by it).
-fn temp_path(dir: &Path, target: &Path) -> PathBuf {
-    let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("bin");
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!("edit.{}.{n}.pvtmp.{ext}", std::process::id()))
-}
-
 /// The filesystem `path` is on.
 fn device(path: &Path) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt as _;
@@ -447,7 +428,8 @@ fn valid_token(t: &str) -> bool {
 /// (they are not credentials), so this does not need a CSPRNG dependency.
 fn new_token() -> String {
     use std::hash::{BuildHasher, Hasher};
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    static TOKENS: AtomicU64 = AtomicU64::new(0);
+    let n = TOKENS.fetch_add(1, Ordering::Relaxed);
     let now = crate::clock::unix_ns(SystemTime::now()).cast_unsigned();
     let part = |salt: u64| {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -504,19 +486,6 @@ mod tests {
     }
 
     #[test]
-    fn working_copies_go_to_the_temp_dir_never_next_to_the_media() {
-        let t = temp_path(Path::new("/tmp/pv"), Path::new("/media/pro/S/clip.mp4"));
-        assert_eq!(t.parent(), Some(Path::new("/tmp/pv")));
-        let name = t.file_name().unwrap().to_str().unwrap();
-        assert!(name.contains(".pvtmp"), "{name}");
-        assert!(name.ends_with(".mp4"), "keeps the extension: {name}");
-        assert_ne!(
-            t,
-            temp_path(Path::new("/tmp/pv"), Path::new("/media/pro/S/clip.mp4"))
-        );
-    }
-
-    #[test]
     fn the_temp_dir_is_a_private_subfolder_of_the_cache() {
         use std::os::unix::fs::PermissionsExt as _;
         let tmp = scratch();
@@ -566,7 +535,7 @@ mod tests {
                 .iter()
                 .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.contains(".pvtmp"))
+                .filter(|n| n.starts_with(vaultfile::TEMP_PREFIX))
                 .collect()
         }
     }
