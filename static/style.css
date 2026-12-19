@@ -1,59 +1,115 @@
-:root {
-  --bg: #f7f8fb;
-  --panel: #ffffff;
-  --panel2: #edf0f6;
-  --text: #202332;
-  --muted: #555d70;
-  --accent: #a91646;
-  --accent-ink: #ffffff;
-  --border: #d6dbe5;
-  --thumb-stripe1: #e4e8f0;
-  --thumb-stripe2: #d9deea;
-  color-scheme: light;
-}
+/* Beer CSS (static/vendor/beercss, loaded before this file) gives the
+   palette, type, components and helpers; this file holds what is ours.
+   Pages not moved to Beer yet (#86-#91) still use the legacy rules further
+   down, through the aliases below; #92 removes both. */
+
+/* Light/dark follows the device. Beer switches only by `body.dark` or its
+   JavaScript, so the dark tokens (Beer's own `body.dark` set, unchanged)
+   are repeated here for a dark device. */
+:root { color-scheme: light; }
 @media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0e0f13;
-    --panel: #171922;
-    --panel2: #1e2130;
-    --text: #e8e9ef;
-    --muted: #9a9eb2;
-    --accent: #ff4d79;
-    --accent-ink: #101116;
-    --border: #2a2e40;
-    --thumb-stripe1: #1b1e2b;
-    --thumb-stripe2: #202436;
-    color-scheme: dark;
+  :root { color-scheme: dark; }
+  body:not(.light) {
+  --primary: #cfbcff;
+  --on-primary: #381e72;
+  --primary-container: #4f378a;
+  --on-primary-container: #e9ddff;
+  --secondary: #cbc2db;
+  --on-secondary: #332d41;
+  --secondary-container: #4a4458;
+  --on-secondary-container: #e8def8;
+  --tertiary: #efb8c8;
+  --on-tertiary: #4a2532;
+  --tertiary-container: #633b48;
+  --on-tertiary-container: #ffd9e3;
+  --error: #ffb4ab;
+  --on-error: #690005;
+  --error-container: #93000a;
+  --on-error-container: #ffb4ab;
+  --background: #1c1b1e;
+  --on-background: #e6e1e6;
+  --surface: #141316;
+  --on-surface: #e6e1e6;
+  --surface-variant: #49454e;
+  --on-surface-variant: #cac4cf;
+  --outline: #948f99;
+  --outline-variant: #49454e;
+  --shadow: #000000;
+  --scrim: #000000;
+  --inverse-surface: #e6e1e6;
+  --inverse-on-surface: #313033;
+  --inverse-primary: #6750a4;
+  --surface-dim: #141316;
+  --surface-bright: #3a383c;
+  --surface-container-lowest: #0f0e11;
+  --surface-container-low: #1c1b1e;
+  --surface-container: #201f22;
+  --surface-container-high: #2b292d;
+  --surface-container-highest: #363438;
+    --image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4AWL6//+/FAAAAP//qSv5QwAAAAZJREFUAwAJIAMaJWjIvQAAAABJRU5ErkJggg==);
   }
 }
-* { box-sizing: border-box; }
+
+/* No motion when the device asks for less: Beer times every transition
+   by these. */
+@media (prefers-reduced-motion: reduce) {
+  :root { --speed1: 0s; --speed2: 0s; --speed3: 0s; --speed4: 0s; }
+}
+
+/* Legacy names for the Beer tokens. On `body`, not `:root`, so they
+   follow the dark set above. */
 body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  --bg: var(--surface);
+  --panel: var(--surface-container-low);
+  --panel2: var(--surface-container-high);
+  --text: var(--on-surface);
+  --muted: var(--on-surface-variant);
+  --accent: var(--primary);
+  --accent-ink: var(--on-primary);
+  --border: var(--outline-variant);
+  --thumb-stripe1: var(--surface-container);
+  --thumb-stripe2: var(--surface-container-highest);
 }
 a { color: inherit; text-decoration: none; }
 
 /* ------------------------------------------------------------------ menu bar */
 
-.top {
-  /* The sides never shrink below their icons: the search box takes what is
-     left, up to 40rem, and stays centred while the two sides fit (#74). */
+/* The sides never shrink below their icons: the search field takes what is
+   left, up to 40rem, and stays centred while the two sides fit (#74). */
+.topbar {
   display: grid; grid-template-columns: minmax(max-content, 1fr) minmax(0, 40rem) minmax(max-content, 1fr);
-  align-items: center; gap: 1rem;
-  height: 3.5rem; padding: 0 1rem;
-  background: var(--panel);
-  border-bottom: 1px solid var(--border);
-  position: sticky; top: 0; z-index: 5;
+  gap: 1rem;
 }
 .top-start, .top-end { display: flex; align-items: center; gap: .25rem; }
 .top-end { justify-content: flex-end; }
-.brand { font-weight: 700; letter-spacing: .02em; color: var(--accent); font-size: 1.15rem; margin-right: .75rem; white-space: nowrap; }
-.top nav.sections { display: flex; gap: .15rem; }
-.icon { display: block; flex: none; }
+.brand { font-size: 1.375rem; font-weight: 500; color: var(--primary); margin-inline-end: .75rem; white-space: nowrap; }
+.headsearch { display: flex; align-items: center; gap: .25rem; min-width: 0; }
+.headsearch .field { margin: 0; flex: 1; min-width: 0; }
+.search-close, .search-open { display: none !important; }
 
-/* a round, borderless icon button (header, panel heads) */
+/* the account menu: a Beer menu shown as a popover under its icon. The
+   popover alone decides when it shows, not Beer's `:focus-within` rule. */
+menu.account-menu:not(:popover-open) { display: none; }
+menu.account-menu:popover-open {
+  opacity: 1; visibility: visible; transform: none;
+  position: fixed; inset: 3.75rem .75rem auto auto; margin: 0;
+  inline-size: auto; min-inline-size: 15rem; max-block-size: calc(100dvh - 5rem);
+}
+.account-menu > li.menu-head { cursor: default; pointer-events: none; }
+.account-menu > li.divider-item { min-block-size: 0; padding: .25rem 0; cursor: default; pointer-events: none; }
+.account-menu > li.divider-item > hr { flex: 1; margin: 0; }
+.account-menu > li:has(> a, > form) { padding: 0; }
+.account-menu > li > a, .account-menu .logout > button {
+  display: flex; align-items: center; gap: 1rem; flex: 1;
+  padding: .5rem 1rem; min-block-size: 2.75rem; margin: 0;
+}
+.account-menu .logout { display: flex; flex: 1; margin: 0; }
+.account-menu .logout > button {
+  justify-content: flex-start; block-size: auto; border-radius: inherit;
+  font-weight: normal; color: inherit;
+}
+
+/* a round, borderless icon button (panel heads; legacy, #88) */
 .iconbtn {
   display: inline-grid; place-items: center; flex: none;
   width: 2.5rem; height: 2.5rem; padding: 0;
@@ -62,46 +118,7 @@ a { color: inherit; text-decoration: none; }
 }
 .iconbtn:hover, .iconbtn[aria-expanded="true"] { background: var(--panel2); color: var(--text); }
 .iconbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-
-.headsearch {
-  grid-column: 2; display: flex; align-items: center; min-width: 0;
-}
-.headsearch input {
-  flex: 1; min-width: 0; height: 2.5rem; padding: 0 1rem; font: inherit;
-  background: var(--bg); color: var(--text);
-  border: 1px solid var(--border); border-right: 0; border-radius: 999px 0 0 999px;
-}
-.headsearch input:focus-visible { outline: 0; border-color: var(--accent); }
-.search-go {
-  display: grid; place-items: center; width: 4rem; height: 2.5rem; padding: 0;
-  background: var(--panel2); color: var(--text); cursor: pointer;
-  border: 1px solid var(--border); border-radius: 0 999px 999px 0;
-}
-.search-go:hover { background: var(--border); }
-.search-go:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.search-close, .search-open { display: none; }
-
-/* the account menu (a popover under the account icon) */
-.account-button { width: 2.75rem; height: 2.75rem; color: var(--text); }
-.menu {
-  position: fixed; inset: 3.4rem .75rem auto auto; margin: 0;
-  width: min(17rem, calc(100vw - 1.5rem)); max-height: calc(100vh - 4.5rem); overflow: auto;
-  padding: .4rem 0; background: var(--panel); color: var(--text);
-  border: 1px solid var(--border); border-radius: 12px;
-  box-shadow: 0 12px 32px rgb(0 0 0 / .3);
-}
-.menu hr { border: 0; border-top: 1px solid var(--border); margin: .4rem 0; }
-.menu-head { display: flex; align-items: center; gap: .75rem; padding: .6rem 1rem .7rem; color: var(--muted); }
-.menu-name { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
-.menu-role { font-size: .8rem; }
-.menu-item {
-  display: flex; align-items: center; gap: 1rem; width: 100%;
-  padding: .55rem 1rem; background: none; border: 0; color: var(--text);
-  font: inherit; text-align: left; cursor: pointer;
-}
-.menu-item .icon { color: var(--muted); }
-.menu-item:hover, .menu-item:focus-visible { background: var(--panel2); outline: 0; }
-.menu form.logout { display: block; }
+.icon { display: block; flex: none; }
 
 /* background task icon (top right) and its popover */
 .status-button {
@@ -137,7 +154,7 @@ a { color: inherit; text-decoration: none; }
 .status-task progress { width: 100%; height: .4rem; accent-color: var(--accent); }
 .status-task [hidden] { display: none; }
 
-main { max-width: 1400px; margin: 0 auto; padding: 1.5rem; }
+main { inline-size: min(100%, 1400px); justify-self: center; padding: 1.5rem; }
 h1 { margin: .25rem 0 1rem; font-size: 1.7rem; }
 h2 {
   margin: 0; font-size: .95rem; font-weight: 600; color: var(--muted);
@@ -192,7 +209,7 @@ h2 {
   background: repeating-linear-gradient(45deg, var(--thumb-stripe1), var(--thumb-stripe1) 10px, var(--thumb-stripe2) 10px, var(--thumb-stripe2) 20px);
 }
 .thumb img, .thumb canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-.badge {
+.kind-badge {
   position: absolute; right: .5rem; bottom: .5rem;
   background: rgba(0, 0, 0, .72); color: #fff; padding: .1rem .45rem; border-radius: 4px;
   font-size: .7rem; letter-spacing: .06em;
@@ -390,9 +407,9 @@ textarea.control { resize: vertical; min-height: 6rem; }
 /* buttons (the existing .btn is styled for links) */
 button.btn { border: 0; font: inherit; font-weight: 600; cursor: pointer; }
 button.btn:disabled { opacity: .5; cursor: not-allowed; filter: none; }
-.btn.secondary { background: var(--panel2); color: var(--text); border: 1px solid var(--border); }
-button.btn.secondary { border: 1px solid var(--border); }
-.btn.secondary:hover:not(:disabled) { border-color: var(--accent); filter: none; }
+.btn.subtle { background: var(--panel2); color: var(--text); border: 1px solid var(--border); }
+button.btn.subtle { border: 1px solid var(--border); }
+.btn.subtle:hover:not(:disabled) { border-color: var(--accent); filter: none; }
 .btn.small { padding: .3rem .8rem; font-size: .85rem; border-radius: 6px; }
 
 .editor-actions {
@@ -457,15 +474,14 @@ button.btn.secondary { border: 1px solid var(--border); }
 /* phones: the search box folds into an icon, the player runs edge to edge */
 @media (max-width: 720px) {
   main { padding: 1rem; }
-  .top { grid-template-columns: minmax(0, 1fr) auto; gap: .25rem; padding: 0 .4rem 0 .9rem; }
-  .brand { margin-right: .25rem; }
+  .topbar { grid-template-columns: minmax(0, 1fr) auto; gap: .25rem; }
+  .brand { margin-inline-end: .25rem; }
   .headsearch { display: none; }
-  .search-open { display: inline-grid; }
-  .top.searching { grid-template-columns: minmax(0, 1fr); padding: 0 .5rem; }
-  .top.searching .top-start, .top.searching .top-end { display: none; }
-  .top.searching .headsearch { display: flex; grid-column: 1; gap: .25rem; }
-  .top.searching .search-close { display: inline-grid; }
-  .search-go { width: 3.25rem; }
+  .search-open { display: inline-flex !important; }
+  .searching .topbar { grid-template-columns: minmax(0, 1fr); }
+  .searching :is(.top-start, .top-end) { display: none; }
+  .searching .headsearch { display: flex; }
+  .searching .search-close { display: inline-flex !important; }
 
   .crumbs:has(+ .watch) { font-size: .82rem; }
   .crumbs:has(+ .watch) .here, .crumbs:has(+ .watch) .sep:nth-last-child(2) { display: none; }
