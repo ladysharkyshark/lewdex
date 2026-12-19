@@ -15,6 +15,7 @@ mod search;
 mod sections;
 mod security;
 mod server;
+mod settings;
 mod similarity;
 mod slots;
 mod tasks;
@@ -68,6 +69,7 @@ use meta::{
     store::{Lookup, MetaStore},
     worker::{FileList, FsReader, MetaChange, MetadataWorker},
 };
+use settings::Settings;
 use similarity::{store::FeatureStore, worker::Features};
 use tasks::{
     TaskRegistry,
@@ -110,6 +112,164 @@ struct AppState {
     recommend: Arc<recommend::Recommender>,
 }
 
+/// The whole app, built from its settings: what `main` serves and what the
+/// route tests drive.
+struct App {
+    state: AppState,
+    registry: Arc<TaskRegistry>,
+    search: Arc<search::live::SearchService>,
+    /// Held for the whole run: its lock stops a second server from using
+    /// the same directory.
+    _state_dir: statedir::StateDir,
+}
+
+impl App {
+    /// Opens every store and starts every background pass. Spawns nothing
+    /// on the async runtime; [`App::spawn_upkeep`] does. Blocking.
+    fn open(settings: &Settings) -> std::io::Result<App> {
+        let Settings {
+            media_root,
+            cache_dir,
+            state_dir: state_path,
+            ..
+        } = settings;
+        tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), state_dir = %state_path.display(), embedded_thumbs = settings.embedded_thumbs, sidecar_stills = settings.sidecar_stills, "starting PornVault");
+        thumbs::log_tools();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let stager = if settings.reflink {
+            meta::stage::Stager::new()
+        } else {
+            meta::stage::Stager::copy_only()
+        };
+        // The metadata store loads before the library's first scan, so date
+        // added is known as soon as there is anything to sort.
+        let meta = Arc::new(MetaStore::new(cache_dir, Arc::clone(&clock))?.with_stager(stager));
+        meta.check_temp_dir(&[
+            media_root.clone(),
+            media_root.join(PRO),
+            media_root.join(AMATEUR),
+        ]);
+        let lib = Arc::new(Library::with_metadata(
+            media_root.clone(),
+            &clock,
+            meta.cache(),
+            ScanRules {
+                video_stills: settings.sidecar_stills,
+            },
+        )?);
+        // Opened once the cache and media directories exist, so the overlap
+        // check sees them.
+        let state_dir = open_state_dir(state_path, &[cache_dir, media_root])?;
+        let auth = vaultauth::Auth::open(&state_dir, settings.auth.clone(), Arc::new(views::page))
+            .inspect_err(|error| tracing::error!(%error, "cannot open the account store"))?;
+        let sections =
+            sections::Sections::open(state_dir.clone(), settings.new_sections, &[PRO, AMATEUR])
+                .inspect_err(|error| tracing::error!(%error, "cannot open the section settings"))?;
+        let listing = Arc::clone(&lib);
+        let files: FileList = Arc::new(move || {
+            listing
+                .files()
+                .into_iter()
+                .map(|(path, f)| (f.rel, path))
+                .collect()
+        });
+        let metadata = Arc::new(MetadataWorker::start(
+            Arc::clone(meta.cache()),
+            Arc::new(FsReader),
+            Arc::clone(&files),
+        )?);
+        lib.follow_metadata(&metadata)?;
+        let thumbs = Arc::new(Thumbs::with_jobs(
+            cache_dir.join("thumbs"),
+            settings.embedded_thumbs,
+            settings.thumb_jobs,
+            settings.preview_jobs,
+            settings.thumb_sizes,
+        )?);
+        let id_store = Arc::new(IdStore::open(cache_dir)?);
+        let features = Arc::new(start_features(
+            cache_dir,
+            &id_store,
+            Arc::clone(&files),
+            &thumbs,
+            settings.simfeat_jobs,
+            Arc::clone(&clock),
+        )?);
+        let media_ids = Arc::new(MediaIds::start_with_sink(
+            id_store,
+            Arc::new(FsHasher),
+            files,
+            Arc::clone(&clock),
+            Some(Arc::<Features>::clone(&features)),
+        )?);
+        lib.follow_media_ids(&media_ids)?;
+        let user_data = open_user_data(&state_dir, settings.rating_min_votes)?;
+        // A removed account takes its votes and its log with it.
+        auth.on_account_removed({
+            let data = Arc::clone(&user_data);
+            move |id| data.forget(id)
+        });
+        let recommender = Arc::new(recommend::Recommender::new(
+            settings.recommend,
+            Arc::<similarity::store::FeatureStore>::clone(features.store()),
+            Arc::<IdStore>::clone(media_ids.store()),
+        ));
+        recommender.follow(&lib)?;
+        let policy = Policy {
+            editing: settings.editing,
+        };
+        tracing::info!(editing = policy.editing, "metadata editing (admins only)");
+        tracing::info!(hosts = ?settings.allowed_hosts, "host names allowed besides IP addresses and localhost");
+        let state = AppState {
+            recommend: recommender,
+            backfill: thumb_jobs::backfill(Arc::clone(&clock), &lib, &meta, &thumbs),
+            lib,
+            thumbs,
+            meta,
+            metadata,
+            media_ids,
+            features,
+            user_data,
+            clock: Arc::clone(&clock),
+            policy,
+            hosts: settings.allowed_hosts.clone(),
+            auth,
+            limiter: Arc::new(limits::Limiter::new(
+                settings.limits.clone(),
+                Arc::new(clock::TokioTicker::new()),
+            )),
+            sections,
+        };
+        state.limiter.log();
+        let search = Arc::new(search::live::SearchService::new(clock));
+        search.follow(&state.lib)?;
+        let registry = Arc::new(task_registry(&state, &search));
+        Ok(App {
+            state,
+            registry,
+            search,
+            _state_dir: state_dir,
+        })
+    }
+
+    /// Every route, with the security layers.
+    fn router(&self) -> Router {
+        router(
+            self.state.clone(),
+            Arc::clone(&self.registry),
+            Arc::clone(&self.search),
+        )
+    }
+
+    /// The periodic jobs: limiter pruning, the status stream, the cache
+    /// janitor.
+    fn spawn_upkeep(&self) {
+        tokio::spawn(Arc::clone(&self.state.limiter).prune_every(limits::PRUNE_EVERY));
+        tokio::spawn(Arc::clone(&self.registry).publish_while_watched(STATUS_POLL));
+        tokio::spawn(prune_caches(self.state.clone()));
+    }
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     tracing_subscriber::fmt()
@@ -119,174 +279,46 @@ async fn main() -> std::io::Result<()> {
         .init();
     log_panics();
 
-    let media_root = env_path("MEDIA_ROOT", "media");
-    let cache_dir = env_path("CACHE_DIR", "cache");
-    let state_path = env_path("STATE_DIR", "state");
-    let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
-    let rec_config = recommend::Config::from_env().map_err(|e| {
-        tracing::error!(error = %e, "invalid recommendation setting");
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+    let settings = Settings::from_vars(&settings::Vars::env()).inspect_err(|error| {
+        tracing::error!(%error, "invalid setting");
     })?;
-    let limit_config = limits::Config::from_env().map_err(|e| {
-        tracing::error!(error = %e, "invalid limit setting");
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
-    })?;
-    let embedded = env_bool("EMBEDDED_THUMBS", true);
-    let rules = ScanRules {
-        video_stills: env_bool("SIDECAR_STILLS", true),
-    };
-    let stager = if env_bool("REFLINK", true) {
-        meta::stage::Stager::new()
-    } else {
-        meta::stage::Stager::copy_only()
-    };
-
-    tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), state_dir = %state_path.display(), embedded_thumbs = embedded, sidecar_stills = rules.video_stills, "starting PornVault");
-    thumbs::log_tools();
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    // The metadata store loads before the library's first scan, so date
-    // added is known as soon as there is anything to sort.
-    let meta = Arc::new(MetaStore::new(&cache_dir, Arc::clone(&clock))?.with_stager(stager));
-    meta.check_temp_dir(&[
-        media_root.clone(),
-        media_root.join(PRO),
-        media_root.join(AMATEUR),
-    ]);
-    let lib = Arc::new(Library::with_metadata(
-        media_root.clone(),
-        &clock,
-        meta.cache(),
-        rules,
-    )?);
-    // Held for the whole run: its lock stops a second server from using the
-    // same directory. Opened once the cache and media directories exist, so
-    // the overlap check sees them.
-    let state_dir = open_state_dir(&state_path, &[&cache_dir, &media_root])?;
-    let auth = vaultauth::Auth::open(
-        &state_dir,
-        vaultauth::Config::from_env(),
-        Arc::new(views::page),
-    )
-    .inspect_err(|error| tracing::error!(%error, "cannot open the account store"))?;
-    let sections = sections::Sections::open(
-        state_dir.clone(),
-        sections::Sections::default_from_env(),
-        &[PRO, AMATEUR],
-    )
-    .inspect_err(|error| tracing::error!(%error, "cannot open the section settings"))?;
-    let listing = Arc::clone(&lib);
-    let files: FileList = Arc::new(move || {
-        listing
-            .files()
-            .into_iter()
-            .map(|(path, f)| (f.rel, path))
-            .collect()
-    });
-    let metadata = Arc::new(MetadataWorker::start(
-        Arc::clone(meta.cache()),
-        Arc::new(FsReader),
-        Arc::clone(&files),
-    )?);
-    lib.follow_metadata(&metadata)?;
-    let thumbs = Arc::new({
-        let (stills, previews) = thumbs::default_jobs();
-        Thumbs::with_jobs(
-            cache_dir.join("thumbs"),
-            embedded,
-            env_count("THUMB_JOBS", stills),
-            env_count("PREVIEW_JOBS", previews),
-            thumbs::Sizes::from_env(),
-        )?
-    });
-    let id_store = Arc::new(IdStore::open(&cache_dir)?);
-    let features = Arc::new(start_features(
-        &cache_dir,
-        &id_store,
-        Arc::clone(&files),
-        &thumbs,
-        Arc::clone(&clock),
-    )?);
-    let media_ids = Arc::new(MediaIds::start_with_sink(
-        id_store,
-        Arc::new(FsHasher),
-        files,
-        Arc::clone(&clock),
-        Some(Arc::<Features>::clone(&features)),
-    )?);
-    lib.follow_media_ids(&media_ids)?;
-    let user_data = open_user_data(&state_dir, rating_min_votes())?;
-    // A removed account takes its votes and its log with it.
-    auth.on_account_removed({
-        let data = Arc::clone(&user_data);
-        move |id| data.forget(id)
-    });
-    let recommender = Arc::new(recommend::Recommender::new(
-        rec_config,
-        Arc::<similarity::store::FeatureStore>::clone(features.store()),
-        Arc::<IdStore>::clone(media_ids.store()),
-    ));
-    recommender.follow(&lib)?;
-    let state = AppState {
-        recommend: recommender,
-        backfill: thumb_jobs::backfill(Arc::clone(&clock), &lib, &meta, &thumbs),
-        lib,
-        thumbs,
-        meta,
-        metadata,
-        media_ids,
-        features,
-        user_data,
-        clock: Arc::clone(&clock),
-        policy: Policy::from_env(),
-        hosts: security::AllowedHosts::from_env(),
-        auth,
-        limiter: Arc::new(limits::Limiter::new(
-            limit_config,
-            Arc::new(clock::TokioTicker::new()),
-        )),
-        sections,
-    };
-    state.limiter.log();
-    tokio::spawn(Arc::clone(&state.limiter).prune_every(limits::PRUNE_EVERY));
-    let search = Arc::new(search::live::SearchService::new(Arc::clone(&clock)));
-    search.follow(&state.lib)?;
-    let registry = Arc::new(task_registry(&state, &search));
-    tokio::spawn(Arc::clone(&registry).publish_while_watched(STATUS_POLL));
-    tracing::info!(
-        editing = state.policy.editing,
-        "metadata editing (admins only)"
-    );
-    tokio::spawn(prune_caches(state.clone()));
-    let meta_for_shutdown = Arc::clone(&state.meta);
-    let state_auth = state.auth.clone();
-    let ids_for_shutdown = Arc::clone(&state.media_ids);
-    let app = router(state, registry, search);
-
-    let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| {
+    let app = App::open(&settings)?;
+    app.spawn_upkeep();
+    let router = app.router();
+    let bind = &settings.bind;
+    let listener = tokio::net::TcpListener::bind(bind).await.map_err(|e| {
         tracing::error!(address = %bind, error = %e, "failed to bind listener");
         e
     })?;
     tracing::info!("listening on http://{bind}");
-    if let Some(token) = state_auth.bootstrap_token() {
+    if let Some(token) = app.state.auth.bootstrap_token() {
         // Logged at `error` so no RUST_LOG setting short of `off` hides it.
         tracing::error!(
             "no accounts yet: to create the first admin, open http://{}/setup/{token} on this machine (not through a proxy)",
-            local_address(&bind)
+            local_address(bind)
         );
     }
-    server::serve(listener, app, server::signal(), server::Limits::default()).await;
+    server::serve(
+        listener,
+        router,
+        server::signal(),
+        server::Limits::default(),
+    )
+    .await;
     // Whatever the background pass read since its last write.
-    let store = Arc::clone(&meta_for_shutdown);
+    let store = Arc::clone(&app.state.meta);
     match blocking(move || store.cache().flush()).await {
         Ok(Some(bytes)) => tracing::info!(bytes, "metadata store written"),
         Ok(None) => {}
         Err(error) => tracing::error!(%error, "cannot write the metadata store on shutdown"),
     }
-    match blocking(move || ids_for_shutdown.flush()).await {
+    let ids = Arc::clone(&app.state.media_ids);
+    match blocking(move || ids.flush()).await {
         Ok(Some(bytes)) => tracing::info!(bytes, "media ID store written"),
         Ok(None) => {}
         Err(error) => tracing::error!(%error, "cannot write the media ID store on shutdown"),
     }
+    drop(app);
     tracing::info!("stopped");
     Ok(())
 }
@@ -514,20 +546,6 @@ fn open_user_data(
     }))
 }
 
-/// `RATING_MIN_VOTES`: how many votes a video needs before its totals are
-/// shown to anyone but admins. 0 shows them always.
-fn rating_min_votes() -> u32 {
-    let default = userdata::ratings::DEFAULT_MIN_VOTES;
-    match std::env::var("RATING_MIN_VOTES") {
-        Ok(v) => v.trim().parse().unwrap_or_else(|_| {
-            tracing::warn!(value = %v, default, "ignoring invalid RATING_MIN_VOTES");
-            default
-        }),
-        Err(_) => default,
-    }
-}
-
-/// A positive count from the environment; unset or unparsable gives `default`.
 /// Opens the feature store and starts the "Similarity features" pass, which
 /// shares the still-thumbnail ffmpeg slots at background priority and holds
 /// at most `SIMFEAT_JOBS` (default 1) of them. Blocking: it may fold the
@@ -537,6 +555,7 @@ fn start_features(
     ids: &Arc<IdStore>,
     files: FileList,
     thumbs: &Thumbs,
+    jobs: usize,
     clock: Arc<dyn Clock>,
 ) -> std::io::Result<Features> {
     let live = Arc::clone(ids);
@@ -556,35 +575,10 @@ fn start_features(
             cache_dir.join("features-scratch"),
         )?),
         slots: thumbs.still_slots(),
-        jobs: env_count("SIMFEAT_JOBS", 1),
+        jobs,
         clock,
         stat: similarity::worker::stat_file(),
     }))
-}
-
-fn env_count(var: &str, default: usize) -> usize {
-    match std::env::var(var) {
-        Ok(v) => v.trim().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| {
-            tracing::warn!(var, value = %v, default, "ignoring invalid count");
-            default
-        }),
-        Err(_) => default,
-    }
-}
-
-fn env_path(var: &str, default: &str) -> PathBuf {
-    std::env::var_os(var).map_or_else(|| PathBuf::from(default), PathBuf::from)
-}
-
-/// Boolean env var: `0`, `false`, `no` or `off` disable, anything else enables;
-/// unset gives `default`.
-fn env_bool(var: &str, default: bool) -> bool {
-    std::env::var(var).map_or(default, |v| {
-        !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
 }
 
 /// Directory walks are synchronous; keep them off the async workers.

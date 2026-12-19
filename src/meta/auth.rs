@@ -70,32 +70,6 @@ pub struct Policy {
     pub editing: bool,
 }
 
-impl Policy {
-    /// `EDITING=on|off` (default `on`): an off switch for metadata edits.
-    pub fn from_env() -> Policy {
-        Policy::from_setting(std::env::var("EDITING").ok().as_deref())
-    }
-
-    /// [`Policy::from_env`] for a given `EDITING` value (`None` when unset).
-    pub fn from_setting(setting: Option<&str>) -> Policy {
-        let editing = match setting.map(|s| s.trim().to_ascii_lowercase()) {
-            None => true,
-            Some(v) => match v.as_str() {
-                "1" | "true" | "yes" | "on" => true,
-                "0" | "false" | "no" | "off" => false,
-                other => {
-                    tracing::warn!(
-                        value = other,
-                        "EDITING is on or off; treating it as on (only admins can edit)"
-                    );
-                    true
-                }
-            },
-        };
-        Policy { editing }
-    }
-}
-
 pub const CSRF_HEADER: &str = "x-pornvault-request";
 
 /// What [`guard`] needs.
@@ -337,18 +311,6 @@ mod tests {
             ("origin", "http://evil.example"),
             ("host", "localhost:3000"),
         ])));
-    }
-
-    #[test]
-    fn editing_is_an_off_switch() {
-        let editing = |setting| Policy::from_setting(setting).editing;
-        assert!(editing(None));
-        for on in ["1", "true", "YES", " on ", "auto", "whatever"] {
-            assert!(editing(Some(on)), "{on}");
-        }
-        for off in ["0", "false", "No", "OFF "] {
-            assert!(!editing(Some(off)), "{off}");
-        }
     }
 
     fn sections(pro: sections::Visibility) -> (tempfile::TempDir, Arc<Sections>) {

@@ -111,18 +111,6 @@ impl Sections {
         Ok(Arc::new(Sections { map, default }))
     }
 
-    /// `NEW_SECTION_VISIBILITY` (`guests`, `users` or `admins`; default
-    /// `admins`).
-    pub fn default_from_env() -> Visibility {
-        match std::env::var("NEW_SECTION_VISIBILITY") {
-            Ok(v) => Visibility::parse(&v).unwrap_or_else(|| {
-                tracing::warn!(value = %v, "ignoring invalid NEW_SECTION_VISIBILITY (guests, users or admins); using admins");
-                Visibility::Admins
-            }),
-            Err(_) => Visibility::Admins,
-        }
-    }
-
     /// The visibility of `section`; one never seen gets the default.
     pub fn get(&self, section: &str) -> Visibility {
         self.map

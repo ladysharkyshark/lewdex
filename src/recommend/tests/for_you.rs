@@ -472,11 +472,11 @@ fn tuning_reads_every_setting() {
         ("REC_EXPLORE", "0"),
         ("REC_MAX_PER_SOURCE", "5"),
     ];
-    let c = Config::from_vars(|v| {
+    let c = Config::from_vars(&crate::settings::Vars::from_fn(|v| {
         vars.iter()
             .find(|(k, _)| *k == v)
             .map(|(_, x)| (*x).to_owned())
-    })
+    }))
     .unwrap();
     assert_eq!(
         c.tuning,
@@ -503,7 +503,10 @@ fn tuning_reads_every_setting() {
         ("REC_MAX_PER_SOURCE", "0"),
         ("REC_MAX_PER_SOURCE", "1.5"),
     ] {
-        let err = Config::from_vars(|v| (v == var).then(|| bad.to_owned())).unwrap_err();
+        let err = Config::from_vars(&crate::settings::Vars::from_fn(|v| {
+            (v == var).then(|| bad.to_owned())
+        }))
+        .unwrap_err();
         assert_eq!(err.var, var, "{bad}");
     }
 }
