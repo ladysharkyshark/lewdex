@@ -738,9 +738,9 @@ async fn view(
         Lookup::Unsupported => views::ItemMeta::Unsupported,
     };
 
-    // Totals and the rating and log buttons, for videos. A video the
+    // Totals and the rating and log buttons (#48, #49, #64). A file the
     // hashing pass hasn't reached yet goes to the front of its queue.
-    let user_bar = if kind == Kind::Video {
+    let user_bar = {
         let id = app.media_ids.store().id_of(key, stamp);
         if id.is_none() {
             app.media_ids.notify(MetaChange::Seen {
@@ -754,9 +754,7 @@ async fn view(
             data: Arc::clone(&app.user_data),
             clock: Arc::clone(&app.clock),
         };
-        userdata::http::bar(&state, &identity, key, id)
-    } else {
-        maud::html! {}
+        userdata::http::bar(&state, &identity, key, kind, id)
     };
 
     tracing::debug!(path = %rel, ?kind, size, "media view resolved");

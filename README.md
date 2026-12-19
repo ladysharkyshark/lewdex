@@ -275,10 +275,10 @@ status panel) hashes every file once and keeps the results in `<CACHE_DIR>/ids.b
 after that only new or changed files are read, and a moved file (same mtime and size)
 keeps its ID without being read again.
 
-Signed-in users can like or dislike a video (totals for everyone, never who voted)
-and see their liked videos at `/liked`. "I came" adds the video and the time to a
-private log at `/me/log` that only its owner can see, not other users and not
-admins; entries can be deleted one by one or all at once. Both are kept in
+Signed-in users can like or dislike a video or photo (totals for everyone, never who
+voted) and see what they liked at `/liked`, videos and photos in separate sections.
+"I came" adds the file and the time to a private log at `/me/log` that only its owner
+can see, not other users and not admins; entries can be deleted one by one or all at once. Both are kept in
 `<STATE_DIR>/users/<user id>/` and go with the account when it is removed.
 
 ## Notes
