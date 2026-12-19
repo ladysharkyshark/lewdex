@@ -26,7 +26,7 @@ async fn sidecars_are_hidden_from_listings_search_and_file_routes() {
     })
     .await;
 
-    let (status, body, _) = get(&app, "/pro/S").await;
+    let Resp { status, body, .. } = app.get("/pro/S").send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         cards(&body),
@@ -34,20 +34,24 @@ async fn sidecars_are_hidden_from_listings_search_and_file_routes() {
     );
 
     // The folder card shows the cover image, through the folder's own path.
-    let (_, body, _) = get(&app, "/pro").await;
+    let Resp { body, .. } = app.get("/pro").send().await;
     assert!(body.contains(r#"src="/thumb/pro/S""#), "{body}");
-    let (status, _, ctype) = get_bytes_typed(&app, "/thumb/pro/S").await;
+    let Resp {
+        status,
+        content_type: ctype,
+        ..
+    } = app.get("/thumb/pro/S").send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ctype.as_deref(), Some("image/jpeg"));
 
     for hidden in ["pro/S/clip.jpg", "pro/S/Cover.png"] {
         for route in ["/file", "/download", "/view", "/thumb"] {
-            let (status, _, _) = get(&app, &views::url(route, hidden)).await;
+            let Resp { status, .. } = app.get(&views::url(route, hidden)).send().await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{route} {hidden}");
         }
     }
     // No preview of a folder.
-    let (status, _, _) = get(&app, "/preview/pro/S").await;
+    let Resp { status, .. } = app.get("/preview/pro/S").send().await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let mut found = Vec::new();
@@ -73,7 +77,7 @@ async fn a_folder_cover_goes_once_it_is_deleted() {
     })
     .await;
     // `cover.webp.png` is not called cover: it stays a photo.
-    let (_, body, _) = get(&app, "/pro/S").await;
+    let Resp { body, .. } = app.get("/pro/S").send().await;
     assert_eq!(
         cards(&body),
         [view("pro/S/a.mp4"), view("pro/S/cover.webp.png")]
@@ -85,18 +89,10 @@ async fn a_folder_cover_goes_once_it_is_deleted() {
         app.state.lib.index().folder_cover("pro/S").is_none()
     })
     .await;
-    let (_, body, _) = get(&app, "/pro").await;
+    let Resp { body, .. } = app.get("/pro").send().await;
     assert!(body.contains(r#"src="/thumb/pro/S/a.mp4""#), "{body}");
-    let (status, _, _) = get(&app, "/thumb/pro/S").await;
+    let Resp { status, .. } = app.get("/thumb/pro/S").send().await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-}
-
-async fn get_bytes_typed(app: &TestApp, uri: &str) -> (StatusCode, Vec<u8>, Option<String>) {
-    let (status, headers, body) = get_bytes(app, uri).await;
-    let ctype = headers
-        .get(header::CONTENT_TYPE)
-        .map(|v| v.to_str().unwrap().to_owned());
-    (status, body, ctype)
 }
 
 /// The middle pixel of a JPEG response.
@@ -115,13 +111,17 @@ async fn a_video_without_a_cover_uses_its_sidecar_still() {
         return;
     }
     let (mut app, _) = app_with_video().await;
-    let (status, _, frame) = get_bytes(&app, "/thumb/pro/S/a.mkv").await;
+    let Resp {
+        status,
+        bytes: frame,
+        ..
+    } = app.get("/thumb/pro/S/a.mkv").send().await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         !near(middle(&frame), [200, 30, 90]),
         "a frame, not the sidecar"
     );
-    let (_, page, _) = get(&app, &view("pro/S/a.mkv")).await;
+    let Resp { body: page, .. } = app.get(&view("pro/S/a.mkv")).send().await;
     assert!(!page.contains("cover-sidecar"));
 
     png(&app, "pro/S/a.png");
@@ -130,30 +130,35 @@ async fn a_video_without_a_cover_uses_its_sidecar_still() {
         app.state.lib.index().still_of("pro/S/a.mkv").is_some()
     })
     .await;
-    let (status, _, still) = get_bytes(&app, "/thumb/pro/S/a.mkv").await;
+    let Resp {
+        status,
+        bytes: still,
+        ..
+    } = app.get("/thumb/pro/S/a.mkv").send().await;
     assert_eq!(status, StatusCode::OK);
     assert!(near(middle(&still), [200, 30, 90]), "the sidecar");
 
     // The editor offers it as the cover, and staging it works like an upload.
     app.state.policy = Policy { editing: true };
-    let (_, page, _) = get(&app, &view("pro/S/a.mkv")).await;
+    let Resp { body: page, .. } = app.get(&view("pro/S/a.mkv")).send().await;
     assert!(page.contains(r#"id="cover-sidecar""#), "{page}");
-    let (status, staged) = send(
-        &app,
-        "POST",
-        "/api/cover-generate/sidecar/pro/S/a.mkv",
-        None,
-    )
-    .await;
+    let Resp {
+        status,
+        json: staged,
+        ..
+    } = app
+        .api(Method::POST, "/api/cover-generate/sidecar/pro/S/a.mkv")
+        .send()
+        .await;
     assert_eq!(status, StatusCode::OK, "{staged}");
     assert_eq!(staged["cover"]["animated"], false);
-    let (status, _) = send(
-        &app,
-        "POST",
-        "/api/cover-generate/sidecar/amateur/x/photo.jpg",
-        None,
-    )
-    .await;
+    let Resp { status, .. } = app
+        .api(
+            Method::POST,
+            "/api/cover-generate/sidecar/amateur/x/photo.jpg",
+        )
+        .send()
+        .await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
     // Once saved, the embedded still comes first (here, the same picture;
@@ -163,7 +168,11 @@ async fn a_video_without_a_cover_uses_its_sidecar_still() {
     assert_eq!(saved["snapshot"]["cover"], staged["cover"]);
     let mut embedded = false;
     for _ in 0..250 {
-        let (status, _, still) = get_bytes(&app, "/thumb/pro/S/a.mkv").await;
+        let Resp {
+            status,
+            bytes: still,
+            ..
+        } = app.get("/thumb/pro/S/a.mkv").send().await;
         assert_eq!(status, StatusCode::OK);
         if near(middle(&still), [200, 30, 90]) {
             embedded = true;
@@ -180,12 +189,9 @@ async fn a_video_without_a_cover_uses_its_sidecar_still() {
         app.state.lib.index().still_of("pro/S/a.mkv").is_none()
     })
     .await;
-    let (status, _) = send(
-        &app,
-        "POST",
-        "/api/cover-generate/sidecar/pro/S/a.mkv",
-        None,
-    )
-    .await;
+    let Resp { status, .. } = app
+        .api(Method::POST, "/api/cover-generate/sidecar/pro/S/a.mkv")
+        .send()
+        .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }

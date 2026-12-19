@@ -64,12 +64,6 @@ impl PassId {
         PassId(id)
     }
 
-    /// Any pass ID, for the app's tests (feature `test-support`).
-    #[cfg(feature = "test-support")]
-    pub fn test(id: &str) -> PassId {
-        PassId(id.to_owned())
-    }
-
     /// The ID as text.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -176,6 +170,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures;
     use axum::http::{HeaderMap, HeaderValue};
 
     #[test]
@@ -210,17 +205,7 @@ mod tests {
 
     #[test]
     fn identity_predicates() {
-        let admin = Identity::User {
-            id: UserId::random(),
-            admin: true,
-        };
-        let user = Identity::User {
-            id: UserId::random(),
-            admin: false,
-        };
-        let guest = Identity::Guest {
-            pass: PassId("p".into()),
-        };
+        let (admin, user, guest) = (fixtures::admin(), fixtures::user(1), fixtures::guest());
         assert!(admin.is_admin() && admin.is_user() && admin.user_id().is_some());
         assert!(!user.is_admin() && user.is_user());
         assert!(!guest.is_user() && !guest.is_stranger() && guest.user_id().is_none());

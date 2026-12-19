@@ -12,22 +12,6 @@ fn numbered() -> Vec<u8> {
     (0..100).collect()
 }
 
-/// A GET with extra headers.
-async fn get_with(
-    app: &TestApp,
-    uri: &str,
-    headers: &[(header::HeaderName, &str)],
-) -> (StatusCode, header::HeaderMap, Vec<u8>) {
-    let mut req = Request::get(uri).header(header::HOST, "localhost");
-    for (k, v) in headers {
-        req = req.header(k, *v);
-    }
-    let resp = call(app, req.body(Body::empty()).unwrap()).await;
-    let (parts, body) = resp.into_parts();
-    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-    (parts.status, parts.headers, body.to_vec())
-}
-
 #[tokio::test]
 async fn files_are_served_with_ranges_and_revalidation() {
     let app = app(&[
@@ -37,7 +21,12 @@ async fn files_are_served_with_ranges_and_revalidation() {
     std::fs::write(app.media.join("pro/S/a.mp4"), numbered()).unwrap();
     let uri = "/file/pro/S/a.mp4";
 
-    let (status, headers, body) = get_with(&app, uri, &[]).await;
+    let Resp {
+        status,
+        headers,
+        bytes: body,
+        ..
+    } = app.get(uri).send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, numbered());
     assert_eq!(headers[header::CONTENT_TYPE], "video/mp4");
@@ -50,40 +39,70 @@ async fn files_are_served_with_ranges_and_revalidation() {
     let modified = headers[header::LAST_MODIFIED].to_str().unwrap().to_owned();
 
     // Seeking.
-    let (status, headers, body) = get_with(&app, uri, &[(header::RANGE, "bytes=10-19")]).await;
+    let Resp {
+        status,
+        headers,
+        bytes: body,
+        ..
+    } = app
+        .get(uri)
+        .header(header::RANGE, "bytes=10-19")
+        .send()
+        .await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(headers[header::CONTENT_RANGE], "bytes 10-19/100");
     assert_eq!(body, numbered()[10..20]);
-    let (status, _, body) = get_with(&app, uri, &[(header::RANGE, "bytes=-5")]).await;
+    let Resp {
+        status,
+        bytes: body,
+        ..
+    } = app.get(uri).header(header::RANGE, "bytes=-5").send().await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(body, numbered()[95..]);
-    let (status, headers, _) = get_with(&app, uri, &[(header::RANGE, "bytes=200-")]).await;
+    let Resp {
+        status, headers, ..
+    } = app
+        .get(uri)
+        .header(header::RANGE, "bytes=200-")
+        .send()
+        .await;
     assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(headers[header::CONTENT_RANGE], "bytes */100");
 
     // A browser holding the file is told so.
-    let (status, _, body) = get_with(&app, uri, &[(header::IF_NONE_MATCH, &etag)]).await;
+    let Resp {
+        status,
+        bytes: body,
+        ..
+    } = app
+        .get(uri)
+        .header(header::IF_NONE_MATCH, &etag)
+        .send()
+        .await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert!(body.is_empty());
-    let (status, _, _) = get_with(&app, uri, &[(header::IF_MODIFIED_SINCE, &modified)]).await;
+    let Resp { status, .. } = app
+        .get(uri)
+        .header(header::IF_MODIFIED_SINCE, &modified)
+        .send()
+        .await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
-    let (status, _, _) = get_with(&app, uri, &[(header::IF_NONE_MATCH, "\"other\"")]).await;
+    let Resp { status, .. } = app
+        .get(uri)
+        .header(header::IF_NONE_MATCH, "\"other\"")
+        .send()
+        .await;
     assert_eq!(status, StatusCode::OK);
 
     // HEAD answers without a body.
-    let req = Request::head(uri)
-        .header(header::HOST, "localhost")
-        .body(Body::empty())
-        .unwrap();
-    let resp = call(&app, req).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers()[header::CONTENT_LENGTH], "100");
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert!(body.is_empty());
+    let resp = app.req(Method::HEAD, uri).send().await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(resp.headers[header::CONTENT_LENGTH], "100");
+    assert!(resp.bytes.is_empty());
 
-    let (status, headers, _) = get_with(&app, "/file/amateur/P/b.jpg", &[]).await;
+    let Resp {
+        status, headers, ..
+    } = app.get("/file/amateur/P/b.jpg").send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
 }
@@ -111,7 +130,12 @@ async fn downloads_are_attachments_named_after_the_file() {
     let app = app(&[(rel.clone(), 100)]);
     std::fs::write(app.media.join(&rel), numbered()).unwrap();
 
-    let (status, headers, body) = get_with(&app, &views::url("/download", &rel), &[]).await;
+    let Resp {
+        status,
+        headers,
+        bytes: body,
+        ..
+    } = app.get(&views::url("/download", &rel)).send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, numbered());
     let value = headers[header::CONTENT_DISPOSITION].to_str().unwrap();
@@ -120,12 +144,13 @@ async fn downloads_are_attachments_named_after_the_file() {
     assert_eq!(extended_name(value), name);
 
     // Ranges work there too (resuming a download).
-    let (status, headers, _) = get_with(
-        &app,
-        &views::url("/download", &rel),
-        &[(header::RANGE, "bytes=50-")],
-    )
-    .await;
+    let Resp {
+        status, headers, ..
+    } = app
+        .get(&views::url("/download", &rel))
+        .header(header::RANGE, "bytes=50-")
+        .send()
+        .await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert!(headers.contains_key(header::CONTENT_DISPOSITION));
 }
@@ -166,7 +191,11 @@ async fn assets_have_their_types() {
         ("pro/S2/c.jpg".to_owned(), 1),
         ("amateur/P/d.jpg".to_owned(), 1),
     ]);
-    let (status, _, ctype) = get(&app, "/").await;
+    let Resp {
+        status,
+        content_type: ctype,
+        ..
+    } = app.get("/").send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ctype.as_deref(), Some("text/html; charset=utf-8"));
 
@@ -198,12 +227,17 @@ async fn assets_have_their_types() {
             "function",
         ),
     ] {
-        let (status, body, got) = get(&app, uri).await;
+        let Resp {
+            status,
+            body,
+            content_type: got,
+            ..
+        } = app.get(uri).send().await;
         assert_eq!(status, StatusCode::OK, "{uri}");
         assert_eq!(got.as_deref(), Some(ctype), "{uri}");
         assert!(body.contains(needle), "{uri}");
     }
-    let (status, body, _) = get(&app, "/no/such/page").await;
+    let Resp { status, body, .. } = app.get("/no/such/page").send().await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("Not found"), "{body}");
 }
@@ -214,16 +248,16 @@ async fn amateur_section_browses_like_pro() {
         ("amateur/P/a.jpg".to_owned(), 1),
         ("amateur/P/Set/b.jpg".to_owned(), 1),
     ]);
-    let (status, body, _) = get(&app, "/amateur").await;
+    let Resp { status, body, .. } = app.get("/amateur").send().await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains(r#"href="/amateur/P""#), "{body}");
-    let (status, body, _) = get(&app, "/amateur/P").await;
+    let Resp { status, body, .. } = app.get("/amateur/P").send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         cards(&body),
         [r"/amateur/P/Set".to_owned(), view("amateur/P/a.jpg"),],
         "{body}"
     );
-    let (status, _, _) = get(&app, "/amateur/Nobody").await;
+    let Resp { status, .. } = app.get("/amateur/Nobody").send().await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }

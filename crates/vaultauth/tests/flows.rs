@@ -7,15 +7,13 @@ use std::{
 
 use axum::{
     Router,
-    body::Body,
     extract::ConnectInfo,
-    http::{Request, StatusCode, header},
-    response::Response,
+    http::{Method, StatusCode, header},
     routing::get,
 };
 use maud::html;
-use tower::ServiceExt;
 use vaultauth::{Auth, Config, Identity, PasswordLogin, UserId};
+use vaulttest::{Req, Resp};
 
 struct T {
     _dir: tempfile::TempDir,
@@ -53,92 +51,39 @@ fn setup() -> T {
 const LOCAL: &str = "127.0.0.1:5555";
 const REMOTE: &str = "203.0.113.9:5555";
 
-struct Req {
-    method: &'static str,
-    uri: String,
-    form: Option<String>,
-    cookie: Option<String>,
-    peer: &'static str,
-    origin: Option<&'static str>,
-    headers: Vec<(&'static str, &'static str)>,
-}
-
-fn req(method: &'static str, uri: &str) -> Req {
-    Req {
-        method,
-        uri: uri.to_owned(),
-        form: None,
-        cookie: None,
-        peer: REMOTE,
-        origin: None,
-        headers: vec![],
-    }
-}
-
-impl Req {
-    fn form(mut self, pairs: &[(&str, &str)]) -> Req {
-        self.form = Some(
-            form_urlencoded::Serializer::new(String::new())
-                .extend_pairs(pairs)
-                .finish(),
-        );
-        self
-    }
-    fn cookie(mut self, c: &str) -> Req {
-        self.cookie = Some(c.to_owned());
-        self
-    }
-    fn peer(mut self, p: &'static str) -> Req {
-        self.peer = p;
-        self
-    }
-    fn origin(mut self, o: &'static str) -> Req {
-        self.origin = Some(o);
-        self
-    }
-    fn header(mut self, k: &'static str, v: &'static str) -> Req {
-        self.headers.push((k, v));
-        self
-    }
-}
-
-async fn send(t: &T, r: Req) -> (StatusCode, String, Response<()>) {
-    let mut b = Request::builder()
-        .method(r.method)
-        .uri(&r.uri)
+/// A request from `REMOTE` in Firefox, the way the server passes it on.
+fn req(t: &T, method: Method, uri: &str) -> Req {
+    Req::new(t.app.clone(), method, uri)
         .header(header::HOST, "vault.example")
         .header(
             header::USER_AGENT,
             "Mozilla/5.0 (X11; Linux x86_64) Firefox/146.0",
-        );
-    if r.form.is_some() {
-        b = b.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        )
+        .peer(REMOTE)
+}
+
+trait Flow {
+    fn peer(self, peer: &str) -> Self;
+    fn fields(self, pairs: &[(&str, &str)]) -> Self;
+}
+
+impl Flow for Req {
+    fn peer(self, peer: &str) -> Req {
+        self.extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
     }
-    if let Some(c) = &r.cookie {
-        b = b.header(header::COOKIE, c);
+
+    fn fields(self, pairs: &[(&str, &str)]) -> Req {
+        self.form(
+            &form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(pairs)
+                .finish(),
+        )
     }
-    if let Some(o) = r.origin {
-        b = b.header(header::ORIGIN, o);
-    }
-    for (k, v) in r.headers {
-        b = b.header(k, v);
-    }
-    let mut request = b.body(Body::from(r.form.unwrap_or_default())).unwrap();
-    let peer: SocketAddr = r.peer.parse().unwrap();
-    request.extensions_mut().insert(ConnectInfo(peer));
-    let resp = t.app.clone().oneshot(request).await.unwrap();
-    let (parts, body) = resp.into_parts();
-    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-    (
-        parts.status,
-        String::from_utf8_lossy(&body).into_owned(),
-        Response::from_parts(parts, ()),
-    )
 }
 
 /// `name=value` of the session cookie a response sets.
-fn session_cookie(resp: &Response<()>) -> Option<String> {
-    resp.headers()
+fn session_cookie(resp: &Resp) -> Option<String> {
+    resp.headers
         .get_all(header::SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
@@ -146,14 +91,12 @@ fn session_cookie(resp: &Response<()>) -> Option<String> {
         .map(|v| v.split(';').next().unwrap().to_owned())
 }
 
-fn location(resp: &Response<()>) -> &str {
-    resp.headers()
-        .get(header::LOCATION)
-        .map_or("", |v| v.to_str().unwrap())
-}
-
 async fn whoami(t: &T, cookie: &str) -> String {
-    send(t, req("GET", "/whoami").cookie(cookie)).await.1
+    req(t, Method::GET, "/whoami")
+        .cookie(cookie)
+        .send()
+        .await
+        .body
 }
 
 const PW: &str = "correct horse";
@@ -162,37 +105,31 @@ const PW: &str = "correct horse";
 /// session cookie.
 async fn first_admin(t: &T) -> String {
     let token = t.auth.bootstrap_token().unwrap();
-    let (status, _, resp) = send(
-        t,
-        req("POST", &format!("/setup/{token}")).peer(LOCAL).form(&[
-            ("username", "Aya"),
-            ("password", PW),
-            ("confirm", PW),
-        ]),
-    )
-    .await;
+    let resp = req(t, Method::POST, &format!("/setup/{token}"))
+        .peer(LOCAL)
+        .fields(&[("username", "Aya"), ("password", PW), ("confirm", PW)])
+        .send()
+        .await;
+    let status = resp.status;
     assert_eq!(status, StatusCode::SEE_OTHER);
     session_cookie(&resp).unwrap()
 }
 
 async fn login(t: &T, user: &str, pw: &str) -> (StatusCode, Option<String>, String) {
-    let (status, body, resp) = send(
-        t,
-        req("POST", "/login").form(&[("username", user), ("password", pw), ("next", "/whoami")]),
-    )
-    .await;
-    (status, session_cookie(&resp), body)
+    let resp = req(t, Method::POST, "/login")
+        .fields(&[("username", user), ("password", pw), ("next", "/whoami")])
+        .send()
+        .await;
+    (resp.status, session_cookie(&resp), resp.body.clone())
 }
 
 /// Creates an account as `admin` and returns its setup link path.
 async fn create(t: &T, admin: &str, name: &str, role: &str) -> String {
-    let (status, body, _) = send(
-        t,
-        req("POST", "/admin/users")
-            .cookie(admin)
-            .form(&[("username", name), ("role", role)]),
-    )
-    .await;
+    let Resp { status, body, .. } = req(t, Method::POST, "/admin/users")
+        .cookie(admin)
+        .fields(&[("username", name), ("role", role)])
+        .send()
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let start = body.find("/setup/").unwrap();
     let end = start + body[start..].find('"').unwrap();
@@ -202,11 +139,11 @@ async fn create(t: &T, admin: &str, name: &str, role: &str) -> String {
 /// Makes a user with a password; returns its session cookie.
 async fn user(t: &T, admin: &str, name: &str, role: &str) -> String {
     let link = create(t, admin, name, role).await;
-    let (status, _, resp) = send(
-        t,
-        req("POST", &link).form(&[("password", PW), ("confirm", PW)]),
-    )
-    .await;
+    let resp = req(t, Method::POST, &link)
+        .fields(&[("password", PW), ("confirm", PW)])
+        .send()
+        .await;
+    let status = resp.status;
     assert_eq!(status, StatusCode::SEE_OTHER);
     session_cookie(&resp).unwrap()
 }
@@ -214,15 +151,14 @@ async fn user(t: &T, admin: &str, name: &str, role: &str) -> String {
 #[tokio::test]
 async fn strangers_are_strangers() {
     let t = setup();
-    let (status, body, _) = send(&t, req("GET", "/whoami")).await;
+    let Resp { status, body, .. } = req(&t, Method::GET, "/whoami").send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "Stranger");
     // A made-up cookie is no session.
-    let (_, body, _) = send(
-        &t,
-        req("GET", "/whoami").cookie(&format!("{}=AAAAAAAAAAAAAAAAAAAAAA", vaultauth::COOKIE)),
-    )
-    .await;
+    let Resp { body, .. } = req(&t, Method::GET, "/whoami")
+        .cookie(&format!("{}=AAAAAAAAAAAAAAAAAAAAAA", vaultauth::COOKIE))
+        .send()
+        .await;
     assert_eq!(body, "Stranger");
 }
 
@@ -232,40 +168,36 @@ async fn the_first_admin_link_only_works_locally_and_once() {
     let token = t.auth.bootstrap_token().unwrap();
     let path = format!("/setup/{token}");
     for r in [
-        req("GET", &path),
-        req("GET", &path)
+        req(&t, Method::GET, &path),
+        req(&t, Method::GET, &path)
             .peer(LOCAL)
             .header("x-forwarded-for", "203.0.113.1"),
-        req("GET", &path)
+        req(&t, Method::GET, &path)
             .peer(LOCAL)
             .header("forwarded", "for=203.0.113.1"),
     ] {
-        assert_eq!(send(&t, r).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(r.send().await.status, StatusCode::NOT_FOUND);
     }
-    let (status, body, _) = send(&t, req("GET", &path).peer(LOCAL)).await;
+    let Resp { status, body, .. } = req(&t, Method::GET, &path).peer(LOCAL).send().await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Create the first admin"), "{body}");
 
     // Mismatched passwords and bad names are refused.
-    let (status, _, _) = send(
-        &t,
-        req("POST", &path).peer(LOCAL).form(&[
+    let Resp { status, .. } = req(&t, Method::POST, &path)
+        .peer(LOCAL)
+        .fields(&[
             ("username", "aya"),
             ("password", PW),
             ("confirm", "other pass"),
-        ]),
-    )
-    .await;
+        ])
+        .send()
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _, _) = send(
-        &t,
-        req("POST", &path).peer(LOCAL).form(&[
-            ("username", "a b"),
-            ("password", PW),
-            ("confirm", PW),
-        ]),
-    )
-    .await;
+    let Resp { status, .. } = req(&t, Method::POST, &path)
+        .peer(LOCAL)
+        .fields(&[("username", "a b"), ("password", PW), ("confirm", PW)])
+        .send()
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(t.auth.users().is_empty());
 
@@ -274,7 +206,7 @@ async fn the_first_admin_link_only_works_locally_and_once() {
     assert!(me.contains("admin: true"), "{me}");
     assert!(t.auth.bootstrap_token().is_none());
     assert_eq!(
-        send(&t, req("GET", &path).peer(LOCAL)).await.0,
+        req(&t, Method::GET, &path).peer(LOCAL).send().await.status,
         StatusCode::NOT_FOUND
     );
 }
@@ -283,17 +215,13 @@ async fn the_first_admin_link_only_works_locally_and_once() {
 async fn the_session_cookie_is_locked_down() {
     let t = setup();
     let token = t.auth.bootstrap_token().unwrap();
-    let (_, _, resp) = send(
-        &t,
-        req("POST", &format!("/setup/{token}")).peer(LOCAL).form(&[
-            ("username", "aya"),
-            ("password", PW),
-            ("confirm", PW),
-        ]),
-    )
-    .await;
+    let resp = req(&t, Method::POST, &format!("/setup/{token}"))
+        .peer(LOCAL)
+        .fields(&[("username", "aya"), ("password", PW), ("confirm", PW)])
+        .send()
+        .await;
     let set = resp
-        .headers()
+        .headers
         .get(header::SET_COOKIE)
         .unwrap()
         .to_str()
@@ -324,9 +252,13 @@ async fn login_logout_and_wrong_passwords() {
     let cookie = cookie.unwrap();
     assert!(whoami(&t, &cookie).await.contains("User"));
 
-    let (status, _, resp) = send(&t, req("POST", "/logout").cookie(&cookie)).await;
+    let resp = req(&t, Method::POST, "/logout")
+        .cookie(&cookie)
+        .send()
+        .await;
+    let status = resp.status;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(location(&resp), "/login");
+    assert_eq!(resp.location.as_deref().unwrap_or(""), "/login");
     assert_eq!(
         whoami(&t, &cookie).await,
         "Stranger",
@@ -343,13 +275,12 @@ async fn logging_in_always_starts_a_new_session_id() {
     // owner of the browser then logs in as themselves.
     let (_, planted, _) = login(&t, "bea", PW).await;
     let planted = planted.unwrap();
-    let (status, _, resp) = send(
-        &t,
-        req("POST", "/login")
-            .cookie(&planted)
-            .form(&[("username", "aya"), ("password", PW)]),
-    )
-    .await;
+    let resp = req(&t, Method::POST, "/login")
+        .cookie(&planted)
+        .fields(&[("username", "aya"), ("password", PW)])
+        .send()
+        .await;
+    let status = resp.status;
     assert_eq!(status, StatusCode::SEE_OTHER);
     let fresh = session_cookie(&resp).unwrap();
     assert_ne!(fresh, planted);
@@ -370,12 +301,11 @@ async fn login_redirects_only_within_the_site() {
         ("https://evil.example", "/"),
         ("//evil.example", "/"),
     ] {
-        let (_, _, resp) = send(
-            &t,
-            req("POST", "/login").form(&[("username", "aya"), ("password", PW), ("next", next)]),
-        )
-        .await;
-        assert_eq!(location(&resp), to, "{next}");
+        let resp = req(&t, Method::POST, "/login")
+            .fields(&[("username", "aya"), ("password", PW), ("next", next)])
+            .send()
+            .await;
+        assert_eq!(resp.location.as_deref().unwrap_or(""), to, "{next}");
     }
 }
 
@@ -383,30 +313,25 @@ async fn login_redirects_only_within_the_site() {
 async fn cross_site_forms_are_refused() {
     let t = setup();
     first_admin(&t).await;
-    let (status, _, resp) = send(
-        &t,
-        req("POST", "/login")
-            .origin("https://evil.example")
-            .form(&[("username", "aya"), ("password", PW)]),
-    )
-    .await;
+    let resp = req(&t, Method::POST, "/login")
+        .header(header::ORIGIN, "https://evil.example")
+        .fields(&[("username", "aya"), ("password", PW)])
+        .send()
+        .await;
+    let status = resp.status;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(session_cookie(&resp).is_none());
-    let (status, _, _) = send(
-        &t,
-        req("POST", "/login")
-            .header("sec-fetch-site", "cross-site")
-            .form(&[("username", "aya"), ("password", PW)]),
-    )
-    .await;
+    let Resp { status, .. } = req(&t, Method::POST, "/login")
+        .header("sec-fetch-site", "cross-site")
+        .fields(&[("username", "aya"), ("password", PW)])
+        .send()
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _, _) = send(
-        &t,
-        req("POST", "/login")
-            .origin("http://vault.example")
-            .form(&[("username", "aya"), ("password", PW)]),
-    )
-    .await;
+    let Resp { status, .. } = req(&t, Method::POST, "/login")
+        .header(header::ORIGIN, "http://vault.example")
+        .fields(&[("username", "aya"), ("password", PW)])
+        .send()
+        .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
 }
 
@@ -432,28 +357,29 @@ async fn admins_make_accounts_with_one_time_links() {
     let t = setup();
     let admin = first_admin(&t).await;
     let link = create(&t, &admin, "Bea", "user").await;
-    let (status, body, _) = send(&t, req("GET", &link)).await;
+    let Resp { status, body, .. } = req(&t, Method::GET, &link).send().await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("bea"));
-    let (status, _, resp) = send(
-        &t,
-        req("POST", &link).form(&[("password", PW), ("confirm", PW)]),
-    )
-    .await;
+    let resp = req(&t, Method::POST, &link)
+        .fields(&[("password", PW), ("confirm", PW)])
+        .send()
+        .await;
+    let status = resp.status;
     assert_eq!(status, StatusCode::SEE_OTHER);
     let bea = session_cookie(&resp).unwrap();
     let me = whoami(&t, &bea).await;
     assert!(me.contains("admin: false"), "{me}");
     // Used up.
-    assert_eq!(send(&t, req("GET", &link)).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        req(&t, Method::GET, &link).send().await.status,
+        StatusCode::NOT_FOUND
+    );
     // A taken name is refused.
-    let (status, _, _) = send(
-        &t,
-        req("POST", "/admin/users")
-            .cookie(&admin)
-            .form(&[("username", "BEA"), ("role", "user")]),
-    )
-    .await;
+    let Resp { status, .. } = req(&t, Method::POST, "/admin/users")
+        .cookie(&admin)
+        .fields(&[("username", "BEA"), ("role", "user")])
+        .send()
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(login(&t, "bea", PW).await.1.is_some());
 }
@@ -464,20 +390,25 @@ async fn admin_pages_do_not_exist_for_others() {
     let admin = first_admin(&t).await;
     let bea = user(&t, &admin, "bea", "user").await;
     for cookie in [None, Some(bea.as_str())] {
-        let mut r = req("GET", "/admin/users");
+        let mut r = req(&t, Method::GET, "/admin/users");
         if let Some(c) = cookie {
             r = r.cookie(c);
         }
-        assert_eq!(send(&t, r).await.0, StatusCode::NOT_FOUND);
-        let mut r = req("POST", "/admin/users").form(&[("username", "eve"), ("role", "admin")]);
+        assert_eq!(r.send().await.status, StatusCode::NOT_FOUND);
+        let mut r =
+            req(&t, Method::POST, "/admin/users").fields(&[("username", "eve"), ("role", "admin")]);
         if let Some(c) = cookie {
             r = r.cookie(c);
         }
-        assert_eq!(send(&t, r).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(r.send().await.status, StatusCode::NOT_FOUND);
     }
     assert!(t.auth.users().by_name("eve").is_none());
     assert_eq!(
-        send(&t, req("GET", "/admin/users").cookie(&admin)).await.0,
+        req(&t, Method::GET, "/admin/users")
+            .cookie(&admin)
+            .send()
+            .await
+            .status,
         StatusCode::OK
     );
 }
@@ -494,32 +425,28 @@ async fn role_changes_and_removal_take_effect_at_once() {
     t.auth
         .on_account_removed(move |id| seen.lock().unwrap().push(id.clone()));
 
-    let (status, _, _) = send(
-        &t,
-        req("POST", &format!("/admin/users/{id}/role"))
-            .cookie(&admin)
-            .form(&[("role", "admin")]),
-    )
-    .await;
+    let Resp { status, .. } = req(&t, Method::POST, &format!("/admin/users/{id}/role"))
+        .cookie(&admin)
+        .fields(&[("role", "admin")])
+        .send()
+        .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert!(whoami(&t, &bea).await.contains("admin: true"));
 
-    let (status, _, _) = send(
-        &t,
-        req("POST", &format!("/admin/users/{id}/remove")).cookie(&admin),
-    )
-    .await;
+    let Resp { status, .. } = req(&t, Method::POST, &format!("/admin/users/{id}/remove"))
+        .cookie(&admin)
+        .send()
+        .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(whoami(&t, &bea).await, "Stranger");
     assert_eq!(*removed.lock().unwrap(), vec![id]);
 
     // The last admin stays.
     let aya = t.auth.users().by_name("aya").unwrap().id;
-    let (status, body, _) = send(
-        &t,
-        req("POST", &format!("/admin/users/{aya}/remove")).cookie(&admin),
-    )
-    .await;
+    let Resp { status, body, .. } = req(&t, Method::POST, &format!("/admin/users/{aya}/remove"))
+        .cookie(&admin)
+        .send()
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("last admin"), "{body}");
 }
@@ -530,21 +457,19 @@ async fn a_reset_link_keeps_the_old_password_until_used_then_ends_sessions() {
     let admin = first_admin(&t).await;
     let bea = user(&t, &admin, "bea", "user").await;
     let id = t.auth.users().by_name("bea").unwrap().id;
-    let (status, body, _) = send(
-        &t,
-        req("POST", &format!("/admin/users/{id}/reset")).cookie(&admin),
-    )
-    .await;
+    let Resp { status, body, .. } = req(&t, Method::POST, &format!("/admin/users/{id}/reset"))
+        .cookie(&admin)
+        .send()
+        .await;
     assert_eq!(status, StatusCode::OK);
     assert!(whoami(&t, &bea).await.contains("User"), "still logged in");
     let start = body.find("/setup/").unwrap();
     let link = &body[start..start + body[start..].find('"').unwrap()];
     let new = "another password";
-    send(
-        &t,
-        req("POST", link).form(&[("password", new), ("confirm", new)]),
-    )
-    .await;
+    req(&t, Method::POST, link)
+        .fields(&[("password", new), ("confirm", new)])
+        .send()
+        .await;
     assert_eq!(whoami(&t, &bea).await, "Stranger");
     assert!(login(&t, "bea", PW).await.1.is_none());
     assert!(login(&t, "bea", new).await.1.is_some());
@@ -556,7 +481,9 @@ async fn sessions_can_be_listed_and_ended() {
     let first = first_admin(&t).await;
     let (_, second, _) = login(&t, "aya", PW).await;
     let second = second.unwrap();
-    let (status, page, _) = send(&t, req("GET", "/account").cookie(&first)).await;
+    let Resp {
+        status, body: page, ..
+    } = req(&t, Method::GET, "/account").cookie(&first).send().await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("Firefox on Linux"), "{page}");
     assert_eq!(page.matches("name=\"session\"").count(), 2);
@@ -573,19 +500,20 @@ async fn sessions_can_be_listed_and_ended() {
         })
         .unwrap();
     let other = other.as_str();
-    send(
-        &t,
-        req("POST", "/account/sessions/end")
-            .cookie(&first)
-            .form(&[("session", other)]),
-    )
-    .await;
+    req(&t, Method::POST, "/account/sessions/end")
+        .cookie(&first)
+        .fields(&[("session", other)])
+        .send()
+        .await;
     assert_eq!(whoami(&t, &second).await, "Stranger");
     assert!(whoami(&t, &first).await.contains("User"));
 
     // Everywhere.
     let (_, third, _) = login(&t, "aya", PW).await;
-    send(&t, req("POST", "/account/sessions/end-all").cookie(&first)).await;
+    req(&t, Method::POST, "/account/sessions/end-all")
+        .cookie(&first)
+        .send()
+        .await;
     assert_eq!(whoami(&t, &first).await, "Stranger");
     assert_eq!(whoami(&t, &third.unwrap()).await, "Stranger");
 }
@@ -596,25 +524,23 @@ async fn changing_the_password_ends_the_other_sessions() {
     let first = first_admin(&t).await;
     let (_, second, _) = login(&t, "aya", PW).await;
     let new = "a brand new one";
-    let (status, _, _) = send(
-        &t,
-        req("POST", "/account/password").cookie(&first).form(&[
+    let Resp { status, .. } = req(&t, Method::POST, "/account/password")
+        .cookie(&first)
+        .fields(&[
             ("current", "nope nope"),
             ("password", new),
             ("confirm", new),
-        ]),
-    )
-    .await;
+        ])
+        .send()
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, body, resp) = send(
-        &t,
-        req("POST", "/account/password").cookie(&first).form(&[
-            ("current", PW),
-            ("password", new),
-            ("confirm", new),
-        ]),
-    )
-    .await;
+    let resp = req(&t, Method::POST, "/account/password")
+        .cookie(&first)
+        .fields(&[("current", PW), ("password", new), ("confirm", new)])
+        .send()
+        .await;
+    let status = resp.status;
+    let body = &resp.body;
     assert_eq!(status, StatusCode::OK, "{body}");
     let first = session_cookie(&resp).unwrap_or(first);
     assert!(
@@ -643,11 +569,8 @@ async fn password_login_can_be_limited_to_admins() {
 #[tokio::test]
 async fn pages_are_never_stored() {
     let t = setup();
-    let (_, _, resp) = send(&t, req("GET", "/login")).await;
-    assert_eq!(
-        resp.headers().get(header::CACHE_CONTROL).unwrap(),
-        "no-store"
-    );
+    let resp = req(&t, Method::GET, "/login").send().await;
+    assert_eq!(resp.headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
 }
 
 #[tokio::test]

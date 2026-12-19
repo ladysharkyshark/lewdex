@@ -5,44 +5,7 @@ use super::*;
 use std::time::SystemTime;
 
 use crate::{library::Kind, sections::Visibility};
-use vaultauth::{Identity, UserId};
-
-fn user(n: u8) -> Identity {
-    Identity::User {
-        id: format!("{n:032x}").parse::<UserId>().unwrap(),
-        admin: false,
-    }
-}
-
-async fn get_as(app: &TestApp, who: &Identity, uri: &str) -> (StatusCode, String) {
-    let mut req = Request::get(uri)
-        .header(header::HOST, "localhost")
-        .body(Body::empty())
-        .unwrap();
-    req.extensions_mut()
-        .insert(vaultauth::AssumeIdentity(who.clone()));
-    let resp = call(app, req).await;
-    let status = resp.status();
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, String::from_utf8(body.to_vec()).unwrap())
-}
-
-async fn rate(app: &TestApp, who: &Identity, path: &str, vote: &str) {
-    let mut req = Request::post("/api/rating")
-        .header(header::HOST, "localhost")
-        .header(header::ORIGIN, "http://localhost")
-        .header("X-PornVault-Request", "1")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            serde_json::json!({ "path": path, "vote": vote }).to_string(),
-        ))
-        .unwrap();
-    req.extensions_mut()
-        .insert(vaultauth::AssumeIdentity(who.clone()));
-    assert_eq!(call(app, req).await.status(), StatusCode::OK);
-}
+use vaultauth::fixtures::user;
 
 /// The card links inside `<section id="for-you-{kind}">`.
 fn section_cards(html: &str, kind: &str) -> Vec<String> {
@@ -96,7 +59,9 @@ async fn loaded(app: &TestApp, n: usize) {
 async fn home_has_a_videos_and_a_photos_section() {
     let app = library();
     loaded(&app, 7).await;
-    let (status, html) = get_as(&app, &user(1), "/").await;
+    let Resp {
+        status, body: html, ..
+    } = app.get("/").as_(&user(1)).send().await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains("<h1>For you</h1>"), "{html}");
     let videos = section_cards(&html, "video");
@@ -122,10 +87,16 @@ async fn home_has_a_videos_and_a_photos_section() {
 async fn your_votes_shape_your_list_and_nobody_else_s() {
     let app = library();
     loaded(&app, 7).await;
-    let (_, before) = get_as(&app, &user(1), "/").await;
-    rate(&app, &user(1), "pro/S2/x.mp4", "like").await;
-    rate(&app, &user(1), "pro/S1/a.mp4", "dislike").await;
-    let (_, html) = get_as(&app, &user(1), "/").await;
+    let Resp { body: before, .. } = app.get("/").as_(&user(1)).send().await;
+    assert_eq!(
+        rate(&app, &user(1), "pro/S2/x.mp4", "like").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        rate(&app, &user(1), "pro/S1/a.mp4", "dislike").await.0,
+        StatusCode::OK
+    );
+    let Resp { body: html, .. } = app.get("/").as_(&user(1)).send().await;
     let videos = section_cards(&html, "video");
     assert!(html.contains("Picked for you"), "{html}");
     let mut top = videos[..2].to_vec();
@@ -147,7 +118,7 @@ async fn your_votes_shape_your_list_and_nobody_else_s() {
         "video votes leave the photos alone"
     );
     // Another user still sees the newest.
-    let (_, other) = get_as(&app, &user(2), "/").await;
+    let Resp { body: other, .. } = app.get("/").as_(&user(2)).send().await;
     assert_eq!(
         section_cards(&other, "video"),
         section_cards(&before, "video")
@@ -162,21 +133,23 @@ async fn a_kind_s_page_scrolls_through_its_whole_list() {
         .collect();
     let app = app(&files);
     loaded(&app, 30).await;
-    let (_, home, _) = get(&app, "/").await;
+    let Resp { body: home, .. } = app.get("/").send().await;
     assert_eq!(section_cards(&home, "video").len(), 24);
     assert!(home.contains(r#"href="/for-you/videos""#), "{home}");
     assert!(!home.contains(r#"href="/for-you/photos""#));
 
-    let (status, page, _) = get(&app, "/for-you/videos").await;
+    let Resp {
+        status, body: page, ..
+    } = app.get("/for-you/videos").send().await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains(r#"src="/static/foryou.js""#));
     let first = cards(&page);
     assert_eq!(first.len(), 24);
-    let more = next(&page).expect("a Load more link");
-    let (_, rest, _) = get(&app, &format!("{more}&partial=1")).await;
+    let more = next_page(&page).expect("a Load more link");
+    let Resp { body: rest, .. } = app.get(&format!("{more}&partial=1")).send().await;
     let rest_cards = cards(&rest);
     assert_eq!(rest_cards.len(), 6);
-    assert!(next(&rest).is_none(), "the end: {rest}");
+    assert!(next_page(&rest).is_none(), "the end: {rest}");
     let mut all: Vec<String> = first.into_iter().chain(rest_cards).collect();
     all.sort();
     all.dedup();
@@ -185,16 +158,16 @@ async fn a_kind_s_page_scrolls_through_its_whole_list() {
     // A cursor from a list that has since been rebuilt starts over rather
     // than repeating or skipping cards.
     let stale = "/for-you/videos?after=999999.24";
-    let (_, frag, _) = get(&app, &format!("{stale}&partial=1")).await;
+    let Resp { body: frag, .. } = app.get(&format!("{stale}&partial=1")).send().await;
     assert!(cards(&frag).is_empty());
     assert!(frag.contains("Start again from the top"), "{frag}");
-    let (_, page, _) = get(&app, stale).await;
+    let Resp { body: page, .. } = app.get(stale).send().await;
     assert_eq!(cards(&page).len(), 24);
     assert!(page.contains("starts again from the top"), "{page}");
 
-    let (_, photos, _) = get(&app, "/for-you/photos").await;
+    let Resp { body: photos, .. } = app.get("/for-you/photos").send().await;
     assert_eq!(cards(&photos), [view("pro/S/p.jpg")]);
-    assert!(next(&photos).is_none());
+    assert!(next_page(&photos).is_none());
 }
 
 #[tokio::test]
@@ -206,9 +179,9 @@ async fn nobody_with_no_open_section_sees_files() {
         .set("amateur", Visibility::Admins)
         .unwrap();
     loaded(&app, 7).await;
-    let (_, html) = get_as(&app, &user(1), "/").await;
+    let Resp { body: html, .. } = app.get("/").as_(&user(1)).send().await;
     assert!(html.contains("Nothing here is open to you yet."), "{html}");
     assert!(cards(&html).is_empty());
-    let (_, page) = get_as(&app, &user(1), "/for-you/videos").await;
+    let Resp { body: page, .. } = app.get("/for-you/videos").as_(&user(1)).send().await;
     assert!(cards(&page).is_empty());
 }

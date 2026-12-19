@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/mediasig", "crates/statedir", "crates/tagpatch", "crates/vaultauth", "crates/vaultclock", "crates/vaultfile"]
+members = [".", "crates/mediasig", "crates/statedir", "crates/tagpatch", "crates/vaultauth", "crates/vaultclock", "crates/vaultfile", "crates/vaulttest"]
 resolver = "3"
 
 [workspace.package]
@@ -114,6 +114,7 @@ workspace = true
 [dev-dependencies]
 vaultauth = { path = "crates/vaultauth", features = ["test-support"] }
 http-body-util = "0.1.5"
+vaulttest = { path = "crates/vaulttest" }
 insta = "1.49.0"
 proptest = "1.12.0"
 tempfile = "3.27.0"

@@ -2035,6 +2035,7 @@ dependencies = [
  "vaultauth",
  "vaultclock",
  "vaultfile",
+ "vaulttest",
  "webp",
  "xmpkit",
  "xxhash-rust",
@@ -3148,6 +3149,7 @@ dependencies = [
  "tower-sessions",
  "tracing",
  "vaultclock",
+ "vaulttest",
 ]
 
 [[package]]
@@ -3167,6 +3169,16 @@ dependencies = [
  "serde",
  "tempfile",
  "xxhash-rust",
+]
+
+[[package]]
+name = "vaulttest"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde_json",
+ "tokio",
+ "tower",
 ]
 
 [[package]]
