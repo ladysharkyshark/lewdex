@@ -177,9 +177,10 @@ async fn get(app: &Router, uri: &str) -> (StatusCode, String, String) {
 }
 
 fn cards(html: &str) -> Vec<String> {
-    html.split("<a class=\"card\" href=\"")
+    html.split(r#"<article class="card no-padding "#)
         .skip(1)
-        .map(|s| s.split('"').next().unwrap().to_owned())
+        .filter_map(|s| s.split_once(r#"<a href=""#)?.1.split('"').next())
+        .map(str::to_owned)
         .collect()
 }
 
@@ -425,6 +426,37 @@ async fn date_added_comes_from_the_store() {
     // Only BEACH has a date added (5); everything else is 0.
     let (_, _, body) = get(&app, "/search?q=sunset&sort=added&dir=desc").await;
     assert!(cards(&body)[0].ends_with("Jane_Doe-Beach.Day.mp4"));
+}
+
+/// The panel's Beer controls show what the URL asked for, without JS.
+#[tokio::test]
+async fn form_shows_the_chosen_filters() {
+    let (app, _) = app();
+    let (_, _, body) = get(
+        &app,
+        "/search?q=doe&sort=size&dir=asc&kind=video&from=2024&performer=Ana",
+    )
+    .await;
+    assert!(body.contains("<option value=\"size\" selected>"), "{body}");
+    assert!(body.contains("<option value=\"asc\" selected>"), "{body}");
+    // Kind: the checked radio sits in its segment.
+    assert!(
+        body.contains(
+            "<input class=\"sr-only\" type=\"radio\" name=\"kind\" value=\"video\" checked>"
+        ),
+        "{body}"
+    );
+    assert!(body.contains("name=\"from\" value=\"2024\""), "{body}");
+    // A picked value: its hidden input and an input chip that removes it.
+    assert!(body.contains("type=\"hidden\" name=\"performer\" value=\"Ana\""));
+    assert!(
+        body.contains("<button class=\"chip unpick\" type=\"button\" aria-label=\"Remove Ana\"")
+    );
+    // Suggestions are a Beer menu that only search.js opens.
+    assert!(body.contains("data-ui=\"\""));
+    assert!(
+        body.contains("<menu class=\"suggestions\" id=\"facet-performer-list\" role=\"listbox\"")
+    );
 }
 
 #[tokio::test]

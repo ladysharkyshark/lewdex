@@ -273,27 +273,36 @@ pub fn home(pro: Option<&Stats>, amateur: Option<&Stats>) -> Html {
     page(
         "Home",
         html! {
-            div.tiles {
-                @if let Some(pro) = pro {
-                    a.tile href="/pro" {
-                        h2 { "Pro" }
-                        p { "Browse studio releases by studio and sub-studio." }
-                        span.stat { (pro.items) " items · " (pro.groups) " studios" }
+            @if pro.is_none() && amateur.is_none() {
+                p.empty { "Nothing here is open to you yet." }
+            } @else {
+                div.grid.tiles {
+                    @if let Some(pro) = pro {
+                        (tile("/pro", "movie", "Pro", "Browse studio releases by studio and sub-studio.",
+                            &format!("{} items · {} studios", pro.items, pro.groups)))
                     }
-                }
-                @if let Some(amateur) = amateur {
-                    a.tile href="/amateur" {
-                        h2 { "Amateur" }
-                        p { "Photos and videos grouped by the person featured." }
-                        span.stat { (amateur.items) " items · " (amateur.groups) " people" }
+                    @if let Some(amateur) = amateur {
+                        (tile("/amateur", "photo_camera", "Amateur", "Photos and videos grouped by the person featured.",
+                            &format!("{} items · {} people", amateur.items, amateur.groups)))
                     }
-                }
-                @if pro.is_none() && amateur.is_none() {
-                    p.empty { "Nothing here is open to you yet." }
                 }
             }
         },
     )
+}
+
+/// A home page section: a Beer card, the whole of it one link. The icon is
+/// the one the menu bar uses for the section.
+fn tile(href: &str, icon_name: &str, name: &str, blurb: &str, stat: &str) -> Html {
+    html! {
+        article.tile.no-padding.s12.m6 {
+            a href=(href) {
+                h2 { (beer::icon(icon_name)) (name) }
+                p { (blurb) }
+                span.stat { (stat) }
+            }
+        }
+    }
 }
 
 /// `tail` is the current item (a file); without it the last folder is current.
@@ -332,6 +341,12 @@ fn card(href: &str, thumb_rel: Option<&str>, title: &str, sub: &str, video: bool
 
 /// A card whose title and sub-line are already rendered (search results
 /// wrap matches in `<mark>`). `title_attr` is the plain-text tooltip.
+///
+/// The card convention (#87): a Beer `article` in a Beer `div.grid`, the
+/// whole card one link, the 16:10 picture on top, then a one-line title
+/// and a sub-line. Its Beer grid spans, `s12 m4 l3`, give one column on
+/// phones, three on tablets and four on laptops (six on very wide screens,
+/// `static/style.css`); outside a `.grid` they do nothing.
 pub fn card_marked(
     href: &str,
     thumb_rel: Option<&str>,
@@ -341,20 +356,36 @@ pub fn card_marked(
     video: bool,
 ) -> Html {
     html! {
-        a.card href=(href) {
-            @match thumb_rel {
-                // Video: static/preview.js shows the still at once and plays
-                // the animated preview over it on hover, once it is in.
-                Some(rel) if video => div.thumb data-preview=(url("/preview", rel)) data-thumb=(url("/thumb", rel)) {
-                    noscript { img src=(url("/thumb", rel)) loading="lazy" alt=""; }
-                    span.kind-badge { "VIDEO" }
-                },
-                // A failed thumbnail just leaves the striped placeholder showing.
-                Some(rel) => div.thumb { img src=(url("/thumb", rel)) loading="lazy" alt=""; },
-                None => div.thumb { @if video { span.kind-badge { "VIDEO" } } },
+        article.card.no-padding.s12.m4.l3 {
+            a href=(href) {
+                @match thumb_rel {
+                    // Video: static/preview.js shows the still at once and plays
+                    // the animated preview over it on hover, once it is in.
+                    Some(rel) if video => div.thumb data-preview=(url("/preview", rel)) data-thumb=(url("/thumb", rel)) {
+                        noscript { img src=(url("/thumb", rel)) loading="lazy" alt=""; }
+                        span.kind-badge { "VIDEO" }
+                    },
+                    // A failed thumbnail just leaves the striped placeholder showing.
+                    Some(rel) => div.thumb { img src=(url("/thumb", rel)) loading="lazy" alt=""; },
+                    None => div.thumb { @if video { span.kind-badge { "VIDEO" } } },
+                }
+                div.meta {
+                    div.title.truncate title=(title_attr) { (title) }
+                    div.sub { (sub) }
+                }
             }
+        }
+    }
+}
+
+/// A card for something that can't be opened (a file that is gone or
+/// hidden): no link, an empty picture, dimmed.
+pub fn card_placeholder(title: &str, sub: Html) -> Html {
+    html! {
+        article.card.gone.no-padding.s12.m4.l3 {
+            div.thumb {}
             div.meta {
-                div.title title=(title_attr) { (title) }
+                div.title.truncate title=(title) { (title) }
                 div.sub { (sub) }
             }
         }
@@ -441,7 +472,7 @@ pub fn browse_items(b: &Browse<'_>) -> Html {
 fn more_link(b: &Browse<'_>) -> Html {
     html! {
         @if let Some(next) = &b.page.next {
-            a.more data-next href=(b.query.href(b.query.kind, Some(&next.encode()))) { "Load more" }
+            a.more.button.border data-next href=(b.query.href(b.query.kind, Some(&next.encode()))) { "Load more" }
         }
     }
 }
@@ -475,51 +506,54 @@ pub fn browse(b: &Browse<'_>) -> Html {
             @if p.dirs + n_files == 0 {
                 p.empty { "Nothing here yet — add files to this folder on disk." }
             } @else {
-                div.groupbar {
-                    form.browsebar method="get" data-browse {
+                div.row.groupbar {
+                    form.row.browsebar method="get" data-browse {
                         @if let Some(kind) = q.kind {
                             input type="hidden" name="kind" value=(kind_param(kind));
                         }
-                        label {
-                            "Sort by "
-                            select name="sort" {
+                        div.field.label.suffix.border.small {
+                            select #browse-sort name="sort" {
                                 @for sort in SortBy::BROWSE {
                                     option value=(sort.as_str()) selected[order.sort == sort] { (sort.label()) }
                                 }
                             }
+                            label for="browse-sort" { "Sort by" }
+                            (beer::icon("arrow_drop_down"))
                         }
-                        label {
-                            span.sr-only { "Direction" }
-                            select name="dir" {
+                        div.field.label.suffix.border.small {
+                            select #browse-dir name="dir" {
                                 option value="asc" selected[order.dir == Direction::Asc] { "Ascending" }
                                 option value="desc" selected[order.dir == Direction::Desc] { "Descending" }
                             }
+                            label for="browse-dir" { "Order" }
+                            (beer::icon("arrow_drop_down"))
                         }
                         @if p.dirs > 0 && n_files > 0 {
-                            label {
-                                (dirs_heading) " "
-                                select name="folders" {
+                            div.field.label.suffix.border.small {
+                                select #browse-folders name="folders" {
                                     @for f in FolderPlacement::ALL {
                                         option value=(f.as_str()) selected[order.folders == f] {
                                             @match f {
-                                                FolderPlacement::First => "first",
-                                                FolderPlacement::Last => "last",
-                                                FolderPlacement::Mixed => "mixed with files",
+                                                FolderPlacement::First => "First",
+                                                FolderPlacement::Last => "Last",
+                                                FolderPlacement::Mixed => "Mixed with files",
                                             }
                                         }
                                     }
                                 }
+                                label for="browse-folders" { (dirs_heading) }
+                                (beer::icon("arrow_drop_down"))
                             }
                         } @else {
                             input type="hidden" name="folders" value=(order.folders.as_str());
                         }
-                        noscript { button type="submit" { "Apply" } }
+                        noscript { button.border type="submit" { "Apply" } }
                     }
                     @if n_files > 0 {
-                        div.chips {
-                            a.chip.active[q.kind.is_none()] data-kind="" href=(q.href(None, None)) { "All (" (n_files) ")" }
-                            a.chip.active[q.kind == Some(Kind::Video)] data-kind="video" href=(q.href(Some(Kind::Video), None)) { "Videos (" (p.videos) ")" }
-                            a.chip.active[q.kind == Some(Kind::Photo)] data-kind="photo" href=(q.href(Some(Kind::Photo), None)) { "Photos (" (p.photos) ")" }
+                        div.row.tiny-space.chips {
+                            (kind_chip(q, None, "All", n_files))
+                            (kind_chip(q, Some(Kind::Video), "Videos", p.videos))
+                            (kind_chip(q, Some(Kind::Photo), "Photos", p.photos))
                         }
                     }
                 }
@@ -530,6 +564,19 @@ pub fn browse(b: &Browse<'_>) -> Html {
             }
         },
     )
+}
+
+/// A Beer filter chip for one kind of file; the current one is filled and
+/// ticked. static/browse.js finds them by `data-kind`.
+fn kind_chip(q: BrowseQuery, kind: Option<Kind>, label: &str, n: usize) -> Html {
+    let on = q.kind == kind;
+    html! {
+        a.chip.secondary-container[on] data-kind=(kind.map_or("", kind_param)) href=(q.href(kind, None))
+            aria-current=[on.then_some("true")] {
+            @if on { (beer::icon("check")) }
+            (label) " (" (n) ")"
+        }
+    }
 }
 
 // ---------------------------------------------------------------- item page

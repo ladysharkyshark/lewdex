@@ -23,6 +23,7 @@ use maud::{Html, html};
 use serde_json::json;
 
 use crate::{
+    beer,
     index::{Cursor, Direction, SortBy},
     library::Kind,
     meta::auth::Principal,
@@ -362,7 +363,7 @@ fn result_card(rel: &str, doc: &SearchDoc<'_>, hl: &Highlighter) -> Html {
 fn more_link(next: Option<&String>) -> Html {
     html! {
         @if let Some(href) = next {
-            a.more data-next href=(href) { "More results" }
+            a.more.button.border data-next href=(href) { "More results" }
         }
     }
 }
@@ -413,84 +414,135 @@ fn page(p: &Params, results: Option<&Results>) -> Html {
     )
 }
 
+/// The Material Symbols icon in front of a facet picker.
+fn facet_icon(f: Facet) -> &'static str {
+    match f {
+        Facet::Tag => "sell",
+        Facet::Performer => "person",
+        Facet::Studio => "business",
+        Facet::Collection => "collections_bookmark",
+    }
+}
+
+/// A picked facet value: the hidden input that submits it and an input chip
+/// that removes it (`static/search.js` builds the same markup).
+fn picked_chip(f: Facet, v: &str) -> Html {
+    html! {
+        li {
+            input type="hidden" name=(f.param()) value=(v);
+            button.chip.unpick type="button" aria-label=(format!("Remove {v}")) title=(format!("Remove {v}")) {
+                span { (v) }
+                (beer::icon("close"))
+            }
+        }
+    }
+}
+
+/// A typed release date: a Beer outlined field with the accepted forms as
+/// helper text. `static/search.js` marks it `.invalid` and fills the error
+/// `output` when the value or the range is wrong.
+fn date_field(id: &str, name: &str, label: &str, value: &str) -> Html {
+    let help = format!("{id}-help");
+    html! {
+        div.field.label.border.small.date-field {
+            input #(id) type="text" name=(name) value=(value) inputmode="numeric" placeholder=" "
+                pattern="\\d{4}(-\\d{2}(-\\d{2})?)?" aria-describedby=(help);
+            label for=(id) { (label) }
+            output #(help) { "YYYY, YYYY-MM or YYYY-MM-DD" }
+            output.invalid aria-live="polite" {}
+        }
+    }
+}
+
 fn form(p: &Params) -> Html {
     let kind = |k: Option<Kind>| p.kind == k;
+    let kinds = [
+        (None, "", "All"),
+        (Some(Kind::Video), "video", "Videos"),
+        (Some(Kind::Photo), "photo", "Photos"),
+    ];
     html! {
         form.search #search action="/search" method="get" role="search" {
             // The query is typed in the header's search box; static/header.js
             // submits it through this form so sort and filters stay.
             input type="hidden" name="q" value=(p.q);
-            div.searchhead {
-            h1 { "Search" }
-            div.sortbar {
-                label {
-                    "Sort by "
-                    select name="sort" data-autosubmit {
+            nav.searchhead.wrap {
+                h1.max { "Search" }
+                div.field.label.border.small.suffix {
+                    select #sort name="sort" data-autosubmit {
                         @for s in SortBy::ALL {
                             option value=(s.as_str()) selected[p.sort == s] { (s.label()) }
                         }
                     }
+                    label for="sort" { "Sort by" }
+                    (beer::icon("arrow_drop_down"))
                 }
-                label {
-                    span.sr-only { "Direction" }
-                    select name="dir" data-autosubmit {
+                div.field.label.border.small.suffix {
+                    select #dir name="dir" data-autosubmit {
                         option value="desc" selected[p.dir == Direction::Desc] { "Descending" }
                         option value="asc" selected[p.dir == Direction::Asc] { "Ascending" }
                     }
+                    label for="dir" { "Direction" }
+                    (beer::icon("arrow_drop_down"))
                 }
                 noscript { button type="submit" { "Apply" } }
             }
-            }
             details.filters #filters open[p.has_filters()] {
-                summary { "Filters" }
+                summary {
+                    (beer::icon("tune"))
+                    span.max { "Filters" }
+                    i.expand aria-hidden="true" { "expand_more" }
+                }
                 fieldset.kind {
                     legend { "Kind" }
-                    label { input type="radio" name="kind" value="" checked[kind(None)]; " All" }
-                    label { input type="radio" name="kind" value="video" checked[kind(Some(Kind::Video))]; " Videos" }
-                    label { input type="radio" name="kind" value="photo" checked[kind(Some(Kind::Photo))]; " Photos" }
-                }
-                fieldset.daterange {
-                    legend { "Release date" }
-                    div.dates {
-                        label for="date-from" { "From" }
-                        input #date-from type="text" name="from" value=(p.from) inputmode="numeric"
-                            placeholder="YYYY or YYYY-MM-DD" pattern="\\d{4}(-\\d{2}(-\\d{2})?)?";
-                        label for="date-to" { "To" }
-                        input #date-to type="text" name="to" value=(p.to) inputmode="numeric"
-                            placeholder="YYYY or YYYY-MM-DD" pattern="\\d{4}(-\\d{2}(-\\d{2})?)?";
-                    }
-                    div.granularity role="radiogroup" aria-label="Pick by" {
-                        button type="button" data-gran="days" { "Day" }
-                        button type="button" data-gran="months" { "Month" }
-                        button type="button" data-gran="years" { "Year" }
-                    }
-                    div #date-picker {}
-                }
-                div.facets {
-                    @for f in Facet::ALL {
-                        @let id = format!("facet-{}", f.param());
-                        div.facet data-field=(f.param()) data-param=(f.param()) {
-                            label for=(id) { (f.label()) }
-                            ul.picked {
-                                @for (g, v) in &p.facets {
-                                    @if *g == f {
-                                        li {
-                                            input type="hidden" name=(f.param()) value=(v);
-                                            span { (v) }
-                                            button.unpick type="button" aria-label=(format!("Remove {v}")) { "×" }
-                                        }
-                                    }
-                                }
+                    nav.group.connected {
+                        @for (i, (k, value, label)) in kinds.iter().enumerate() {
+                            @let round = match i { 0 => "left-round", 2 => "right-round", _ => "no-round" };
+                            label.button.small class=(round) {
+                                input.sr-only type="radio" name="kind" value=(value) checked[kind(*k)];
+                                span { (label) }
                             }
-                            input.facet-input #(id) type="text" autocomplete="off" role="combobox"
-                                aria-expanded="false" aria-controls=(format!("{id}-list"));
-                            ul.suggestions #(format!("{id}-list")) role="listbox" hidden {}
                         }
                     }
                 }
-                p.actions {
-                    button type="submit" { "Apply" }
-                    a.clear href=(format!("/search?{}", p.to_query(None, false))) { "Clear filters" }
+                fieldset.daterange {
+                    legend { "Release date" }
+                    nav.dates.wrap {
+                        (date_field("date-from", "from", "From", &p.from))
+                        (date_field("date-to", "to", "To", &p.to))
+                    }
+                    nav.group.connected.granularity role="radiogroup" aria-label="Pick by" {
+                        button.small.left-round type="button" data-gran="days" { "Day" }
+                        button.small.no-round type="button" data-gran="months" { "Month" }
+                        button.small.right-round type="button" data-gran="years" { "Year" }
+                    }
+                    div #date-picker {}
+                }
+                fieldset.facets {
+                    legend.sr-only { "Tags, performers, studios and collections" }
+                    @for f in Facet::ALL {
+                        @let id = format!("facet-{}", f.param());
+                        div.facet data-field=(f.param()) data-param=(f.param()) {
+                            // data-ui: the suggestions open by search.js
+                            // (.active), not by Beer's focus rule.
+                            div.field.label.border.small.prefix data-ui="" {
+                                (beer::icon(facet_icon(f)))
+                                input.facet-input #(id) type="text" autocomplete="off" role="combobox" placeholder=" "
+                                    aria-expanded="false" aria-autocomplete="list" aria-controls=(format!("{id}-list"));
+                                label for=(id) { (f.label()) }
+                                menu.suggestions #(format!("{id}-list")) role="listbox" aria-label=(f.label()) {}
+                            }
+                            ul.picked aria-label=(format!("Picked {}", f.label().to_lowercase())) {
+                                @for (g, v) in &p.facets {
+                                    @if *g == f { (picked_chip(f, v)) }
+                                }
+                            }
+                        }
+                    }
+                }
+                nav.actions {
+                    button type="submit" { (beer::icon("check")) span { "Apply" } }
+                    a.button.transparent href=(format!("/search?{}", p.to_query(None, false))) { "Clear filters" }
                 }
             }
         }

@@ -403,7 +403,7 @@ impl<T> ByKind<T> {
                     h2 { "Not available" }
                     div.grid {
                         @for item in &self.gone {
-                            div.card.gone { div.meta { div.title { "Not available" } div.sub { (sub(item)) } } }
+                            (views::card_placeholder("Not available", sub(item)))
                         }
                     }
                 }
@@ -480,28 +480,39 @@ async fn log_page(
         html! { script type="module" src="/static/userdata.js" {} },
         html! {
             h1 { "My log" }
-            p.subtitle { "Only you can see this page." }
+            p.row.private-note { (beer::icon("lock")) "Only you can see this page." }
             @if entries.is_empty() {
                 p.empty { "Nothing logged yet." }
             } @else {
                 (playlist.sections("log", |l| html! { (l.count) "×" }))
-                h2 { "Log" }
-                ul.orgasmlog {
-                    @for (e, named) in &entries {
-                        li {
-                            time datetime=(when(e.at)) { (when(e.at)) }
-                            " · "
-                            @if let Some((rel, title)) = named {
-                                a.link href=(views::url("/view", rel)) { (title) }
-                            } @else {
-                                "Not available"
+                section id="log-entries" {
+                    h2 { "Log" }
+                    ul.list.border.orgasmlog {
+                        @for (e, named) in &entries {
+                            li {
+                                (beer::icon("water_drop"))
+                                div.max {
+                                    // Not a lone child: Beer drops the row padding
+                                    // of a list item holding an `a:only-child`.
+                                    @if let Some((rel, title)) = named {
+                                        a.truncate href=(views::url("/view", rel)) title=(title) { (title) }
+                                    } @else {
+                                        span.gone { "Not available" }
+                                    }
+                                    time.small-text datetime=(when(e.at)) { (when(e.at)) }
+                                }
+                                button.circle.transparent type="button" title="Delete this entry" aria-label="Delete this entry" data-delete-id=(e.id) data-delete-at=(super::to_ns(e.at)) {
+                                    (beer::icon("delete"))
+                                }
                             }
-                            " "
-                            button.btn.subtle.small type="button" data-delete-id=(e.id) data-delete-at=(super::to_ns(e.at)) { "Delete" }
+                        }
+                    }
+                    nav.clear-log {
+                        button.border.error-border.error-text type="button" data-clear-log {
+                            (beer::icon("delete_sweep")) span { "Delete the whole log" }
                         }
                     }
                 }
-                p { button.btn.subtle type="button" data-clear-log { "Delete the whole log" } }
             }
         },
     ))

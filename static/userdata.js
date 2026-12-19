@@ -80,7 +80,7 @@ document.querySelector("[data-clear-log]")?.addEventListener("click", async (e) 
   if (!e.currentTarget.dataset.armed) {
     // Two clicks, no dialog: the second one deletes.
     e.currentTarget.dataset.armed = "1";
-    e.currentTarget.textContent = "Click again to delete everything";
+    e.currentTarget.querySelector("span").textContent = "Click again to delete everything";
     return;
   }
   const r = await post("/api/came/clear");
