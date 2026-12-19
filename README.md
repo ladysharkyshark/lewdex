@@ -329,7 +329,7 @@ JSON API (all under the same-origin guard, mutating calls need `X-PornVault-Requ
 requests pass through `meta::auth::guard` and handlers ask the `Principal` for
 permission, so it can be added without touching them.
 
-Metadata is read by a background pass and kept in one document, `<CACHE_DIR>/meta.json`,
+Metadata is read by a background pass and kept in one binary file, `<CACHE_DIR>/meta.bin`,
 with a record per file (its `(mtime, size)`, date added, and the metadata or the read
 error). Pages never read files for metadata: until the pass reaches a new or changed
 file, its page says "metadata pending". Date added is the file's birth time (else its
