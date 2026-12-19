@@ -188,7 +188,7 @@ mod plan;
 
 pub use plan::{Piece, Plan};
 
-/// Everything that can go wrong while reading or planning.
+/// Everything that can go wrong while reading, planning, or writing.
 ///
 /// The `String` in each variant is a human-readable explanation, meant for logs
 /// and error messages; its wording is not part of the API.
@@ -196,6 +196,13 @@ pub use plan::{Piece, Plan};
 pub enum Error {
     /// Reading the source failed.
     Io(io::Error),
+    /// The source length no longer matches the plan.
+    SourceChanged {
+        /// The length observed while writing.
+        actual: u64,
+        /// The length used to create the plan.
+        planned: u64,
+    },
     /// The source is not a well-formed file of the expected format.
     Malformed(String),
     /// The source is well-formed but uses a layout this crate does not edit.
@@ -208,6 +215,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => write!(f, "i/o error: {e}"),
+            Error::SourceChanged { actual, planned } => write!(
+                f,
+                "source changed since planning ({actual} bytes, planned for {planned})"
+            ),
             Error::Malformed(s) => write!(f, "malformed file: {s}"),
             Error::Unsupported(s) => write!(f, "unsupported: {s}"),
             Error::InvalidEdit(s) => write!(f, "invalid edit: {s}"),

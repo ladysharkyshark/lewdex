@@ -88,6 +88,7 @@ impl From<tagpatch::Error> for MetaError {
     fn from(e: tagpatch::Error) -> Self {
         match e {
             tagpatch::Error::Io(e) => e.into(),
+            tagpatch::Error::SourceChanged { .. } => MetaError::Conflict,
             tagpatch::Error::Malformed(s) => MetaError::Parse(s),
             tagpatch::Error::Unsupported(s) => MetaError::Unsupported(s),
             tagpatch::Error::InvalidEdit(s) => MetaError::Invalid(s),

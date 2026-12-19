@@ -213,8 +213,9 @@ impl Format for Mkv {
             Some(self.covers(src)?.after(covers))
         };
         let edit = edit_for(writes, after.as_ref())?;
-        let plan = tp::plan(&mut File::open(src)?, &edit, &tp::Options::default())?;
-        stage.execute(&plan, src, dst)
+        let mut source = File::open(src)?;
+        let plan = tp::plan(&mut source, &edit, &tp::Options::default())?;
+        stage.execute_from(&plan, &mut source, src, dst)
     }
 }
 

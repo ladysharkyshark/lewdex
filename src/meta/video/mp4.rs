@@ -196,12 +196,13 @@ fn save(
         freeform_covers(&read_tag(src)?)
     };
     let edit = edit_for(writes, covers, ours);
+    let mut source = File::open(src)?;
     let plan = tagpatch::mp4::plan(
-        &mut File::open(src)?,
+        &mut source,
         &edit,
         &tagpatch::mp4::Options::default(),
     )?;
-    stage.execute(&plan, src, dst)
+    stage.execute_from(&plan, &mut source, src, dst)
 }
 
 /// The pictures in our freeform atoms, the preview's first.

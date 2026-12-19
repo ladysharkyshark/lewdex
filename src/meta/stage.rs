@@ -107,8 +107,21 @@ impl Stager {
     /// exist yet. A plan that keeps every source byte at its offset is applied
     /// as a patch of a staged copy; any other plan is streamed into a new file.
     pub fn execute(&self, plan: &Plan, src: &Path, dst: &Path) -> Result<(), MetaError> {
+        let mut r = fs::File::open(src)?;
+        self.execute_from(plan, &mut r, src, dst)
+    }
+
+    /// Like [`execute`](Self::execute), using the already-open source for plans
+    /// that stream the source into a new file.
+    pub fn execute_from(
+        &self,
+        plan: &Plan,
+        src: &mut fs::File,
+        src_path: &Path,
+        dst: &Path,
+    ) -> Result<(), MetaError> {
         if plan.is_in_place() {
-            self.stage_copy(src, dst)?;
+            self.stage_copy(src_path, dst)?;
             let mut w = fs::OpenOptions::new().read(true).write(true).open(dst)?;
             // The copy must be the file the plan was made from.
             if w.metadata()?.len() != plan.source_len() {
@@ -123,9 +136,8 @@ impl Stager {
             return Ok(());
         }
         self.ensure_space(dst, plan.len())?;
-        let mut r = fs::File::open(src)?;
         let mut w = io::BufWriter::with_capacity(1 << 20, fs::File::create_new(dst)?);
-        plan.write_to(&mut r, &mut w)?;
+        plan.write_to(src, &mut w)?;
         w.flush()?;
         Ok(())
     }

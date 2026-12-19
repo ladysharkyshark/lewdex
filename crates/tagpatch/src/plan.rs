@@ -210,22 +210,23 @@ impl Plan {
     ///
     /// # Errors
     ///
-    /// Any I/O error from `src` or `w`; an error of kind
-    /// [`Other`](io::ErrorKind::Other) if the length of `src` is not
-    /// [`source_len`](Self::source_len), and of kind
+    /// [`Error::Io`](crate::Error::Io) for an I/O error from `src` or `w`,
+    /// [`Error::SourceChanged`](crate::Error::SourceChanged) if the length of
+    /// `src` is not [`source_len`](Self::source_len), and
+    /// [`Error::Io`](crate::Error::Io) containing
     /// [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) if it ends early anyway.
     /// After an error, `w` holds part of the output.
     pub fn write_to<R: Read + Seek + ?Sized, W: Write + ?Sized>(
         &self,
         src: &mut R,
         w: &mut W,
-    ) -> io::Result<()> {
+    ) -> Result<()> {
         let len = src.seek(SeekFrom::End(0))?;
         if len != self.src_len {
-            return Err(io::Error::other(format!(
-                "source changed since planning ({} bytes, planned for {})",
-                len, self.src_len
-            )));
+            return Err(crate::Error::SourceChanged {
+                actual: len,
+                planned: self.src_len,
+            });
         }
         for p in &self.pieces {
             match p {
@@ -238,10 +239,10 @@ impl Plan {
                     // through user space.
                     let n = io::copy(&mut Read::take(&mut *src, *len), w)?;
                     if n != *len {
-                        return Err(io::Error::new(
+                        return Err(crate::Error::Io(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "source ended early",
-                        ));
+                        )));
                     }
                 }
             }
