@@ -29,81 +29,170 @@ pub(crate) fn when(t: SystemTime) -> String {
     )
 }
 
+/// A Material Symbols icon, from the app's Beer CSS icon font. Decorative:
+/// the text beside it carries the meaning.
+fn icon(name: &str) -> Html {
+    html! { i aria-hidden="true" { (name) } }
+}
+
 fn error(message: Option<&str>) -> Html {
     html! {
-        @if let Some(m) = message { p.auth-error role="alert" { (m) } }
+        @if let Some(m) = message {
+            div.auth-alert.error-container role="alert" { (icon("error")) span { (m) } }
+        }
     }
 }
 
 fn notice(message: Option<&str>) -> Html {
     html! {
-        @if let Some(m) = message { p.auth-notice role="status" { (m) } }
+        @if let Some(m) = message {
+            div.auth-alert.secondary-container role="status" { (icon("check_circle")) span { (m) } }
+        }
     }
 }
 
-pub(crate) fn login(next: &str, message: Option<&str>, no_accounts: bool) -> Html {
+/// A one-time link shown to an admin: the text around it, then the link.
+fn link_notice(text: Html, path: &str) -> Html {
     html! {
-        section.auth {
-            h1 { "Log in" }
-            (error(message))
-            @if no_accounts {
-                p { "There are no accounts yet. The server's log has a one-time link for creating the first admin; open it on the server's own machine." }
-            } @else {
-                form method="post" action="/login" {
-                    input type="hidden" name="next" value=(next);
-                    label { "Username" input name="username" autocomplete="username" required autofocus maxlength="32"; }
-                    label { "Password" input type="password" name="password" autocomplete="current-password" required maxlength=(MAX_PASSWORD); }
-                    button type="submit" { "Log in" }
+        div.auth-alert.secondary-container role="status" {
+            (icon("link"))
+            div {
+                p.no-margin { (text) }
+                a.auth-link href=(path) { (path) }
+            }
+        }
+    }
+}
+
+/// A Beer outlined text field with a floating label. `input` must carry
+/// `id` and `placeholder=" "`: without Beer's JavaScript, the label stays
+/// up only while the placeholder isn't shown.
+fn field(id: &str, label: &str, input: Html, help: Option<&str>) -> Html {
+    html! {
+        div.field.label.border {
+            (input)
+            label for=(id) { (label) }
+            @if let Some(h) = help { output { (h) } }
+        }
+    }
+}
+
+fn submit(text: &str) -> Html {
+    html! { button.responsive.auth-submit type="submit" { (text) } }
+}
+
+/// The narrow card that the login and setup pages sit in.
+fn card(title: &str, body: Html) -> Html {
+    html! {
+        article.auth-card.border {
+            h1 { (title) }
+            (body)
+        }
+    }
+}
+
+/// A button that asks before it posts `action`: a Beer dialog opened as a
+/// popover, so it needs no JavaScript.
+fn confirm(id: &str, label: &str, question: &str, detail: &str, action: &str) -> Html {
+    html! {
+        button.border.small.error-text type="button" popovertarget=(id) { (label) }
+        dialog #(id) popover {
+            h2.auth-dialog-title { (question) }
+            p { (detail) }
+            div.row.right-align {
+                button.transparent type="button" popovertarget=(id) popovertargetaction="hide" { "Cancel" }
+                form method="post" action=(action) {
+                    button.error type="submit" { (label) }
                 }
             }
         }
     }
 }
 
+pub(crate) fn login(next: &str, message: Option<&str>, no_accounts: bool) -> Html {
+    card(
+        "Log in",
+        html! {
+            (error(message))
+            @if no_accounts {
+                p { "There are no accounts yet. The server's log has a one-time link for creating the first admin; open it on the server's own machine." }
+            } @else {
+                form method="post" action="/login" {
+                    input type="hidden" name="next" value=(next);
+                    (field("username", "Username", html! {
+                        input #username name="username" placeholder=" " autocomplete="username" required autofocus maxlength="32";
+                    }, None))
+                    (field("password", "Password", html! {
+                        input #password type="password" name="password" placeholder=" " autocomplete="current-password" required maxlength=(MAX_PASSWORD);
+                    }, None))
+                    (submit("Log in"))
+                }
+            }
+        },
+    )
+}
+
 fn new_password_fields() -> Html {
     html! {
-        label { "Password" input type="password" name="password" autocomplete="new-password" required minlength=(MIN_PASSWORD) maxlength=(MAX_PASSWORD); }
-        label { "Password again" input type="password" name="confirm" autocomplete="new-password" required minlength=(MIN_PASSWORD) maxlength=(MAX_PASSWORD); }
+        (field("password", "New password", html! {
+            input #password type="password" name="password" placeholder=" " autocomplete="new-password" required minlength=(MIN_PASSWORD) maxlength=(MAX_PASSWORD);
+        }, Some(&format!("At least {MIN_PASSWORD} characters"))))
+        (field("confirm", "New password again", html! {
+            input #confirm type="password" name="confirm" placeholder=" " autocomplete="new-password" required minlength=(MIN_PASSWORD) maxlength=(MAX_PASSWORD);
+        }, None))
     }
+}
+
+fn username_field(autofocus: bool) -> Html {
+    field(
+        "username",
+        "Username",
+        html! {
+            input #username name="username" placeholder=" " autocomplete="username" required autofocus[autofocus] maxlength="32" pattern="[A-Za-z0-9._\\-]{1,32}";
+        },
+        Some("Letters, digits, dots, dashes and underscores"),
+    )
 }
 
 pub(crate) fn first_admin(token: &str, message: Option<&str>) -> Html {
-    html! {
-        section.auth {
-            h1 { "Create the first admin" }
+    card(
+        "Create the first admin",
+        html! {
             (error(message))
             form method="post" action={ "/setup/" (token) } {
-                label { "Username" input name="username" autocomplete="username" required autofocus maxlength="32" pattern="[A-Za-z0-9._\\-]{1,32}"; }
+                (username_field(true))
                 (new_password_fields())
-                button type="submit" { "Create account" }
+                (submit("Create account"))
             }
-        }
-    }
+        },
+    )
 }
 
 pub(crate) fn setup(token: &str, username: &str, message: Option<&str>) -> Html {
-    html! {
-        section.auth {
-            h1 { "Choose a password" }
+    card(
+        "Choose a password",
+        html! {
             p { "For the account " strong { (username) } "." }
             (error(message))
             form method="post" action={ "/setup/" (token) } {
                 input type="hidden" name="username" value=(username) autocomplete="username";
                 (new_password_fields())
-                button type="submit" { "Set password" }
+                (submit("Set password"))
             }
-        }
-    }
+        },
+    )
 }
 
 pub(crate) fn message(title: &str, text: &str) -> Html {
-    html! {
-        section.auth {
-            h1 { (title) }
+    card(
+        title,
+        html! {
             p { (text) }
-            p { a href="/" { "Back to the start" } }
-        }
-    }
+            div.row.right-align {
+                a.button.border href="/" { "Back to the start" }
+            }
+        },
+    )
 }
 
 /// One row of the account page's session list.
@@ -120,42 +209,48 @@ pub(crate) fn account(
     notice_text: Option<&str>,
 ) -> Html {
     html! {
-        section.auth.account {
-            h1 { "Account" }
-            p { "Logged in as " strong { (account.username) } @if account.is_admin() { " (admin)" } "." }
+        section.auth-page {
+            div.row.auth-head {
+                h1.max { "Account" }
+                form method="post" action="/logout" {
+                    button.border type="submit" { (icon("logout")) span { "Log out" } }
+                }
+            }
+            p {
+                "Logged in as " strong { (account.username) }
+                @if account.is_admin() { " (admin)" } "."
+            }
             (error(error_text))
             (notice(notice_text))
             h2 { "Sessions" }
-            table.sessions {
-                thead { tr { th { "Device" } th { "Logged in" } th { "Last seen" } th {} } }
-                tbody {
-                    @for s in sessions {
-                        tr {
-                            td { (s.login.device) @if s.current { " (this one)" } }
-                            td { (when(s.login.created)) }
-                            td { (when(s.login.last_seen)) }
-                            td {
-                                form method="post" action="/account/sessions/end" {
-                                    input type="hidden" name="session" value=(s.handle);
-                                    button type="submit" { "Log out" }
-                                }
+            ul.list.border.auth-list {
+                @for s in sessions {
+                    li {
+                        (icon(if s.current { "devices" } else { "computer" }))
+                        div.max {
+                            div { (s.login.device) @if s.current { " (this one)" } }
+                            div.auth-sub {
+                                "Logged in " (when(s.login.created)) " · last seen " (when(s.login.last_seen))
                             }
+                        }
+                        form method="post" action="/account/sessions/end" {
+                            input type="hidden" name="session" value=(s.handle);
+                            button.border.small type="submit" { "Log out" }
                         }
                     }
                 }
             }
             form method="post" action="/account/sessions/end-all" {
-                button type="submit" { "Log out everywhere" }
+                button.border type="submit" { (icon("logout")) span { "Log out everywhere" } }
             }
             h2 { "Change password" }
-            form method="post" action="/account/password" {
+            form.auth-form method="post" action="/account/password" {
                 input type="hidden" name="username" value=(account.username) autocomplete="username";
-                label { "Current password" input type="password" name="current" autocomplete="current-password" required maxlength=(MAX_PASSWORD); }
+                (field("current", "Current password", html! {
+                    input #current type="password" name="current" placeholder=" " autocomplete="current-password" required maxlength=(MAX_PASSWORD);
+                }, None))
                 (new_password_fields())
-                button type="submit" { "Change password" }
-            }
-            form method="post" action="/logout" {
-                button type="submit" { "Log out" }
+                div.row.right-align { button type="submit" { "Change password" } }
             }
         }
     }
@@ -169,60 +264,66 @@ pub(crate) fn admin_users(
     link: Option<(&str, &str)>,
 ) -> Html {
     html! {
-        section.auth.admin-users {
-            h1 { "Accounts" }
-            p { a href="/admin/passes" { "Guest passes" } }
+        section.auth-page {
+            div.row.auth-head {
+                h1.max { "Accounts" }
+                a.button.border href="/admin/passes" { (icon("confirmation_number")) span { "Guest passes" } }
+            }
             (error(error_text))
             @if let Some((username, path)) = link {
-                p.auth-notice role="status" {
-                    "Send this one-time link to " strong { (username) } " so they can choose a password. It is shown only now. "
-                    a.setup-link href=(path) { (path) }
-                }
+                (link_notice(html! {
+                    "Send this one-time link to " strong { (username) } " so they can choose a password. It is shown only now."
+                }, path))
             }
-            table.accounts {
-                thead { tr { th { "Username" } th { "Role" } th { "Password" } th {} } }
-                tbody {
-                    @for a in accounts {
-                        @let id = a.id.as_str();
-                        tr {
-                            td { (a.username) @if a.id == me.id { " (you)" } }
-                            td { @if a.is_admin() { "admin" } @else { "user" } }
-                            td {
+            ul.list.border.auth-list {
+                @for a in accounts {
+                    @let id = a.id.as_str();
+                    li {
+                        (icon(if a.is_admin() { "shield_person" } else { "person" }))
+                        div.max {
+                            div { strong { (a.username) } @if a.id == me.id { " (you)" } }
+                            div.auth-sub {
+                                @if a.is_admin() { "Admin" } @else { "User" }
+                                " · password "
                                 @if pending.contains(&a.id) { "setup link sent" }
                                 @else if a.password_hash.is_some() { "set" }
                                 @else { "none" }
                             }
-                            td.row-actions {
-                                form method="post" action={ "/admin/users/" (id) "/reset" } {
-                                    button type="submit" { "New setup link" }
-                                }
-                                form method="post" action={ "/admin/users/" (id) "/role" } {
-                                    @if a.is_admin() {
-                                        input type="hidden" name="role" value="user";
-                                        button type="submit" { "Make user" }
-                                    } @else {
-                                        input type="hidden" name="role" value="admin";
-                                        button type="submit" { "Make admin" }
-                                    }
-                                }
-                                form method="post" action={ "/admin/users/" (id) "/remove" } {
-                                    button type="submit" { "Remove" }
+                        }
+                        div.auth-actions {
+                            form method="post" action={ "/admin/users/" (id) "/reset" } {
+                                button.border.small type="submit" { "New setup link" }
+                            }
+                            form method="post" action={ "/admin/users/" (id) "/role" } {
+                                @if a.is_admin() {
+                                    input type="hidden" name="role" value="user";
+                                    button.border.small type="submit" { "Make user" }
+                                } @else {
+                                    input type="hidden" name="role" value="admin";
+                                    button.border.small type="submit" { "Make admin" }
                                 }
                             }
+                            (confirm(
+                                &format!("remove-{id}"),
+                                "Remove",
+                                &format!("Remove {}?", a.username),
+                                "They are logged out everywhere, the links they shared stop working, and everything kept for the account goes with it. This can't be undone.",
+                                &format!("/admin/users/{id}/remove"),
+                            ))
                         }
                     }
                 }
             }
             h2 { "New account" }
-            form method="post" action="/admin/users" {
-                label { "Username" input name="username" required maxlength="32" pattern="[A-Za-z0-9._\\-]{1,32}"; }
-                label { "Role"
-                    select name="role" {
-                        option value="user" selected { "user" }
-                        option value="admin" { "admin" }
+            form.auth-form method="post" action="/admin/users" {
+                (username_field(false))
+                (field("role", "Role", html! {
+                    select #role name="role" {
+                        option value="user" selected { "User" }
+                        option value="admin" { "Admin" }
                     }
-                }
-                button type="submit" { "Create and get a setup link" }
+                }, None))
+                div.row.right-align { button type="submit" { "Create and get a setup link" } }
             }
         }
     }
@@ -255,53 +356,71 @@ pub(crate) fn admin_passes(
     } else {
         (bounds.default.as_secs().div_ceil(3600), "hours")
     };
+    let range = format!(
+        "Between {} and {}; anything outside is brought within.",
+        span(bounds.min),
+        span(bounds.max)
+    );
     html! {
-        section.auth.admin-passes {
-            h1 { "Guest passes" }
-            p { a href="/admin/users" { "Accounts" } }
+        section.auth-page {
+            div.row.auth-head {
+                h1.max { "Guest passes" }
+                a.button.border href="/admin/users" { (icon("group")) span { "Accounts" } }
+            }
             p {
                 "A guest pass lets whoever opens its link browse, stream and search read-only, without an account, until it expires or you revoke it. Guests can't download, edit or rate."
             }
             (error(error_text))
             @if let Some((pass, path)) = issued {
-                p.auth-notice role="status" {
-                    "Send this link for " strong { (pass.label) } ". It works until " (at(pass.expires)) " and is shown only now. "
-                    a.pass-link href=(path) { (path) }
-                }
+                (link_notice(html! {
+                    "Send this link" @if !pass.label.is_empty() { " for " strong { (pass.label) } } ". It works until " (at(pass.expires)) " and is shown only now."
+                }, path))
             }
             @if passes.is_empty() {
-                p { "No guest passes are active." }
+                p.auth-sub { "No guest passes are active." }
             } @else {
-                table.passes {
-                    thead { tr { th { "Label" } th { "Created" } th { "Expires" } th {} } }
-                    tbody {
-                        @for p in passes {
-                            tr {
-                                td { (p.label) }
-                                td { (at(p.created)) }
-                                td { (at(p.expires)) " (in " (span(std::time::Duration::from_secs(p.expires.saturating_sub(now)))) ")" }
-                                td.row-actions {
-                                    form method="post" action={ "/admin/passes/" (p.id) "/revoke" } {
-                                        button type="submit" { "Revoke" }
-                                    }
+                ul.list.border.auth-list {
+                    @for p in passes {
+                        @let label = if p.label.is_empty() { "Unlabelled pass" } else { p.label.as_str() };
+                        li {
+                            (icon("confirmation_number"))
+                            div.max {
+                                div { strong { (label) } }
+                                div.auth-sub {
+                                    "Created " (at(p.created)) " · expires " (at(p.expires))
+                                    " (in " (span(std::time::Duration::from_secs(p.expires.saturating_sub(now)))) ")"
                                 }
+                            }
+                            div.auth-actions {
+                                (confirm(
+                                    &format!("revoke-{}", p.id),
+                                    "Revoke",
+                                    &format!("Revoke \u{201c}{label}\u{201d}?"),
+                                    "Its link stops working at once, also for guests already browsing with it.",
+                                    &format!("/admin/passes/{}/revoke", p.id),
+                                ))
                             }
                         }
                     }
                 }
             }
             h2 { "New guest pass" }
-            form method="post" action="/admin/passes" {
-                label { "Label" input name="label" maxlength="80" placeholder="Who it's for"; }
-                label { "Lasts"
-                    input name="amount" type="number" min="1" step="1" required value=(amount);
-                    select name="unit" {
-                        option value="hours" selected[unit == "hours"] { "hours" }
-                        option value="days" selected[unit == "days"] { "days" }
-                    }
+            form.auth-form method="post" action="/admin/passes" {
+                (field("label", "Label", html! {
+                    input #label name="label" maxlength="80" placeholder=" ";
+                }, Some("Who it's for")))
+                div.row.auth-lasts {
+                    (field("amount", "Lasts", html! {
+                        input #amount name="amount" type="number" min="1" step="1" required value=(amount) placeholder=" ";
+                    }, Some(&range)))
+                    (field("unit", "Unit", html! {
+                        select #unit name="unit" {
+                            option value="hours" selected[unit == "hours"] { "hours" }
+                            option value="days" selected[unit == "days"] { "days" }
+                        }
+                    }, None))
                 }
-                p.hint { "Between " (span(bounds.min)) " and " (span(bounds.max)) "; anything outside is brought within." }
-                button type="submit" { "Create and get a link" }
+                div.row.right-align { button type="submit" { "Create and get a link" } }
             }
         }
     }

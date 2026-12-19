@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use statedir::StateDir;
 use vaultauth::Identity;
 
-use crate::{meta::auth::Principal, views};
+use crate::{beer, meta::auth::Principal, views};
 
 /// File name in `STATE_DIR`.
 pub const FILE: &str = "sections.json";
@@ -213,28 +213,29 @@ fn view(sections: &Sections, error: Option<&str>) -> Html {
     views::page(
         "Sections",
         html! {
-            section.auth.admin-sections {
-                h1 { "Sections" }
+            section.auth-page {
+                div.row.auth-head {
+                    h1.max { "Sections" }
+                }
                 p { "Who may see each top-level folder of the library. Anything hidden answers \"not found\" to everyone else." }
-                @if let Some(e) = error { p.auth-error role="alert" { (e) } }
-                table.accounts {
-                    thead { tr { th { "Section" } th { "Visible to" } th {} } }
-                    tbody {
-                        @for (name, v) in sections.all() {
-                            tr {
-                                td { (name) }
-                                td { (v.as_str()) }
-                                td {
-                                    form method="post" action="/admin/sections" {
-                                        input type="hidden" name="section" value=(name);
-                                        select name="visibility" aria-label={ "Who may see " (name) } {
-                                            @for o in Visibility::ALL {
-                                                option value=(o.as_str()) selected[o == v] { (o.as_str()) }
-                                            }
+                @if let Some(e) = error {
+                    div.auth-alert.error-container role="alert" { (beer::icon("error")) span { (e) } }
+                }
+                ul.list.border.auth-list {
+                    @for (name, v) in sections.all() {
+                        li {
+                            (beer::icon("folder"))
+                            div.max { strong { (name) } }
+                            form.auth-actions method="post" action="/admin/sections" {
+                                input type="hidden" name="section" value=(name);
+                                div.field.border.small {
+                                    select name="visibility" aria-label={ "Who may see " (name) } {
+                                        @for o in Visibility::ALL {
+                                            option value=(o.as_str()) selected[o == v] { (o.as_str()) }
                                         }
-                                        button type="submit" { "Save" }
                                     }
                                 }
+                                button.border.small type="submit" { "Save" }
                             }
                         }
                     }
