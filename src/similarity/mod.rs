@@ -3,3 +3,4 @@
 //! for the recommender's visual, container and audio families.
 
 pub mod extract;
+pub mod store;

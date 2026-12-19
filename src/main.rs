@@ -9,6 +9,7 @@ mod library;
 mod limits;
 mod mediaid;
 mod meta;
+mod recommend;
 mod search;
 mod sections;
 mod security;

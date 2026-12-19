@@ -32,7 +32,7 @@ use std::{
 pub const PRO: &str = "pro";
 pub const AMATEUR: &str = "amateur";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Photo,
     Video,

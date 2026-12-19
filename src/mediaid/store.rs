@@ -166,6 +166,11 @@ impl IdStore {
             .unwrap_or_default()
     }
 
+    /// Whether any library file has this ID now.
+    pub fn contains_id(&self, id: MediaId) -> bool {
+        self.read().by_id.contains_key(&id)
+    }
+
     pub fn put(&self, rel: &str, stamp: Stamp, id: MediaId) {
         let mut maps = self.write();
         if maps.by_rel.get(rel) == Some(&(stamp, id)) {
