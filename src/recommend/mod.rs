@@ -25,11 +25,12 @@ pub mod source;
 #[cfg(test)]
 mod tests;
 
+use parking_lot::{Mutex, RwLock};
 use std::{
     collections::HashMap,
     fmt,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::SystemTime,
@@ -228,7 +229,7 @@ impl Recommender {
         }
         let started = std::time::Instant::now();
         let changed = updates.len();
-        let mut corpus = self.corpus.write().unwrap_or_else(|e| e.into_inner());
+        let mut corpus = self.corpus.write();
         corpus.apply(updates);
         let files = corpus.vectors.len();
         drop(corpus);
@@ -280,13 +281,13 @@ impl Recommender {
     /// section). Empty for a file the recommender doesn't know yet.
     pub fn more_like_this(&self, rel: &str, visible: Option<&[String]>) -> Arc<[Arc<str>]> {
         let versions = self.versions();
-        let corpus = self.corpus.read().unwrap_or_else(|e| e.into_inner());
+        let corpus = self.corpus.read();
         let Some(file) = corpus.id_of(rel) else {
             return Arc::from([]);
         };
         let key: CacheKey = (file, visible.map(<[String]>::to_vec));
         {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.cache.lock();
             if cache.versions != Some(versions) {
                 cache.versions = Some(versions);
                 cache.answers.clear();
@@ -314,7 +315,7 @@ impl Recommender {
             .filter_map(|(id, _)| corpus.rel(id).cloned())
             .collect();
         drop(corpus);
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.cache.lock();
         if cache.versions == Some(versions) {
             if cache.answers.len() >= CACHE_CAP {
                 cache.answers.clear();
@@ -347,7 +348,7 @@ impl Recommender {
             visible.map(<[String]>::to_vec),
         );
         {
-            let lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+            let lists = self.lists.lock();
             if let Some(l) = lists.get(&key) {
                 let fresh = now
                     .duration_since(l.built)
@@ -360,7 +361,7 @@ impl Recommender {
         let allow = |r: &str| {
             visible.is_none_or(|v| section_of(r).is_some_and(|s| v.iter().any(|x| x == s)))
         };
-        let corpus = self.corpus.read().unwrap_or_else(|e| e.into_inner());
+        let corpus = self.corpus.read();
         let signatures = self.signatures.snapshot(kind);
         let inputs = foryou::Inputs {
             corpus: &corpus,
@@ -387,7 +388,7 @@ impl Recommender {
             newest,
             files,
         });
-        let mut lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lists = self.lists.lock();
         if lists.len() >= CACHE_CAP {
             lists.clear();
         }
@@ -411,7 +412,7 @@ impl Recommender {
     /// Why each of `picks` (More like this for `rel`) is there, by path;
     /// paths with no family in common with `rel` are left out.
     pub fn explain_like(&self, rel: &str, picks: &[Arc<str>]) -> Reasons {
-        let corpus = self.corpus.read().unwrap_or_else(|e| e.into_inner());
+        let corpus = self.corpus.read();
         let Some(file) = corpus.id_of(rel) else {
             return Reasons::new();
         };
@@ -444,7 +445,7 @@ impl Recommender {
         files: &[Arc<str>],
         now: SystemTime,
     ) -> Reasons {
-        let corpus = self.corpus.read().unwrap_or_else(|e| e.into_inner());
+        let corpus = self.corpus.read();
         let signatures = self.signatures.snapshot(kind);
         let inputs = foryou::Inputs {
             corpus: &corpus,

@@ -23,11 +23,8 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::{
-    collections::HashSet,
-    net::IpAddr,
-    sync::{Arc, Mutex},
-};
+use parking_lot::Mutex;
+use std::{collections::HashSet, net::IpAddr, sync::Arc};
 
 /// Hostnames accepted on top of IP literals and `localhost`.
 #[derive(Clone, Debug, Default)]
@@ -45,7 +42,7 @@ const WARN_HOSTS: usize = 256;
 impl Warned {
     /// True the first time `host` is refused.
     fn first(&self, host: &str) -> bool {
-        let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = self.0.lock();
         seen.len() < WARN_HOSTS && seen.insert(host.to_owned())
     }
 }

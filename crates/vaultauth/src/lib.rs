@@ -35,10 +35,8 @@ mod sessions;
 mod throttle;
 pub mod users;
 
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-};
+use parking_lot::Mutex;
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     Router,
@@ -52,12 +50,13 @@ use maud::Html;
 use statedir::StateDir;
 use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer, cookie::SameSite};
 
-pub use config::{Config, Now, PassLifetimes, PasswordLogin, parse_duration};
+pub use config::{Config, PassLifetimes, PasswordLogin, parse_duration};
 pub use identity::{Client, Identity, PassId, UserId};
 pub use links::{MediaLinks, Minted};
 pub use passes::{Pass, Passes};
 pub use routes::same_origin;
 pub use users::{Account, Role, Users};
+pub use vaultclock::{Clock, ManualClock, SystemClock};
 
 /// Name of the session cookie.
 pub const COOKIE: &str = "pornvault_session";
@@ -113,13 +112,13 @@ impl Auth {
     /// (see [`Client::local`]).
     pub fn open(state: &StateDir, config: Config, page: PageFn) -> std::io::Result<Auth> {
         let dir = state.subdir("auth")?;
-        let users = Users::open(dir.clone(), Arc::clone(&config.now))?;
-        let passes = Passes::open(dir.clone(), Arc::clone(&config.now))?;
+        let users = Users::open(dir.clone(), Arc::clone(&config.clock))?;
+        let passes = Passes::open(dir.clone(), Arc::clone(&config.clock))?;
         let links = MediaLinks::open(
             &dir,
             users.clone(),
             config.media_link_ttl,
-            Arc::clone(&config.now),
+            Arc::clone(&config.clock),
         )?;
         // The caller shows the link ([`Auth::bootstrap_token`]): it knows
         // the address and where its logs go.
@@ -167,21 +166,12 @@ impl Auth {
     /// saved, so whatever is stored for that user can go with it. It runs on
     /// a blocking thread: it may touch the disk.
     pub fn on_account_removed(&self, hook: impl Fn(&UserId) + Send + Sync + 'static) {
-        self.inner
-            .on_removed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::new(hook));
+        self.inner.on_removed.lock().push(Arc::new(hook));
     }
 
     /// Runs the removal hooks for `id`. Blocking.
     fn removed(&self, id: &UserId) {
-        let hooks = self
-            .inner
-            .on_removed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let hooks = self.inner.on_removed.lock().clone();
         for hook in hooks {
             hook(id);
         }
@@ -190,11 +180,7 @@ impl Auth {
     /// The first-admin link's token, while there are no accounts. For
     /// tests and for printing it somewhere other than the log.
     pub fn bootstrap_token(&self) -> Option<String> {
-        self.inner
-            .bootstrap
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.bootstrap.lock().clone()
     }
 
     /// `app` plus [`Auth::routes`], wrapped by [`Auth::wrap`].
@@ -228,14 +214,14 @@ impl Auth {
         let backend = sessions::Backend {
             users: self.inner.users.clone(),
             logins: Arc::clone(&self.inner.logins),
-            now: Arc::clone(&self.inner.config.now),
+            clock: Arc::clone(&self.inner.config.clock),
         };
         app.layer(middleware::from_fn_with_state(self.clone(), identify))
             .layer(AuthManagerLayerBuilder::new(backend, session_layer).build())
     }
 
     fn now(&self) -> std::time::SystemTime {
-        (self.inner.config.now)()
+        self.inner.config.clock.now()
     }
 }
 

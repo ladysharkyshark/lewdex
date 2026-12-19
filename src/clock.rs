@@ -1,46 +1,13 @@
-//! Wall-clock time behind a trait, so timestamps (date added, when a
-//! background task finished) are deterministic in tests.
+//! Time behind traits, so tests move it by hand: the wall clock and Unix
+//! time conversions (from vaultclock, shared with vaultauth) and the
+//! monotonic [`Ticker`] for rate limits and pacing.
 
-use std::time::SystemTime;
-
-pub trait Clock: Send + Sync {
-    fn now(&self) -> SystemTime;
-}
-
-/// The real clock.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now(&self) -> SystemTime {
-        SystemTime::now()
-    }
-}
-
-/// A clock that only moves when told to.
-#[cfg(test)]
-#[derive(Debug)]
-pub struct ManualClock(std::sync::Mutex<SystemTime>);
+pub use vaultclock::{
+    Clock, SystemClock, from_unix_ns, from_unix_secs, unix_ms, unix_ns, unix_secs,
+};
 
 #[cfg(test)]
-impl ManualClock {
-    pub fn at_secs(secs: u64) -> Self {
-        Self(std::sync::Mutex::new(
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs),
-        ))
-    }
-
-    pub fn advance(&self, by: std::time::Duration) {
-        *self.0.lock().unwrap() += by;
-    }
-}
-
-#[cfg(test)]
-impl Clock for ManualClock {
-    fn now(&self) -> SystemTime {
-        *self.0.lock().unwrap()
-    }
-}
+pub use vaultclock::ManualClock;
 
 /// Monotonic time, as the time elapsed since some fixed start, for rate
 /// limits and pacing. Behind a trait for the same reason as [`Clock`]: tests
@@ -75,19 +42,19 @@ impl Ticker for TokioTicker {
 /// A monotonic clock that only moves when told to.
 #[cfg(test)]
 #[derive(Debug, Default)]
-pub struct ManualTicker(std::sync::Mutex<std::time::Duration>);
+pub struct ManualTicker(parking_lot::Mutex<std::time::Duration>);
 
 #[cfg(test)]
 impl ManualTicker {
     pub fn advance(&self, by: std::time::Duration) {
-        *self.0.lock().unwrap() += by;
+        *self.0.lock() += by;
     }
 }
 
 #[cfg(test)]
 impl Ticker for ManualTicker {
     fn elapsed(&self) -> std::time::Duration {
-        *self.0.lock().unwrap()
+        *self.0.lock()
     }
 }
 

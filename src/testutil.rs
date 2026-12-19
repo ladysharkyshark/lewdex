@@ -135,7 +135,7 @@ pub fn guarded(
 ) -> (axum::Router, tempfile::TempDir) {
     let dir = scratch();
     let state = statedir::StateDir::open(dir.path()).unwrap();
-    let now: vaultauth::Now = std::sync::Arc::new(std::time::SystemTime::now);
+    let now: std::sync::Arc<dyn vaultauth::Clock> = std::sync::Arc::new(vaultauth::SystemClock);
     let auth_dir = state.subdir("auth").unwrap();
     let users = vaultauth::Users::open(auth_dir.clone(), std::sync::Arc::clone(&now)).unwrap();
     let links = vaultauth::MediaLinks::open(

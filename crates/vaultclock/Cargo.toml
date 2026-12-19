@@ -1,0 +1,13 @@
+[package]
+name = "vaultclock"
+version = "0.1.0"
+description = "PornVault's wall clock behind a trait, a test clock, and Unix-time conversions"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+parking_lot = "0.12.5"
+
+[lints]
+workspace = true

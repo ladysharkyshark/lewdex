@@ -19,22 +19,26 @@
 //! Losing the last few seconds in a crash costs nothing but a re-read: date
 //! added is seeded from the file's birth time, so it comes back the same.
 
+use parking_lot::{Mutex, RwLock};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{clock::Clock, generation::Generation};
+use crate::{
+    clock::{Clock, from_unix_ns, unix_ns},
+    generation::Generation,
+};
 
 use super::model::{Snapshot, Stamp};
 
@@ -91,7 +95,7 @@ impl DiskRecord {
     fn of(r: &Record) -> DiskRecord {
         let mut d = DiskRecord {
             stamp: r.stamp,
-            added: to_ns(r.added),
+            added: unix_ns(r.added),
             snapshot: None,
             error: None,
             unsupported: false,
@@ -119,25 +123,9 @@ impl DiskRecord {
             } else {
                 self.stamp
             },
-            added: from_ns(self.added),
+            added: from_unix_ns(self.added),
             state,
         }
-    }
-}
-
-pub fn to_ns(t: SystemTime) -> i64 {
-    match t.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
-        Err(e) => i64::try_from(e.duration().as_nanos()).map_or(i64::MIN, |n| -n),
-    }
-}
-
-pub fn from_ns(ns: i64) -> SystemTime {
-    let d = Duration::from_nanos(ns.unsigned_abs());
-    if ns >= 0 {
-        SystemTime::UNIX_EPOCH + d
-    } else {
-        SystemTime::UNIX_EPOCH - d
     }
 }
 
@@ -308,10 +296,7 @@ impl MetaCache {
     /// search index.
     pub fn subscribe(&self) -> mpsc::Receiver<String> {
         let (tx, rx) = mpsc::channel();
-        self.subscribers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(tx);
+        self.subscribers.lock().push(tx);
         rx
     }
 
@@ -320,7 +305,6 @@ impl MetaCache {
         self.generation.bump();
         self.subscribers
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .retain(|tx| tx.send(rel.to_owned()).is_ok());
     }
 
@@ -328,7 +312,7 @@ impl MetaCache {
     /// says how many bytes it wrote (`None`: nothing to write).
     /// Blocking: a full serialisation and an `fsync`.
     pub fn flush(&self) -> io::Result<Option<usize>> {
-        let _one_at_a_time = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
+        let _one_at_a_time = self.flushing.lock();
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(None);
         }
@@ -352,12 +336,12 @@ impl MetaCache {
         result
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, Record>> {
-        self.records.read().unwrap_or_else(|e| e.into_inner())
+    fn read(&self) -> parking_lot::RwLockReadGuard<'_, HashMap<String, Record>> {
+        self.records.read()
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, Record>> {
-        self.records.write().unwrap_or_else(|e| e.into_inner())
+    fn write(&self) -> parking_lot::RwLockWriteGuard<'_, HashMap<String, Record>> {
+        self.records.write()
     }
 }
 
@@ -394,9 +378,7 @@ mod tests {
     use super::*;
     use crate::meta::model::Metadata;
 
-    fn at(secs: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
-    }
+    use crate::clock::from_unix_secs as at;
 
     fn open(dir: &Path) -> MetaCache {
         MetaCache::open(
@@ -544,17 +526,6 @@ mod tests {
         assert_eq!(got, ["pro/a.mp4", "pro/b.mp4", "pro/a.mp4", "pro/b.mp4"]);
         drop(rx);
         cache.put("pro/c.mp4", stamp(1), snap("C")); // a dropped receiver is forgotten
-        assert!(cache.subscribers.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn times_before_the_epoch_round_trip() {
-        for t in [
-            at(0),
-            at(1_700_000_000),
-            SystemTime::UNIX_EPOCH - Duration::from_secs(86_400),
-        ] {
-            assert_eq!(from_ns(to_ns(t)), t);
-        }
+        assert!(cache.subscribers.lock().is_empty());
     }
 }

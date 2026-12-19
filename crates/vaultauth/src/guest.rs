@@ -60,7 +60,9 @@ impl Auth {
     /// `Set-Cookie` for `pass`: lasts exactly as long as the pass.
     fn guest_cookie_for(&self, pass: &Pass, secret: &str) -> HeaderValue {
         let mut cookie = self.guest_cookie(format!("{}.{secret}", pass.id));
-        let left = pass.expires.saturating_sub(crate::passes::unix(self.now()));
+        let left = pass
+            .expires
+            .saturating_sub(vaultclock::unix_secs(self.now()));
         cookie.set_max_age(time::Duration::seconds(
             i64::try_from(left).unwrap_or(i64::MAX),
         ));
@@ -132,7 +134,7 @@ impl Auth {
             pages::admin_passes(
                 &passes,
                 self.inner.config.guest_pass,
-                crate::passes::unix(self.now()),
+                vaultclock::unix_secs(self.now()),
                 error,
                 issued,
             ),
@@ -279,10 +281,7 @@ mod http_tests {
     //! stranger opens its link, becomes a guest, and stops being one when
     //! the pass is revoked or expires.
 
-    use std::{
-        sync::{Arc, Mutex},
-        time::SystemTime,
-    };
+    use std::sync::Arc;
 
     use axum::{
         Router,
@@ -294,13 +293,16 @@ mod http_tests {
     use statedir::StateDir;
     use tower::ServiceExt;
 
-    use crate::{Auth, Config, GUEST_COOKIE, Identity, users::tests::clock};
+    use crate::{
+        Auth, Config, GUEST_COOKIE, Identity,
+        users::tests::{ManualClock, clock},
+    };
 
     struct T {
         _tmp: tempfile::TempDir,
         auth: Auth,
         app: Router,
-        t: Arc<Mutex<SystemTime>>,
+        t: Arc<ManualClock>,
     }
 
     const PASSWORD: &str = "correct horse";
@@ -311,7 +313,7 @@ mod http_tests {
         let (now, t) = clock();
         let config = Config {
             secure_cookie: false,
-            now,
+            clock: now,
             ..Config::default()
         };
         let auth = Auth::open(&state, config, Arc::new(|_, body| body)).unwrap();
@@ -460,9 +462,9 @@ mod http_tests {
         let link = make_pass(&t, &admin, "label=&amount=2&unit=hours").await;
         let (_, h, _) = send(&t, get_req(&link, None)).await;
         let guest = pair(&set_cookie(&h, GUEST_COOKIE).unwrap());
-        *t.t.lock().unwrap() += std::time::Duration::from_secs(7199);
+        t.t.advance(std::time::Duration::from_secs(7199));
         assert!(whoami(&t, Some(&guest)).await.starts_with("guest "));
-        *t.t.lock().unwrap() += std::time::Duration::from_secs(1);
+        t.t.advance(std::time::Duration::from_secs(1));
         assert_eq!(whoami(&t, Some(&guest)).await, "stranger");
         assert_eq!(
             send(&t, get_req(&link, None)).await.0,

@@ -19,11 +19,7 @@ pub mod client;
 pub mod config;
 pub mod pacing;
 
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -40,6 +36,7 @@ use governor::{
 pub use client::{Client, ClientKey};
 pub use config::{Config, LocalMode};
 use pacing::{Bucket, PacedBody, Streams};
+use parking_lot::Mutex;
 
 use crate::clock::{GovernorClock, Ticker};
 

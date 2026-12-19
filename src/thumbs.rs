@@ -28,6 +28,7 @@
 //!   without the stamp, the file's latest thumbnail of that variant. When the
 //!   current one is missing, that is served while the new one is made.
 
+use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
@@ -35,7 +36,7 @@ use std::{
     pin::Pin,
     process::Stdio,
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, LazyLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -285,8 +286,8 @@ impl Drop for Refresh {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+fn lock<T>(m: &Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
+    m.lock()
 }
 
 /// Which thumbnail of which file, as one generation job sees it.

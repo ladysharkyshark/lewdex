@@ -23,11 +23,12 @@
 //! immutable [`SignatureSet`] per kind, rebuilt on first use after
 //! [`FeatureStore::publish`].
 
+use parking_lot::{Mutex, MutexGuard};
 use std::{
     collections::HashMap,
     fmt, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -36,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use vaultfile::{Store, log, snapshot};
 
 use crate::{
+    clock::{from_unix_secs, unix_secs},
     generation::Published,
     library::Kind,
     mediaid::MediaId,
@@ -157,8 +159,7 @@ impl Records {
             Entry::Failed { id, at } => {
                 let id = MediaId(id);
                 self.sigs.remove(&id);
-                self.failed
-                    .insert(id, SystemTime::UNIX_EPOCH + Duration::from_secs(at));
+                self.failed.insert(id, from_unix_secs(at));
             }
         }
     }
@@ -175,7 +176,7 @@ impl Records {
             })
             .chain(self.failed.iter().map(|(id, at)| Entry::Failed {
                 id: id.0,
-                at: secs(*at),
+                at: unix_secs(*at),
             }))
             .collect();
         out.sort_by_key(|e| match e {
@@ -183,11 +184,6 @@ impl Records {
         });
         out
     }
-}
-
-fn secs(t: SystemTime) -> u64 {
-    t.duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 struct Inner {
@@ -283,7 +279,7 @@ impl FeatureStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock()
     }
 
     /// How many signatures are stored.
@@ -340,7 +336,7 @@ impl FeatureStore {
     pub fn fail(&self, id: MediaId, at: SystemTime) {
         self.record(Entry::Failed {
             id: id.0,
-            at: secs(at),
+            at: unix_secs(at),
         });
     }
 
@@ -393,7 +389,7 @@ impl FeatureStore {
 impl SignatureSource for FeatureStore {
     fn snapshot(&self, kind: Kind) -> Option<Arc<SignatureSet>> {
         let generation = Some(self.generation.get());
-        let mut slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slabs = self.slabs.lock();
         if slabs.built != generation {
             *slabs = Slabs {
                 built: generation,

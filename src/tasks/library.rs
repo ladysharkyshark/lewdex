@@ -2,10 +2,11 @@
 //! reconciliation, the filesystem watcher, and the full rescan a user can
 //! start by hand. The index worker (`crate::index`) drives all three.
 
+use parking_lot::Mutex;
 use std::{
     borrow::Cow,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::SystemTime,
@@ -66,7 +67,7 @@ pub struct ScanTask {
 impl ScanTask {
     /// `what` describes the pass, e.g. "Hourly reconciliation".
     pub fn start(&self, what: impl Into<Cow<'static, str>>) -> Run<'_> {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(what.into());
+        *self.last.lock() = Some(what.into());
         self.cell.start(0)
     }
 }
@@ -82,11 +83,7 @@ impl BackgroundTask for ScanTask {
         "Library scan".into()
     }
     fn detail(&self) -> Option<String> {
-        self.last
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_deref()
-            .map(str::to_owned)
+        self.last.lock().as_deref().map(str::to_owned)
     }
 }
 
@@ -131,8 +128,8 @@ impl WatcherTask {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, WatcherState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> parking_lot::MutexGuard<'_, WatcherState> {
+        self.state.lock()
     }
 }
 
@@ -263,9 +260,7 @@ mod tests {
         (t, requests, clock)
     }
 
-    fn at(secs: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
-    }
+    use crate::clock::from_unix_secs as at;
 
     #[test]
     fn rescan_rejects_triggers_until_the_run_ends() {

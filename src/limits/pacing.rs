@@ -1,11 +1,12 @@
 //! Bandwidth for guests: each file stream is paced, a client has a few
 //! streams at most, and all of them together stay under a ceiling.
 
+use parking_lot::Mutex;
 use std::{
     collections::{HashMap, VecDeque},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, ready},
@@ -79,7 +80,7 @@ impl Streams {
     pub fn open(self: &Arc<Self>, client: ClientKey) -> Slot {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let ended = Arc::new(AtomicBool::new(false));
-        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let mut open = self.open.lock();
         let mine = open.entry(client).or_default();
         mine.push_back((id, Arc::clone(&ended)));
         while mine.len() > self.max {
@@ -98,14 +99,14 @@ impl Streams {
     /// Streams `client` has open.
     #[cfg(test)]
     pub fn count(&self, client: ClientKey) -> usize {
-        let open = self.open.lock().unwrap();
+        let open = self.open.lock();
         open.get(&client).map_or(0, Open::len)
     }
 
     /// Clients with a stream open.
     #[cfg(test)]
     pub fn clients(&self) -> usize {
-        self.open.lock().unwrap().len()
+        self.open.lock().len()
     }
 }
 
@@ -127,7 +128,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut open = self.streams.open.lock().unwrap_or_else(|e| e.into_inner());
+        let mut open = self.streams.open.lock();
         if let Some(mine) = open.get_mut(&self.client) {
             mine.retain(|(id, _)| *id != self.id);
             if mine.is_empty() {
@@ -209,11 +210,7 @@ impl http_body::Body for PacedBody {
         }
         let now = this.ticker.elapsed();
         let own = this.own.reserve(bytes, now);
-        let shared = this
-            .ceiling
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reserve(bytes, now);
+        let shared = this.ceiling.lock().reserve(bytes, now);
         let delay = own.max(shared);
         if delay.is_zero() {
             return Poll::Ready(Some(Ok(frame)));

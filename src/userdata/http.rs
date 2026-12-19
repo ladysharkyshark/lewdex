@@ -289,7 +289,7 @@ async fn delete_entry(
         return (StatusCode::BAD_REQUEST, "bad entry").into_response();
     };
     let data = Arc::clone(&state.data);
-    let at = super::from_ns(at);
+    let at = crate::clock::from_unix_ns(at);
     match blocking(move || data.log.delete(&user, id, at)).await {
         Some(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
         Some(Ok(false)) => StatusCode::NOT_FOUND.into_response(),
@@ -335,11 +335,8 @@ fn title_of(lib: &Library, rel: &str) -> String {
 }
 
 fn when(t: SystemTime) -> String {
-    let secs = t
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
     // UTC; the script shows it in the viewer's local time.
-    rfc3339_utc(secs)
+    rfc3339_utc(crate::clock::unix_secs(t))
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` for seconds since the Unix epoch.
@@ -539,7 +536,7 @@ async fn log_page(
                                     }
                                     time.small-text datetime=(when(e.at)) { (when(e.at)) }
                                 }
-                                button.circle.transparent type="button" title="Delete this entry" aria-label="Delete this entry" data-delete-id=(e.id) data-delete-at=(super::to_ns(e.at)) {
+                                button.circle.transparent type="button" title="Delete this entry" aria-label="Delete this entry" data-delete-id=(e.id) data-delete-at=(crate::clock::unix_ns(e.at)) {
                                     (beer::icon("delete"))
                                 }
                             }

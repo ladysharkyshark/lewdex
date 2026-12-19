@@ -2010,6 +2010,7 @@ dependencies = [
  "mp4parse",
  "notify",
  "nucleo-matcher",
+ "parking_lot",
  "percent-encoding",
  "proptest",
  "reflink-copy",
@@ -2025,6 +2026,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vaultauth",
+ "vaultclock",
  "vaultfile",
  "webp",
  "xmpkit",
@@ -3122,6 +3124,7 @@ dependencies = [
  "hmac",
  "http-body-util",
  "maud",
+ "parking_lot",
  "password-auth",
  "serde",
  "serde_json",
@@ -3134,6 +3137,14 @@ dependencies = [
  "tower",
  "tower-sessions",
  "tracing",
+ "vaultclock",
+]
+
+[[package]]
+name = "vaultclock"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
 ]
 
 [[package]]

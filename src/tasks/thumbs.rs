@@ -6,10 +6,11 @@
 //! - [`BackfillTask`]: making every thumbnail of the library up front,
 //!   started by hand. Its jobs go through the same queue.
 
+use parking_lot::{Mutex, MutexGuard};
 use std::{
     borrow::Cow,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
@@ -63,7 +64,7 @@ impl ThumbQueue {
     }
 
     fn lock(&self) -> MutexGuard<'_, QueueState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock()
     }
 
     /// One thumbnail was made, taking `took`.
@@ -250,7 +251,7 @@ impl BackfillTask {
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Tally>> {
-        self.tally.lock().unwrap_or_else(|e| e.into_inner())
+        self.tally.lock()
     }
 }
 
@@ -386,7 +387,7 @@ mod tests {
         assert_eq!(
             q.status(),
             TaskStatus::Finished {
-                at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
+                at: crate::clock::from_unix_secs(60),
                 outcome: Outcome::Failed("1 thumbnail could not be made".into())
             }
         );
@@ -397,7 +398,7 @@ mod tests {
         assert_eq!(
             q.status(),
             TaskStatus::Finished {
-                at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
+                at: crate::clock::from_unix_secs(60),
                 outcome: Outcome::Ok
             }
         );
@@ -437,7 +438,7 @@ mod tests {
         assert_eq!(
             task.status(),
             TaskStatus::Finished {
-                at: SystemTime::UNIX_EPOCH + Duration::from_secs(70),
+                at: crate::clock::from_unix_secs(70),
                 outcome: Outcome::Failed("1 thumbnail could not be made".into())
             }
         );
@@ -449,7 +450,7 @@ mod tests {
         assert_eq!(
             task.status(),
             TaskStatus::Finished {
-                at: SystemTime::UNIX_EPOCH + Duration::from_secs(70),
+                at: crate::clock::from_unix_secs(70),
                 outcome: Outcome::Ok
             }
         );
@@ -464,7 +465,7 @@ mod tests {
         assert_eq!(
             task.status(),
             TaskStatus::Finished {
-                at: SystemTime::UNIX_EPOCH + Duration::from_secs(70),
+                at: crate::clock::from_unix_secs(70),
                 outcome: Outcome::Failed("stopped unexpectedly".into())
             }
         );

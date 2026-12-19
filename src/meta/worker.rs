@@ -21,13 +21,14 @@
 //! The store is written every few seconds while busy and whenever the queue
 //! runs dry.
 
+use parking_lot::Mutex;
 use std::{
     borrow::Cow,
     collections::{HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -132,7 +133,7 @@ struct Shared {
 
 impl Shared {
     fn set(&self, s: TaskStatus) {
-        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = s;
+        *self.status.lock() = s;
     }
 }
 
@@ -229,11 +230,7 @@ impl BackgroundTask for MetadataWorker {
     }
 
     fn status(&self) -> TaskStatus {
-        self.shared
-            .status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.shared.status.lock().clone()
     }
 }
 
@@ -553,9 +550,7 @@ mod tests {
     use super::*;
     use crate::{clock::Clock, meta::model::Metadata};
 
-    fn at(secs: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
-    }
+    use crate::clock::from_unix_secs as at;
 
     #[derive(Clone)]
     struct FakeFile {
@@ -575,7 +570,7 @@ mod tests {
 
     impl FakeReader {
         fn put(&self, rel: &str, mtime: i64, born: Option<u64>, title: Result<&str, &str>) {
-            self.files.lock().unwrap().insert(
+            self.files.lock().insert(
                 PathBuf::from(rel),
                 FakeFile {
                     stamp: Stamp {
@@ -588,12 +583,11 @@ mod tests {
             );
         }
         fn delete(&self, rel: &str) {
-            self.files.lock().unwrap().remove(Path::new(rel));
+            self.files.lock().remove(Path::new(rel));
         }
         fn reads(&self) -> Vec<String> {
             self.reads
                 .lock()
-                .unwrap()
                 .drain(..)
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect()
@@ -602,15 +596,14 @@ mod tests {
 
     impl MetadataReader for FakeReader {
         fn read(&self, path: &Path) -> Result<Snapshot, MetaError> {
-            self.reads.lock().unwrap().push(path.to_owned());
-            let hook = self.during_read.lock().unwrap().take();
+            self.reads.lock().push(path.to_owned());
+            let hook = self.during_read.lock().take();
             if let Some(h) = hook {
                 h();
             }
             let f = self
                 .files
                 .lock()
-                .unwrap()
                 .get(path)
                 .cloned()
                 .ok_or(MetaError::NotFound)?;
@@ -626,7 +619,7 @@ mod tests {
             }
         }
         fn stat(&self, path: &Path) -> io::Result<FileStat> {
-            let files = self.files.lock().unwrap();
+            let files = self.files.lock();
             let f = files.get(path).ok_or(io::ErrorKind::NotFound)?;
             Ok(FileStat {
                 stamp: f.stamp,
@@ -667,7 +660,6 @@ mod tests {
                 let mut v: Vec<(String, PathBuf)> = listing
                     .files
                     .lock()
-                    .unwrap()
                     .keys()
                     .map(|p| (p.to_string_lossy().into_owned(), p.clone()))
                     .collect();
@@ -834,7 +826,7 @@ mod tests {
         rig.worker.wait_idle();
         rig.reader.put("pro/a.mp4", 1, Some(1), Ok("old"));
         let (reader, cache) = (Arc::clone(&rig.reader), Arc::clone(rig.worker.cache()));
-        *rig.reader.during_read.lock().unwrap() = Some(Box::new(move || {
+        *rig.reader.during_read.lock() = Some(Box::new(move || {
             // The editor renames the new file in and records it.
             reader.put("pro/a.mp4", 2, Some(1), Ok("edited"));
             cache.put(

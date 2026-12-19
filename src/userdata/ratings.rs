@@ -17,10 +17,10 @@
 //! check   u64   XXH3-64 of everything before it
 //! ```
 
+use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashMap},
     io,
-    sync::Mutex,
     time::SystemTime,
 };
 
@@ -28,7 +28,9 @@ use statedir::StateDir;
 
 use crate::mediaid::MediaId;
 
-use super::{Revisions, UserKey, from_ns, to_ns, user_dir, users_on_disk};
+use crate::clock::{from_unix_ns, unix_ns};
+
+use super::{Revisions, UserKey, user_dir, users_on_disk};
 
 const FILE: &str = "ratings";
 const MAGIC: [u8; 8] = *b"PVRATE\0\0";
@@ -169,7 +171,7 @@ impl Ratings {
                 if mine.get(&id).is_some_and(|(o, _)| *o == v) {
                     return Ok(());
                 }
-                mine.insert(id, (v, to_ns(at))).map(|(o, _)| o)
+                mine.insert(id, (v, unix_ns(at))).map(|(o, _)| o)
             }
             None => match mine.remove(&id) {
                 Some((o, _)) => Some(o),
@@ -205,7 +207,7 @@ impl Ratings {
             .get(user)
             .into_iter()
             .flatten()
-            .map(|(id, (v, at))| (*id, *v, from_ns(*at)))
+            .map(|(id, (v, at))| (*id, *v, from_unix_ns(*at)))
             .collect()
     }
 
@@ -226,7 +228,9 @@ impl Ratings {
             .map(|(id, (_, at))| (*id, *at))
             .collect();
         out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        out.into_iter().map(|(id, at)| (id, from_ns(at))).collect()
+        out.into_iter()
+            .map(|(id, at)| (id, from_unix_ns(at)))
+            .collect()
     }
 
     /// The totals for `id` as the viewer may see them: `None` while there are
@@ -256,8 +260,8 @@ impl Ratings {
         Ok(())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Inner> {
+        self.inner.lock()
     }
 }
 

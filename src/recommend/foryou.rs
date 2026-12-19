@@ -464,9 +464,7 @@ impl Inputs<'_> {
 
 /// The discovery seed for `user` on the UTC day of `now`.
 pub fn seed(user: &str, now: SystemTime) -> u64 {
-    let day = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() / 86_400);
+    let day = crate::clock::unix_secs(now) / 86_400;
     let mut bytes = Vec::with_capacity(user.len() + 8);
     bytes.extend_from_slice(user.as_bytes());
     bytes.extend_from_slice(&day.to_le_bytes());

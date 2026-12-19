@@ -20,15 +20,13 @@
 //! [`IdStore::remove`]), so a rename or move, which keeps mtime and size, gets
 //! its ID back without reading the file again.
 
+use parking_lot::{Mutex, RwLock};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
-    sync::{
-        Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -234,7 +232,7 @@ impl IdStore {
     /// Writes the store if anything changed since the last flush; says how
     /// many bytes it wrote. Blocking.
     pub fn flush(&self) -> io::Result<Option<usize>> {
-        let _one_at_a_time = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
+        let _one_at_a_time = self.flushing.lock();
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(None);
         }
@@ -255,12 +253,12 @@ impl IdStore {
         result
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, Maps> {
-        self.maps.read().unwrap_or_else(|e| e.into_inner())
+    fn read(&self) -> parking_lot::RwLockReadGuard<'_, Maps> {
+        self.maps.read()
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Maps> {
-        self.maps.write().unwrap_or_else(|e| e.into_inner())
+    fn write(&self) -> parking_lot::RwLockWriteGuard<'_, Maps> {
+        self.maps.write()
     }
 }
 

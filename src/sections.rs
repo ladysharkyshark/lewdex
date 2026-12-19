@@ -14,10 +14,8 @@
 //! Anything in a section someone may not see answers 404, never 403: only
 //! people with access learn that it exists.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, RwLock},
-};
+use parking_lot::RwLock;
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     Extension, Form, Router,
@@ -110,7 +108,7 @@ impl Sections {
         };
         let mut added = Vec::new();
         {
-            let map = sections.map.read().unwrap_or_else(|e| e.into_inner());
+            let map = sections.map.read();
             for name in known {
                 if !map.contains_key(*name) {
                     added.push((*name).to_owned());
@@ -141,7 +139,7 @@ impl Sections {
     }
 
     fn save(&self, next: BTreeMap<String, Visibility>) -> std::io::Result<()> {
-        let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.map.write();
         let bytes = serde_json::to_vec_pretty(&next).map_err(std::io::Error::other)?;
         self.dir.write(FILE, &bytes)?;
         *map = next;
@@ -152,7 +150,6 @@ impl Sections {
     pub fn get(&self, section: &str) -> Visibility {
         self.map
             .read()
-            .unwrap_or_else(|e| e.into_inner())
             .get(section)
             .copied()
             .unwrap_or(self.default)
@@ -162,7 +159,6 @@ impl Sections {
     pub fn all(&self) -> Vec<(String, Visibility)> {
         self.map
             .read()
-            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|(k, v)| (k.clone(), *v))
             .collect()
