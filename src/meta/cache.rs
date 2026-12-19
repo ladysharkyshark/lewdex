@@ -235,18 +235,6 @@ impl MetaCache {
         self.read().get(rel).map(|r| r.added)
     }
 
-    /// Every relative path with a record.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "superseded by the catalogue's change feed (Library::follow_metadata)"
-        )
-    )]
-    pub fn rels(&self) -> Vec<String> {
-        self.read().keys().cloned().collect()
-    }
-
     /// Records the outcome of an edit: the file at `rel` is now `stamp` and
     /// says `snapshot`. Date added is carried over (an edit replaces the
     /// inode, so the new file's birth time would say "now").
@@ -406,19 +394,16 @@ mod tests {
     use super::*;
     use crate::meta::model::Metadata;
 
-    struct Fixed(SystemTime);
-    impl Clock for Fixed {
-        fn now(&self) -> SystemTime {
-            self.0
-        }
-    }
-
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
     }
 
     fn open(dir: &Path) -> MetaCache {
-        MetaCache::open(dir.join(FILE_NAME), Arc::new(Fixed(at(1000)))).unwrap()
+        MetaCache::open(
+            dir.join(FILE_NAME),
+            Arc::new(crate::clock::ManualClock::at_secs(1000)),
+        )
+        .unwrap()
     }
 
     fn snap(title: &str) -> Arc<Snapshot> {
@@ -440,7 +425,7 @@ mod tests {
 
     #[test]
     fn every_state_survives_a_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::scratch();
         let cache = open(dir.path());
         let records = [
             ("pro/a.mp4", Some(stamp(1)), MetaState::Ready(snap("A"))),
@@ -476,7 +461,7 @@ mod tests {
 
     #[test]
     fn put_carries_date_added_over_and_seeds_from_the_clock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::scratch();
         let cache = open(dir.path());
         cache.update("pro/a.mp4", |_| Record {
             stamp: Some(stamp(1)),
@@ -497,7 +482,7 @@ mod tests {
 
     #[test]
     fn other_versions_and_garbage_start_empty() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::scratch();
         let p = dir.path().join(FILE_NAME);
         fs::write(&p, br#"{"version":1,"entries":{}}"#).unwrap();
         assert_eq!(open(dir.path()).len(), 0);
@@ -511,7 +496,7 @@ mod tests {
 
     #[test]
     fn flush_only_writes_when_something_changed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::scratch();
         let cache = open(dir.path());
         cache.flush().unwrap();
         assert!(!dir.path().join(FILE_NAME).exists());
@@ -538,7 +523,7 @@ mod tests {
 
     #[test]
     fn update_if_refuses_when_the_check_fails() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::scratch();
         let cache = open(dir.path());
         cache.put("pro/a.mp4", stamp(2), snap("edited"));
         let applied = cache.update_if("pro/a.mp4", |_| false, |_| unreachable!());
@@ -548,7 +533,7 @@ mod tests {
 
     #[test]
     fn subscribers_hear_about_changes_and_removals() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::scratch();
         let cache = open(dir.path());
         let rx = cache.subscribe();
         cache.put("pro/a.mp4", stamp(1), snap("A"));

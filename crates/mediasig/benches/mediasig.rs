@@ -261,12 +261,15 @@ mod scoring {
         });
     }
 
-    /// The top 24 of 100,000 rows.
+    /// Scoring 100,000 rows.
     #[divan::bench]
     fn rank_100k(b: Bencher<'_, '_>) {
         let index = &*INDEX;
         let q = index.query(&ROWS[5]);
         b.counter(ItemsCount::new(ROWS.len()))
-            .bench(|| index.rank::<24>(black_box(&q), |r| r == 5));
+            .bench(|| {
+                let count = index.scores(black_box(&q)).count();
+                black_box(count)
+            });
     }
 }

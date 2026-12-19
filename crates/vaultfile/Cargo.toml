@@ -1,13 +1,8 @@
 [package]
 name = "vaultfile"
 version = "0.1.0"
-description = "Pornvault's on-disk format: checksummed snapshot files and append-only logs of serde values"
 edition.workspace = true
 rust-version = "1.88"
-license.workspace = true
-readme = "README.md"
-include = ["/src", "/tests", "/benches", "/README.md", "/CHANGELOG.md"]
-publish = false
 
 [dependencies]
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }

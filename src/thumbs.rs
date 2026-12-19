@@ -1024,18 +1024,12 @@ pub fn file_name(
         .os_str(src.as_os_str())
         .i64(stamp.mtime_ns)
         .u64(stamp.size);
-    // Only a size other than the default is keyed, so the default keeps the
-    // names thumbnails had before sizes were configurable.
-    let default = Sizes::default();
     let key = match variant {
-        Variant::Still if sizes.still != default.still => {
-            key.str("still-px").u64(sizes.still.into())
-        }
-        Variant::Animated if sizes.preview != default.preview => key
+        Variant::Still => key.str("still-px").u64(sizes.still.into()),
+        Variant::Animated => key
             .str("preview-px")
             .u64(sizes.preview.0.into())
             .u64(sizes.preview.1.into()),
-        Variant::Still | Variant::Animated => key,
     };
     let (key, ext) = match (variant, cover) {
         (Variant::Still, true) => (key.str(COVER_KEY_TAG), "jpg"),
@@ -1902,12 +1896,7 @@ mod tests {
     // ---- end-to-end, against real ffmpeg (skipped when it is not installed)
 
     fn ff(args: &[&str]) {
-        let st = std::process::Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-y"])
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(st.success(), "ffmpeg {args:?} failed");
+        assert!(crate::testutil::ffmpeg(args), "ffmpeg {args:?} failed");
     }
 
     /// 20s clip: red 0-8s, green 8-12s, blue 12-20s. The middle (10s) is green;
@@ -2543,11 +2532,8 @@ mod tests {
 
     /// The first AV1 encoder ffmpeg has, for writing AVIF test images.
     fn av1_encoder() -> Option<&'static str> {
-        let out = std::process::Command::new("ffmpeg")
-            .args(["-hide_banner", "-encoders"])
-            .output()
-            .ok()?;
-        let list = String::from_utf8_lossy(&out.stdout).into_owned();
+        let out = crate::testutil::ffmpeg_output(&["-hide_banner", "-encoders"])?;
+        let list = String::from_utf8_lossy(&out).into_owned();
         ["libaom-av1", "libsvtav1", "librav1e"]
             .into_iter()
             .find(|e| {

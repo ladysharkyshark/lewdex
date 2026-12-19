@@ -22,6 +22,69 @@ pub fn have_ffmpeg() -> bool {
     if !found {
         eprintln!("skipping: ffmpeg/ffprobe not found");
     }
+
+    /// Runs ffmpeg with the shared test flags.
+    pub fn ffmpeg(args: &[&str]) -> bool {
+        if !have_ffmpeg() {
+            return false;
+        }
+        let out = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-y"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ffmpeg {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.status.success()
+    }
+
+    /// Runs ffmpeg and returns stdout for test probes.
+    pub fn ffmpeg_output(args: &[&str]) -> Option<Vec<u8>> {
+        if !have_ffmpeg() {
+            return None;
+        }
+        let mut full = vec!["-nostdin", "-v", "error", "-y"];
+        full.extend_from_slice(args);
+        let out = Command::new("ffmpeg").args(full).output().unwrap();
+        assert!(
+            out.status.success(),
+            "ffmpeg {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(out.stdout)
+    }
+
+    /// Makes a three-second H.264/AAC clip with optional extra ffmpeg arguments.
+    pub fn clip(out: &std::path::Path, extra: &[&str]) -> bool {
+        if !have_ffmpeg() {
+            return false;
+        }
+        let mut args = vec![
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x120:r=25:d=3,noise=alls=40:allf=t",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-metadata",
+            "title=Old",
+        ];
+        args.extend_from_slice(extra);
+        args.push(out.to_str().unwrap());
+        ffmpeg(&args)
+    }
     found
 }
 

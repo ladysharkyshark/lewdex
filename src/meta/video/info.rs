@@ -569,26 +569,16 @@ fn hevc_profile(hvcc: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::testutil::{have_ffmpeg, scratch};
-    use std::process::Command;
-
     fn have_encoder(name: &str) -> bool {
-        Command::new("ffmpeg")
-            .args(["-hide_banner", "-encoders"])
-            .output()
-            .is_ok_and(|o| {
-                String::from_utf8_lossy(&o.stdout)
+        crate::testutil::ffmpeg_output(&["-hide_banner", "-encoders"]).is_some_and(|o| {
+                String::from_utf8_lossy(&o)
                     .lines()
                     .any(|l| l.split_whitespace().nth(1) == Some(name))
             })
     }
 
     fn ff(args: &[&str]) {
-        let st = Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-y"])
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(st.success(), "ffmpeg {args:?} failed");
+        assert!(crate::testutil::ffmpeg(args), "ffmpeg {args:?} failed");
     }
 
     fn info_of(path: &Path) -> FileInfo {

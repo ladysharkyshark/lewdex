@@ -28,7 +28,6 @@ use std::{
 /// Mode of every directory.
 pub const DIR_MODE: u32 = 0o700;
 /// Mode of every file.
-pub const FILE_MODE: u32 = 0o600;
 /// Name of the lock file in the root.
 pub const LOCK_FILE: &str = ".lock";
 /// Prefix of the temporary files [`StateDir::write`] renames into place.
@@ -53,7 +52,7 @@ impl StateDir {
             .truncate(false)
             .write(true)
             .open(dir.join(LOCK_FILE))?;
-        lock.set_permissions(Permissions::from_mode(FILE_MODE))?;
+        lock.set_permissions(Permissions::from_mode(vaultfile::PRIVATE))?;
         lock.try_lock().map_err(|e| match e {
             fs::TryLockError::WouldBlock => io::Error::new(
                 io::ErrorKind::ResourceBusy,
@@ -101,7 +100,7 @@ impl StateDir {
     /// Replaces the file `name` with `bytes`, atomically, mode `0600`
     /// (see [`vaultfile::write_atomic`]). Blocking: it waits for the disk.
     pub fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        vaultfile::write_atomic(self.dir.join(checked(name)?), bytes, FILE_MODE)
+        vaultfile::write_atomic(self.dir.join(checked(name)?), bytes, vaultfile::PRIVATE)
     }
 
     /// Removes the file `name`; a missing file is not an error.
@@ -189,7 +188,7 @@ mod tests {
         let auth = state.subdir("auth").unwrap();
         assert_eq!(mode(&root.join("auth")), DIR_MODE);
         auth.write("users.json", b"[]").unwrap();
-        assert_eq!(mode(&root.join("auth/users.json")), FILE_MODE);
+        assert_eq!(mode(&root.join("auth/users.json")), vaultfile::PRIVATE);
         assert_eq!(
             auth.read("users.json").unwrap().as_deref(),
             Some(&b"[]"[..])

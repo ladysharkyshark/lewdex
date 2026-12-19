@@ -503,16 +503,7 @@ fn photo_edits_keep_the_id() {
 }
 
 fn ffmpeg(args: &[&str]) {
-    let out = Command::new("ffmpeg")
-        .args(["-nostdin", "-v", "error", "-y"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "ffmpeg {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(crate::testutil::ffmpeg(args), "ffmpeg {args:?}");
 }
 
 /// 3 s of noisy H.264 + AAC with a title, so the payload is some hundred KB.

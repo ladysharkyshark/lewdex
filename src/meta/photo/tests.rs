@@ -714,24 +714,6 @@ fn corrupt_files_error_instead_of_panicking() {
     }
 }
 
-#[test]
-fn webp_and_avif_are_declared_but_unimplemented() {
-    use crate::meta::photo::{avif::Avif, webp::Webp};
-    for p in ["x.webp", "x.avif"] {
-        assert!(format_for(Path::new(p)).is_some());
-        assert!(!meta::is_implemented(Path::new(p)));
-    }
-    Webp.schema().check().unwrap();
-    Avif.schema().check().unwrap();
-    assert!(std::panic::catch_unwind(|| Webp.load(Path::new("x.webp"))).is_err());
-    assert!(
-        std::panic::catch_unwind(|| Avif.cover(Path::new("x.avif"), CoverSlot::Still)).is_err()
-    );
-    assert!(matches!(
-        read_snapshot(Path::new("x.webp")),
-        Err(MetaError::Unsupported(_))
-    ));
-}
 
 mod damage {
     use proptest::prelude::*;

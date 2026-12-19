@@ -273,42 +273,10 @@ mod tests {
 
     /// 6 s of noisy video so mdat is a few MB, with or without faststart and tags.
     fn clip(out: &Path, faststart: bool, tags: bool) {
-        let mut c = Command::new("ffmpeg");
-        c.args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=320x180:rate=15,noise=alls=40:allf=t",
-        ])
-        .args([
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=duration=6",
-            "-t",
-            "6",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-b:v",
-            "3M",
-        ])
-        .args(["-c:a", "aac", "-pix_fmt", "yuv420p"])
-        .args([
-            "-movflags",
-            if faststart {
-                "+faststart"
-            } else {
-                "-faststart"
-            },
-        ]);
+        let movflags = if faststart { "+faststart" } else { "-faststart" };
+        let mut extra = vec!["-movflags", movflags];
         if tags {
-            c.args([
+            extra.extend([
                 "-metadata",
                 "title=Old",
                 "-metadata",
@@ -317,7 +285,7 @@ mod tests {
                 "comment=old note",
             ]);
         } else {
-            c.args([
+            extra.extend([
                 "-map_metadata",
                 "-1",
                 "-fflags",
@@ -328,16 +296,20 @@ mod tests {
                 "+bitexact",
             ]);
         }
-        assert!(c.arg(out).status().unwrap().success());
+        assert!(crate::testutil::clip(out, &extra));
     }
 
     fn decodes(p: &Path) -> bool {
-        Command::new("ffmpeg")
-            .args(["-v", "error", "-i"])
-            .arg(p)
-            .args(["-f", "null", "-"])
-            .output()
-            .is_ok_and(|o| o.status.success() && o.stderr.is_empty())
+        crate::testutil::ffmpeg_output(&[
+            "-v",
+            "error",
+            "-i",
+            p.to_str().unwrap(),
+            "-f",
+            "null",
+            "-",
+        ])
+        .is_some()
     }
 
     fn rw(key: &'static str, v: &[&str]) -> RawWrite {
@@ -532,14 +504,16 @@ mod tests {
         let src = d.p("a.mp4");
         clip(&src, true, true);
         let anim = d.p("anim.webp");
-        let made = Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
-            .arg("testsrc=duration=1:size=64x48:rate=5")
-            .args(["-loop", "0"])
-            .arg(&anim)
-            .status()
-            .unwrap();
-        assert!(made.success());
+        let made = crate::testutil::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=1:size=64x48:rate=5",
+            "-loop",
+            "0",
+            anim.to_str().unwrap(),
+        ]);
+        assert!(made);
         let preview = Cover {
             mime: "image/webp".into(),
             bytes: fs::read(&anim).unwrap(),

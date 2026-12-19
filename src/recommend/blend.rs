@@ -13,8 +13,8 @@ use mediasig::Family;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Weights {
     pub metadata: f32,
-    /// The visual, container and audio weights, and mediasig's own group
-    /// weights within each.
+    pub families: [f32; 3],
+    /// Mediasig's own dimension weights within each family.
     pub signatures: mediasig::Weights,
 }
 
@@ -33,10 +33,8 @@ impl Weights {
     pub fn from_families(metadata: f32, visual: f32, audio: f32) -> Self {
         Self {
             metadata,
-            signatures: mediasig::Weights {
-                families: [visual * 0.8, visual * 0.2, audio],
-                ..mediasig::Weights::default()
-            },
+            families: [visual * 0.8, visual * 0.2, audio],
+            signatures: mediasig::Weights::default(),
         }
     }
 
@@ -48,8 +46,7 @@ impl Weights {
     }
 
     pub(super) fn signature(&self, f: Family) -> f32 {
-        self.signatures
-            .families
+        self.families
             .get(f as usize)
             .copied()
             .unwrap_or(0.0)

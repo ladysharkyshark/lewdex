@@ -54,10 +54,8 @@
 //!
 //! Photos have no cover art (`supports_cover` is false).
 
-pub mod avif;
 pub mod jpeg;
 pub mod png;
-pub mod webp;
 
 mod common;
 mod exif;

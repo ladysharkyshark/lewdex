@@ -83,19 +83,6 @@ impl MetaStore {
     pub fn new(cache_dir: &Path, clock: Arc<dyn Clock>) -> std::io::Result<Self> {
         let staged_dir = cache_dir.join("staged");
         fs::create_dir_all(&staged_dir)?;
-        // The per-file snapshot cache this replaces; the first pass rebuilds
-        // everything in it.
-        let old = cache_dir.join("meta");
-        if old.is_dir() {
-            match fs::remove_dir_all(&old) {
-                Ok(()) => {
-                    tracing::info!(path = %old.display(), "removed the old per-file metadata cache")
-                }
-                Err(error) => {
-                    tracing::warn!(path = %old.display(), %error, "cannot remove the old metadata cache")
-                }
-            }
-        }
         Self {
             cache: Arc::new(MetaCache::open(cache_dir.join(cache::FILE_NAME), clock)?),
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -153,9 +140,9 @@ impl MetaStore {
     /// `current` (its stamp right now, if the caller has it). Memory only:
     /// nothing is read, and a file the pass hasn't caught up with is pending.
     pub fn lookup(&self, rel: &str, current: Option<Stamp>) -> Lookup {
-        let unsupported = || !super::is_implemented(Path::new(rel));
+        let unsupported = super::format_for(Path::new(rel)).is_none();
         let Some(r) = self.cache.get(rel) else {
-            return if unsupported() {
+            return if unsupported {
                 Lookup::Unsupported
             } else {
                 Lookup::Pending
@@ -163,7 +150,7 @@ impl MetaStore {
         };
         let current = current.or(r.stamp);
         if r.stamp.is_none() || r.stamp != current {
-            return if unsupported() {
+            return if unsupported {
                 Lookup::Unsupported
             } else {
                 Lookup::Pending
@@ -189,7 +176,7 @@ impl MetaStore {
     ) -> Result<Option<(Cover, String)>, MetaError> {
         let (rel, path) = (rel.to_owned(), path.to_owned());
         blocking(move || {
-            let Some(fmt) = super::format_for(&path).filter(|_| super::is_implemented(&path))
+            let Some(fmt) = super::format_for(&path)
             else {
                 return Err(MetaError::Unsupported(
                     "no metadata support for this file type".into(),
@@ -562,41 +549,19 @@ mod tests {
         }
         fn clip(&self) -> PathBuf {
             let out = self.dir.join("clip.mp4");
-            let st = Command::new("ffmpeg")
-                .args([
-                    "-nostdin",
-                    "-v",
-                    "error",
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc=duration=3:size=160x90:rate=10",
-                ])
-                .args([
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "sine=duration=3",
-                    "-c:v",
-                    "libx264",
-                    "-c:a",
-                    "aac",
-                    "-pix_fmt",
-                    "yuv420p",
-                ])
-                .args([
+            assert!(crate::testutil::clip(
+                &out,
+                &[
+                    "-movflags",
+                    "+faststart",
                     "-metadata",
                     "title=Old Title",
                     "-metadata",
                     "comment=old comment",
                     "-metadata",
                     "artist=Someone",
-                ])
-                .arg(&out)
-                .status()
-                .unwrap();
-            assert!(st.success());
+                ],
+            ));
             out
         }
         /// Working copies left in the media folder or the temp folder.
@@ -619,12 +584,16 @@ mod tests {
     }
 
     fn decodes(p: &Path) -> bool {
-        Command::new("ffmpeg")
-            .args(["-v", "error", "-i"])
-            .arg(p)
-            .args(["-f", "null", "-"])
-            .output()
-            .is_ok_and(|o| o.status.success() && o.stderr.is_empty())
+        crate::testutil::ffmpeg_output(&[
+            "-v",
+            "error",
+            "-i",
+            p.to_str().unwrap(),
+            "-f",
+            "null",
+            "-",
+        ])
+        .is_some()
     }
 
     fn md(title: &str) -> Metadata {

@@ -57,18 +57,6 @@ impl ChangeFeed {
         self.lock().generation
     }
 
-    /// Receives every batch published from now on.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the app's followers hold ids (LibraryIndex::subscribe_with)"
-        )
-    )]
-    pub fn subscribe(&self) -> Subscription {
-        self.add(false)
-    }
-
     /// Like [`ChangeFeed::subscribe`], for consumers that keep [`FileId`]s:
     /// removed ids stay reserved until this subscription acknowledges the
     /// batch that removed them (or is dropped).
@@ -156,7 +144,7 @@ mod tests {
     #[test]
     fn batches_arrive_in_order_with_generations() {
         let feed = ChangeFeed::default();
-        let mut sub = feed.subscribe();
+        let mut sub = feed.subscribe_holding_ids();
         assert_eq!(feed.publish(vec![Change::Added(FileId(1))]), 1);
         assert_eq!(feed.publish(Vec::new()), 1);
         assert_eq!(feed.publish(vec![Change::Removed(FileId(1))]), 2);
@@ -170,7 +158,7 @@ mod tests {
     #[test]
     fn acknowledgement_gates_only_on_id_holders() {
         let feed = ChangeFeed::default();
-        let _plain = feed.subscribe();
+        let _plain = feed.subscribe_holding_ids();
         feed.publish(vec![Change::Added(FileId(0))]);
         assert_eq!(feed.acked(), 1);
         let holder = feed.subscribe_holding_ids();
@@ -188,7 +176,7 @@ mod tests {
     fn late_subscribers_miss_earlier_batches() {
         let feed = ChangeFeed::default();
         feed.publish(vec![Change::Added(FileId(0))]);
-        let mut sub = feed.subscribe();
+        let mut sub = feed.subscribe_holding_ids();
         assert!(sub.try_recv().is_none());
         assert_eq!(feed.generation(), 1);
     }

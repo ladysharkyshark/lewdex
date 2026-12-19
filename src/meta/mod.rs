@@ -153,29 +153,13 @@ pub fn format_for(path: &Path) -> Option<&'static dyn Format> {
         "mkv" => Some(&video::mkv::Mkv),
         "jpg" | "jpeg" => Some(&photo::jpeg::Jpeg),
         "png" => Some(&photo::png::Png),
-        "webp" => Some(&photo::webp::Webp),
-        "avif" => Some(&photo::avif::Avif),
         _ => None,
     }
-}
-
-/// Whether `format_for(path)` can really be used. WebP and AVIF are declared
-/// (so the dispatch table is complete) but not implemented yet; callers check
-/// this instead of letting the `unimplemented!()` stubs panic.
-pub fn is_implemented(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("mp4" | "m4v" | "mkv" | "jpg" | "jpeg" | "png")
-    )
 }
 
 /// Reads and normalises a file. Only the background pass (`worker`) calls this.
 pub fn read_snapshot(path: &Path) -> Result<Snapshot, MetaError> {
     let fmt = format_for(path)
-        .filter(|_| is_implemented(path))
         .ok_or_else(|| MetaError::Unsupported("no metadata support for this file type".into()))?;
     let loaded = fmt.load(path)?;
     snapshot_of(fmt, path, loaded)
@@ -252,7 +236,6 @@ pub fn edit_file(
     stage: &stage::Stager,
 ) -> Result<FileEdit, MetaError> {
     let fmt = format_for(src)
-        .filter(|_| is_implemented(src))
         .ok_or_else(|| MetaError::Unsupported("no metadata support for this file type".into()))?;
     if !covers.is_keep() && !fmt.supports_cover() {
         return Err(MetaError::Invalid("this file type has no cover art".into()));

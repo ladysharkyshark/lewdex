@@ -89,41 +89,6 @@ pub static PNG: Schema = Schema {
     ),
 };
 
-/// WebP carries EXIF and XMP chunks, no text chunks.
-pub static WEBP: Schema = Schema {
-    name: "webp",
-    rules: rules!(
-        &["dc:title", "exif:XPTitle"],
-        &["dc:creator", "exif:Artist", "exif:XPAuthor"],
-        &[
-            "dc:date",
-            "photoshop:DateCreated",
-            "xmp:CreateDate",
-            "exif:DateTimeOriginal"
-        ],
-        &["dc:subject", "exif:XPKeywords"],
-        &["dc:description", "exif:ImageDescription", "exif:XPComment"],
-        &["dc:source"]
-    ),
-};
-
-/// AVIF carries EXIF and XMP items.
-pub static AVIF: Schema = Schema {
-    name: "avif",
-    rules: rules!(
-        &["dc:title", "exif:XPTitle"],
-        &["dc:creator", "exif:Artist", "exif:XPAuthor"],
-        &[
-            "dc:date",
-            "photoshop:DateCreated",
-            "xmp:CreateDate",
-            "exif:DateTimeOriginal"
-        ],
-        &["dc:subject", "exif:XPKeywords"],
-        &["dc:description", "exif:ImageDescription", "exif:XPComment"],
-        &["dc:source"]
-    ),
-};
 
 #[cfg(test)]
 mod tests {
