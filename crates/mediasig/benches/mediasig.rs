@@ -266,10 +266,9 @@ mod scoring {
     fn rank_100k(b: Bencher<'_, '_>) {
         let index = &*INDEX;
         let q = index.query(&ROWS[5]);
-        b.counter(ItemsCount::new(ROWS.len()))
-            .bench(|| {
-                let count = index.scores(black_box(&q)).count();
-                black_box(count)
-            });
+        b.counter(ItemsCount::new(ROWS.len())).bench(|| {
+            let count = index.scores(black_box(&q)).count();
+            black_box(count)
+        });
     }
 }

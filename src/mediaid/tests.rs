@@ -3,7 +3,6 @@ use std::{
     fs,
     io::Cursor,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, Mutex},
 };
 
@@ -28,7 +27,7 @@ use crate::{
         stage::Stager,
         worker::{FileList, MetaChange},
     },
-    testutil::{have_ffmpeg, scratch},
+    testutil::{ffmpeg, have_ffmpeg, scratch},
 };
 
 fn xx(b: &[u8]) -> MediaId {
@@ -502,34 +501,9 @@ fn photo_edits_keep_the_id() {
     }
 }
 
-fn ffmpeg(args: &[&str]) {
-    assert!(crate::testutil::ffmpeg(args), "ffmpeg {args:?}");
-}
-
-/// 3 s of noisy H.264 + AAC with a title, so the payload is some hundred KB.
+/// The shared test clip with a title, so the payload is some hundred KB.
 fn clip(out: &Path, extra: &[&str]) {
-    let mut args = vec![
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=s=160x120:r=25:d=3,noise=alls=40:allf=t",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=d=3",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-c:a",
-        "aac",
-        "-shortest",
-        "-metadata",
-        "title=Old",
-    ];
-    args.extend_from_slice(extra);
-    args.push(out.to_str().unwrap());
-    ffmpeg(&args);
+    crate::testutil::clip(out, &[&["-metadata", "title=Old"], extra].concat());
 }
 
 /// Edits `src` into a chain of copies, each must keep the ID: a small edit

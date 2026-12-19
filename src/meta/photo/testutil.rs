@@ -12,21 +12,11 @@ use image::{
     codecs::{jpeg::JpegEncoder, png::PngEncoder},
 };
 
-/// A scratch directory that is removed on drop.
-pub struct Dir(tempfile::TempDir);
-
-impl Dir {
-    pub fn new() -> Dir {
-        Dir(crate::testutil::scratch())
-    }
-    pub fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let p = self.path(name);
-        std::fs::write(&p, bytes).unwrap();
-        p
-    }
-    pub fn path(&self, name: &str) -> PathBuf {
-        self.0.path().join(name)
-    }
+/// Writes `bytes` to `name` in `dir` (from [`crate::testutil::scratch`]).
+pub fn put(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> PathBuf {
+    let p = dir.path().join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
 }
 
 pub fn pattern(w: u32, h: u32) -> RgbImage {

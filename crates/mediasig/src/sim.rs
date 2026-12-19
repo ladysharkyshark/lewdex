@@ -1,6 +1,5 @@
 //! Comparing signatures: library statistics, queries and scores.
 
-
 use crate::lanes;
 use crate::layout::{AUDIO, CONTAINER, DIMS, GROUP_OF, Group, PRESENCE, SIGNATURE_LEN, VISUAL};
 use crate::{Family, Signature};
@@ -46,7 +45,6 @@ impl Weights {
             }
         })
     }
-
 }
 
 /// The byte span of a family.
@@ -91,7 +89,6 @@ impl Scores {
             Family::Audio => self.audio,
         }
     }
-
 }
 
 /// A set of signatures of one kind (videos, or photos) with the statistics
@@ -317,7 +314,6 @@ impl Index {
             .zip(&self.inv_norms)
             .map(move |(row, inv)| query.score(row, inv))
     }
-
 }
 
 impl FromIterator<Signature> for Index {

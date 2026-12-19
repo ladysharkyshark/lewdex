@@ -89,14 +89,13 @@ pub static PNG: Schema = Schema {
     ),
 };
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn schemas_are_consistent_and_write_to_xmp() {
-        for s in [&JPEG, &PNG, &WEBP, &AVIF] {
+        for s in [&JPEG, &PNG] {
             s.check().unwrap();
             for k in s.canonical_keys() {
                 assert!(

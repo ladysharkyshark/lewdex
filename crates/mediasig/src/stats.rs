@@ -79,7 +79,6 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-
     #[test]
     fn set_matches_singles() {
         let mut set = RunningSet::<2>::new();

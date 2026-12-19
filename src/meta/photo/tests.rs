@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::testutil::*;
 use crate::meta::{
-    self, Format, MetaError, format_for,
+    self, MetaError, format_for,
     model::{CoverEdit, CoverEdits, CoverSlot, Field, Metadata, Snapshot},
     read_snapshot, write_edited,
 };
@@ -63,8 +63,8 @@ fn packet(bytes: &[u8], jpeg: bool) -> String {
 
 #[test]
 fn jpeg_fallbacks_and_provenance() {
-    let d = Dir::new();
-    let p = d.file("a.jpg", &sample_jpeg());
+    let d = crate::testutil::scratch();
+    let p = put(&d, "a.jpg", &sample_jpeg());
     let s = snap(&p);
     let m = &s.metadata;
     assert_eq!(m.title.as_deref(), Some("xp title \u{1F49C}"));
@@ -105,12 +105,12 @@ fn jpeg_fallbacks_and_provenance() {
 
 #[test]
 fn jpeg_comment_is_the_last_description_fallback() {
-    let d = Dir::new();
+    let d = crate::testutil::scratch();
     let j = insert_after_app0(
         &plain_jpeg(16, 16),
         &[jpeg_segment(0xFE, b"only a comment")],
     );
-    let s = snap(&d.file("a.jpg", &j));
+    let s = snap(&put(&d, "a.jpg", &j));
     assert_eq!(s.metadata.description.as_deref(), Some("only a comment"));
     assert_eq!(s.provenance[&Field::Description], "jpeg:Comment");
     assert_eq!(s.info.extra.get("DPI"), None);
@@ -118,8 +118,9 @@ fn jpeg_comment_is_the_last_description_fallback() {
 
 #[test]
 fn png_text_fallbacks_and_provenance() {
-    let d = Dir::new();
-    let p = d.file(
+    let d = crate::testutil::scratch();
+    let p = put(
+        &d,
         "a.png",
         &insert_after_ihdr(
             &plain_png(40, 30),
@@ -167,8 +168,8 @@ fn png_text_fallbacks_and_provenance() {
 
 #[test]
 fn png_comment_and_exif_chunk() {
-    let d = Dir::new();
-    let p = d.file("a.png", &sample_png());
+    let d = crate::testutil::scratch();
+    let p = put(&d, "a.png", &sample_png());
     let s = snap(&p);
     // eXIf outranks png text.
     assert_eq!(s.provenance[&Field::Title], "exif:XPTitle");
@@ -180,7 +181,8 @@ fn png_comment_and_exif_chunk() {
     assert_eq!(s.info.extra["EXIF"], "yes");
     assert_eq!(s.info.extra["ICC profile"], "yes");
 
-    let q = d.file(
+    let q = put(
+        &d,
         "b.png",
         &insert_after_ihdr(
             &plain_png(8, 8),
@@ -195,8 +197,9 @@ fn png_comment_and_exif_chunk() {
 
 #[test]
 fn junk_dates_and_sources_never_block_edits() {
-    let d = Dir::new();
-    let p = d.file(
+    let d = crate::testutil::scratch();
+    let p = put(
+        &d,
         "a.png",
         &insert_after_ihdr(
             &plain_png(8, 8),
@@ -213,9 +216,9 @@ fn junk_dates_and_sources_never_block_edits() {
 // ---------------------------------------------------------------- writing
 
 fn check_write_roundtrip(name: &str, src_bytes: Vec<u8>, jpeg: bool) {
-    let d = Dir::new();
-    let src = d.file(name, &src_bytes);
-    let dst = d.path(&format!("out-{name}"));
+    let d = crate::testutil::scratch();
+    let src = put(&d, name, &src_bytes);
+    let dst = d.path().join(format!("out-{name}"));
     let before = read(&src);
     let want = full();
     write_edited(
@@ -274,9 +277,9 @@ fn png_write_roundtrip() {
 
 #[test]
 fn jpeg_other_segments_survive_byte_identical() {
-    let d = Dir::new();
-    let src = d.file("a.jpg", &sample_jpeg());
-    let dst = d.path("o.jpg");
+    let d = crate::testutil::scratch();
+    let src = put(&d, "a.jpg", &sample_jpeg());
+    let dst = d.path().join("o.jpg");
     edit(&src, &dst, |m| *m = full()).unwrap();
     let (a, a_tail) = jpeg_parts(&read(&src));
     let (b, b_tail) = jpeg_parts(&read(&dst));
@@ -294,9 +297,9 @@ fn jpeg_other_segments_survive_byte_identical() {
 
 #[test]
 fn png_other_chunks_survive_byte_identical() {
-    let d = Dir::new();
-    let src = d.file("a.png", &sample_png());
-    let dst = d.path("o.png");
+    let d = crate::testutil::scratch();
+    let src = put(&d, "a.png", &sample_png());
+    let dst = d.path().join("o.png");
     edit(&src, &dst, |m| *m = full()).unwrap();
     let a = png_chunks(&read(&src));
     let b = png_chunks(&read(&dst));
@@ -316,20 +319,20 @@ fn resaving_does_not_grow_or_duplicate() {
         ("a.jpg", sample_jpeg(), true),
         ("a.png", sample_png(), false),
     ] {
-        let d = Dir::new();
-        let p0 = d.file(name, &bytes);
-        let p1 = d.path(&format!("1-{name}"));
+        let d = crate::testutil::scratch();
+        let p0 = put(&d, name, &bytes);
+        let p1 = d.path().join(format!("1-{name}"));
         edit(&p0, &p1, |m| *m = full()).unwrap();
 
         // Same content again: nothing to write, byte-identical copy.
-        let p2 = d.path(&format!("2-{name}"));
+        let p2 = d.path().join(format!("2-{name}"));
         edit(&p1, &p2, |_| {}).unwrap();
         same(&read(&p1), &read(&p2), "no-op edit is a verbatim copy");
 
         // Change, then change back, repeatedly: stable size, no duplicated items.
         let mut cur = p1.clone();
         for i in 0..4 {
-            let next = d.path(&format!("n{i}-{name}"));
+            let next = d.path().join(format!("n{i}-{name}"));
             edit(&cur, &next, |m| {
                 if i % 2 == 0 {
                     m.tags.push("extra".into());
@@ -377,9 +380,9 @@ fn unicode_and_xml_specials_survive() {
         ("a.jpg", plain_jpeg(16, 16), true),
         ("a.png", plain_png(16, 16), false),
     ] {
-        let d = Dir::new();
-        let src = d.file(name, &bytes);
-        let dst = d.path(&format!("o-{name}"));
+        let d = crate::testutil::scratch();
+        let src = put(&d, name, &bytes);
+        let dst = d.path().join(format!("o-{name}"));
         let want = Metadata {
             title: Some("Zo\u{eb} \u{1F49C} <b>\"q\"</b> & 'a' ]]> \u{4F60}\u{597D}".into()),
             performers: vec![
@@ -415,9 +418,9 @@ fn unicode_and_xml_specials_survive() {
 
 #[test]
 fn control_characters_are_refused() {
-    let d = Dir::new();
-    let src = d.file("a.png", &plain_png(8, 8));
-    let e = edit(&src, &d.path("o.png"), |m| {
+    let d = crate::testutil::scratch();
+    let src = put(&d, "a.png", &plain_png(8, 8));
+    let e = edit(&src, &d.path().join("o.png"), |m| {
         m.title = Some("bad \u{1} title".into())
     })
     .unwrap_err();
@@ -428,12 +431,12 @@ fn control_characters_are_refused() {
 
 #[test]
 fn clearing_fields() {
-    let d = Dir::new();
-    let src = d.file("a.png", &plain_png(8, 8));
-    let one = d.path("1.png");
+    let d = crate::testutil::scratch();
+    let src = put(&d, "a.png", &plain_png(8, 8));
+    let one = d.path().join("1.png");
     edit(&src, &one, |m| *m = full()).unwrap();
 
-    let two = d.path("2.png");
+    let two = d.path().join("2.png");
     edit(&one, &two, |m| {
         m.title = None;
         m.tags.clear();
@@ -457,7 +460,7 @@ fn clearing_fields() {
     }
 
     // Clear everything: still a valid file with an (empty) packet.
-    let three = d.path("3.png");
+    let three = d.path().join("3.png");
     edit(&two, &three, |m| *m = Metadata::default()).unwrap();
     assert_eq!(snap(&three).metadata, Metadata::default());
     assert_eq!(pixels(&src), pixels(&three));
@@ -465,17 +468,17 @@ fn clearing_fields() {
 
 #[test]
 fn clearing_a_field_with_a_read_only_fallback_is_refused_clearly() {
-    let d = Dir::new();
-    let src = d.file("a.jpg", &sample_jpeg());
-    let e = edit(&src, &d.path("o.jpg"), |m| m.title = None).unwrap_err();
+    let d = crate::testutil::scratch();
+    let src = put(&d, "a.jpg", &sample_jpeg());
+    let e = edit(&src, &d.path().join("o.jpg"), |m| m.title = None).unwrap_err();
     match e {
         MetaError::Invalid(m) => assert!(m.contains("exif:XPTitle"), "{m}"),
         e => panic!("{e}"),
     }
-    assert!(!d.path("o.jpg").exists());
+    assert!(!d.path().join("o.jpg").exists());
 
     // Writing a value shadows the fallback (and leaves it in the file).
-    let one = d.path("1.jpg");
+    let one = d.path().join("1.jpg");
     edit(&src, &one, |m| m.title = Some("Mine".into())).unwrap();
     let s = snap(&one);
     assert_eq!(
@@ -489,19 +492,20 @@ fn clearing_a_field_with_a_read_only_fallback_is_refused_clearly() {
     let (b, _) = jpeg_parts(&read(&one));
     assert!(a.iter().all(|s| b.contains(s)));
     // Now it can be cleared again only if the fallback is gone: it is not.
-    assert!(edit(&one, &d.path("2.jpg"), |m| m.title = None).is_err());
+    assert!(edit(&one, &d.path().join("2.jpg"), |m| m.title = None).is_err());
 }
 
 #[test]
 fn clearing_a_junk_fallback_is_allowed() {
-    let d = Dir::new();
-    let src = d.file(
+    let d = crate::testutil::scratch();
+    let src = put(
+        &d,
         "a.png",
         &insert_after_ihdr(&plain_png(8, 8), &[text_chunk("Source", "Digital Camera")]),
     );
-    let one = d.path("1.png");
+    let one = d.path().join("1.png");
     edit(&src, &one, |m| m.source = Some("https://a.example/".into())).unwrap();
-    edit(&one, &d.path("2.png"), |m| m.source = None).unwrap();
+    edit(&one, &d.path().join("2.png"), |m| m.source = None).unwrap();
 }
 
 // ---------------------------------------------------------------- foreign XMP
@@ -525,8 +529,8 @@ fn with_foreign_xmp(jpeg: bool) -> Vec<u8> {
 #[test]
 fn foreign_xmp_properties_survive() {
     for (name, jpeg) in [("a.jpg", true), ("a.png", false)] {
-        let d = Dir::new();
-        let src = d.file(name, &with_foreign_xmp(jpeg));
+        let d = crate::testutil::scratch();
+        let src = put(&d, name, &with_foreign_xmp(jpeg));
         let s = snap(&src);
         // Plain-string dc:title and Seq dc:subject are readable.
         assert_eq!(s.metadata.title.as_deref(), Some("plain old title"));
@@ -539,7 +543,7 @@ fn foreign_xmp_properties_survive() {
         );
         assert_eq!(s.provenance[&Field::Date], "photoshop:DateCreated");
 
-        let dst = d.path(&format!("o-{name}"));
+        let dst = d.path().join(format!("o-{name}"));
         edit(&src, &dst, |m| {
             m.title = Some("New".into());
             m.tags = vec!["a".into(), "b".into()];
@@ -576,7 +580,7 @@ fn foreign_xmp_properties_survive() {
         assert!(x.contains("History") && x.contains("Exposure2012"), "{x}");
 
         // Clearing the date also removes the XMP fallbacks (not the EXIF one).
-        let cleared = d.path(&format!("c-{name}"));
+        let cleared = d.path().join(format!("c-{name}"));
         let e = edit(&dst, &cleared, |m| m.date = None);
         // EXIF DateTimeOriginal is a read-only fallback here, so this must be refused...
         assert!(matches!(e, Err(MetaError::Invalid(_))), "{e:?}");
@@ -586,7 +590,7 @@ fn foreign_xmp_properties_survive() {
 #[test]
 fn clearing_date_removes_xmp_fallbacks() {
     for (name, jpeg) in [("a.jpg", true), ("a.png", false)] {
-        let d = Dir::new();
+        let d = crate::testutil::scratch();
         // Same foreign XMP but no EXIF: build from plain images.
         let base = if jpeg {
             plain_jpeg(16, 16)
@@ -602,10 +606,10 @@ fn clearing_date_removes_xmp_fallbacks() {
             p.extend(FOREIGN.as_bytes());
             insert_after_ihdr(&base, &[png_chunk(b"iTXt", &p)])
         };
-        let src = d.file(name, &bytes);
-        let one = d.path(&format!("1-{name}"));
+        let src = put(&d, name, &bytes);
+        let one = d.path().join(format!("1-{name}"));
         edit(&src, &one, |m| m.date = Some("2024-01-01".into())).unwrap();
-        let two = d.path(&format!("2-{name}"));
+        let two = d.path().join(format!("2-{name}"));
         edit(&one, &two, |m| m.date = None).unwrap();
         assert_eq!(snap(&two).metadata.date, None);
         let x = packet(&read(&two), jpeg);
@@ -619,15 +623,15 @@ fn clearing_date_removes_xmp_fallbacks() {
 
 #[test]
 fn unreadable_xmp_blocks_writes_but_not_reads() {
-    let d = Dir::new();
+    let d = crate::testutil::scratch();
     let mut p = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
     p.extend(b"<?xpacket begin=\"\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF><broken");
     let j = insert_after_app0(&sample_jpeg(), &[jpeg_segment(0xE1, &p)]);
-    let src = d.file("a.jpg", &j);
+    let src = put(&d, "a.jpg", &j);
     let s = snap(&src);
     assert_eq!(s.info.extra["XMP"], "unreadable");
     assert_eq!(s.metadata.description.as_deref(), Some("exif description"));
-    let e = edit(&src, &d.path("o.jpg"), |m| {
+    let e = edit(&src, &d.path().join("o.jpg"), |m| {
         m.source = Some("https://x.example/".into())
     })
     .unwrap_err();
@@ -639,12 +643,12 @@ fn unreadable_xmp_blocks_writes_but_not_reads() {
 
 #[test]
 fn photos_have_no_cover() {
-    let d = Dir::new();
-    let src = d.file("a.png", &plain_png(8, 8));
+    let d = crate::testutil::scratch();
+    let src = put(&d, "a.png", &plain_png(8, 8));
     let f = format_for(&src).unwrap();
     assert!(!f.supports_cover());
     assert!(f.cover(&src, CoverSlot::Still).unwrap().is_none());
-    let dst = d.path("o.png");
+    let dst = d.path().join("o.png");
     let cover = meta::model::Cover {
         mime: "image/png".into(),
         bytes: plain_png(4, 4),
@@ -673,18 +677,18 @@ fn photos_have_no_cover() {
 
 #[test]
 fn metadata_less_images_load_and_save() {
-    let d = Dir::new();
+    let d = crate::testutil::scratch();
     for (name, bytes) in [("a.jpg", plain_jpeg(20, 10)), ("a.png", plain_png(20, 10))] {
-        let src = d.file(name, &bytes);
+        let src = put(&d, name, &bytes);
         let s = snap(&src);
         assert_eq!(s.metadata, Metadata::default());
         assert_eq!((s.info.width, s.info.height), (Some(20), Some(10)));
-        let dst = d.path(&format!("o-{name}"));
+        let dst = d.path().join(format!("o-{name}"));
         edit(&src, &dst, |m| m.title = Some("T".into())).unwrap();
         assert_eq!(snap(&dst).metadata.title.as_deref(), Some("T"));
         assert_eq!(pixels(&src), pixels(&dst));
         // Clearing in a file that has no XMP is a verbatim copy.
-        let nop = d.path(&format!("n-{name}"));
+        let nop = d.path().join(format!("n-{name}"));
         write_edited(
             &src,
             &nop,
@@ -699,7 +703,7 @@ fn metadata_less_images_load_and_save() {
 
 #[test]
 fn corrupt_files_error_instead_of_panicking() {
-    let d = Dir::new();
+    let d = crate::testutil::scratch();
     let j = sample_jpeg();
     let p = sample_png();
     for (name, bytes) in [
@@ -708,12 +712,11 @@ fn corrupt_files_error_instead_of_panicking() {
         ("garbage.png", b"definitely not a png".to_vec()),
         ("trunc.png", p[..p.len() / 2].to_vec()),
     ] {
-        let f = d.file(name, &bytes);
+        let f = put(&d, name, &bytes);
         let r = std::panic::catch_unwind(|| read_snapshot(&f));
         assert!(r.is_ok(), "{name} panicked");
     }
 }
-
 
 mod damage {
     use proptest::prelude::*;
@@ -773,17 +776,17 @@ mod damage {
             jpeg in any::<bool>(),
             hurts in prop::collection::vec(hurt(), 1..6),
         ) {
-            let d = Dir::new();
+            let d = crate::testutil::scratch();
             let (name, src) = if jpeg {
                 ("x.jpg", sample_jpeg())
             } else {
                 ("x.png", sample_png())
             };
-            let f = d.file(name, &apply(src, &hurts));
+            let f = put(&d, name, &apply(src, &hurts));
             // Reading may fail; it must not panic.
             if read_snapshot(&f).is_ok() {
                 // A file that reads must also survive an edit attempt.
-                let _ = edit(&f, &d.path("out"), |m| m.title = Some("t".into()));
+                let _ = edit(&f, &d.path().join("out"), |m| m.title = Some("t".into()));
             }
         }
     }

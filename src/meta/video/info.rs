@@ -570,16 +570,12 @@ mod tests {
     use super::*;
     use crate::testutil::{have_ffmpeg, scratch};
     fn have_encoder(name: &str) -> bool {
-        crate::testutil::ffmpeg_output(&["-hide_banner", "-encoders"]).is_some_and(|o| {
-                String::from_utf8_lossy(&o)
-                    .lines()
-                    .any(|l| l.split_whitespace().nth(1) == Some(name))
-            })
+        crate::testutil::ffmpeg_stdout(&["-encoders"])
+            .lines()
+            .any(|l| l.split_whitespace().nth(1) == Some(name))
     }
 
-    fn ff(args: &[&str]) {
-        assert!(crate::testutil::ffmpeg(args), "ffmpeg {args:?} failed");
-    }
+    use crate::testutil::ffmpeg as ff;
 
     fn info_of(path: &Path) -> FileInfo {
         let tag = mp4ameta::Tag::read_from_path(path).unwrap();

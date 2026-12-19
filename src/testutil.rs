@@ -1,15 +1,21 @@
 //! Helpers shared by the tests of several modules.
 
-use std::process::Command;
+use std::{
+    path::Path,
+    process::{Command, Output},
+};
+
+use crate::thumbs::{FFMPEG, FFPROBE};
 
 /// Set (to anything) to make tests that need ffmpeg fail instead of skipping
 /// when it is missing. CI sets it, so a broken install can't pass silently.
 pub const REQUIRE_FFMPEG: &str = "PORNVAULT_REQUIRE_FFMPEG";
 
-/// Whether `ffmpeg` and `ffprobe` can be run. Without them the end-to-end
-/// tests skip themselves, unless [`REQUIRE_FFMPEG`] is set: then this panics.
+/// Whether ffmpeg and ffprobe (`FFMPEG` / `FFPROBE`, else from `PATH`) can be
+/// run. Without them the end-to-end tests skip themselves, unless
+/// [`REQUIRE_FFMPEG`] is set: then this panics.
 pub fn have_ffmpeg() -> bool {
-    let found = ["ffmpeg", "ffprobe"].iter().all(|tool| {
+    let found = [&*FFMPEG, &*FFPROBE].iter().all(|tool| {
         Command::new(tool)
             .arg("-version")
             .output()
@@ -22,70 +28,94 @@ pub fn have_ffmpeg() -> bool {
     if !found {
         eprintln!("skipping: ffmpeg/ffprobe not found");
     }
-
-    /// Runs ffmpeg with the shared test flags.
-    pub fn ffmpeg(args: &[&str]) -> bool {
-        if !have_ffmpeg() {
-            return false;
-        }
-        let out = Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-y"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "ffmpeg {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        out.status.success()
-    }
-
-    /// Runs ffmpeg and returns stdout for test probes.
-    pub fn ffmpeg_output(args: &[&str]) -> Option<Vec<u8>> {
-        if !have_ffmpeg() {
-            return None;
-        }
-        let mut full = vec!["-nostdin", "-v", "error", "-y"];
-        full.extend_from_slice(args);
-        let out = Command::new("ffmpeg").args(full).output().unwrap();
-        assert!(
-            out.status.success(),
-            "ffmpeg {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Some(out.stdout)
-    }
-
-    /// Makes a three-second H.264/AAC clip with optional extra ffmpeg arguments.
-    pub fn clip(out: &std::path::Path, extra: &[&str]) -> bool {
-        if !have_ffmpeg() {
-            return false;
-        }
-        let mut args = vec![
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=s=160x120:r=25:d=3,noise=alls=40:allf=t",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=d=3",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-c:a",
-            "aac",
-            "-shortest",
-            "-metadata",
-            "title=Old",
-        ];
-        args.extend_from_slice(extra);
-        args.push(out.to_str().unwrap());
-        ffmpeg(&args)
-    }
     found
+}
+
+fn run_ffmpeg(args: &[&str]) -> Output {
+    Command::new(&*FFMPEG)
+        .args(["-nostdin", "-hide_banner", "-v", "error", "-y"])
+        .args(args)
+        .output()
+        .expect("cannot run ffmpeg")
+}
+
+/// Runs ffmpeg quietly and panics unless it succeeds. (Some encoders, such
+/// as x265, log to stderr whatever `-v` says.) Call only after
+/// [`have_ffmpeg`] said yes.
+pub fn ffmpeg(args: &[&str]) {
+    let out = run_ffmpeg(args);
+    assert!(
+        out.status.success(),
+        "ffmpeg {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// What ffmpeg wrote to stdout (`-encoders`, `framemd5`, ...); panics unless
+/// it succeeds without reporting an error.
+pub fn ffmpeg_stdout(args: &[&str]) -> String {
+    let out = run_ffmpeg(args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && err.trim().is_empty(),
+        "ffmpeg {args:?} failed: {err}"
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// What ffprobe writes to stdout; panics if it fails.
+pub fn ffprobe(args: &[&str]) -> String {
+    let out = Command::new(&*FFPROBE)
+        .args(["-hide_banner", "-v", "error"])
+        .args(args)
+        .output()
+        .expect("cannot run ffprobe");
+    assert!(
+        out.status.success(),
+        "ffprobe {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Whether ffmpeg decodes every stream of `p` without an error.
+pub fn decodes_cleanly(p: &Path) -> bool {
+    let out = Command::new(&*FFMPEG)
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(p)
+        .args(["-f", "null", "-"])
+        .output()
+        .expect("cannot run ffmpeg");
+    out.status.success() && out.stderr.is_empty()
+}
+
+/// Makes `out`: 3 s of noisy 160x120 H.264 with an AAC tone, then `extra`
+/// (tags, `-movflags`, ...) before the output name. The format follows the
+/// extension. Call only after [`have_ffmpeg`] said yes.
+pub fn clip(out: &Path, extra: &[&str]) {
+    let out = out.to_str().expect("test paths are UTF-8");
+    let mut args = vec![
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=160x120:r=25:d=3,noise=alls=40:allf=t",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=3",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+    ];
+    args.extend_from_slice(extra);
+    args.push(out);
+    ffmpeg(&args);
 }
 
 /// A fresh scratch directory, removed when the guard drops (also on panic).

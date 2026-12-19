@@ -444,9 +444,9 @@ mod tests {
     use super::*;
     use crate::meta::MetaError;
     use crate::meta::model::{CoverEdit, CoverSlot};
-    use crate::testutil::{have_ffmpeg, scratch};
+    use crate::testutil::{decodes_cleanly, ffmpeg, ffmpeg_stdout, ffprobe, have_ffmpeg, scratch};
     use std::path::PathBuf;
-    use std::process::Command;
+    use tempfile::TempDir;
 
     use crate::meta::{
         model::{Field, Metadata},
@@ -460,59 +460,34 @@ mod tests {
         have_ffmpeg().then_some(())
     }
 
-    struct Dir(tempfile::TempDir);
-
-    impl Dir {
-        fn new() -> Dir {
-            Dir(scratch())
-        }
-        fn p(&self, name: &str) -> PathBuf {
-            self.0.path().join(name)
-        }
-    }
-
-    fn run(cmd: &str, args: &[&str]) -> (bool, String, String) {
-        let o = Command::new(cmd).args(args).output().unwrap();
-        (
-            o.status.success(),
-            String::from_utf8_lossy(&o.stdout).into_owned(),
-            String::from_utf8_lossy(&o.stderr).into_owned(),
-        )
-    }
-
-    fn ffmpeg_ok(args: &[&str]) {
-        let (ok, _, err) = run("ffmpeg", &[&["-y", "-v", "error"], args].concat());
-        assert!(ok && err.trim().is_empty(), "ffmpeg {args:?} failed: {err}");
-    }
-
     /// Synthetic 6 s file: H.264 + AAC, global tags, a track tag, 3 chapters, a
     /// font-ish attachment and a `cover.png` attachment.
-    fn make_source(dir: &Dir, extra: &[&str]) -> PathBuf {
+    fn make_source(dir: &TempDir, extra: &[&str]) -> PathBuf {
         std::fs::write(
-            dir.p("fake.ttf"),
+            dir.path().join("fake.ttf"),
             (0..3000u32)
                 .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
                 .collect::<Vec<u8>>(),
         )
         .unwrap();
-        ffmpeg_ok(&[
+        ffmpeg(&[
             "-f",
             "lavfi",
             "-i",
             "color=c=red:s=16x16",
             "-frames:v",
             "1",
-            dir.p("cover.png").to_str().unwrap(),
+            dir.path().join("cover.png").to_str().unwrap(),
         ]);
         std::fs::write(
-            dir.p("meta.txt"),
+            dir.path().join("meta.txt"),
             ";FFMETADATA1\ntitle=Old Title\nartist=Old Artist\ncomment=old comment\nCUSTOM_THING=hello\n\
              [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=One\n\
              [CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Two\n\
              [CHAPTER]\nTIMEBASE=1/1000\nSTART=4000\nEND=6000\ntitle=Three\n",
         )
         .unwrap();
-        let out = dir.p("src.mkv");
+        let out = dir.path().join("src.mkv");
         let mut args = vec![
             "-f",
             "lavfi",
@@ -523,7 +498,12 @@ mod tests {
             "-i",
             "sine=duration=6",
             "-i",
-            dir.p("meta.txt").to_str().unwrap().to_owned().leak(),
+            dir.path()
+                .join("meta.txt")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
             "-map",
             "0:v",
             "-map",
@@ -545,17 +525,27 @@ mod tests {
             "-metadata:s:a:0",
             "language=eng",
             "-attach",
-            dir.p("fake.ttf").to_str().unwrap().to_owned().leak(),
+            dir.path()
+                .join("fake.ttf")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
             "-metadata:s:t:0",
             "mimetype=font/ttf",
             "-attach",
-            dir.p("cover.png").to_str().unwrap().to_owned().leak(),
+            dir.path()
+                .join("cover.png")
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .leak(),
             "-metadata:s:t:1",
             "mimetype=image/png",
         ];
         args.extend_from_slice(extra);
         args.push(out.to_str().unwrap().to_owned().leak());
-        ffmpeg_ok(&args);
+        ffmpeg(&args);
         out
     }
 
@@ -583,56 +573,31 @@ mod tests {
     }
 
     fn frame_md5(path: &Path, map: &str) -> String {
-        let (ok, out, err) = run(
-            "ffmpeg",
-            &[
-                "-v",
-                "error",
-                "-i",
-                path.to_str().unwrap(),
-                "-map",
-                map,
-                "-f",
-                "framemd5",
-                "-",
-            ],
-        );
-        assert!(ok && err.trim().is_empty(), "framemd5 failed: {err}");
+        let out = ffmpeg_stdout(&[
+            "-i",
+            path.to_str().unwrap(),
+            "-map",
+            map,
+            "-f",
+            "framemd5",
+            "-",
+        ]);
         let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with('#')).collect();
         assert!(lines.len() > 50, "suspiciously few frames");
         lines.join("\n")
     }
 
     fn assert_decodes_and_seeks(path: &Path) {
+        assert!(decodes_cleanly(path), "decode errors in {}", path.display());
         let p = path.to_str().unwrap();
-        let (ok, _, err) = run("ffmpeg", &["-v", "error", "-i", p, "-f", "null", "-"]);
-        assert!(ok && err.trim().is_empty(), "decode errors: {err}");
-        let (ok, _, err) = run(
-            "ffmpeg",
-            &[
-                "-v",
-                "error",
-                "-ss",
-                "4",
-                "-i",
-                p,
-                "-frames:v",
-                "1",
-                "-f",
-                "null",
-                "-",
-            ],
-        );
-        assert!(ok && err.trim().is_empty(), "seek errors: {err}");
+        ffmpeg(&["-ss", "4", "-i", p, "-frames:v", "1", "-f", "null", "-"]);
     }
 
     fn probe(path: &Path, what: &[&str]) -> serde_json::Value {
-        let mut args = vec!["-v", "error", "-of", "json"];
+        let mut args = vec!["-of", "json"];
         args.extend_from_slice(what);
         args.push(path.to_str().unwrap());
-        let (ok, out, err) = run("ffprobe", &args);
-        assert!(ok, "ffprobe failed: {err}");
-        serde_json::from_str(&out).unwrap()
+        serde_json::from_str(&ffprobe(&args)).unwrap()
     }
 
     fn attachment_names(path: &Path) -> Vec<String> {
@@ -753,7 +718,7 @@ mod tests {
     #[test]
     fn reads_the_source_file() {
         let Some(()) = tools() else { return };
-        let d = Dir::new();
+        let d = scratch();
         let src = make_source(&d, &[]);
         let snap = read_snapshot(&src).unwrap();
         assert_eq!(snap.metadata.title.as_deref(), Some("Old Title"));
@@ -799,13 +764,13 @@ mod tests {
     #[test]
     fn full_edit_keeps_everything_else_and_is_idempotent() {
         let Some(()) = tools() else { return };
-        let d = Dir::new();
+        let d = scratch();
         let src = make_source(&d, &[]);
         let before = std::fs::read(&src).unwrap();
         let (v0, a0) = (frame_md5(&src, "0:v:0"), frame_md5(&src, "0:a:0"));
         let chapters0 = probe(&src, &["-show_chapters"]);
 
-        let out = d.p("out.mkv");
+        let out = d.path().join("out.mkv");
         let cover = webp(32, 24);
         write_edited(
             &src,
@@ -871,7 +836,7 @@ mod tests {
         assert_eq!(info.streams.len(), 2);
 
         // (6) a second edit works; a no-op edit changes nothing at all
-        let again = d.p("again.mkv");
+        let again = d.path().join("again.mkv");
         let mut w2 = wanted();
         w2.title = Some("Second Title".into());
         w2.performers = vec!["Cy".into()];
@@ -893,7 +858,7 @@ mod tests {
         check_structure(&again);
         assert_eq!(frame_md5(&again, "0:v:0"), v0);
 
-        let noop = d.p("noop.mkv");
+        let noop = d.path().join("noop.mkv");
         Mkv.save(
             &out,
             &noop,
@@ -912,7 +877,7 @@ mod tests {
         assert!(normalize::plan_writes(&SCHEMA, &cur, &wanted()).is_empty());
 
         // (7) removing the cover removes cover.* only
-        let nocover = d.p("nocover.mkv");
+        let nocover = d.path().join("nocover.mkv");
         write_edited(
             &out,
             &nocover,
@@ -961,12 +926,12 @@ mod tests {
             crate::meta::stage::Stager::new(),
             crate::meta::stage::Stager::copy_only(),
         ] {
-            let d = Dir::new();
+            let d = scratch();
             let src = make_source(&d, &[]);
             let (v0, a0) = (frame_md5(&src, "0:v:0"), frame_md5(&src, "0:a:0"));
 
             // First edit: Tags grow past their footprint, so the file is written whole.
-            let one = d.p("one.mkv");
+            let one = d.path().join("one.mkv");
             write_edited(&src, &one, &wanted(), &CoverEdits::KEEP, &st).unwrap();
             check_structure(&one);
 
@@ -976,7 +941,7 @@ mod tests {
                 "A much longer title than before, to make the Tags element grow a little".into(),
             );
             w.description = Some("d ".repeat(200).trim_end().to_owned());
-            let two = d.p("two.mkv");
+            let two = d.path().join("two.mkv");
             write_edited(&one, &two, &w, &CoverEdits::KEEP, &st).unwrap();
             assert_eq!(
                 std::fs::metadata(&one).unwrap().len(),
@@ -993,7 +958,7 @@ mod tests {
             );
 
             // Third edit shrinks again: still in place.
-            let three = d.p("three.mkv");
+            let three = d.path().join("three.mkv");
             write_edited(&two, &three, &wanted(), &CoverEdits::KEEP, &st).unwrap();
             assert_eq!(
                 std::fs::metadata(&two).unwrap().len(),
@@ -1004,7 +969,7 @@ mod tests {
             check_structure(&three);
 
             // A no-op edit changes nothing at all.
-            let four = d.p("four.mkv");
+            let four = d.path().join("four.mkv");
             write_edited(&three, &four, &wanted(), &CoverEdits::KEEP, &st).unwrap();
             assert_eq!(
                 std::fs::read(&three).unwrap(),
@@ -1016,9 +981,9 @@ mod tests {
     #[test]
     fn swapping_a_cover_is_a_patch_when_it_is_the_only_attachment() {
         let Some(()) = tools() else { return };
-        let d = Dir::new();
-        let src = d.p("plain.mkv");
-        ffmpeg_ok(&[
+        let d = scratch();
+        let src = d.path().join("plain.mkv");
+        ffmpeg(&[
             "-f",
             "lavfi",
             "-i",
@@ -1038,7 +1003,7 @@ mod tests {
             src.to_str().unwrap(),
         ]);
         let st = crate::meta::stage::Stager::new();
-        let one = d.p("one.mkv");
+        let one = d.path().join("one.mkv");
         write_edited(
             &src,
             &one,
@@ -1047,7 +1012,7 @@ mod tests {
             &st,
         )
         .unwrap();
-        let two = d.p("two.mkv");
+        let two = d.path().join("two.mkv");
         let bigger = {
             let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(96, 64, |x, y| {
                 image::Rgb([(x * 5) as u8, (y * 9) as u8, (x ^ y) as u8])
@@ -1079,7 +1044,7 @@ mod tests {
         assert_decodes_and_seeks(&two);
 
         // removing it leaves the layout alone too
-        let three = d.p("three.mkv");
+        let three = d.path().join("three.mkv");
         write_edited(
             &two,
             &three,
@@ -1100,9 +1065,9 @@ mod tests {
     #[test]
     fn clearing_every_field_empties_it_even_with_fallback_keys() {
         let Some(()) = tools() else { return };
-        let d = Dir::new();
+        let d = scratch();
         let src = make_source(&d, &[]);
-        let out = d.p("cleared.mkv");
+        let out = d.path().join("cleared.mkv");
         write_edited(
             &src,
             &out,
@@ -1123,7 +1088,7 @@ mod tests {
     #[test]
     fn works_with_cues_in_front() {
         let Some(()) = tools() else { return };
-        let d = Dir::new();
+        let d = scratch();
         let src = make_source(&d, &["-cues_to_front", "1"]);
         {
             let o = open(&src).unwrap();
@@ -1142,7 +1107,7 @@ mod tests {
             assert!(cues < cl, "ffmpeg did not put the cues first");
         }
         let v0 = frame_md5(&src, "0:v:0");
-        let out = d.p("out.mkv");
+        let out = d.path().join("out.mkv");
         write_edited(
             &src,
             &out,
@@ -1175,8 +1140,8 @@ mod tests {
         n
     }
 
-    fn check_unknown_sized_roundtrip(d: &Dir, src: &Path, ffmpeg_reads_source: bool) {
-        let live = d.p("unknown.mkv");
+    fn check_unknown_sized_roundtrip(d: &TempDir, src: &Path, ffmpeg_reads_source: bool) {
+        let live = d.path().join("unknown.mkv");
         assert!(make_clusters_unknown(src, &live) > 3);
         let lay = open(&live).unwrap().lay;
         assert!(
@@ -1196,7 +1161,7 @@ mod tests {
             );
         }
 
-        let out = d.p("out.mkv");
+        let out = d.path().join("out.mkv");
         write_edited(
             &live,
             &out,
@@ -1220,7 +1185,7 @@ mod tests {
     #[test]
     fn unknown_size_clusters_are_made_explicit_and_cues_follow() {
         let Some(()) = tools() else { return };
-        let d = Dir::new();
+        let d = scratch();
         let src = make_source(&d, &[]);
         check_unknown_sized_roundtrip(&d, &src, false);
     }
@@ -1228,7 +1193,7 @@ mod tests {
     #[test]
     fn live_style_file_with_unknown_segment_and_clusters() {
         let Some(()) = tools() else { return };
-        let d = Dir::new();
+        let d = scratch();
         let src = make_source(&d, &["-live", "1"]);
         let lay = open(&src).unwrap().lay;
         assert_eq!(lay.data_end, lay.file_len);
@@ -1242,10 +1207,10 @@ mod tests {
     #[test]
     fn animated_webp_cover_is_kept_as_is() {
         let Some(()) = tools() else { return };
-        let d = Dir::new();
+        let d = scratch();
         let src = make_source(&d, &[]);
-        let anim = d.p("anim.webp");
-        ffmpeg_ok(&[
+        let anim = d.path().join("anim.webp");
+        ffmpeg(&[
             "-f",
             "lavfi",
             "-i",
@@ -1264,10 +1229,10 @@ mod tests {
             write_edited(from, to, &Metadata::default(), &covers, &st)
         };
         // The source comes with a `cover.png`; start without it.
-        let bare = d.p("bare.mkv");
+        let bare = d.path().join("bare.mkv");
         edit(&src, &bare, CoverEdits::still(CoverEdit::Remove)).unwrap();
         let src = bare;
-        let out = d.p("out.mkv");
+        let out = d.path().join("out.mkv");
 
         // An animated WebP is a preview, not a still.
         assert!(matches!(
@@ -1296,7 +1261,7 @@ mod tests {
 
         // A still next to it; each slot changes on its own.
         let still = webp(32, 24);
-        let both = d.p("both.mkv");
+        let both = d.path().join("both.mkv");
         edit(
             &out,
             &both,
@@ -1319,7 +1284,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(names(&both), ["cover.webp", "preview.webp"]);
-        let still_only = d.p("still.mkv");
+        let still_only = d.path().join("still.mkv");
         edit(&both, &still_only, CoverEdits::preview(CoverEdit::Remove)).unwrap();
         let snap = read_snapshot(&still_only).unwrap();
         assert!(snap.preview.is_none());
@@ -1335,13 +1300,13 @@ mod tests {
             &tp::Options::default(),
         )
         .unwrap();
-        let old = d.p("old.mkv");
+        let old = d.path().join("old.mkv");
         st.execute(&plan, &src, &old).unwrap();
         let snap = read_snapshot(&old).unwrap();
         assert!(snap.cover.is_none());
         assert!(snap.preview.unwrap().animated);
         // Setting a still moves it to `preview.webp`.
-        let moved = d.p("moved.mkv");
+        let moved = d.path().join("moved.mkv");
         edit(
             &old,
             &moved,
@@ -1361,17 +1326,17 @@ mod tests {
     #[test]
     fn refuses_damaged_and_multi_segment_files() {
         let Some(()) = tools() else { return };
-        let d = Dir::new();
+        let d = scratch();
         let src = make_source(&d, &[]);
         let bytes = std::fs::read(&src).unwrap();
 
-        let cut = d.p("cut.mkv");
+        let cut = d.path().join("cut.mkv");
         std::fs::write(&cut, &bytes[..bytes.len() * 2 / 3]).unwrap();
         assert!(Mkv.load(&cut).is_ok(), "a truncated file can still be read");
         let err = Mkv
             .save(
                 &cut,
-                &d.p("o1.mkv"),
+                &d.path().join("o1.mkv"),
                 &[],
                 &CoverEdits::KEEP,
                 &crate::meta::stage::Stager::new(),
@@ -1379,12 +1344,12 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, MetaError::Parse(m) if m.contains("damaged")));
 
-        let two = d.p("two.mkv");
+        let two = d.path().join("two.mkv");
         std::fs::write(&two, [bytes.clone(), bytes].concat()).unwrap();
         let err = Mkv
             .save(
                 &two,
-                &d.p("o2.mkv"),
+                &d.path().join("o2.mkv"),
                 &[],
                 &CoverEdits::KEEP,
                 &crate::meta::stage::Stager::new(),
@@ -1395,7 +1360,7 @@ mod tests {
             "{err}"
         );
 
-        let junk = d.p("junk.mkv");
+        let junk = d.path().join("junk.mkv");
         std::fs::write(&junk, b"not a matroska file at all").unwrap();
         assert!(matches!(Mkv.load(&junk), Err(MetaError::Parse(_))));
     }

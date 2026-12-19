@@ -176,8 +176,7 @@ impl MetaStore {
     ) -> Result<Option<(Cover, String)>, MetaError> {
         let (rel, path) = (rel.to_owned(), path.to_owned());
         blocking(move || {
-            let Some(fmt) = super::format_for(&path)
-            else {
+            let Some(fmt) = super::format_for(&path) else {
                 return Err(MetaError::Unsupported(
                     "no metadata support for this file type".into(),
                 ));
@@ -472,7 +471,6 @@ mod tests {
     use super::*;
     use crate::meta::model::{Cover, CoverEdits, CoverSlot, Field};
     use crate::testutil::{have_ffmpeg, scratch};
-    use std::process::Command;
 
     #[test]
     fn tokens_are_unique_and_valid() {
@@ -549,7 +547,7 @@ mod tests {
         }
         fn clip(&self) -> PathBuf {
             let out = self.dir.join("clip.mp4");
-            assert!(crate::testutil::clip(
+            crate::testutil::clip(
                 &out,
                 &[
                     "-movflags",
@@ -561,7 +559,7 @@ mod tests {
                     "-metadata",
                     "artist=Someone",
                 ],
-            ));
+            );
             out
         }
         /// Working copies left in the media folder or the temp folder.
@@ -581,19 +579,6 @@ mod tests {
 
     fn etag_of(p: &Path) -> String {
         stamp_of(p).unwrap().etag()
-    }
-
-    fn decodes(p: &Path) -> bool {
-        crate::testutil::ffmpeg_output(&[
-            "-v",
-            "error",
-            "-i",
-            p.to_str().unwrap(),
-            "-f",
-            "null",
-            "-",
-        ])
-        .is_some()
     }
 
     fn md(title: &str) -> Metadata {
@@ -631,7 +616,7 @@ mod tests {
         // The snapshot handed back comes from the verifying read of the staged
         // file; it must be exactly what a fresh read of the result says.
         assert_eq!(*snap, crate::meta::read_snapshot(&path).unwrap());
-        assert!(decodes(&path));
+        assert!(crate::testutil::decodes_cleanly(&path));
         // The old comment is still in the file (just shadowed by `desc`).
         let tag = mp4ameta::Tag::read_from_path(&path).unwrap();
         assert_eq!(tag.comment(), Some("old comment"));
@@ -707,7 +692,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(s.cover, Some(info));
-        assert!(decodes(&path));
+        assert!(crate::testutil::decodes_cleanly(&path));
         assert_eq!(*s, crate::meta::read_snapshot(&path).unwrap());
 
         let Edited { snapshot: s, .. } = store
@@ -721,7 +706,7 @@ mod tests {
             .await
             .unwrap();
         assert!(s.cover.is_none());
-        assert!(decodes(&path));
+        assert!(crate::testutil::decodes_cleanly(&path));
         assert_eq!(*s, crate::meta::read_snapshot(&path).unwrap());
     }
 
@@ -817,7 +802,7 @@ mod tests {
             won >= 1,
             "an edit based on the current etag must be able to win"
         );
-        assert!(decodes(&path));
+        assert!(crate::testutil::decodes_cleanly(&path));
         let snap = read(&path);
         assert!(
             snap.metadata
@@ -862,7 +847,7 @@ mod tests {
             }
         }
         assert!(won >= 1);
-        assert!(decodes(&path));
+        assert!(crate::testutil::decodes_cleanly(&path));
         assert!(mp4ameta::Tag::read_from_path(&path).is_ok());
         assert!(sb.leftovers().is_empty());
     }

@@ -721,7 +721,7 @@ async fn app_with_video() -> (TestApp, PathBuf) {
     let app = app(&[("amateur/x/photo.jpg".to_owned(), 10)]);
     let video = app.media.join("pro/S/a.mkv");
     std::fs::create_dir_all(video.parent().unwrap()).unwrap();
-    assert!(crate::testutil::ffmpeg(&[
+    crate::testutil::ffmpeg(&[
         "-f",
         "lavfi",
         "-i",
@@ -729,7 +729,7 @@ async fn app_with_video() -> (TestApp, PathBuf) {
         "-pix_fmt",
         "yuv420p",
         video.to_str().unwrap(),
-    ]));
+    ]);
     app.state.lib.tasks().rescan.trigger().unwrap();
     let cache = Arc::clone(app.state.meta.cache());
     eventually("the video to be read", || {
