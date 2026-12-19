@@ -1,5 +1,6 @@
-use crate::{library::Kind, mediaid::MediaId};
 use std::{collections::HashMap, sync::Arc};
+
+use crate::{library::Kind, mediaid::MediaId};
 
 /// mediasig signatures of one kind, as they stand now.
 #[derive(Debug, Clone)]
@@ -19,6 +20,7 @@ pub trait SignatureSource: Send + Sync {
 /// No signatures at all: metadata-only recommendations.
 #[derive(Debug, Default)]
 pub struct NoSignatures;
+
 impl SignatureSource for NoSignatures {
     fn snapshot(&self, _: Kind) -> Option<Arc<SignatureSet>> {
         None
