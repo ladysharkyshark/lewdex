@@ -254,7 +254,7 @@ struct Shared {
     /// short clips, up to [`ANIM_TIMEOUT`]) queue separately, so a page of
     /// previews never holds up the cheap stills. In each, what someone is
     /// viewing goes before background work.
-    stills: Slots,
+    stills: Arc<Slots>,
     previews: Slots,
     /// How many permits each of them has.
     slots: (usize, usize),
@@ -349,7 +349,7 @@ impl Thumbs {
         Ok(Self {
             shared: Arc::new(Shared {
                 dir,
-                stills: Slots::new(stills),
+                stills: Arc::new(Slots::new(stills)),
                 previews: Slots::new(previews),
                 slots: (stills, previews),
                 embedded,
@@ -469,6 +469,13 @@ impl Thumbs {
     /// How many still and animated preview jobs run at once.
     pub fn slots(&self) -> (usize, usize) {
         self.shared.slots
+    }
+
+    /// The still-thumbnail slots, which other ffmpeg work (the similarity
+    /// features pass) shares at background priority so that whatever is on
+    /// screen always goes first.
+    pub fn still_slots(&self) -> Arc<Slots> {
+        Arc::clone(&self.shared.stills)
     }
 
     /// The generation queue, for the status panel.
@@ -1248,7 +1255,7 @@ async fn run_ffmpeg(args: &[OsString], src: &Path, dst: &Path, timeout: Duration
 
 /// The last non-empty line a tool wrote to stderr: with `-v error`, the
 /// reason it gave up.
-fn last_line(stderr: &[u8]) -> String {
+pub(crate) fn last_line(stderr: &[u8]) -> String {
     String::from_utf8_lossy(stderr)
         .lines()
         .rev()
@@ -1262,8 +1269,8 @@ fn last_line(stderr: &[u8]) -> String {
 
 /// The ffmpeg and ffprobe binaries: `FFMPEG` / `FFPROBE` if set, else looked
 /// up on `PATH`.
-static FFMPEG: LazyLock<OsString> = LazyLock::new(|| tool("FFMPEG", "ffmpeg"));
-static FFPROBE: LazyLock<OsString> = LazyLock::new(|| tool("FFPROBE", "ffprobe"));
+pub(crate) static FFMPEG: LazyLock<OsString> = LazyLock::new(|| tool("FFMPEG", "ffmpeg"));
+pub(crate) static FFPROBE: LazyLock<OsString> = LazyLock::new(|| tool("FFPROBE", "ffprobe"));
 
 fn tool(var: &str, default: &str) -> OsString {
     std::env::var_os(var)

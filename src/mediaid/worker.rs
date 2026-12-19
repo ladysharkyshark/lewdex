@@ -67,6 +67,13 @@ impl Hasher for FsHasher {
     }
 }
 
+/// Told about every file the pass has just found an ID for (hashed, or
+/// carried over from a moved file), and every file [`MediaIds::ensure`]
+/// returns an ID for: what later passes keyed by content ID start from.
+pub trait IdSink: Send + Sync {
+    fn ready(&self, rel: &str, path: &Path, stamp: Stamp, id: MediaId);
+}
+
 enum Msg {
     Change(MetaChange),
     Scan,
@@ -91,6 +98,7 @@ pub struct MediaIds {
     shared: Arc<Shared>,
     store: Arc<IdStore>,
     hasher: Arc<dyn Hasher>,
+    sink: Option<Arc<dyn IdSink>>,
 }
 
 impl std::fmt::Debug for MediaIds {
@@ -104,11 +112,23 @@ impl std::fmt::Debug for MediaIds {
 impl MediaIds {
     /// Starts the hashing thread and queues the startup scan. The thread
     /// writes the store and stops once this is dropped.
+    #[cfg(test)]
     pub fn start(
         store: Arc<IdStore>,
         hasher: Arc<dyn Hasher>,
         files: FileList,
         clock: Arc<dyn Clock>,
+    ) -> io::Result<Self> {
+        Self::start_with_sink(store, hasher, files, clock, None)
+    }
+
+    /// [`Self::start`], handing every new ID to `sink`.
+    pub fn start_with_sink(
+        store: Arc<IdStore>,
+        hasher: Arc<dyn Hasher>,
+        files: FileList,
+        clock: Arc<dyn Clock>,
+        sink: Option<Arc<dyn IdSink>>,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared {
@@ -120,6 +140,7 @@ impl MediaIds {
             hasher: Arc::clone(&hasher),
             files,
             clock,
+            sink: sink.clone(),
             shared: Arc::clone(&shared),
             urgent: VecDeque::new(),
             queued: HashSet::new(),
@@ -141,6 +162,7 @@ impl MediaIds {
             shared,
             store,
             hasher,
+            sink,
         })
     }
     pub fn store(&self) -> &Arc<IdStore> {
@@ -162,6 +184,7 @@ impl MediaIds {
     pub fn ensure(&self, rel: &str, path: &Path) -> io::Result<MediaId> {
         let stamp = self.hasher.stamp(path)?;
         if let Some(id) = self.store.id_of(rel, Some(stamp)) {
+            self.hand_off(rel, path, stamp, id);
             return Ok(id);
         }
         let id = match self.store.adopt(stamp) {
@@ -172,7 +195,14 @@ impl MediaIds {
             return Err(io::Error::other("the file changed while it was hashed"));
         }
         self.store.put(rel, stamp, id);
+        self.hand_off(rel, path, stamp, id);
         Ok(id)
+    }
+
+    fn hand_off(&self, rel: &str, path: &Path, stamp: Stamp, id: MediaId) {
+        if let Some(sink) = &self.sink {
+            sink.ready(rel, path, stamp, id);
+        }
     }
 
     /// Writes the store if anything changed. Blocking.
@@ -243,6 +273,7 @@ struct Run {
     hasher: Arc<dyn Hasher>,
     files: FileList,
     clock: Arc<dyn Clock>,
+    sink: Option<Arc<dyn IdSink>>,
     shared: Arc<Shared>,
     urgent: VecDeque<(String, PathBuf)>,
     /// Paths waiting in `urgent`, so a burst of events hashes once.
@@ -376,6 +407,12 @@ impl Run {
         self.last_flush = Instant::now();
     }
 
+    fn hand_off(&self, rel: &str, path: &Path, stamp: Stamp, id: MediaId) {
+        if let Some(sink) = &self.sink {
+            sink.ready(rel, path, stamp, id);
+        }
+    }
+
     fn refresh(&mut self, rel: &str, path: &Path) {
         let stamp = match self.hasher.stamp(path) {
             Ok(s) => s,
@@ -393,6 +430,7 @@ impl Run {
         if let Some(id) = self.store.adopt(stamp) {
             tracing::debug!(path = rel, "media ID carried over from a moved file");
             self.store.put(rel, stamp, id);
+            self.hand_off(rel, path, stamp, id);
             return;
         }
         let id = match self.hasher.hash(path) {
@@ -407,6 +445,7 @@ impl Run {
         self.shared.bytes.fetch_add(stamp.size, Ordering::Relaxed);
         if self.hasher.stamp(path).is_ok_and(|s| s == stamp) {
             self.store.put(rel, stamp, id);
+            self.hand_off(rel, path, stamp, id);
         } else {
             // Its change event brings it back.
             tracing::debug!(path = rel, "file changed while it was hashed; discarded");

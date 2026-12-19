@@ -246,7 +246,10 @@ mod tests {
     fn a_damaged_exif_date_is_dropped_not_a_panic() {
         // A multi-byte character straddling byte 10 used to panic the slice.
         assert_eq!(clean_date("2021:03:0\u{91}x"), None);
-        assert_eq!(clean_date("2021:03:04\u{e9}").as_deref(), Some("2021-03-04"));
+        assert_eq!(
+            clean_date("2021:03:04\u{e9}").as_deref(),
+            Some("2021-03-04")
+        );
     }
 
     #[test]

@@ -14,6 +14,7 @@ mod search;
 mod sections;
 mod security;
 mod server;
+mod similarity;
 mod slots;
 mod tasks;
 #[cfg_attr(
@@ -66,6 +67,7 @@ use meta::{
     store::{Lookup, MetaStore},
     worker::{FileList, FsReader, MetaChange, MetadataWorker},
 };
+use similarity::{store::FeatureStore, worker::Features};
 use tasks::{
     TaskRegistry,
     library::{RescanTask, ScanTask, WatcherTask},
@@ -87,6 +89,8 @@ struct AppState {
     metadata: Arc<MetadataWorker>,
     /// Content-based media IDs and the pass that computes them.
     media_ids: Arc<MediaIds>,
+    /// mediasig signatures by content ID and the pass that extracts them.
+    features: Arc<Features>,
     /// Likes, dislikes and orgasm logs, per user.
     user_data: Arc<userdata::http::UserData>,
     clock: Arc<dyn Clock>,
@@ -183,19 +187,6 @@ async fn main() -> std::io::Result<()> {
         Arc::clone(&files),
     )?);
     lib.follow_metadata(&metadata)?;
-    let media_ids = Arc::new(MediaIds::start(
-        Arc::new(IdStore::open(&cache_dir)?),
-        Arc::new(FsHasher),
-        files,
-        Arc::clone(&clock),
-    )?);
-    lib.follow_media_ids(&media_ids)?;
-    let user_data = open_user_data(&state_dir, rating_min_votes())?;
-    // A removed account takes its votes and its log with it.
-    auth.on_account_removed({
-        let data = Arc::clone(&user_data);
-        move |id| data.forget(id)
-    });
     let thumbs = Arc::new({
         let (stills, previews) = thumbs::default_jobs();
         Thumbs::with_jobs(
@@ -205,6 +196,28 @@ async fn main() -> std::io::Result<()> {
             env_count("PREVIEW_JOBS", previews),
             thumbs::Sizes::from_env(),
         )?
+    });
+    let id_store = Arc::new(IdStore::open(&cache_dir)?);
+    let features = Arc::new(start_features(
+        &cache_dir,
+        &id_store,
+        Arc::clone(&files),
+        &thumbs,
+        Arc::clone(&clock),
+    )?);
+    let media_ids = Arc::new(MediaIds::start_with_sink(
+        id_store,
+        Arc::new(FsHasher),
+        files,
+        Arc::clone(&clock),
+        Some(Arc::<Features>::clone(&features)),
+    )?);
+    lib.follow_media_ids(&media_ids)?;
+    let user_data = open_user_data(&state_dir, rating_min_votes())?;
+    // A removed account takes its votes and its log with it.
+    auth.on_account_removed({
+        let data = Arc::clone(&user_data);
+        move |id| data.forget(id)
     });
     let recommender = Arc::new(recommend::Recommender::new(
         rec_config,
@@ -220,6 +233,7 @@ async fn main() -> std::io::Result<()> {
         meta,
         metadata,
         media_ids,
+        features,
         user_data,
         clock: Arc::clone(&clock),
         policy: Policy::from_env(),
@@ -432,6 +446,7 @@ fn task_registry(app: &AppState, search: &Arc<search::live::SearchService>) -> T
     registry.register_triggerable(Arc::<RescanTask>::clone(&index.rescan));
     registry.register_triggerable(Arc::<MetadataWorker>::clone(&app.metadata));
     registry.register(Arc::<MediaIds>::clone(&app.media_ids));
+    registry.register_triggerable(Arc::<Features>::clone(&app.features));
     registry.register(Arc::<search::live::SearchService>::clone(search));
     registry
 }
@@ -508,6 +523,40 @@ fn rating_min_votes() -> u32 {
 }
 
 /// A positive count from the environment; unset or unparsable gives `default`.
+/// Opens the feature store and starts the "Similarity features" pass, which
+/// shares the still-thumbnail ffmpeg slots at background priority and holds
+/// at most `SIMFEAT_JOBS` (default 1) of them. Blocking: it may fold the
+/// feature log into its snapshot.
+fn start_features(
+    cache_dir: &FsPath,
+    ids: &Arc<IdStore>,
+    files: FileList,
+    thumbs: &Thumbs,
+    clock: Arc<dyn Clock>,
+) -> std::io::Result<Features> {
+    let live = Arc::clone(ids);
+    let store = FeatureStore::open(
+        cache_dir,
+        Arc::new(move |id| live.contains_id(id)),
+        // An empty ID store (first start, or its own version bump) would
+        // look like a library with nothing in it.
+        ids.len() > 0,
+        clock.now(),
+    )?;
+    Ok(Features::start(similarity::worker::Setup {
+        store: Arc::new(store),
+        ids: Arc::clone(ids),
+        files,
+        extractor: Arc::new(similarity::extract::Ffmpeg::new(
+            cache_dir.join("features-scratch"),
+        )?),
+        slots: thumbs.still_slots(),
+        jobs: env_count("SIMFEAT_JOBS", 1),
+        clock,
+        stat: similarity::worker::stat_file(),
+    }))
+}
+
 fn env_count(var: &str, default: usize) -> usize {
     match std::env::var(var) {
         Ok(v) => v.trim().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| {

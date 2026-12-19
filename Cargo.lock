@@ -2025,6 +2025,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vaultauth",
+ "vaultfile",
  "webp",
  "xmpkit",
  "xxhash-rust",

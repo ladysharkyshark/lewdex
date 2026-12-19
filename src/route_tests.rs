@@ -92,19 +92,31 @@ fn app(files: &[(String, usize)]) -> TestApp {
         .unwrap(),
     );
     lib.follow_metadata(&metadata).unwrap();
+    let thumbs = Arc::new(Thumbs::new(cache.join("thumbs"), false).unwrap());
+    let id_store = Arc::new(IdStore::open(&cache).unwrap());
+    let features = Arc::new(
+        super::start_features(
+            &cache,
+            &id_store,
+            Arc::clone(&files),
+            &thumbs,
+            Arc::clone(&clock),
+        )
+        .unwrap(),
+    );
     let media_ids = Arc::new(
-        MediaIds::start(
-            Arc::new(IdStore::open(&cache).unwrap()),
+        MediaIds::start_with_sink(
+            id_store,
             Arc::new(FsHasher),
             files,
             Arc::clone(&clock),
+            Some(Arc::<crate::similarity::worker::Features>::clone(&features)),
         )
         .unwrap(),
     );
     lib.follow_media_ids(&media_ids).unwrap();
     let state_dir = statedir::StateDir::open(dir.path().join("state")).unwrap();
     let user_data = super::open_user_data(&state_dir, 2).unwrap();
-    let thumbs = Arc::new(Thumbs::new(cache.join("thumbs"), false).unwrap());
     let recommend = Arc::new(crate::recommend::Recommender::new(
         crate::recommend::Config::default(),
         Arc::new(crate::recommend::NoSignatures),
@@ -119,6 +131,7 @@ fn app(files: &[(String, usize)]) -> TestApp {
         meta,
         metadata,
         media_ids,
+        features,
         user_data,
         clock: Arc::clone(&clock),
         policy: Policy { editing: false },
