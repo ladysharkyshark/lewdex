@@ -756,6 +756,37 @@ mod tests {
         if !have_ffmpeg() {
             return;
         }
+        race_with_etag().await;
+    }
+
+    #[tokio::test]
+    async fn edits_without_an_etag_never_corrupt_even_when_they_race() {
+        if !have_ffmpeg() {
+            return;
+        }
+        race_without_etag().await;
+    }
+
+    /// Regression test for #139: a loser of the race got an I/O error ("source
+    /// changed since planning") instead of a conflict in about half the runs,
+    /// so one run of each race above could miss it.
+    #[tokio::test]
+    async fn racing_edits_lose_with_a_conflict_every_time() {
+        if !have_ffmpeg() {
+            return;
+        }
+        for _ in 0..RACE_ROUNDS {
+            race_with_etag().await;
+            race_without_etag().await;
+        }
+    }
+
+    /// Rounds of [`racing_edits_lose_with_a_conflict_every_time`]. Each round
+    /// takes well under a second.
+    const RACE_ROUNDS: usize = 20;
+
+    /// Eight edits of one file from the same etag, with readers alongside.
+    async fn race_with_etag() {
         let sb = Sandbox::new();
         let path = sb.clip();
         let store = Arc::new(sb.store());
@@ -814,11 +845,8 @@ mod tests {
         assert!(sb.leftovers().is_empty());
     }
 
-    #[tokio::test]
-    async fn edits_without_an_etag_never_corrupt_even_when_they_race() {
-        if !have_ffmpeg() {
-            return;
-        }
+    /// Eight edits of one file without an etag.
+    async fn race_without_etag() {
         let sb = Sandbox::new();
         let path = sb.clip();
         let store = Arc::new(sb.store());

@@ -10,6 +10,9 @@ follows [Semantic Versioning](https://semver.org/).
 
 - `mp4`: when growing `moov` pushes media data past 4 GiB, `stco` chunk offset
   tables are rewritten as `co64` instead of the edit being refused.
+- `Plan::write_to` returns `tagpatch::Result`. A source whose length no longer
+  matches the plan is the new `Error::SourceChanged { actual, planned }`
+  instead of an `io::Error` of kind `Other`.
 
 ## [0.1.0]
 
