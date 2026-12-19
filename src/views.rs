@@ -83,21 +83,21 @@ fn viewer() -> Viewer {
     VIEWER.try_with(Clone::clone).unwrap_or_default()
 }
 
-/// The header icon and its popover. `static/status.js` fills the list from
-/// `/api/status/events`; without it the popover says so.
+/// The header icon and its popover (Beer CSS: an icon button, a `dialog`
+/// shown as a popover, a `list` of tasks with `progress` bars).
+/// `static/status.js` fills the list from `/api/status/events` and sets
+/// `aria-busy` on the button while a task runs, which shows the ring around
+/// the icon; without the script the popover says so.
 fn status_panel() -> Html {
     html! {
-        button #status-button .status-button type="button" popovertarget="status-panel"
-            aria-label="Background tasks" title="Background tasks" {
-            svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" {
-                circle.ring cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2" {}
-                path.pulse d="M6 12h2.5l1.5-3.5 3 7 1.5-3.5H18" fill="none" stroke="currentColor"
-                    stroke-width="2" stroke-linecap="round" stroke-linejoin="round" {}
-            }
+        button #status-button .circle.transparent.status-button type="button" popovertarget="status-panel"
+            aria-label="Background tasks" title="Background tasks" aria-busy="false" {
+            (beer::icon("monitor_heart"))
+            progress.circle aria-hidden="true" {}
         }
-        div #status-panel .status-panel popover {
-            h2 { "Background tasks" }
-            ul #status-list { li.status-empty { "Loading…" } }
+        dialog #status-panel .status-panel popover aria-labelledby="status-title" {
+            h2 #status-title .h6 { "Background tasks" }
+            ul #status-list .list.border { li.status-empty { "Loading…" } }
         }
         script type="module" src="/static/status.js" {}
     }
@@ -1432,6 +1432,16 @@ mod tests {
         assert!(html.contains(r#"popovertarget="status-panel""#));
         assert!(html.contains(r#"id="status-panel""#));
         assert!(html.contains(r#"src="/static/status.js""#));
+        // Beer conventions (#91): an icon button and a popover dialog.
+        assert!(
+            html.contains(r#"class="circle transparent status-button""#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"<dialog class="status-panel" id="status-panel" popover"#),
+            "{html}"
+        );
+        assert!(!html.contains("<svg"), "{html}");
     }
 
     #[test]
