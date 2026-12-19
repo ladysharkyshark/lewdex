@@ -39,9 +39,7 @@ impl ContentIds for IdStore {
         IdStore::rels_of(self, id)
     }
     fn generation(&self) -> u64 {
-        // The pass only adds and forgets whole files, so the count moves
-        // with every change that matters here.
-        self.len() as u64
+        IdStore::generation(self)
     }
 }
 

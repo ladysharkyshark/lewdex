@@ -27,10 +27,7 @@ use std::{
     collections::HashMap,
     fmt, io,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
 
@@ -39,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use vaultfile::{Store, log, snapshot};
 
 use crate::{
+    generation::Published,
     library::Kind,
     mediaid::MediaId,
     recommend::source::{SignatureSet, SignatureSource},
@@ -201,8 +199,8 @@ struct Inner {
 
 #[derive(Default)]
 struct Slabs {
-    /// The generation these were built for.
-    built: u64,
+    /// The generation these were built for; `None` before the first read.
+    built: Option<u64>,
     photo: Option<Option<Arc<SignatureSet>>>,
     video: Option<Option<Arc<SignatureSet>>>,
 }
@@ -211,11 +209,8 @@ pub struct FeatureStore {
     dir: PathBuf,
     inner: Mutex<Inner>,
     live: Live,
-    /// Bumped by [`FeatureStore::publish`] when anything changed.
-    generation: AtomicU64,
-    /// Bumped by every change; `publish` compares it with `published`.
-    changes: AtomicU64,
-    published: AtomicU64,
+    /// Readers see it move on [`FeatureStore::publish`].
+    generation: Published,
     slabs: Mutex<Slabs>,
 }
 
@@ -282,9 +277,7 @@ impl FeatureStore {
             dir: cache_dir.to_owned(),
             inner: Mutex::new(Inner { records, log }),
             live,
-            generation: AtomicU64::new(1),
-            changes: AtomicU64::new(0),
-            published: AtomicU64::new(0),
+            generation: Published::default(),
             slabs: Mutex::new(Slabs::default()),
         })
     }
@@ -363,19 +356,14 @@ impl FeatureStore {
         }
         inner.records.apply(entry);
         drop(inner);
-        self.changes.fetch_add(1, Ordering::Release);
+        self.generation.changed();
     }
 
     /// Makes changes since the last call visible to [`SignatureSource`]
     /// readers: bumps the generation if anything changed. Cheap; the sets are
     /// rebuilt lazily by the next reader.
     pub fn publish(&self) -> bool {
-        let changes = self.changes.load(Ordering::Acquire);
-        if self.published.swap(changes, Ordering::AcqRel) == changes {
-            return false;
-        }
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        true
+        self.generation.publish()
     }
 
     fn build(&self, kind: Kind) -> Option<Arc<SignatureSet>> {
@@ -404,7 +392,7 @@ impl FeatureStore {
 
 impl SignatureSource for FeatureStore {
     fn snapshot(&self, kind: Kind) -> Option<Arc<SignatureSet>> {
-        let generation = self.generation.load(Ordering::Acquire);
+        let generation = Some(self.generation.get());
         let mut slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
         if slabs.built != generation {
             *slabs = Slabs {
@@ -423,7 +411,7 @@ impl SignatureSource for FeatureStore {
     }
 
     fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.generation.get()
     }
 }
 
