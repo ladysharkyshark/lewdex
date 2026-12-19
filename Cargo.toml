@@ -80,6 +80,7 @@ mkv-element = "0.4.0"
 statedir = { path = "crates/statedir" }
 vaultauth = { path = "crates/vaultauth" }
 tagpatch = { path = "crates/tagpatch" }
+mediasig = { path = "crates/mediasig" }
 xmpkit = "0.1.6"
 mp4parse = "0.17.0"
 kamadak-exif = "0.6.2"

@@ -1,0 +1,192 @@
+//! Ranking candidates against a query file by their blended score.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+use crate::{
+    index::{FileId, FileRecord},
+    mediaid::{MediaId, store::IdStore},
+    meta::model::Stamp,
+    search::live::doc_of,
+};
+
+use super::{
+    blend::{Scores, Weights},
+    metadata::{FieldWeights, MetaVectors},
+    source::SignatureSet,
+};
+
+/// Content IDs of files, from the media ID pass.
+pub trait ContentIds: Send + Sync {
+    /// The ID of the file at `rel`, if computed for this version of it.
+    fn id_of(&self, rel: &str, stamp: Option<Stamp>) -> Option<MediaId>;
+    /// Every file with this ID.
+    fn rels_of(&self, id: MediaId) -> Vec<String>;
+    /// Changes (at least) whenever an ID is added or removed, so cached
+    /// results that depend on IDs can be dropped.
+    fn generation(&self) -> u64;
+}
+
+impl ContentIds for IdStore {
+    fn id_of(&self, rel: &str, stamp: Option<Stamp>) -> Option<MediaId> {
+        IdStore::id_of(self, rel, stamp)
+    }
+    fn rels_of(&self, id: MediaId) -> Vec<String> {
+        IdStore::rels_of(self, id)
+    }
+    fn generation(&self) -> u64 {
+        // The pass only adds and forgets whole files, so the count moves
+        // with every change that matters here.
+        self.len() as u64
+    }
+}
+
+/// What the recommender keeps per file: where it is and its metadata
+/// vector.
+#[derive(Debug, Default)]
+pub struct Corpus {
+    pub vectors: MetaVectors,
+    files: Vec<Option<(Arc<str>, Option<Stamp>)>>,
+    by_rel: HashMap<Arc<str>, FileId>,
+}
+
+impl Corpus {
+    pub fn new(fields: FieldWeights) -> Self {
+        Self {
+            vectors: MetaVectors::new(fields),
+            ..Self::default()
+        }
+    }
+
+    /// Applies catalogue records (`None`: removed), then refreshes the
+    /// library statistics once.
+    pub fn apply(&mut self, updates: impl IntoIterator<Item = (FileId, Option<FileRecord>)>) {
+        for (id, record) in updates {
+            let slot = id.0 as usize;
+            if self.files.len() <= slot {
+                self.files.resize_with(slot + 1, || None);
+            }
+            if let Some((rel, _)) = self.files[slot].take() {
+                self.by_rel.remove(&rel);
+            }
+            self.vectors.set(id, record.as_ref().map(doc_of).as_ref());
+            if let Some(r) = record {
+                self.by_rel.insert(Arc::clone(&r.rel), id);
+                self.files[slot] = Some((r.rel, r.stamp));
+            }
+        }
+        self.vectors.refresh();
+    }
+
+    pub fn id_of(&self, rel: &str) -> Option<FileId> {
+        self.by_rel.get(rel).copied()
+    }
+
+    pub fn rel(&self, id: FileId) -> Option<&Arc<str>> {
+        Some(&self.files.get(id.0 as usize)?.as_ref()?.0)
+    }
+
+    fn stamp(&self, id: FileId) -> Option<Stamp> {
+        self.files.get(id.0 as usize)?.as_ref()?.1
+    }
+}
+
+/// Picks the files most like a given one.
+pub trait Ranker {
+    /// Up to `k` files most like `file`, best first, with their scores.
+    /// Only files `allow` admits are considered, so what it rejects never
+    /// shows up, not even as a gap. Only files with a score above 0 are
+    /// returned.
+    fn more_like_this(
+        &self,
+        file: FileId,
+        allow: &dyn Fn(&str) -> bool,
+        k: usize,
+    ) -> Vec<(FileId, f32)>;
+}
+
+/// The content-based ranker: metadata cosines blended with mediasig's
+/// family cosines, for files of the same kind.
+pub struct ContentRanker<'a> {
+    pub corpus: &'a Corpus,
+    /// The query's kind's signatures, if the store has any.
+    pub signatures: Option<&'a SignatureSet>,
+    pub ids: &'a dyn ContentIds,
+    pub weights: &'a Weights,
+}
+
+impl ContentRanker<'_> {
+    fn content_id(&self, id: FileId) -> Option<MediaId> {
+        self.ids.id_of(self.corpus.rel(id)?, self.corpus.stamp(id))
+    }
+
+    /// Every candidate's mediasig scores, by row, if the query has a
+    /// signature.
+    fn signature_scores(
+        &self,
+        query: Option<MediaId>,
+    ) -> Option<(&SignatureSet, Vec<mediasig::Scores>)> {
+        let set = self.signatures?;
+        let row = *set.row_of.get(&query?)?;
+        let sig = set.index.signatures().get(row as usize)?;
+        let q = set.index.query(sig);
+        Some((set, set.index.scores(&q).collect()))
+    }
+}
+
+impl Ranker for ContentRanker<'_> {
+    fn more_like_this(
+        &self,
+        file: FileId,
+        allow: &dyn Fn(&str) -> bool,
+        k: usize,
+    ) -> Vec<(FileId, f32)> {
+        let vectors = &self.corpus.vectors;
+        let Some(kind) = vectors.kind(file) else {
+            return Vec::new();
+        };
+        let query_id = self.content_id(file);
+        // Other copies of the same content are not recommendations.
+        let same: HashSet<String> = query_id
+            .map(|id| self.ids.rels_of(id).into_iter().collect())
+            .unwrap_or_default();
+        let meta = vectors.similar(file);
+        let query_meta = vectors.has_vector(file);
+        let sigs = self.signature_scores(query_id);
+
+        let mut out: Vec<(FileId, f32)> = vectors
+            .files_of(kind)
+            .filter(|&c| c != file)
+            .filter_map(|c| {
+                let rel = self.corpus.rel(c)?;
+                if same.contains(&**rel) || !allow(rel) {
+                    return None;
+                }
+                let metadata = (query_meta && vectors.has_vector(c))
+                    .then(|| meta.get(&c).copied().unwrap_or(0.0));
+                let signatures = sigs
+                    .as_ref()
+                    .and_then(|(set, scores)| {
+                        let row = *set.row_of.get(&self.content_id(c)?)?;
+                        scores.get(row as usize).copied()
+                    })
+                    .unwrap_or_default();
+                let score = Scores {
+                    metadata,
+                    signatures,
+                }
+                .blend(self.weights)?;
+                (score > 0.0).then_some((c, score))
+            })
+            .collect();
+        // Best first; ties by path so the order never flickers.
+        out.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| self.corpus.rel(a.0).cmp(&self.corpus.rel(b.0)))
+        });
+        out.truncate(k);
+        out
+    }
+}

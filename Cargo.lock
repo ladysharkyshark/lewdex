@@ -1983,6 +1983,7 @@ dependencies = [
  "kamadak-exif",
  "levenshtein_automata",
  "maud",
+ "mediasig",
  "mkv-element",
  "mp4ameta",
  "mp4parse",
