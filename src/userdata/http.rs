@@ -497,11 +497,11 @@ async fn log_page(
                                 "Not available"
                             }
                             " "
-                            button.btn.secondary.small type="button" data-delete-id=(e.id) data-delete-at=(super::to_ns(e.at)) { "Delete" }
+                            button.btn.subtle.small type="button" data-delete-id=(e.id) data-delete-at=(super::to_ns(e.at)) { "Delete" }
                         }
                     }
                 }
-                p { button.btn.secondary type="button" data-clear-log { "Delete the whole log" } }
+                p { button.btn.subtle type="button" data-clear-log { "Delete the whole log" } }
             }
         },
     ))

@@ -7,7 +7,7 @@ expression: "frag.replace(\"><\", \">\\n<\")"
 <noscript>
 <img src="/thumb/pro/Night%20Owl/John.Doe.City.Lights.webm" loading="lazy" alt="">
 </noscript>
-<span class="badge">VIDEO</span>
+<span class="kind-badge">VIDEO</span>
 </div>
 <div class="meta">
 <div class="title" title="John.Doe.City.Lights.webm">John.<mark>Doe</mark>.<mark>City</mark>.Lights.webm</div>

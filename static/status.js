@@ -75,7 +75,7 @@ function row(task) {
   const head = el("div", "status-head");
   head.append(r.name);
   if (task.triggerable) {
-    r.run = el("button", "btn small secondary", "Run");
+    r.run = el("button", "btn small subtle", "Run");
     r.run.type = "button";
     r.run.addEventListener("click", () => trigger(task.id, r));
     head.append(r.run);

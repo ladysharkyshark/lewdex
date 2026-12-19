@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod beer;
 mod cachekey;
 mod clock;
 mod icons;
@@ -393,6 +394,7 @@ fn router(
         .merge(search::http::router(search))
         .merge(auth.routes())
         .merge(section_admin)
+        .merge(beer::router())
         // Every route, the login pages included, is behind the guard; the
         // guard reads the identity, so the auth layers wrap it.
         .layer(middleware::from_fn_with_state(guard, meta::auth::guard))

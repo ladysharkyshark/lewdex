@@ -101,6 +101,19 @@ async fn strangers_see_the_login_page_and_its_stylesheet_and_nothing_else() {
     assert!(!html.contains("status-button"));
     assert!(!html.contains("Search"));
     assert_eq!(get(&app, "/static/style.css").await.0, StatusCode::OK);
+    // The login page is styled by Beer CSS too, and its icon font loads.
+    assert!(html.contains(crate::beer::CSS_URL), "{html}");
+    let (status, _, ctype) = get(&app, crate::beer::CSS_URL).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ctype.as_deref(), Some("text/css; charset=utf-8"));
+    let font = crate::beer::CSS_URL.replace("beer.min.css", "material-symbols-outlined.woff2");
+    let req = Request::get(&font)
+        .header(header::HOST, "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let resp = call(&app, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()[header::CONTENT_TYPE], "font/woff2");
 }
 
 #[tokio::test]

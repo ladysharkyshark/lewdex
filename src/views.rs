@@ -4,6 +4,7 @@
 use maud::{DOCTYPE, Html, html};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
+use crate::beer;
 use crate::icons::{self, icon};
 use crate::index::{self, Direction, FolderPlacement, Order, Page, SortBy};
 use crate::library::{AMATEUR, CardThumb, FileEntry, Kind, PRO, Stats};
@@ -103,82 +104,91 @@ fn status_panel() -> Html {
     }
 }
 
-/// The menu bar: brand and section icons on the left, the search box in
-/// the middle, the task icon and the account menu on the right. On narrow
-/// screens the search box folds into an icon (`static/header.js` opens it
-/// over the bar).
+/// The menu bar (Beer CSS: a fixed `header` around a `nav`): brand and
+/// section icons on the left, the search field in the middle, the task icon
+/// and the account menu on the right. On narrow screens the search field
+/// folds into an icon (`static/header.js` opens it over the bar).
 fn top_bar(who: &Viewer, query: Option<&str>) -> Html {
     let browses = who.user || who.guest;
-    // On the search page the box holds the query (and is the page's own
+    // On the search page the field holds the query (and is the page's own
     // search box), so phones show it open.
     html! {
-        header.top.searching[query.is_some()] #top {
-            div.top-start {
-                a.brand href="/" { "PornVault" }
-                @if browses {
-                    nav.sections aria-label="Sections" {
+        header.fixed.surface-container.searching[query.is_some()] #top {
+            nav.topbar {
+                div.top-start {
+                    a.brand href="/" { "PornVault" }
+                    @if browses {
                         @if who.sees(PRO) {
-                            a.iconbtn href="/pro" title="Pro" aria-label="Pro" { (icon(icons::CLAPPERBOARD, 22)) }
+                            a.button.circle.transparent href="/pro" title="Pro" aria-label="Pro" { (beer::icon("movie")) }
                         }
                         @if who.sees(AMATEUR) {
-                            a.iconbtn href="/amateur" title="Amateur" aria-label="Amateur" { (icon(icons::CAMERA, 22)) }
+                            a.button.circle.transparent href="/amateur" title="Amateur" aria-label="Amateur" { (beer::icon("photo_camera")) }
                         }
                     }
                 }
-            }
-            @if browses {
-                form.headsearch #headsearch action="/search" method="get" role="search" {
-                    button.iconbtn.search-close type="button" title="Close search" aria-label="Close search" data-search-close {
-                        (icon(icons::ARROW_LEFT, 22))
-                    }
-                    input type="search" name="q" maxlength="256" placeholder="Search" aria-label="Search"
-                        value=[query] autocomplete="off" autofocus[query == Some("")];
-                    button.search-go type="submit" title="Search" aria-label="Search" { (icon(icons::SEARCH, 20)) }
-                }
-            }
-            div.top-end {
                 @if browses {
-                    button.iconbtn.search-open type="button" title="Search" aria-label="Search"
-                        aria-controls="headsearch" aria-expanded="false" data-search-open {
-                        (icon(icons::SEARCH, 22))
+                    form.headsearch #headsearch action="/search" method="get" role="search" {
+                        button.circle.transparent.search-close type="button" title="Close search" aria-label="Close search" data-search-close {
+                            (beer::icon("arrow_back"))
+                        }
+                        div.field.round.fill.small.prefix.max {
+                            (beer::icon("search"))
+                            input type="search" name="q" maxlength="256" placeholder="Search" aria-label="Search"
+                                value=[query] autocomplete="off" autofocus[query == Some("")];
+                        }
+                        button.sr-only type="submit" { "Search" }
                     }
                 }
-                @if who.admin { (status_panel()) }
-                @if who.user { (account_menu(who)) }
+                div.top-end {
+                    @if browses {
+                        button.circle.transparent.search-open type="button" title="Search" aria-label="Search"
+                            aria-controls="headsearch" aria-expanded="false" data-search-open {
+                            (beer::icon("search"))
+                        }
+                    }
+                    @if who.admin { (status_panel()) }
+                    @if who.user { (account_menu(who)) }
+                }
             }
         }
     }
 }
 
 /// Everything about the account, behind one icon: the user's own lists,
-/// the admin pages and logging out.
+/// the admin pages and logging out. A Beer `menu`, opened as a popover so
+/// it works on a tap in every browser (Safari doesn't focus a tapped
+/// button, which Beer's `:focus-within` menus rely on) and closes on Escape
+/// or a click outside.
 fn account_menu(who: &Viewer) -> Html {
     let name = who.name.as_deref().unwrap_or("Account");
     html! {
-        button.iconbtn.account-button type="button" popovertarget="account-menu"
+        button.circle.transparent.account-button type="button" popovertarget="account-menu"
             aria-label="Account menu" title=(name) {
-            (icon(icons::CIRCLE_USER_ROUND, 26))
+            (beer::icon("account_circle"))
         }
-        div #account-menu .menu popover {
-            div.menu-head {
-                (icon(icons::CIRCLE_USER_ROUND, 32))
+        menu #account-menu .account-menu.no-wrap popover {
+            li.menu-head {
+                i.extra aria-hidden="true" { "account_circle" }
                 div {
-                    div.menu-name { (name) }
-                    div.menu-role { @if who.admin { "Admin" } @else { "User" } }
+                    div.bold { (name) }
+                    div.small-text { @if who.admin { "Admin" } @else { "User" } }
                 }
             }
-            a.menu-item href="/liked" { (icon(icons::THUMBS_UP, 20)) "Liked videos" }
-            a.menu-item href="/me/log" { (icon(icons::HISTORY, 20)) "My log" }
-            a.menu-item href="/account" { (icon(icons::CIRCLE_USER_ROUND, 20)) "Account" }
+            li.divider-item { hr; }
+            li { a href="/liked" { (beer::icon("thumb_up")) span { "Liked videos" } } }
+            li { a href="/me/log" { (beer::icon("history")) span { "My log" } } }
+            li { a href="/account" { (beer::icon("manage_accounts")) span { "Account" } } }
             @if who.admin {
-                hr;
-                a.menu-item href="/admin/sections" { (icon(icons::LAYOUT_LIST, 20)) "Sections" }
-                a.menu-item href="/admin/users" { (icon(icons::USERS, 20)) "Accounts" }
-                a.menu-item href="/admin/passes" { (icon(icons::TICKET, 20)) "Guest passes" }
+                li.divider-item { hr; }
+                li { a href="/admin/sections" { (beer::icon("view_list")) span { "Sections" } } }
+                li { a href="/admin/users" { (beer::icon("group")) span { "Accounts" } } }
+                li { a href="/admin/passes" { (beer::icon("confirmation_number")) span { "Guest passes" } } }
             }
-            hr;
-            form.logout method="post" action="/logout" {
-                button.menu-item type="submit" { (icon(icons::LOG_OUT, 20)) "Log out" }
+            li.divider-item { hr; }
+            li {
+                form.logout method="post" action="/logout" {
+                    button.transparent type="submit" { (beer::icon("logout")) span { "Log out" } }
+                }
             }
         }
     }
@@ -209,6 +219,7 @@ fn page_full(title: &str, head: Html, body: Html, query: Option<&str>) -> Html {
                 // Standard adult-content label so parental-control software can filter the site.
                 meta name="rating" content="RTA-5042-1996-1400-1577-RTA";
                 title { (title) " · PornVault" }
+                link rel="stylesheet" href=(beer::CSS_URL);
                 link rel="stylesheet" href="/static/style.css";
                 script type="module" src="/static/preview.js" {}
                 @if who.user || who.guest { script type="module" src="/static/header.js" {} }
@@ -337,11 +348,11 @@ pub fn card_marked(
                 // the animated preview over it on hover, once it is in.
                 Some(rel) if video => div.thumb data-preview=(url("/preview", rel)) data-thumb=(url("/thumb", rel)) {
                     noscript { img src=(url("/thumb", rel)) loading="lazy" alt=""; }
-                    span.badge { "VIDEO" }
+                    span.kind-badge { "VIDEO" }
                 },
                 // A failed thumbnail just leaves the striped placeholder showing.
                 Some(rel) => div.thumb { img src=(url("/thumb", rel)) loading="lazy" alt=""; },
-                None => div.thumb { @if video { span.badge { "VIDEO" } } },
+                None => div.thumb { @if video { span.kind-badge { "VIDEO" } } },
             }
             div.meta {
                 div.title title=(title_attr) { (title) }
@@ -1147,7 +1158,7 @@ fn editor_panel(i: &Item<'_>, s: &Snapshot) -> Html {
                 }
                 div.editor-actions {
                     button.btn type="submit" id="save-btn" disabled { "Save" }
-                    button.btn.secondary type="button" id="revert-btn" disabled { "Revert" }
+                    button.btn.subtle type="button" id="revert-btn" disabled { "Revert" }
                     span.hint id="save-status" { "No changes" }
                 }
             }
@@ -1206,13 +1217,13 @@ fn cover_slot(i: &Item<'_>, slot: CoverSlot, info: Option<&CoverInfo>) -> Html {
                 span.hint id=(id("progress-text")) {}
             }
             div.cover-actions {
-                button.btn.secondary.small type="button" id=(id("choose")) { (choose) }
-                button.btn.secondary.small type="button" id=(id("gen")) data-generate=(generate) { (generate_label) }
+                button.btn.subtle.small type="button" id=(id("choose")) { (choose) }
+                button.btn.subtle.small type="button" id=(id("gen")) data-generate=(generate) { (generate_label) }
                 @if slot == CoverSlot::Still && i.sidecar {
-                    button.btn.secondary.small type="button" id=(id("sidecar")) data-generate="sidecar" { "Use sidecar image" }
+                    button.btn.subtle.small type="button" id=(id("sidecar")) data-generate="sidecar" { "Use sidecar image" }
                 }
-                button.btn.secondary.small type="button" id=(id("remove")) disabled[!has] { "Remove" }
-                button.btn.secondary.small type="button" id=(id("undo")) hidden { "Undo" }
+                button.btn.subtle.small type="button" id=(id("remove")) disabled[!has] { "Remove" }
+                button.btn.subtle.small type="button" id=(id("undo")) hidden { "Undo" }
                 input type="file" id=(id("file")) accept=(if slot == CoverSlot::Preview { "image/webp" } else { "image/*" }) hidden aria-label=(format!("{title} file"));
             }
             p.field-error id=(format!("e-{p}")) data-error-for=(p) role="alert" hidden {}
@@ -1340,7 +1351,10 @@ mod tests {
         let out = VIEWER.sync_scope(user.clone(), || {
             search_page("t", html! {}, html! {}, "a \"b\"").into_string()
         });
-        assert!(out.contains(r#"class="top searching""#), "{out}");
+        assert!(
+            out.contains(r#"<header class="fixed surface-container searching" id="top">"#),
+            "{out}"
+        );
         assert!(out.contains(r#"value="a &quot;b&quot;""#), "{out}");
         assert!(!out.contains("autofocus"));
         let empty = VIEWER.sync_scope(user.clone(), || {
@@ -1350,7 +1364,7 @@ mod tests {
         // Elsewhere the box starts empty and folded on phones.
         let other = VIEWER.sync_scope(user, || page("t", html! {}).into_string());
         assert!(
-            other.contains(r#"<header class="top" id="top">"#),
+            other.contains(r#"<header class="fixed surface-container" id="top">"#),
             "{other}"
         );
         assert!(!other.contains("autofocus"));
@@ -1358,7 +1372,8 @@ mod tests {
 
     /// #74: between the phone breakpoint and full desktop width the search
     /// box covered the menu bar icons, because the side tracks of `.top`
-    /// could shrink to nothing while the box kept its 40rem. The sides must
+    /// could shrink to nothing while the box kept its 40rem. (Since #85 the
+    /// grid is on `.topbar`, the `nav` inside the Beer `header`.) The sides must
     /// keep a `max-content` minimum so only the box gives way. (Checked in
     /// Chromium at every width from 721 to 1400 px when this was fixed; CI
     /// has no browser, so this pins the rule itself.)
@@ -1366,15 +1381,15 @@ mod tests {
     fn menu_bar_sides_never_shrink_under_the_search_box() {
         let css = include_str!("../static/style.css");
         let block = css
-            .split("\n.top {")
+            .split("\n.topbar {")
             .nth(1)
             .and_then(|rest| rest.split('}').next())
-            .expect("a .top rule");
+            .expect("a .topbar rule");
         let value = block
             .split("grid-template-columns:")
             .nth(1)
             .and_then(|rest| rest.split(';').next())
-            .expect(".top sets grid-template-columns")
+            .expect(".topbar sets grid-template-columns")
             .trim();
         // Split into tracks on spaces outside parentheses.
         let (mut tracks, mut depth, mut cur) = (Vec::new(), 0, String::new());

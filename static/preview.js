@@ -49,7 +49,7 @@ class Preview {
 
   /** Adds `el` above the placeholder but under the VIDEO badge. */
   mount(el) {
-    this.thumb.insertBefore(el, this.thumb.querySelector(".badge"));
+    this.thumb.insertBefore(el, this.thumb.querySelector(".kind-badge"));
   }
 
   async load() {
