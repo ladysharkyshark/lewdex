@@ -192,26 +192,11 @@ mod visual_stage {
             .collect()
     }
 
+    /// Y plane, histogram, layout and tone sums in one pass.
     #[divan::bench]
-    fn luma_plane(b: Bencher<'_, '_>) {
-        let mut out = [0u8; 2560];
-        b.bench_local(|| {
-            for (y, p) in out.iter_mut().zip(black_box(frame()).chunks_exact(3)) {
-                *y = internals::ycbcr(p[0], p[1], p[2]).0;
-            }
-        });
-    }
-
-    #[divan::bench]
-    fn histogram(b: Bencher<'_, '_>) {
-        let mut h = [0.0; 52];
-        b.bench_local(|| internals::histogram(black_box(frame()), &mut h));
-    }
-
-    #[divan::bench]
-    fn layout(b: Bencher<'_, '_>) {
-        let mut l = [0.0; 48];
-        b.bench_local(|| internals::layout(black_box(frame()), &mut l));
+    fn pixel_pass(b: Bencher<'_, '_>) {
+        let mut l = [0u8; 2560];
+        b.bench_local(|| internals::scan(black_box(frame()), &mut l));
     }
 
     #[divan::bench]
@@ -219,12 +204,6 @@ mod visual_stage {
         let l = luma();
         let mut e = [0.0; 9];
         b.bench_local(|| internals::edges(black_box(&l), &mut e));
-    }
-
-    #[divan::bench]
-    fn tone(b: Bencher<'_, '_>) {
-        let l = luma();
-        b.bench(|| internals::tone(black_box(frame()), &l));
     }
 }
 

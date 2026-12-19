@@ -116,13 +116,12 @@ use layout::{AUDIO, CONTAINER, PRESENCE, VISUAL};
 #[doc(hidden)]
 pub mod internals {
     pub use crate::audio::{Onsets, Spectrum, hann};
-    pub use crate::colour::{histogram, hsv_bin, layout, ycbcr};
+    pub use crate::colour::{Scan, hsv_bin, scan, ycbcr};
     pub use crate::edges::{edges, orientation_bin, sobel};
     pub use crate::mel::{MelBank, hz, mel};
     pub use crate::quant::{Range, Shape, dequantise, quantise};
     pub use crate::spectral::{centroid, flatness, level_dbfs, rolloff, zero_crossing_rate};
     pub use crate::stats::{Running, RunningSet};
-    pub use crate::visual::tone;
 }
 
 /// A part of a signature that can be present or missing on its own.

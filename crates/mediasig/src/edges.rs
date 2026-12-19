@@ -11,10 +11,6 @@ pub(crate) const EDGE_LEN: usize = ORIENTATIONS + 1;
 /// possible Sobel magnitude, 4·255·√2.
 pub(crate) const DENSITY_THRESHOLD: f32 = 0.1 * 4.0 * 255.0 * std::f32::consts::SQRT_2;
 
-/// The last row and column, which have no full neighbourhood.
-const LAST_ROW: usize = FRAME_HEIGHT - 1;
-const LAST_COL: usize = FRAME_WIDTH - 1;
-
 /// tan(11.25°), tan(33.75°), tan(56.25°) and tan(78.75°) times 10,000.
 const TAN_EDGES: [i32; 4] = [1989, 6682, 14966, 50273];
 
@@ -75,40 +71,60 @@ pub fn magnitude(gx: i32, gy: i32) -> f32 {
     ((gx * gx + gy * gy) as f32).sqrt()
 }
 
+/// Interior pixels per row.
+const SPAN: usize = FRAME_WIDTH - 2;
+
 /// The magnitude-weighted orientation histogram (summing to 1, or all 0 for
 /// a flat frame) followed by the fraction of interior pixels whose magnitude
-/// is above [`DENSITY_THRESHOLD`].
+/// is above [`DENSITY_THRESHOLD`]. `luma` must be one 64×40 plane; anything
+/// else gives all zeros.
+///
+/// Works a row at a time: the gradients of a row are computed from three
+/// neighbouring rows into small arrays, then their magnitudes in a separate
+/// loop that the compiler vectorises, and only then binned.
 pub fn edges(luma: &[u8], out: &mut [f32; EDGE_LEN]) {
+    *out = [0.0; EDGE_LEN];
+    if luma.len() != FRAME_WIDTH * FRAME_HEIGHT {
+        return;
+    }
     let mut bins = [0.0f32; ORIENTATIONS];
     let mut strong = 0u32;
-    let mut interior = 0u32;
-    for y in 1..LAST_ROW {
-        for x in 1..LAST_COL {
-            let Some((gx, gy)) = sobel(luma, x, y) else {
-                continue;
-            };
-            interior = interior.saturating_add(1);
-            let m = magnitude(gx, gy);
-            if m > DENSITY_THRESHOLD {
-                strong = strong.saturating_add(1);
+    let (mut gx, mut gy, mut mag) = ([0i32; SPAN], [0i32; SPAN], [0.0f32; SPAN]);
+    let rows = luma.chunks_exact(FRAME_WIDTH);
+    for ((up, mid), down) in rows.clone().zip(rows.clone().skip(1)).zip(rows.skip(2)) {
+        let triples = up.windows(3).zip(mid.windows(3)).zip(down.windows(3));
+        for (((gx, gy), ((u, m), d)), _) in
+            gx.iter_mut().zip(gy.iter_mut()).zip(triples).zip(0..SPAN)
+        {
+            if let (&[a, b, c], &[dd, _, f], &[g, h, i]) = (u, m, d) {
+                let [a, b, c, dd, f, g, h, i] = [a, b, c, dd, f, g, h, i].map(i32::from);
+                #[expect(clippy::arithmetic_side_effects, reason = "sums of 8 bytes times 2")]
+                {
+                    *gx = (c + 2 * f + i) - (a + 2 * dd + g);
+                    *gy = (g + 2 * h + i) - (a + 2 * b + c);
+                }
             }
-            if let Some(bin) = bins.get_mut(orientation_bin(gx, gy)) {
+        }
+        for ((m, &x), &y) in mag.iter_mut().zip(&gx).zip(&gy) {
+            *m = magnitude(x, y);
+        }
+        for ((&m, &x), &y) in mag.iter().zip(&gx).zip(&gy) {
+            strong = strong.saturating_add(u32::from(m > DENSITY_THRESHOLD));
+            if let Some(bin) = bins.get_mut(orientation_bin(x, y)) {
                 *bin += m;
             }
         }
     }
     let total: f32 = bins.iter().sum();
     let (hist, density) = out.split_at_mut(ORIENTATIONS);
-    for (o, b) in hist.iter_mut().zip(&bins) {
-        *o = if total > 0.0 { b / total } else { 0.0 };
+    if total > 0.0 {
+        for (o, b) in hist.iter_mut().zip(&bins) {
+            *o = b / total;
+        }
     }
     if let Some(d) = density.first_mut() {
         #[expect(clippy::cast_precision_loss, reason = "2,356 pixels")]
-        let frac = if interior == 0 {
-            0.0
-        } else {
-            strong as f32 / interior as f32
-        };
+        let frac = strong as f32 / (SPAN * (FRAME_HEIGHT - 2)) as f32;
         *d = frac;
     }
 }
@@ -123,6 +139,57 @@ mod tests {
         rgb.chunks_exact(3)
             .map(|p| ycbcr(p[0], p[1], p[2]).0)
             .collect()
+    }
+
+    /// The first, plain version: one pixel at a time through `sobel`.
+    fn edges_reference(luma: &[u8], out: &mut [f32; EDGE_LEN]) {
+        let mut bins = [0.0f32; ORIENTATIONS];
+        let mut strong = 0u32;
+        let mut interior = 0u32;
+        for y in 1..FRAME_HEIGHT - 1 {
+            for x in 1..FRAME_WIDTH - 1 {
+                let Some((gx, gy)) = sobel(luma, x, y) else {
+                    continue;
+                };
+                interior += 1;
+                let m = magnitude(gx, gy);
+                if m > DENSITY_THRESHOLD {
+                    strong += 1;
+                }
+                bins[orientation_bin(gx, gy)] += m;
+            }
+        }
+        let total: f32 = bins.iter().sum();
+        for (o, b) in out.iter_mut().zip(&bins) {
+            *o = if total > 0.0 { b / total } else { 0.0 };
+        }
+        out[8] = if interior == 0 {
+            0.0
+        } else {
+            strong as f32 / interior as f32
+        };
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn rows_equal_reference(seed in 0u64..1000, smooth in 0usize..4) {
+            // Noise, or noise blurred into broader edges.
+            let mut l: Vec<u8> = luma(&testsig::noise_frame(seed));
+            for _ in 0..smooth {
+                l = (0..l.len()).map(|i| u16::midpoint(u16::from(l[i]), u16::from(l[(i + 1) % l.len()])) as u8).collect();
+            }
+            let (mut a, mut b) = ([0.0; EDGE_LEN], [0.0; EDGE_LEN]);
+            edges(&l, &mut a);
+            edges_reference(&l, &mut b);
+            proptest::prop_assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn wrong_plane_size() {
+        let mut e = [1.0; EDGE_LEN];
+        edges(&[0; 100], &mut e);
+        assert_eq!(e, [0.0; EDGE_LEN]);
     }
 
     #[test]

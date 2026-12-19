@@ -41,46 +41,6 @@ impl fmt::Display for FrameSizeError {
 
 impl std::error::Error for FrameSizeError {}
 
-/// Brightness (mean Y / 255), RMS contrast (spread of Y / 128) and mean
-/// saturation (`(max - min) / max` per pixel) of a frame, given its RGB bytes
-/// and its Y plane.
-#[must_use]
-pub fn tone(rgb: &[u8], luma: &[u8]) -> [f32; TONE_LEN] {
-    if luma.is_empty() {
-        return [0.0; TONE_LEN];
-    }
-    #[expect(clippy::cast_precision_loss, reason = "2,560 pixels")]
-    let n = luma.len() as f64;
-    let mean_y = luma.iter().map(|&y| f64::from(y)).sum::<f64>() / n;
-    let var_y = luma
-        .iter()
-        .map(|&y| (f64::from(y) - mean_y).powi(2))
-        .sum::<f64>()
-        / n;
-    let sat = rgb
-        .chunks_exact(3)
-        .map(|p| match p {
-            &[r, g, b] => {
-                let max = r.max(g).max(b);
-                let min = r.min(g).min(b);
-                if max == 0 {
-                    0.0
-                } else {
-                    f64::from(max.abs_diff(min)) / f64::from(max)
-                }
-            }
-            _ => 0.0,
-        })
-        .sum::<f64>()
-        / n;
-    #[expect(clippy::cast_possible_truncation, reason = "values in [0, 1]")]
-    [
-        (mean_y / 255.0) as f32,
-        (var_y.sqrt() / 128.0) as f32,
-        sat as f32,
-    ]
-}
-
 /// Summarises a video's frames (or a photo, as one frame) as 115 bytes.
 ///
 /// Every frame must be [`FRAME_WIDTH`] × [`FRAME_HEIGHT`] packed RGB, as
@@ -205,11 +165,7 @@ impl VisualExtractor {
 
 /// The 112 per-frame values, in signature order.
 fn frame_values(frame: &[u8; FRAME_BYTES], luma: &mut [u8; PIXELS], v: &mut [f32; PER_FRAME]) {
-    for (y, px) in luma.iter_mut().zip(frame.chunks_exact(3)) {
-        if let &[r, g, b] = px {
-            *y = colour::ycbcr(r, g, b).0;
-        }
-    }
+    let scan = colour::scan(frame, luma);
     let (hist, rest) = v.split_at_mut(HIST_BINS);
     let (lay, rest) = rest.split_at_mut(LAYOUT_LEN);
     let (edge, tone_out) = rest.split_at_mut(EDGE_LEN);
@@ -218,11 +174,11 @@ fn frame_values(frame: &[u8; FRAME_BYTES], luma: &mut [u8; PIXELS], v: &mut [f32
         <&mut [f32; LAYOUT_LEN]>::try_from(lay),
         <&mut [f32; EDGE_LEN]>::try_from(edge),
     ) {
-        colour::histogram(frame, hist);
-        colour::layout(frame, lay);
+        scan.histogram(hist);
+        scan.layout(lay);
         edges::edges(luma, edge);
     }
-    for (o, t) in tone_out.iter_mut().zip(tone(frame, luma)) {
+    for (o, t) in tone_out.iter_mut().zip(scan.tone()) {
         *o = t;
     }
 }
@@ -250,23 +206,6 @@ mod tests {
 
     fn arr(f: &[u8]) -> &[u8; FRAME_BYTES] {
         f.try_into().unwrap()
-    }
-
-    #[test]
-    fn tone_values() {
-        let grey = testsig::solid([128; 3]);
-        let luma: Vec<u8> = vec![128; PIXELS];
-        let t = tone(&grey, &luma);
-        assert!(
-            (t[0] - 0.502).abs() < 1e-3 && t[1] == 0.0 && t[2] == 0.0,
-            "{t:?}"
-        );
-        let half = testsig::halves([255; 3], [0; 3]);
-        let luma: Vec<u8> = half.chunks_exact(3).map(|p| p[0]).collect();
-        let t = tone(&half, &luma);
-        assert!((t[1] - 0.996).abs() < 1e-3, "{t:?}");
-        let red = testsig::solid([200, 0, 0]);
-        assert_eq!(tone(&red, &[60; PIXELS])[2], 1.0);
     }
 
     #[test]
