@@ -32,7 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::meta::model::Stamp;
+use crate::{generation::Generation, meta::model::Stamp};
 
 use super::MediaId;
 
@@ -101,6 +101,8 @@ pub struct IdStore {
     path: PathBuf,
     maps: RwLock<Maps>,
     dirty: AtomicBool,
+    /// Bumped whenever an ID is added, changed or forgotten.
+    generation: Generation,
     flushing: Mutex<()>,
 }
 
@@ -138,12 +140,18 @@ impl IdStore {
             path,
             maps: RwLock::new(maps),
             dirty: AtomicBool::new(false),
+            generation: Generation::default(),
             flushing: Mutex::new(()),
         })
     }
 
     pub fn len(&self) -> usize {
         self.read().by_rel.len()
+    }
+
+    /// Moves whenever an ID is added, changed or forgotten.
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
     }
 
     /// The ID stored for `rel`, and the version of the file it is for.
@@ -183,13 +191,13 @@ impl IdStore {
         }
         maps.insert(rel, stamp, id);
         drop(maps);
-        self.dirty.store(true, Ordering::Release);
+        self.changed();
     }
 
     /// Forgets `rel`, keeping its ID for [`RENAME_GRACE`] for [`Self::adopt`].
     pub fn remove(&self, rel: &str) {
         if self.write().bury(rel, Instant::now()) {
-            self.dirty.store(true, Ordering::Release);
+            self.changed();
         }
     }
 
@@ -204,7 +212,7 @@ impl IdStore {
         }
         drop(maps);
         if !doomed.is_empty() {
-            self.dirty.store(true, Ordering::Release);
+            self.changed();
         }
         doomed.len()
     }
@@ -216,6 +224,11 @@ impl IdStore {
         let maps = self.read();
         let (id, at) = maps.gone.get(&stamp)?;
         (at.elapsed() < RENAME_GRACE).then_some(*id)
+    }
+
+    fn changed(&self) {
+        self.dirty.store(true, Ordering::Release);
+        self.generation.bump();
     }
 
     /// Writes the store if anything changed since the last flush; says how
@@ -422,6 +435,31 @@ mod tests {
         assert_eq!(s.adopt(st(5, 51)), None, "different size");
         assert_eq!(s.retain(|r| r != "other.mp4"), 1);
         assert_eq!(s.adopt(st(6, 60)), Some(id(4)));
+    }
+
+    #[test]
+    fn the_generation_moves_with_every_change_but_not_with_a_repeat() {
+        let dir = scratch();
+        let s = IdStore::open(dir.path()).unwrap();
+        let mut last = s.generation();
+        let mut moved = |s: &IdStore| {
+            let now = s.generation();
+            let moved = now != last;
+            last = now;
+            moved
+        };
+        s.put("a.mp4", st(1, 1), id(1));
+        assert!(moved(&s));
+        s.put("a.mp4", st(1, 1), id(1));
+        assert!(!moved(&s), "the same record again");
+        s.put("a.mp4", st(2, 1), id(2));
+        assert!(moved(&s), "a new ID at the same count");
+        s.remove("a.mp4");
+        assert!(moved(&s));
+        s.put("b.mp4", st(3, 1), id(3));
+        moved(&s);
+        assert_eq!(s.retain(|_| false), 1);
+        assert!(moved(&s));
     }
 
     #[test]

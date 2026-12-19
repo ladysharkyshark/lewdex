@@ -1,9 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use mediasig::{Family, SIGNATURE_LEN, Signature};
@@ -110,7 +107,7 @@ fn stamp() -> Stamp {
 #[derive(Default)]
 struct Ids {
     by_rel: Mutex<HashMap<String, MediaId>>,
-    generation: AtomicU64,
+    generation: Generation,
 }
 
 impl Ids {
@@ -119,7 +116,7 @@ impl Ids {
             .lock()
             .unwrap()
             .insert(rel.into(), MediaId::from_u128(id));
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.bump();
     }
 }
 
@@ -145,7 +142,7 @@ impl ContentIds for Ids {
         v
     }
     fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
+        self.generation.get()
     }
 }
 
@@ -153,7 +150,7 @@ impl ContentIds for Ids {
 #[derive(Default)]
 struct Sigs {
     sets: Mutex<HashMap<Kind, Arc<SignatureSet>>>,
-    generation: AtomicU64,
+    generation: Generation,
 }
 
 impl Sigs {
@@ -166,7 +163,7 @@ impl Sigs {
                 .collect(),
         };
         self.sets.lock().unwrap().insert(kind, Arc::new(set));
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.bump();
     }
 }
 
@@ -175,7 +172,7 @@ impl SignatureSource for Sigs {
         self.sets.lock().unwrap().get(&kind).cloned()
     }
     fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
+        self.generation.get()
     }
 }
 
@@ -643,6 +640,45 @@ fn new_signatures_drop_the_cache() {
         w.like("pro/A/q.mp4").first().map(String::as_str),
         Some("pro/B/twin.mp4")
     );
+}
+
+#[test]
+fn a_changed_content_id_drops_the_cache_even_at_the_same_count() {
+    // The real ID store, not the fake: its generation is what's under test.
+    let dir = crate::testutil::scratch();
+    let ids = Arc::new(crate::mediaid::store::IdStore::open(dir.path()).unwrap());
+    let sigs = Arc::new(Sigs::default());
+    let rec = Recommender::new(
+        Config::default(),
+        Arc::<Sigs>::clone(&sigs),
+        Arc::<crate::mediaid::store::IdStore>::clone(&ids),
+    );
+    let mut files = vec![f("pro/A/q.mp4"), f("pro/B/twin.mp4"), f("pro/C/c.mp4")];
+    files.extend(filler(4));
+    rec.apply(
+        (0..)
+            .zip(&files)
+            .map(|(i, f)| (FileId(i), Some(f.record())))
+            .collect(),
+    );
+    let set = |rel: &str, id: u128| ids.put(rel, stamp(), MediaId::from_u128(id));
+    set("pro/A/q.mp4", 1);
+    set("pro/B/twin.mp4", 2);
+    set("pro/C/c.mp4", 3);
+    sigs.set(
+        Kind::Video,
+        &[(1, visual(1)), (2, visual(1)), (3, visual(5))],
+    );
+    let first = |rec: &Recommender| rec.more_like_this("pro/A/q.mp4", None).first().cloned();
+    assert_eq!(first(&rec).as_deref(), Some("pro/B/twin.mp4"));
+
+    // Swap two IDs: the count stays at three.
+    let (count, before) = (ids.len(), rec.versions());
+    set("pro/B/twin.mp4", 3);
+    set("pro/C/c.mp4", 2);
+    assert_eq!(ids.len(), count);
+    assert_ne!(rec.versions(), before, "For you compares the same versions");
+    assert_eq!(first(&rec).as_deref(), Some("pro/C/c.mp4"));
 }
 
 // ------------------------------------------------------------ REC_DEBUG

@@ -36,6 +36,7 @@ use std::{
 };
 
 use crate::{
+    generation::Generation,
     index::{FileId, FileRecord},
     library::Library,
     search::live::{follow_feed, updates},
@@ -180,7 +181,7 @@ struct Listed {
 pub struct Recommender {
     corpus: RwLock<Corpus>,
     /// Bumped after every applied batch.
-    generation: AtomicU64,
+    generation: Generation,
     signatures: Arc<dyn SignatureSource>,
     ids: Arc<dyn ContentIds>,
     weights: Weights,
@@ -208,7 +209,7 @@ impl Recommender {
     ) -> Self {
         Self {
             corpus: RwLock::new(Corpus::new(config.fields)),
-            generation: AtomicU64::new(0),
+            generation: Generation::default(),
             signatures,
             ids,
             weights: config.families,
@@ -231,7 +232,7 @@ impl Recommender {
         corpus.apply(updates);
         let files = corpus.vectors.len();
         drop(corpus);
-        self.generation.fetch_add(1, Ordering::Release);
+        self.generation.bump();
         tracing::debug!(
             changed,
             files,
@@ -268,7 +269,7 @@ impl Recommender {
 
     fn versions(&self) -> Versions {
         Versions {
-            corpus: self.generation.load(Ordering::Acquire),
+            corpus: self.generation.get(),
             signatures: self.signatures.generation(),
             ids: self.ids.generation(),
         }

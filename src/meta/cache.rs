@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::{Duration, SystemTime},
@@ -34,7 +34,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::clock::Clock;
+use crate::{clock::Clock, generation::Generation};
 
 use super::model::{Snapshot, Stamp};
 
@@ -149,7 +149,7 @@ pub struct MetaCache {
     /// Serialises writers of the document.
     flushing: Mutex<()>,
     /// Bumped on every change; readers can tell whether they are behind.
-    generation: AtomicU64,
+    generation: Generation,
     /// Told the relative path of every record that changed or went away.
     subscribers: Mutex<Vec<mpsc::Sender<String>>>,
 }
@@ -203,7 +203,7 @@ impl MetaCache {
             records: RwLock::new(records),
             dirty: AtomicBool::new(false),
             flushing: Mutex::new(()),
-            generation: AtomicU64::new(0),
+            generation: Generation::default(),
             subscribers: Mutex::default(),
         })
     }
@@ -217,7 +217,7 @@ impl MetaCache {
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.generation.get()
     }
 
     #[cfg(test)]
@@ -317,7 +317,7 @@ impl MetaCache {
 
     fn changed(&self, rel: &str) {
         self.dirty.store(true, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.generation.bump();
         self.subscribers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
