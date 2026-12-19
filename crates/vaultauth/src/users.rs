@@ -2,11 +2,10 @@
 //! role, a password hash and a linked single sign-on subject. Nothing else
 //! about a person is kept.
 
-use parking_lot::RwLock;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
-use statedir::StateDir;
+use statedir::{JsonDoc, StateDir};
 
 use vaultclock::{Clock, unix_secs};
 
@@ -62,7 +61,7 @@ struct SetupLink {
     expires: u64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Data {
     #[serde(default)]
     users: Vec<Account>,
@@ -85,6 +84,12 @@ pub enum Refused {
     Io(String),
 }
 
+impl From<std::io::Error> for Refused {
+    fn from(e: std::io::Error) -> Refused {
+        Refused::Io(e.to_string())
+    }
+}
+
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -104,15 +109,14 @@ impl std::fmt::Display for Refused {
 /// nothing.
 #[derive(Clone)]
 pub struct Users {
-    data: Arc<RwLock<Data>>,
-    dir: StateDir,
+    doc: Arc<JsonDoc<Data>>,
     clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for Users {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Users")
-            .field("dir", &self.dir)
+            .field("doc", &self.doc)
             .finish_non_exhaustive()
     }
 }
@@ -132,24 +136,14 @@ impl Users {
     /// can't be parsed is an error: starting with no accounts would hand
     /// the first-admin link to whoever is local.
     pub fn open(dir: StateDir, clock: Arc<dyn Clock>) -> std::io::Result<Users> {
-        let data = match dir.read(FILE)? {
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{}/{FILE}: {e}", dir.path().display()),
-                )
-            })?,
-            None => Data::default(),
-        };
         Ok(Users {
-            data: Arc::new(RwLock::new(data)),
-            dir,
+            doc: Arc::new(JsonDoc::open(dir, FILE)?),
             clock,
         })
     }
 
     fn read(&self) -> parking_lot::RwLockReadGuard<'_, Data> {
-        self.data.read()
+        self.doc.read()
     }
 
     /// Applies `change` to a copy, writes the copy, then makes it current.
@@ -158,21 +152,11 @@ impl Users {
         &self,
         change: impl FnOnce(&mut Data) -> Result<T, Refused>,
     ) -> Result<T, Refused> {
-        let mut data = self.data.write();
-        let mut next = Data {
-            users: data.users.clone(),
-            setup_links: data.setup_links.clone(),
-        };
         let now = unix_secs(self.clock.now());
-        next.setup_links.retain(|l| l.expires > now);
-        let out = change(&mut next)?;
-        let bytes = serde_json::to_vec_pretty(&next).map_err(|e| Refused::Io(e.to_string()))?;
-        self.dir.write(FILE, &bytes).map_err(|e| {
-            tracing::error!(error = %e, "cannot write the account store");
-            Refused::Io(e.to_string())
-        })?;
-        *data = next;
-        Ok(out)
+        self.doc.change(|data| {
+            data.setup_links.retain(|l| l.expires > now);
+            change(data)
+        })
     }
 
     /// No accounts at all: the first admin still has to be made.

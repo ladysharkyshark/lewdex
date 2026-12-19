@@ -11,11 +11,10 @@
 //! ends at once for every browser that used it. Expired passes stop working
 //! at their expiry and are dropped from the file at its next write.
 
-use parking_lot::RwLock;
 use std::{sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
-use statedir::StateDir;
+use statedir::{JsonDoc, StateDir};
 use subtle::ConstantTimeEq;
 
 use vaultclock::{Clock, unix_secs};
@@ -53,7 +52,7 @@ impl Issued {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Data {
     #[serde(default)]
     passes: Vec<Pass>,
@@ -64,15 +63,14 @@ struct Data {
 /// nothing.
 #[derive(Clone)]
 pub struct Passes {
-    data: Arc<RwLock<Data>>,
-    dir: StateDir,
+    doc: Arc<JsonDoc<Data>>,
     clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for Passes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Passes")
-            .field("dir", &self.dir)
+            .field("doc", &self.doc)
             .finish_non_exhaustive()
     }
 }
@@ -93,24 +91,14 @@ impl Passes {
     /// can't be parsed is an error rather than an empty store, so a damaged
     /// file is noticed.
     pub fn open(dir: StateDir, clock: Arc<dyn Clock>) -> std::io::Result<Passes> {
-        let data = match dir.read(FILE)? {
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{}/{FILE}: {e}", dir.path().display()),
-                )
-            })?,
-            None => Data::default(),
-        };
         Ok(Passes {
-            data: Arc::new(RwLock::new(data)),
-            dir,
+            doc: Arc::new(JsonDoc::open(dir, FILE)?),
             clock,
         })
     }
 
     fn read(&self) -> parking_lot::RwLockReadGuard<'_, Data> {
-        self.data.read()
+        self.doc.read()
     }
 
     fn now(&self) -> u64 {
@@ -120,22 +108,11 @@ impl Passes {
     /// Applies `change` to a copy without the expired passes, writes the
     /// copy, then makes it current. Blocking (it writes the file).
     fn change<T>(&self, change: impl FnOnce(&mut Vec<Pass>) -> T) -> std::io::Result<T> {
-        let mut data = self.data.write();
         let now = self.now();
-        let mut next: Vec<Pass> = data
-            .passes
-            .iter()
-            .filter(|p| p.expires > now)
-            .cloned()
-            .collect();
-        let out = change(&mut next);
-        let next = Data { passes: next };
-        let bytes = serde_json::to_vec_pretty(&next).map_err(std::io::Error::other)?;
-        self.dir.write(FILE, &bytes).inspect_err(|e| {
-            tracing::error!(error = %e, "cannot write the guest pass store");
-        })?;
-        *data = next;
-        Ok(out)
+        self.doc.change(|data| {
+            data.passes.retain(|p| p.expires > now);
+            Ok(change(&mut data.passes))
+        })
     }
 
     /// Makes a pass that works for `lifetime` from now (the caller clamps

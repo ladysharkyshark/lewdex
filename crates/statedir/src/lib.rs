@@ -11,11 +11,18 @@
 //!   so a second server started on the same directory fails at startup
 //!   instead of overwriting the first one's files.
 //!
+//! [`JsonDoc`] keeps one JSON file of the directory in memory and writes it
+//! on every change.
+//!
 //! Callers name files with plain names (`users.json`) and use
 //! [`StateDir::subdir`] for structure (`auth/`), so a name can never escape
 //! the directory.
 
 #![forbid(unsafe_code)]
+
+mod json;
+
+pub use json::JsonDoc;
 
 use std::{
     fs::{self, File, Permissions},
