@@ -32,7 +32,8 @@ static FRAMES: LazyLock<Vec<[u8; FRAME_BYTES]>> = LazyLock::new(|| {
         .map(|f| f.try_into().unwrap())
         .collect()
 });
-/// 100,000 signatures: the size of library the design targets.
+/// 100,000 signatures: the size of library the design targets. Random
+/// bytes, with realistic presence.
 static ROWS: LazyLock<Vec<Signature>> = LazyLock::new(|| {
     let mut rng = fx::Rng::new(11);
     (0..100_000)
@@ -41,6 +42,8 @@ static ROWS: LazyLock<Vec<Signature>> = LazyLock::new(|| {
             for x in &mut b {
                 *x = rng.next_u64() as u8;
             }
+            // Most videos have every family; one in ten has no audio.
+            b[SIGNATURE_LEN - 1] = if rng.below(10) == 0 { 0b011 } else { 0b111 };
             Signature::from_bytes(b)
         })
         .collect()

@@ -2,8 +2,8 @@
 
 use std::cmp::Ordering;
 
-use crate::layout::{AUDIO, CONTAINER, DIMS, GROUP_OF, Group, VISUAL};
-use crate::stats::Running;
+use crate::lanes;
+use crate::layout::{AUDIO, CONTAINER, DIMS, GROUP_OF, Group, PRESENCE, SIGNATURE_LEN, VISUAL};
 use crate::{Family, Signature};
 
 /// How much each group of dimensions and each family counts.
@@ -69,6 +69,17 @@ const fn span(f: Family) -> std::ops::Range<usize> {
         Family::Visual => VISUAL,
         Family::Container => CONTAINER,
         Family::Audio => AUDIO,
+    }
+}
+
+/// The bytes a family's dot product runs over: its span widened to whole
+/// groups of 8, so the loop has no ragged ends. The query's weights are 0
+/// outside the family, so the extra bytes add nothing.
+const fn chunks(f: Family) -> std::ops::Range<usize> {
+    match f {
+        Family::Visual => 0..120,
+        Family::Container => 112..128,
+        Family::Audio => 120..SIGNATURE_LEN,
     }
 }
 
@@ -140,9 +151,11 @@ pub struct Index {
     weights: Weights,
     omega: [f32; DIMS],
     mean: [f32; DIMS],
-    spread: [f32; DIMS],
-    /// `‖z_b‖_ω` per row and family; 0 where the family is absent.
-    norms: Vec<[f32; Family::ALL.len()]>,
+    /// `1 / spread`, or 0 where the spread is 0.
+    inv_spread: [f32; DIMS],
+    /// `1 / ‖z_b‖_ω` per row and family; 0 where the family is absent or
+    /// carries no information.
+    inv_norms: Vec<[f32; Family::ALL.len()]>,
 }
 
 impl Index {
@@ -150,65 +163,117 @@ impl Index {
     #[must_use]
     pub fn new(rows: Vec<Signature>, weights: Weights) -> Self {
         let omega = weights.per_dim();
-        let mut acc = [Running::EMPTY; DIMS];
+        // Bytes are small integers, so sums and sums of squares are exact in
+        // u64 and need no division per value.
+        let mut count = [0u64; Family::ALL.len()];
+        let mut sum = [0u64; DIMS];
+        let mut sum_sq = [0u64; DIMS];
         for row in &rows {
+            let bytes = row.as_bytes();
             for f in Family::ALL {
                 if !row.has(f) {
                     continue;
                 }
+                if let Some(n) = count.get_mut(f as usize) {
+                    *n = n.saturating_add(1);
+                }
                 let s = span(f);
-                if let (Some(acc), Some(bytes)) = (acc.get_mut(s.clone()), row.as_bytes().get(s)) {
-                    for (a, &q) in acc.iter_mut().zip(bytes) {
-                        a.push(f64::from(q));
-                    }
+                let (Some(sum), Some(sum_sq), Some(bytes)) = (
+                    sum.get_mut(s.clone()),
+                    sum_sq.get_mut(s.clone()),
+                    bytes.get(s),
+                ) else {
+                    continue;
+                };
+                for ((t, t2), &q) in sum.iter_mut().zip(sum_sq.iter_mut()).zip(bytes) {
+                    let q = u64::from(q);
+                    *t = t.saturating_add(q);
+                    *t2 = t2.saturating_add(q.saturating_mul(q));
                 }
             }
         }
-        #[expect(clippy::cast_possible_truncation, reason = "byte statistics fit f32")]
-        let mean = acc.map(|a| a.mean() as f32);
-        #[expect(clippy::cast_possible_truncation, reason = "byte statistics fit f32")]
-        let spread = acc.map(|a| a.spread() as f32);
+        let mut mean = [0.0; DIMS];
+        let mut spread = [0.0; DIMS];
+        for f in Family::ALL {
+            let n = count.get(f as usize).copied().unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            #[expect(clippy::cast_precision_loss, reason = "sums below 2^53")]
+            let n = n as f64;
+            let s = span(f);
+            let parts = mean
+                .get_mut(s.clone())
+                .unwrap_or_default()
+                .iter_mut()
+                .zip(spread.get_mut(s.clone()).unwrap_or_default());
+            for ((m, sd), (&t, &t2)) in parts.zip(
+                sum.get(s.clone())
+                    .unwrap_or_default()
+                    .iter()
+                    .zip(sum_sq.get(s).unwrap_or_default()),
+            ) {
+                #[expect(clippy::cast_precision_loss, reason = "sums below 2^53")]
+                let (mu, ex2) = (t as f64 / n, t2 as f64 / n);
+                #[expect(clippy::cast_possible_truncation, reason = "byte statistics fit f32")]
+                {
+                    *m = mu as f32;
+                    *sd = (ex2 - mu * mu).max(0.0).sqrt() as f32;
+                }
+            }
+        }
+        let inv_spread = spread.map(|s| if s > 0.0 { 1.0 / s } else { 0.0 });
         let mut index = Self {
             rows,
             weights,
             omega,
             mean,
-            spread,
-            norms: Vec::new(),
+            inv_spread,
+            inv_norms: Vec::new(),
         };
-        index.norms = index.rows.iter().map(|r| index.norms_of(r)).collect();
+        index.inv_norms = index
+            .rows
+            .iter()
+            .map(|r| {
+                index
+                    .norms_of(r)
+                    .map(|n| if n > 0.0 { 1.0 / n } else { 0.0 })
+            })
+            .collect();
         index
     }
 
-    /// The weighted length of a signature's standardised values, per family.
+    /// The weighted length of a signature's standardised values, per family
+    /// (0 where the family is absent).
     fn norms_of(&self, sig: &Signature) -> [f32; Family::ALL.len()] {
+        let z = self.standardised(sig);
+        let mut wz = [0.0; DIMS];
+        for ((wz, z), w) in wz.iter_mut().zip(&z).zip(&self.omega) {
+            *wz = w * z;
+        }
         Family::ALL.map(|f| {
             if !sig.has(f) {
                 return 0.0;
             }
-            let z = self.standardised(sig);
             let s = span(f);
-            let sum: f32 = z
-                .get(s.clone())
-                .unwrap_or_default()
-                .iter()
-                .zip(self.omega.get(s).unwrap_or_default())
-                .map(|(z, w)| w * z * z)
-                .sum();
-            sum.sqrt()
+            lanes::dot(
+                wz.get(s.clone()).unwrap_or_default(),
+                z.get(s).unwrap_or_default(),
+            )
+            .sqrt()
         })
     }
 
     /// `(q - mean) / spread` per dimension, 0 where the spread is 0.
     fn standardised(&self, sig: &Signature) -> [f32; DIMS] {
         let mut z = [0.0; DIMS];
-        for (((z, &q), &m), &s) in z
+        for (((z, &q), &m), &k) in z
             .iter_mut()
             .zip(sig.as_bytes())
             .zip(&self.mean)
-            .zip(&self.spread)
+            .zip(&self.inv_spread)
         {
-            *z = if s > 0.0 { (f32::from(q) - m) / s } else { 0.0 };
+            *z = (f32::from(q) - m) * k;
         }
         z
     }
@@ -278,8 +343,8 @@ impl Index {
     pub fn scores<'s>(&'s self, query: &'s Query) -> impl ExactSizeIterator<Item = Scores> + 's {
         self.rows
             .iter()
-            .zip(&self.norms)
-            .map(move |(row, norms)| query.score(row, norms))
+            .zip(&self.inv_norms)
+            .map(move |(row, inv)| query.score(row, inv))
     }
 
     /// The `K` rows with the highest blended score (see [`Scores::blend`]),
@@ -290,13 +355,23 @@ impl Index {
         query: &Query,
         mut skip: impl FnMut(u32) -> bool,
     ) -> TopK<K> {
+        let fw = Family::ALL.map(|f| self.weights.family(f));
         let mut top = TopK::new();
-        for (row, s) in (0u32..).zip(self.scores(query)) {
+        for ((row, sig), inv) in (0u32..).zip(&self.rows).zip(&self.inv_norms) {
             if skip(row) {
                 continue;
             }
-            if let Some(score) = s.blend(&self.weights) {
-                top.offer(score, row);
+            let bytes = sig.as_bytes();
+            let presence = bytes.get(PRESENCE).copied().unwrap_or(0);
+            let (mut sum, mut total) = (0.0f32, 0.0f32);
+            for ((&f, &w), &inv_n) in Family::ALL.iter().zip(&fw).zip(inv) {
+                if let Some(cos) = query.cosine(f, bytes, presence, inv_n) {
+                    sum += w * cos;
+                    total += w;
+                }
+            }
+            if total > 0.0 {
+                top.offer(sum / total, row);
             }
         }
         top
@@ -314,72 +389,97 @@ impl FromIterator<Signature> for Index {
 /// product of `f32` weights with the row's raw bytes per family.
 #[derive(Debug, Clone)]
 pub struct Query {
-    alpha: [f32; DIMS],
+    /// Per family: `ω·a/σ` on that family's bytes, 0 everywhere else.
+    alpha: [[f32; SIGNATURE_LEN]; Family::ALL.len()],
     beta: [f32; Family::ALL.len()],
-    len: [f32; Family::ALL.len()],
+    /// `1 / ‖a‖_ω` per family, 0 where the query has nothing.
+    inv_len: [f32; Family::ALL.len()],
 }
 
 impl Query {
     /// Folds a standardised query vector `a` (per family) into weights.
     fn fold(index: &Index, a: &[f32; DIMS], present: u8) -> Self {
-        let mut alpha = [0.0; DIMS];
-        for (((al, &a), &w), &s) in alpha.iter_mut().zip(a).zip(&index.omega).zip(&index.spread) {
-            *al = if s > 0.0 { w * a / s } else { 0.0 };
-        }
+        let mut alpha = [[0.0; SIGNATURE_LEN]; Family::ALL.len()];
         let mut beta = [0.0; Family::ALL.len()];
-        let mut len = [0.0; Family::ALL.len()];
+        let mut inv_len = [0.0; Family::ALL.len()];
         for f in Family::ALL {
+            let i = f as usize;
             if present & f.bit() == 0 {
                 continue;
             }
             let s = span(f);
-            let al = alpha.get(s.clone()).unwrap_or_default();
-            let b: f32 = al
-                .iter()
-                .zip(index.mean.get(s.clone()).unwrap_or_default())
-                .map(|(a, m)| a * m)
-                .sum();
-            let l: f32 = a
-                .get(s.clone())
-                .unwrap_or_default()
-                .iter()
-                .zip(index.omega.get(s).unwrap_or_default())
-                .map(|(a, w)| w * a * a)
-                .sum();
-            if let (Some(bd), Some(ld)) = (beta.get_mut(f as usize), len.get_mut(f as usize)) {
+            let (Some(al), Some(a), Some(w), Some(k), Some(m)) = (
+                alpha.get_mut(i).and_then(|row| row.get_mut(s.clone())),
+                a.get(s.clone()),
+                index.omega.get(s.clone()),
+                index.inv_spread.get(s.clone()),
+                index.mean.get(s),
+            ) else {
+                continue;
+            };
+            let mut l = 0.0;
+            for ((((al, &a), &w), &k), _) in al.iter_mut().zip(a).zip(w).zip(k).zip(m) {
+                *al = w * a * k;
+                // A dimension that never varies carries nothing on either side.
+                if k > 0.0 {
+                    l += w * a * a;
+                }
+            }
+            let b = lanes::dot(al, m);
+            if let (Some(bd), Some(il)) = (beta.get_mut(i), inv_len.get_mut(i)) {
                 *bd = b;
-                *ld = l.sqrt();
+                *il = if l > 0.0 { 1.0 / l.sqrt() } else { 0.0 };
             }
         }
-        Self { alpha, beta, len }
+        Self {
+            alpha,
+            beta,
+            inv_len,
+        }
     }
 
     /// True if the query carries information in family `f`.
     #[must_use]
     pub fn has(&self, f: Family) -> bool {
-        self.len.get(f as usize).is_some_and(|&l| l > 0.0)
+        self.inv_len.get(f as usize).is_some_and(|&l| l > 0.0)
     }
 
-    fn score(&self, row: &Signature, norms: &[f32; Family::ALL.len()]) -> Scores {
+    /// The cosine for family `f` with a row's bytes, presence byte and
+    /// inverse norm, or `None` if either side lacks the family.
+    #[inline]
+    fn cosine(
+        &self,
+        f: Family,
+        bytes: &[u8; SIGNATURE_LEN],
+        presence: u8,
+        inv_norm: f32,
+    ) -> Option<f32> {
+        let i = f as usize;
+        let inv_len = self.inv_len.get(i).copied().unwrap_or(0.0);
+        if presence & f.bit() == 0 || inv_len == 0.0 || inv_norm == 0.0 {
+            return None;
+        }
+        let c = chunks(f);
+        let alpha = self
+            .alpha
+            .get(i)
+            .and_then(|a| a.get(c.clone()))
+            .unwrap_or_default();
+        let dot = lanes::dot_u8(alpha, bytes.get(c).unwrap_or_default());
+        let beta = self.beta.get(i).copied().unwrap_or(0.0);
+        Some(((dot - beta) * inv_len * inv_norm).clamp(-1.0, 1.0))
+    }
+
+    fn score(&self, row: &Signature, inv_norms: &[f32; Family::ALL.len()]) -> Scores {
         let bytes = row.as_bytes();
-        let one = |f: Family| -> Option<f32> {
-            let i = f as usize;
-            let len = self.len.get(i).copied().unwrap_or(0.0);
-            let norm = norms.get(i).copied().unwrap_or(0.0);
-            if !row.has(f) || len <= 0.0 || norm <= 0.0 {
-                return None;
-            }
-            let s = span(f);
-            let dot: f32 = self
-                .alpha
-                .get(s.clone())
-                .unwrap_or_default()
-                .iter()
-                .zip(bytes.get(s).unwrap_or_default())
-                .map(|(a, &q)| a * f32::from(q))
-                .sum();
-            let beta = self.beta.get(i).copied().unwrap_or(0.0);
-            Some(((dot - beta) / (len * norm)).clamp(-1.0, 1.0))
+        let presence = bytes.get(PRESENCE).copied().unwrap_or(0);
+        let one = |f: Family| {
+            self.cosine(
+                f,
+                bytes,
+                presence,
+                inv_norms.get(f as usize).copied().unwrap_or(0.0),
+            )
         };
         Scores {
             visual: one(Family::Visual),
@@ -548,10 +648,11 @@ mod tests {
         }
         let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
         for d in span(f) {
-            let s = f64::from(index.spread[d]);
-            if s == 0.0 {
+            let inv = f64::from(index.inv_spread[d]);
+            if inv == 0.0 {
                 continue;
             }
+            let s = 1.0 / inv;
             let m = f64::from(index.mean[d]);
             let w = f64::from(index.omega[d]);
             let za = (f64::from(a.as_bytes()[d]) - m) / s;
@@ -629,7 +730,7 @@ mod tests {
         assert!(s[2].visual.is_some());
         assert!(s[2].audio.is_none() && s[2].container.is_none());
         // The blend uses only what both have.
-        assert_eq!(s[2].blend(index.weights()), s[2].visual);
+        assert!((s[2].blend(index.weights()).unwrap() - s[2].visual.unwrap()).abs() < 1e-6);
         let silent_query = index.query(&mute);
         assert!(!silent_query.has(Family::Audio));
         assert!(index.scores(&silent_query).all(|s| s.audio.is_none()));
@@ -642,7 +743,7 @@ mod tests {
         a[0] = 10;
         b[0] = 200;
         let index = Index::new(vec![sig(&a, 1), sig(&b, 1)], Weights::default());
-        assert_eq!(index.spread[1], 0.0);
+        assert_eq!(index.inv_spread[1], 0.0);
         let s: Vec<Scores> = index.scores(&index.query(&sig(&a, 1))).collect();
         assert!((s[0].visual.unwrap() - 1.0).abs() < 1e-6);
         assert!((s[1].visual.unwrap() + 1.0).abs() < 1e-6);
@@ -691,6 +792,27 @@ mod tests {
         // Zero and NaN weights are ignored.
         let none = index.profile([(&rows[1], 0.0), (&rows[2], f32::NAN)]);
         assert!(Family::ALL.iter().all(|&f| !none.has(f)));
+    }
+
+    proptest! {
+        #[test]
+        fn rank_equals_scores_then_blend(rows in proptest::collection::vec(arb_sig(), 2..40), q in arb_sig()) {
+            let index = Index::new(rows, Weights::default());
+            let query = index.query(&q);
+            let mut want: Vec<(f32, u32)> = index
+                .scores(&query)
+                .zip(0u32..)
+                .filter_map(|(s, r)| s.blend(index.weights()).map(|b| (b, r)))
+                .collect();
+            want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            want.truncate(8);
+            let got: Vec<(f32, u32)> = index.rank::<8>(&query, |_| false).into_sorted().collect();
+            prop_assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                // Same rows, unless two scores tie within rounding.
+                prop_assert!((g.0 - w.0).abs() < 1e-5, "{g:?} vs {w:?}");
+            }
+        }
     }
 
     #[test]
