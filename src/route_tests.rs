@@ -30,6 +30,7 @@ mod guards;
 mod limits;
 mod media;
 mod media_ids;
+mod recommend;
 mod sidecars;
 mod user_data;
 use crate::{
@@ -59,6 +60,10 @@ fn write(root: &Path, rel: &str, len: usize) {
 }
 
 fn app(files: &[(String, usize)]) -> TestApp {
+    app_with(files, crate::recommend::Config::default())
+}
+
+fn app_with(files: &[(String, usize)], rec_config: crate::recommend::Config) -> TestApp {
     let dir = tempfile::tempdir().unwrap();
     let media = dir.path().join("media");
     let cache = dir.path().join("cache");
@@ -119,8 +124,8 @@ fn app(files: &[(String, usize)]) -> TestApp {
     let state_dir = statedir::StateDir::open(dir.path().join("state")).unwrap();
     let user_data = super::open_user_data(&state_dir, 2).unwrap();
     let recommend = Arc::new(crate::recommend::Recommender::new(
-        crate::recommend::Config::default(),
-        Arc::new(crate::recommend::NoSignatures),
+        rec_config,
+        Arc::<crate::similarity::store::FeatureStore>::clone(features.store()),
         Arc::<IdStore>::clone(media_ids.store()),
     ));
     recommend.follow(&lib).unwrap();

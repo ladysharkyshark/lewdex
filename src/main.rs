@@ -221,7 +221,7 @@ async fn main() -> std::io::Result<()> {
     });
     let recommender = Arc::new(recommend::Recommender::new(
         rec_config,
-        Arc::new(recommend::NoSignatures),
+        Arc::<similarity::store::FeatureStore>::clone(features.store()),
         Arc::<IdStore>::clone(media_ids.store()),
     ));
     recommender.follow(&lib)?;
@@ -599,20 +599,26 @@ fn not_found() -> Response {
 
 // ---------------------------------------------------------------- pages
 
+/// Which part of a For you list a page shows.
+type PickRange<'a> = dyn Fn(&recommend::Ranked) -> std::ops::Range<usize> + 'a;
+
 /// For you as `identity` sees it, for one kind: their own ranking, or the
-/// newest files. Blocking (it may read the user's log).
+/// newest files. With `explain`, also the `REC_DEBUG` reasons for the
+/// files in the range of the list it picks (for admins, see
+/// [`debug_for`]). Blocking (it may read the user's log).
 fn for_you_list(
     app: &AppState,
     identity: &vaultauth::Identity,
     visible: Option<&[String]>,
     kind: Kind,
-) -> Arc<recommend::Ranked> {
+    explain: Option<&PickRange<'_>>,
+) -> (Arc<recommend::Ranked>, Option<recommend::Reasons>) {
     let user = identity
         .user_id()
         .and_then(|u| userdata::UserKey::new(u.as_str()));
     let now = app.clock.now();
     let Some(user) = user else {
-        return app.recommend.for_you(None, kind, visible, now);
+        return (app.recommend.for_you(None, kind, visible, now), None);
     };
     let data = &app.user_data;
     let signals = || data.signals(&user);
@@ -621,7 +627,20 @@ fn for_you_list(
         revision: data.revision(&user),
         signals: &signals,
     };
-    app.recommend.for_you(Some(&viewer), kind, visible, now)
+    let ranked = app.recommend.for_you(Some(&viewer), kind, visible, now);
+    let reasons = explain.filter(|_| !ranked.newest).map(|pick| {
+        let range = pick(&ranked);
+        let end = range.end.min(ranked.files.len());
+        let files = ranked.files.get(range.start.min(end)..end).unwrap_or(&[]);
+        app.recommend.explain_for_you(&viewer, kind, files, now)
+    });
+    (ranked, reasons)
+}
+
+/// Whether `identity` gets `REC_DEBUG` reasons: only admins, only when it
+/// is on.
+fn debug_for(app: &AppState, identity: &vaultauth::Identity) -> bool {
+    app.recommend.debug() && identity.is_admin()
 }
 
 /// The catalogue entries of `rels`, in order; files gone since the list was
@@ -638,22 +657,32 @@ async fn home(State(app): State<AppState>, identity: vaultauth::Identity) -> Res
     let visible = app.sections.visible_to(&identity);
     let open = visible.as_ref().is_none_or(|v| !v.is_empty());
     let lists = blocking(move || {
+        let first_page = |_: &recommend::Ranked| 0..recommend::foryou::PAGE;
+        let explain: Option<&PickRange<'_>> = debug_for(&app, &identity).then_some(&first_page);
         [Kind::Video, Kind::Photo].map(|kind| {
-            let ranked = for_you_list(&app, &identity, visible.as_deref(), kind);
+            let (ranked, reasons) =
+                for_you_list(&app, &identity, visible.as_deref(), kind, explain);
             let shown = ranked.files.len().min(recommend::foryou::PAGE);
             let files = entries_of(&app.lib, &ranked.files[..shown]);
-            (kind, files, ranked.newest, ranked.files.len() > shown)
+            (
+                kind,
+                files,
+                ranked.newest,
+                ranked.files.len() > shown,
+                reasons,
+            )
         })
     })
     .await;
     let sections: Vec<views::ForYou<'_>> = lists
         .iter()
-        .filter(|(_, files, _, _)| !files.is_empty())
-        .map(|(kind, files, newest, more)| views::ForYou {
+        .filter(|(_, files, ..)| !files.is_empty())
+        .map(|(kind, files, newest, more, reasons)| views::ForYou {
             kind: *kind,
             files,
             newest: *newest,
             more: *more,
+            reasons: reasons.as_ref(),
         })
         .collect();
     views::home(&sections, open).into_response()
@@ -703,16 +732,22 @@ async fn for_you_kind(
     let (after, partial) = parse_for_you(query.as_deref());
     let visible = app.sections.visible_to(&identity);
     let lib = Arc::clone(&app.lib);
-    let (ranked, start, restarted) = blocking(move || {
-        let ranked = for_you_list(&app, &identity, visible.as_deref(), kind);
-        let (start, restarted) = match after {
+    let (ranked, start, restarted, reasons) = blocking(move || {
+        let page_start = |ranked: &recommend::Ranked| match after {
             Some((token, offset)) if token == ranked.token => {
                 (offset.min(ranked.files.len()), false)
             }
             Some(_) => (0, true),
             None => (0, false),
         };
-        (ranked, start, restarted)
+        let this_page = |ranked: &recommend::Ranked| {
+            let start = page_start(ranked).0;
+            start..start + recommend::foryou::PAGE
+        };
+        let explain: Option<&PickRange<'_>> = debug_for(&app, &identity).then_some(&this_page);
+        let (ranked, reasons) = for_you_list(&app, &identity, visible.as_deref(), kind, explain);
+        let (start, restarted) = page_start(&ranked);
+        (ranked, start, restarted, reasons)
     })
     .await;
     if partial && restarted {
@@ -730,6 +765,7 @@ async fn for_you_kind(
             files: &files,
             newest: ranked.newest,
             more: end < ranked.files.len(),
+            reasons: reasons.as_ref(),
         },
         next: (end < ranked.files.len()).then(|| format!("{}.{end}", ranked.token)),
         restarted,
@@ -906,20 +942,22 @@ async fn view(
     let rec = Arc::clone(&app.recommend);
     let visible = app.sections.visible_to(&identity);
     let r = rel.clone();
+    let debug = debug_for(&app, &identity);
     let found = blocking(move || {
         let (path, kind) = lib.media_file(&r)?;
         let stat = std::fs::metadata(&path).ok()?;
-        let related = related(&lib, &rec, &r, kind, visible.as_deref());
+        let (related, reasons) = related(&lib, &rec, &r, kind, visible.as_deref(), debug);
         Some((
             path,
             kind,
             stat.len(),
             meta::model::Stamp::of(&stat),
             related,
+            reasons,
         ))
     })
     .await;
-    let Some((path, kind, size, stamp, related)) = found else {
+    let Some((path, kind, size, stamp, related, reasons)) = found else {
         tracing::debug!(path = %rel, "media view unavailable");
         return not_found();
     };
@@ -972,6 +1010,7 @@ async fn view(
         kind,
         size,
         related: &related,
+        reasons: reasons.as_ref(),
         editable: who.can_edit(&app.policy, &rel) && matches!(looked_up, Lookup::Ready(..)),
         sidecar: kind == Kind::Video && app.lib.index().still_of(&rel).is_some(),
         meta: item_meta,
@@ -983,16 +1022,19 @@ async fn view(
 /// "More like this" for the file at `rel`: recommendations from the
 /// sections the viewer may see, topped up with the files of the same kind
 /// after it in its own folder (which the viewer can see, being on this
-/// page) until there are [`recommend::MORE_LIKE_THIS`].
+/// page) until there are [`recommend::MORE_LIKE_THIS`]. With `explain`,
+/// also the picks' `REC_DEBUG` reasons.
 fn related(
     lib: &Library,
     rec: &recommend::Recommender,
     rel: &str,
     kind: Kind,
     visible: Option<&[String]>,
-) -> Vec<library::FileEntry> {
+    explain: bool,
+) -> (Vec<library::FileEntry>, Option<recommend::Reasons>) {
     let key = rel.trim_matches('/');
     let picks = rec.more_like_this(key, visible);
+    let reasons = explain.then(|| rec.explain_like(key, &picks));
     let mut out: Vec<library::FileEntry> = lib.index().with_files(|t| {
         picks
             .iter()
@@ -1009,7 +1051,7 @@ fn related(
             .take(want);
         out.extend(fill);
     }
-    out
+    (out, reasons)
 }
 
 /// Mints a signed link to one file for the logged-in user (#44). Minting

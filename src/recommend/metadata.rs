@@ -47,6 +47,18 @@ impl Field {
         Field::DescriptionWord,
     ];
 
+    /// What the field is called on a debug line.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Field::Tag => "tag",
+            Field::Performer => "performer",
+            Field::Studio => "studio",
+            Field::Collection => "collection",
+            Field::TitleWord => "title word",
+            Field::DescriptionWord => "description word",
+        }
+    }
+
     const fn is_word(self) -> bool {
         matches!(self, Field::TitleWord | Field::DescriptionWord)
     }
@@ -318,6 +330,57 @@ impl MetaVectors {
             n > 0.0
         });
         dots
+    }
+
+    /// The feature adding most to the cosine of `a` and `b`, if they share
+    /// one that counts. Ties go to the feature seen first.
+    pub fn strongest_shared(&self, a: FileId, b: FileId) -> Option<(Field, &str)> {
+        let mut best: Option<(f32, TermId)> = None;
+        for &(t, w) in &self.entry(a)?.terms {
+            let idf = self.idf_of(t);
+            if idf <= 0.0 {
+                continue;
+            }
+            let Some(ow) = self.weight_in(b, t) else {
+                continue;
+            };
+            let c = w * ow * idf * idf;
+            if best.is_none_or(|(b, _)| c > b) {
+                best = Some((c, t));
+            }
+        }
+        self.term(best?.1)
+    }
+
+    /// The feature of `file` adding most to its cosine with `profile`, if
+    /// one adds anything (a feature the profile points away from never
+    /// counts).
+    pub fn strongest_in_profile(
+        &self,
+        profile: &MetaProfile,
+        file: FileId,
+    ) -> Option<(Field, &str)> {
+        let mut best: Option<(f32, TermId)> = None;
+        for &(t, w) in &self.entry(file)?.terms {
+            let Some(&p) = profile.terms.get(&t) else {
+                continue;
+            };
+            let c = p * w * self.idf_of(t);
+            if c > 0.0 && best.is_none_or(|(b, _)| c > b) {
+                best = Some((c, t));
+            }
+        }
+        self.term(best?.1)
+    }
+
+    /// A feature's field and text. Looks through the field's terms, so it
+    /// is only for the few lookups of a debug line.
+    fn term(&self, t: TermId) -> Option<(Field, &str)> {
+        let field = *self.field_of.get(t as usize)?;
+        self.terms[field as usize]
+            .iter()
+            .find(|&(_, &id)| id == t)
+            .map(|(text, _)| (field, &**text))
     }
 
     fn entry(&self, id: FileId) -> Option<&Entry> {

@@ -47,7 +47,7 @@ impl Weights {
         Ok(Self::from_families(m, vis, a))
     }
 
-    fn signature(&self, f: Family) -> f32 {
+    pub(super) fn signature(&self, f: Family) -> f32 {
         self.signatures
             .families
             .get(f as usize)

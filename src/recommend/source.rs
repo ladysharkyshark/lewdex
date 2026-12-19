@@ -16,16 +16,3 @@ pub trait SignatureSource: Send + Sync {
     /// Bumped whenever any snapshot changes.
     fn generation(&self) -> u64;
 }
-
-/// No signatures at all: metadata-only recommendations.
-#[derive(Debug, Default)]
-pub struct NoSignatures;
-
-impl SignatureSource for NoSignatures {
-    fn snapshot(&self, _: Kind) -> Option<Arc<SignatureSet>> {
-        None
-    }
-    fn generation(&self) -> u64 {
-        0
-    }
-}

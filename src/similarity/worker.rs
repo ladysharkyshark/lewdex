@@ -134,10 +134,6 @@ impl Features {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the recommender reads it from #68 on")
-    )]
     pub fn store(&self) -> &Arc<FeatureStore> {
         &self.store
     }

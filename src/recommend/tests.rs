@@ -645,6 +645,64 @@ fn new_signatures_drop_the_cache() {
     );
 }
 
+// ------------------------------------------------------------ REC_DEBUG
+
+#[test]
+fn explain_names_each_family_and_the_strongest_shared_feature() {
+    let mut files = vec![
+        f("pro/A/q.mp4").tags(&["common", "rare"]),
+        f("pro/A/a.mp4").tags(&["common", "rare"]),
+        f("pro/B/b.mp4").tags(&["common"]),
+        f("pro/C/c.mp4").tags(&["common"]),
+    ];
+    files.extend(filler(4));
+    let w = World::new(files);
+    w.ids.set("pro/A/q.mp4", 1);
+    w.ids.set("pro/A/a.mp4", 2);
+    w.ids.set("pro/C/c.mp4", 3);
+    w.sigs.set(
+        Kind::Video,
+        &[(1, visual(1)), (2, visual(1)), (3, visual(4))],
+    );
+    let picks = w.rec.more_like_this("pro/A/q.mp4", None);
+    let why = w.rec.explain_like("pro/A/q.mp4", &picks);
+    assert_eq!(why.len(), picks.len(), "every pick has a reason");
+
+    let a = &why["pro/A/a.mp4"];
+    assert!(a.families.metadata.is_some_and(|m| m > 0.99));
+    assert!(a.families.signatures.visual.is_some_and(|v| v > 0.99));
+    assert_eq!(a.families.signatures.audio, None, "no audio either side");
+    assert!(
+        (a.score - a.families.blend(&Weights::default()).unwrap()).abs() < 1e-6,
+        "the score is the blend"
+    );
+    // Both tags and the studio are shared. The rare tag beats the common
+    // one (IDF) and the studio, which is as rare but weighs 0.7.
+    assert_eq!(
+        a.strongest,
+        Some(explain::Strongest::Feature {
+            field: metadata::Field::Tag,
+            text: "rare".into(),
+        })
+    );
+    let b = &why["pro/B/b.mp4"];
+    assert_eq!(
+        b.strongest,
+        Some(explain::Strongest::Feature {
+            field: metadata::Field::Tag,
+            text: "common".into(),
+        })
+    );
+    assert_eq!(b.families.signatures.visual, None, "b has no signature");
+    // Only explained files the recommender knows.
+    assert!(w.rec.explain_like("pro/nope.mp4", &picks).is_empty());
+    assert!(
+        w.rec
+            .explain_like("pro/A/q.mp4", &[Arc::from("pro/nope.mp4")])
+            .is_empty()
+    );
+}
+
 // ------------------------------------------------------------- config
 
 #[test]
@@ -660,6 +718,22 @@ fn config_reads_both_weight_lists() {
     assert_eq!(Config::from_vars(|_| None).unwrap(), Config::default());
     let bad = Config::from_vars(|v| (v == "REC_FIELD_WEIGHTS").then(|| "1,1".into())).unwrap_err();
     assert_eq!(bad.var, "REC_FIELD_WEIGHTS");
+}
+
+#[test]
+fn config_reads_the_debug_switch() {
+    let debug = |v: &str| {
+        let v = v.to_owned();
+        Config::from_vars(move |var| (var == "REC_DEBUG").then(|| v.clone())).map(|c| c.debug)
+    };
+    assert!(!Config::default().debug, "off unless asked for");
+    for on in ["on", "1", "TRUE", " yes "] {
+        assert_eq!(debug(on), Ok(true), "{on:?}");
+    }
+    for off in ["off", "0", "false", "no", ""] {
+        assert_eq!(debug(off), Ok(false), "{off:?}");
+    }
+    assert_eq!(debug("maybe").unwrap_err().var, "REC_DEBUG");
 }
 
 // ---------------------------------------------------------- properties

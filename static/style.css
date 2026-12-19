@@ -176,6 +176,9 @@ h2 {
 .card .meta { padding: .5rem .75rem .75rem; }
 .card .title { font-weight: 500; font-size: .9375rem; }
 .card .sub { color: var(--on-surface-variant); font-size: .8125rem; line-height: 1.25rem; }
+/* REC_DEBUG scores (admins only): Beer has no helper for a wrapping
+   monospace caption, and the numbers must line up from card to card. */
+.card .rec-why { font-family: monospace; font-size: .75rem; line-height: 1rem; overflow-wrap: anywhere; }
 
 /* the next-page link (static/scroll.js loads it in place) */
 .more { display: flex; inline-size: max-content; margin: 1.5rem auto 0; }

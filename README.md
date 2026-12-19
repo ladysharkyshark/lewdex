@@ -172,18 +172,20 @@ server at startup, naming the variable.
 Every photo and video page shows up to 24 **More like this** cards beside the
 player: videos for a video, photos for a photo, only from sections the viewer
 may see, never the file itself or another copy of it (same content ID). Files
-are compared by one score blended from every similarity family both have.
-Today that is metadata alone: tags, performers, every level of the studio and
-collection chains, and the words of titles and descriptions, weighted by how
-rare they are (TF-IDF). Visual and audio signatures from `crates/mediasig`
-join the blend once the features pass stores them. A family a file lacks is
-left out and the others fill its share. When fewer than 24 files match, the
-rest are the files after this one in its own folder.
+are compared by one score blended from every similarity family both have:
+metadata (tags, performers, every level of the studio and collection chains,
+and the words of titles and descriptions, weighted by how rare they are,
+TF-IDF), and the visual, container and audio signatures that the Similarity
+features background task extracts with `crates/mediasig`. A family a file
+lacks (photos have no audio; a file the task hasn't reached yet has no
+signature) is left out and the others fill its share. When fewer than 24
+files match, the rest are the files after this one in its own folder.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `REC_FAMILY_WEIGHTS` | `0.6,0.25,0.15` | Metadata, visual, audio. The visual share is split 4:1 between what the frames look like and the container (geometry, duration, motion) |
 | `REC_FIELD_WEIGHTS` | `1,1,0.7,0.7,0.5,0.3` | Tags, performers, studios, collections, title words, description words |
+| `REC_DEBUG` | `off` | `on` shows admins, under every More like this and For you card, its score, its similarity in each family (`–` where a side lacks it), any push-down, and the metadata feature it shares most (or, sharing none, the family that adds most). For tuning the weights; nobody else ever sees it |
 
 Weights are finite numbers of at least 0, not all 0; only ratios matter. A
 value that can't be read stops the server at startup, naming the variable.
