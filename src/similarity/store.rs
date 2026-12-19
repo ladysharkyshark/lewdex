@@ -261,10 +261,10 @@ impl FeatureStore {
             records
                 .failed
                 .retain(|_, at| now.duration_since(*at).unwrap_or_default() < FAILURE_MEMORY);
-            let bytes = snapshot::write(&snap_path, &STORE, &records.entries(), vaultfile::PRIVATE)
-                .map_err(into_io)?;
+            let bytes =
+                snapshot::write(&snap_path, &STORE, &records.entries(), vaultfile::PRIVATE)?;
             tracing::info!(bytes, "feature log folded into the snapshot");
-            Some(log::rewrite(&log_path, &STORE, vaultfile::PRIVATE, []).map_err(into_io)?)
+            Some(log::rewrite(&log_path, &STORE, vaultfile::PRIVATE, [])?)
         } else {
             appender
         };
@@ -408,13 +408,6 @@ impl SignatureSource for FeatureStore {
 
     fn generation(&self) -> u64 {
         self.generation.get()
-    }
-}
-
-fn into_io(e: vaultfile::Error) -> io::Error {
-    match e {
-        vaultfile::Error::Io(e) => e,
-        other => io::Error::other(other),
     }
 }
 

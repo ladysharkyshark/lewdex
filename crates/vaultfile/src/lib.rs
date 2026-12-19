@@ -323,6 +323,16 @@ impl From<io::Error> for Error {
     }
 }
 
+/// An I/O error stays itself; any other becomes [`io::ErrorKind::Other`].
+impl From<Error> for io::Error {
+    fn from(e: Error) -> io::Error {
+        match e {
+            Error::Io(e) => e,
+            other => io::Error::other(other),
+        }
+    }
+}
+
 /// A file length as a `u64`.
 fn len64(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)

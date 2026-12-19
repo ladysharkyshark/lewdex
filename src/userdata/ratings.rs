@@ -1,7 +1,7 @@
 //! Likes and dislikes (#48).
 //!
 //! Each user's votes are one file, `users/<user>/ratings`, rewritten
-//! atomically on every change (it is small: 25 bytes a vote). Totals per
+//! atomically on every change (it is small: about 26 bytes a vote). Totals per
 //! file are rebuilt in memory at startup from every user's file.
 //!
 //! Everyone sees totals, never who voted which way. A total is hidden until
@@ -9,13 +9,8 @@
 //! a handful of users a total that moves right after one person's visit gives
 //! their vote away; admins always see raw totals.
 //!
-//! ```text
-//! magic   "PVRATE\0\0"
-//! version u32
-//! count   u32
-//! count × { id [u8; 16], vote u8 (1 like, 2 dislike), at i64 ns }
-//! check   u64   XXH3-64 of everything before it
-//! ```
+//! The file is a [`vaultfile::snapshot`] of the user's map from media ID to
+//! `(vote, when in Unix ns)`.
 
 use parking_lot::Mutex;
 use std::{
@@ -24,7 +19,9 @@ use std::{
     time::SystemTime,
 };
 
+use serde::{Deserialize, Serialize};
 use statedir::StateDir;
+use vaultfile::{Store, snapshot};
 
 use crate::mediaid::MediaId;
 
@@ -33,32 +30,14 @@ use crate::clock::{from_unix_ns, unix_ns};
 use super::{Revisions, UserKey, user_dir, users_on_disk};
 
 const FILE: &str = "ratings";
-const MAGIC: [u8; 8] = *b"PVRATE\0\0";
-const VERSION: u32 = 1;
+const STORE: Store = Store::new(*b"PVRATE\0\0", 2);
 /// Default for `RATING_MIN_VOTES`.
 pub const DEFAULT_MIN_VOTES: u32 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Vote {
     Like,
     Dislike,
-}
-
-impl Vote {
-    fn byte(self) -> u8 {
-        match self {
-            Vote::Like => 1,
-            Vote::Dislike => 2,
-        }
-    }
-
-    fn from_byte(b: u8) -> Option<Vote> {
-        match b {
-            1 => Some(Vote::Like),
-            2 => Some(Vote::Dislike),
-            _ => None,
-        }
-    }
 }
 
 /// How a video or photo was rated, summed over every user.
@@ -122,7 +101,7 @@ impl Ratings {
             let Some(bytes) = user_dir(&users, &user)?.read(FILE)? else {
                 continue;
             };
-            match decode(&bytes) {
+            match snapshot::decode::<UserVotes>(&STORE, &bytes) {
                 Ok(votes) => {
                     for (id, (vote, _)) in &votes {
                         inner.totals.entry(*id).or_default().add(*vote);
@@ -131,8 +110,8 @@ impl Ratings {
                 }
                 Err(why) => {
                     tracing::error!(
-                        why,
-                        "a user's ratings file is damaged; their votes are not counted"
+                        %why,
+                        "a user's ratings file is damaged or old; their votes are not counted"
                     );
                 }
             }
@@ -178,7 +157,7 @@ impl Ratings {
                 None => return Ok(()),
             },
         };
-        user_dir(&self.users, user)?.write(FILE, &encode(&mine))?;
+        user_dir(&self.users, user)?.write(FILE, &snapshot::encode(&STORE, &mine)?)?;
         let tally = inner.totals.entry(id).or_default();
         if let Some(o) = old {
             tally.sub(o);
@@ -263,53 +242,6 @@ impl Ratings {
     fn lock(&self) -> parking_lot::MutexGuard<'_, Inner> {
         self.inner.lock()
     }
-}
-
-fn encode(votes: &UserVotes) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24 + votes.len() * 25);
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
-    // Far fewer than 4 billion files in a library.
-    out.extend_from_slice(&u32::try_from(votes.len()).unwrap_or(u32::MAX).to_le_bytes());
-    for (id, (vote, at)) in votes {
-        out.extend_from_slice(&id.0);
-        out.push(vote.byte());
-        out.extend_from_slice(&at.to_le_bytes());
-    }
-    let check = xxhash_rust::xxh3::xxh3_64(&out);
-    out.extend_from_slice(&check.to_le_bytes());
-    out
-}
-
-fn decode(bytes: &[u8]) -> Result<UserVotes, &'static str> {
-    let (body, check) = bytes.split_last_chunk::<8>().ok_or("truncated")?;
-    if xxhash_rust::xxh3::xxh3_64(body) != u64::from_le_bytes(*check) {
-        return Err("checksum mismatch");
-    }
-    let (head, mut rest) = body.split_first_chunk::<16>().ok_or("truncated")?;
-    let (magic, version_count) = head.split_at(8);
-    if magic != MAGIC {
-        return Err("not a ratings file");
-    }
-    let version = u32::from_le_bytes(version_count[..4].try_into().map_err(|_| "truncated")?);
-    let count = u32::from_le_bytes(version_count[4..].try_into().map_err(|_| "truncated")?);
-    if version != VERSION {
-        return Err("another version");
-    }
-    let mut out = UserVotes::new();
-    for _ in 0..count {
-        let (rec, tail) = rest.split_first_chunk::<25>().ok_or("truncated")?;
-        rest = tail;
-        let (id, rec) = rec.split_first_chunk::<16>().ok_or("truncated")?;
-        let (&vote, at) = rec.split_first().ok_or("truncated")?;
-        let vote = Vote::from_byte(vote).ok_or("bad vote")?;
-        let at = i64::from_le_bytes(at.try_into().map_err(|_| "truncated")?);
-        out.insert(MediaId(*id), (vote, at));
-    }
-    if !rest.is_empty() {
-        return Err("trailing bytes");
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -420,7 +352,6 @@ mod tests {
             })
         );
         let file = dir.path().join("state/users/a/ratings");
-        assert_eq!(std::fs::metadata(&file).unwrap().len(), 24 + 3 * 25);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
@@ -457,19 +388,18 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_anything_but_its_own_format() {
+    fn an_older_version_is_ignored() {
+        let dir = scratch();
+        open(dir.path(), 0)
+            .vote(&key("a"), id(1), Some(Vote::Like), at(1))
+            .unwrap();
         let mut votes = UserVotes::new();
-        votes.insert(id(4), (Vote::Dislike, -3));
-        let good = encode(&votes);
-        assert_eq!(decode(&good).unwrap(), votes);
-        for n in 0..good.len() {
-            assert!(decode(&good[..n]).is_err(), "prefix of {n} bytes");
-        }
-        let mut bad_vote = good.clone();
-        bad_vote[16 + 16] = 7; // header, then the first record's ID
-        let body = &bad_vote[..bad_vote.len() - 8];
-        let check = xxhash_rust::xxh3::xxh3_64(body).to_le_bytes();
-        let resealed = [body, &check].concat();
-        assert_eq!(decode(&resealed), Err("bad vote"));
+        votes.insert(id(1), (Vote::Like, 1));
+        let older = snapshot::encode(&Store::new(*b"PVRATE\0\0", 1), &votes).unwrap();
+        std::fs::write(dir.path().join("state/users/a/ratings"), older).unwrap();
+        assert_eq!(
+            open(dir.path(), 0).totals(id(1), true),
+            Some(Tally::default())
+        );
     }
 }
