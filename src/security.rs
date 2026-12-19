@@ -60,12 +60,6 @@ impl AllowedHosts {
         )
     }
 
-    pub fn from_env() -> AllowedHosts {
-        let hosts = AllowedHosts::parse(&std::env::var("ALLOWED_HOSTS").unwrap_or_default());
-        tracing::info!(hosts = ?hosts.0, "host names allowed besides IP addresses and localhost");
-        hosts
-    }
-
     /// Is a request with this `Host` header value (port included) acceptable?
     pub fn permits(&self, host: &str) -> bool {
         let name = strip_port(host);

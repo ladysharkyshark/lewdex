@@ -15,12 +15,11 @@ use tower::ServiceExt;
 
 use crate::testutil::have_ffmpeg;
 
-use super::{AppState, Library, MetaStore, Policy, Thumbs, router, task_registry, views};
-use crate::mediaid::{
-    store::IdStore,
-    worker::{FsHasher, MediaIds},
+use super::{App, AppState, Library, Policy, router, views};
+use crate::{
+    security::AllowedHosts,
+    settings::{Settings, Vars},
 };
-use crate::security::AllowedHosts;
 
 mod access;
 mod api;
@@ -35,7 +34,6 @@ mod sidecars;
 mod user_data;
 use crate::{
     clock::{Clock, SystemClock},
-    meta::worker::{FileList, FsReader, MetadataWorker},
     search::live::SearchService,
     tasks::{TaskRegistry, Triggerable},
 };
@@ -66,105 +64,26 @@ fn app(files: &[(String, usize)]) -> TestApp {
 fn app_with(files: &[(String, usize)], rec_config: crate::recommend::Config) -> TestApp {
     let dir = crate::testutil::scratch();
     let media = dir.path().join("media");
-    let cache = dir.path().join("cache");
     for (rel, len) in files {
         write(&media, rel, *len);
     }
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let meta = Arc::new(MetaStore::new(&cache, Arc::clone(&clock)).unwrap());
-    let lib = Arc::new(
-        Library::with_metadata(
-            media.clone(),
-            &clock,
-            meta.cache(),
-            crate::index::ScanRules::default(),
-        )
-        .unwrap(),
-    );
-    let listing = Arc::clone(&lib);
-    let files: FileList = Arc::new(move || {
-        listing
-            .files()
-            .into_iter()
-            .map(|(path, f)| (f.rel, path))
-            .collect()
-    });
-    let metadata = Arc::new(
-        MetadataWorker::start(
-            Arc::clone(meta.cache()),
-            Arc::new(FsReader),
-            Arc::clone(&files),
-        )
-        .unwrap(),
-    );
-    lib.follow_metadata(&metadata).unwrap();
-    let thumbs = Arc::new(Thumbs::new(cache.join("thumbs"), false).unwrap());
-    let id_store = Arc::new(IdStore::open(&cache).unwrap());
-    let features = Arc::new(
-        super::start_features(
-            &cache,
-            &id_store,
-            Arc::clone(&files),
-            &thumbs,
-            Arc::clone(&clock),
-        )
-        .unwrap(),
-    );
-    let media_ids = Arc::new(
-        MediaIds::start_with_sink(
-            id_store,
-            Arc::new(FsHasher),
-            files,
-            Arc::clone(&clock),
-            Some(Arc::<crate::similarity::worker::Features>::clone(&features)),
-        )
-        .unwrap(),
-    );
-    lib.follow_media_ids(&media_ids).unwrap();
-    let state_dir = statedir::StateDir::open(dir.path().join("state")).unwrap();
-    let user_data = super::open_user_data(&state_dir, 2).unwrap();
-    let recommend = Arc::new(crate::recommend::Recommender::new(
-        rec_config,
-        Arc::<crate::similarity::store::FeatureStore>::clone(features.store()),
-        Arc::<IdStore>::clone(media_ids.store()),
-    ));
-    recommend.follow(&lib).unwrap();
-    let state = AppState {
-        recommend,
-        backfill: crate::thumb_jobs::backfill(Arc::clone(&clock), &lib, &meta, &thumbs),
-        lib,
-        thumbs,
-        meta,
-        metadata,
-        media_ids,
-        features,
-        user_data,
-        clock: Arc::clone(&clock),
-        policy: Policy { editing: false },
-        hosts: AllowedHosts::parse("vault.example"),
-        auth: vaultauth::Auth::open(
-            &state_dir,
-            vaultauth::Config::default(),
-            Arc::new(views::page),
-        )
-        .unwrap(),
-        limiter: Arc::new(crate::limits::Limiter::new(
-            crate::limits::Config::default(),
-            Arc::new(crate::clock::TokioTicker::new()),
-        )),
-        // As a fresh install: new sections are for admins only.
-        sections: crate::sections::Sections::open(
-            state_dir.clone(),
-            crate::sections::Visibility::Admins,
-            &[crate::library::PRO, crate::library::AMATEUR],
-        )
-        .unwrap(),
-    };
-    let search = Arc::new(SearchService::new(clock));
-    search.follow(&state.lib).unwrap();
-    let registry = Arc::new(task_registry(&state, &search));
+    let mut settings = Settings::from_vars(&Vars::from_pairs(&[])).unwrap();
+    settings.media_root = media.clone();
+    settings.cache_dir = dir.path().join("cache");
+    settings.state_dir = dir.path().join("state");
+    settings.embedded_thumbs = false;
+    settings.editing = false;
+    settings.rating_min_votes = 2;
+    settings.allowed_hosts = AllowedHosts::parse("vault.example");
+    settings.recommend = rec_config;
+    let App {
+        state,
+        registry,
+        search,
+        _state_dir,
+    } = App::open(&settings).unwrap();
     TestApp {
-        _state: state_dir,
+        _state: _state_dir,
         _dir: dir,
         media,
         state,

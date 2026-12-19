@@ -50,7 +50,7 @@ use maud::Html;
 use statedir::StateDir;
 use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer, cookie::SameSite};
 
-pub use config::{Config, PassLifetimes, PasswordLogin, parse_duration};
+pub use config::{Config, PassLifetimes, PasswordLogin};
 pub use identity::{Client, Identity, PassId, UserId};
 pub use links::{MediaLinks, Minted};
 pub use passes::{Pass, Passes};

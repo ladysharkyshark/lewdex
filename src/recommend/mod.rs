@@ -42,6 +42,7 @@ use crate::{
     library::Library,
     search::live::{follow_feed, updates},
     sections::section_of,
+    settings::{BadSetting, Vars},
 };
 
 pub use blend::Weights;
@@ -57,8 +58,7 @@ pub const MORE_LIKE_THIS: usize = 24;
 /// Cached answers kept before the cache starts over.
 const CACHE_CAP: usize = 4096;
 
-/// The recommender's settings, from environment variables. A value that is
-/// set but can't be read stops startup with an error naming the variable.
+/// The recommender's settings, read through [`crate::settings`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Config {
     /// `REC_FAMILY_WEIGHTS`: metadata, visual, audio.
@@ -74,54 +74,15 @@ pub struct Config {
     pub debug: bool,
 }
 
-/// A recommender setting that is set but unusable.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BadSetting {
-    pub var: &'static str,
-    pub why: String,
-}
-
-impl fmt::Display for BadSetting {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.var, self.why)
-    }
-}
-
-impl std::error::Error for BadSetting {}
-
 impl Config {
-    pub fn from_env() -> Result<Config, BadSetting> {
-        Config::from_vars(|var| std::env::var(var).ok())
-    }
-
-    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Config, BadSetting> {
-        let mut c = Config::default();
-        if let Some(v) = get("REC_FAMILY_WEIGHTS") {
-            c.families = Weights::parse(&v).map_err(|why| BadSetting {
-                var: "REC_FAMILY_WEIGHTS",
-                why,
-            })?;
-        }
-        if let Some(v) = get("REC_FIELD_WEIGHTS") {
-            c.fields = FieldWeights::parse(&v).map_err(|why| BadSetting {
-                var: "REC_FIELD_WEIGHTS",
-                why,
-            })?;
-        }
-        c.tuning = Tuning::from_vars(&get)?;
-        if let Some(v) = get("REC_DEBUG") {
-            c.debug = match v.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => true,
-                "0" | "false" | "no" | "off" | "" => false,
-                _ => {
-                    return Err(BadSetting {
-                        var: "REC_DEBUG",
-                        why: format!("{v:?} is not on or off"),
-                    });
-                }
-            };
-        }
-        Ok(c)
+    pub fn from_vars(vars: &Vars<'_>) -> Result<Config, BadSetting> {
+        let d = Config::default();
+        Ok(Config {
+            families: vars.get("REC_FAMILY_WEIGHTS", d.families, Weights::parse)?,
+            fields: vars.get("REC_FIELD_WEIGHTS", d.fields, FieldWeights::parse)?,
+            tuning: Tuning::from_vars(vars)?,
+            debug: vars.switch("REC_DEBUG", d.debug)?,
+        })
     }
 }
 

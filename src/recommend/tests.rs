@@ -743,16 +743,22 @@ fn explain_names_each_family_and_the_strongest_shared_feature() {
 
 #[test]
 fn config_reads_both_weight_lists() {
-    let c = Config::from_vars(|v| match v {
+    let c = Config::from_vars(&crate::settings::Vars::from_fn(|v| match v {
         "REC_FAMILY_WEIGHTS" => Some("1,0,0".into()),
         "REC_FIELD_WEIGHTS" => Some("1,2,3,4,5,6".into()),
         _ => None,
-    })
+    }))
     .unwrap();
     assert_eq!(c.families, Weights::from_families(1.0, 0.0, 0.0));
     assert_eq!(c.fields, FieldWeights([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
-    assert_eq!(Config::from_vars(|_| None).unwrap(), Config::default());
-    let bad = Config::from_vars(|v| (v == "REC_FIELD_WEIGHTS").then(|| "1,1".into())).unwrap_err();
+    assert_eq!(
+        Config::from_vars(&crate::settings::Vars::from_fn(|_| None)).unwrap(),
+        Config::default()
+    );
+    let bad = Config::from_vars(&crate::settings::Vars::from_fn(|v| {
+        (v == "REC_FIELD_WEIGHTS").then(|| "1,1".into())
+    }))
+    .unwrap_err();
     assert_eq!(bad.var, "REC_FIELD_WEIGHTS");
 }
 
@@ -760,7 +766,10 @@ fn config_reads_both_weight_lists() {
 fn config_reads_the_debug_switch() {
     let debug = |v: &str| {
         let v = v.to_owned();
-        Config::from_vars(move |var| (var == "REC_DEBUG").then(|| v.clone())).map(|c| c.debug)
+        Config::from_vars(&crate::settings::Vars::from_fn(move |var| {
+            (var == "REC_DEBUG").then(|| v.clone())
+        }))
+        .map(|c| c.debug)
     };
     assert!(!Config::default().debug, "off unless asked for");
     for on in ["on", "1", "TRUE", " yes "] {

@@ -26,10 +26,14 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use crate::{index::FileId, library::Kind, mediaid::MediaId};
+use crate::{
+    index::FileId,
+    library::Kind,
+    mediaid::MediaId,
+    settings::{BadSetting, Vars},
+};
 
 use super::{
-    BadSetting,
     blend::{Scores, Weights},
     explain::Why,
     metadata::MetaProfile,
@@ -113,64 +117,47 @@ impl Default for Tuning {
 }
 
 impl Tuning {
-    pub fn from_vars(get: &impl Fn(&str) -> Option<String>) -> Result<Tuning, BadSetting> {
-        let mut t = Tuning::default();
-        let num = |var: &'static str,
-                   ok: fn(f32) -> bool,
-                   need: &str|
-         -> Result<Option<f32>, BadSetting> {
-            let Some(v) = get(var) else { return Ok(None) };
-            let bad = || BadSetting {
-                var,
-                why: format!("{v:?} is not {need}"),
-            };
-            let n: f32 = v.trim().parse().map_err(|_| bad())?;
-            (n.is_finite() && ok(n)).then_some(Some(n)).ok_or_else(bad)
+    pub fn from_vars(vars: &Vars<'_>) -> Result<Tuning, BadSetting> {
+        let d = Tuning::default();
+        let num = |var: &'static str, default: f32, ok: fn(f32) -> bool, need: &'static str| {
+            vars.get(var, default, |v| match v.parse::<f32>() {
+                Ok(n) if n.is_finite() && ok(n) => Ok(n),
+                _ => Err(format!("expected {need}")),
+            })
         };
         let any = |_: f32| true;
-        let positive = |n: f32| n > 0.0;
-        let at_least_0 = |n: f32| n >= 0.0;
         let fraction = |n: f32| (0.0..=1.0).contains(&n);
-        let set = |slot: &mut f32, v: Option<f32>| {
-            if let Some(v) = v {
-                *slot = v;
-            }
-        };
-        set(&mut t.log, num("REC_W_LOG", any, "a number")?);
-        set(&mut t.like, num("REC_W_LIKE", any, "a number")?);
-        set(&mut t.dislike, num("REC_W_DISLIKE", any, "a number")?);
-        set(
-            &mut t.half_life_days,
-            num("REC_HALF_LIFE_DAYS", positive, "a number above 0")?,
-        );
-        set(
-            &mut t.recent_days,
-            num("REC_RECENT_DAYS", at_least_0, "a number of at least 0")?,
-        );
-        set(
-            &mut t.recent_factor,
-            num("REC_RECENT_FACTOR", fraction, "a number from 0 to 1")?,
-        );
-        set(
-            &mut t.liked_factor,
-            num("REC_LIKED_FACTOR", fraction, "a number from 0 to 1")?,
-        );
-        set(
-            &mut t.explore,
-            num("REC_EXPLORE", fraction, "a number from 0 to 1")?,
-        );
-        if let Some(v) = get("REC_MAX_PER_SOURCE") {
-            t.max_per_source = v
-                .trim()
-                .parse()
-                .ok()
-                .filter(|&n: &usize| n > 0)
-                .ok_or_else(|| BadSetting {
-                    var: "REC_MAX_PER_SOURCE",
-                    why: format!("{v:?} is not a whole number above 0"),
-                })?;
-        }
-        Ok(t)
+        Ok(Tuning {
+            log: num("REC_W_LOG", d.log, any, "a number")?,
+            like: num("REC_W_LIKE", d.like, any, "a number")?,
+            dislike: num("REC_W_DISLIKE", d.dislike, any, "a number")?,
+            half_life_days: num(
+                "REC_HALF_LIFE_DAYS",
+                d.half_life_days,
+                |n| n > 0.0,
+                "a number above 0",
+            )?,
+            recent_days: num(
+                "REC_RECENT_DAYS",
+                d.recent_days,
+                |n| n >= 0.0,
+                "a number of at least 0",
+            )?,
+            recent_factor: num(
+                "REC_RECENT_FACTOR",
+                d.recent_factor,
+                fraction,
+                "a number from 0 to 1",
+            )?,
+            liked_factor: num(
+                "REC_LIKED_FACTOR",
+                d.liked_factor,
+                fraction,
+                "a number from 0 to 1",
+            )?,
+            explore: num("REC_EXPLORE", d.explore, fraction, "a number from 0 to 1")?,
+            max_per_source: vars.count("REC_MAX_PER_SOURCE", d.max_per_source)?,
+        })
     }
 
     fn weight(&self, s: Signal) -> f32 {
