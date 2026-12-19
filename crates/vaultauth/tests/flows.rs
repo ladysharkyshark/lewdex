@@ -565,7 +565,7 @@ async fn sessions_can_be_listed_and_ended() {
     // End the other one by its handle.
     let marker = "name=\"session\" value=\"";
     let other = page
-        .split("<tr>")
+        .split("<li>")
         .find(|row| row.contains(marker) && !row.contains("(this one)"))
         .map(|row| {
             let s = &row[row.find(marker).unwrap() + marker.len()..];
