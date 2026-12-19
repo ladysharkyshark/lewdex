@@ -16,7 +16,7 @@ tempfile = "3.27.0"
 xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }
 
 [dev-dependencies]
-criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+divan = "0.1.21"
 proptest = "1.12.0"
 xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }
 serde = { version = "1.0.230", features = ["derive"] }

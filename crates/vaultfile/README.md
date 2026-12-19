@@ -49,13 +49,12 @@ assert_eq!(seen.len(), 2);
 
 ```sh
 cargo test -p vaultfile
-cargo bench -p vaultfile -- --save-baseline main   # on main
-cargo bench -p vaultfile -- --baseline main        # on a branch: compare
+cargo bench -p vaultfile        # compare with the same run on main
 nix develop .#nightly -c cargo fuzz run decode --fuzz-dir crates/vaultfile/fuzz
 ```
 
-The benchmarks exist to catch regressions, not to tune: compare a branch
-against a saved baseline.
+The benchmarks exist to catch regressions, not to tune: run them on `main`
+and on a branch and compare.
 
 [serde]: https://serde.rs
 [postcard]: https://postcard.jamesmunns.com/wire-format

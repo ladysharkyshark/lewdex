@@ -1,6 +1,6 @@
-// Likes, dislikes and the private orgasm log: the buttons under a video
-// (views: userdata::http::bar) and the delete buttons on /me/log.
-// The video travels in the request body, never the URL.
+// Likes, dislikes and the private orgasm log: the buttons under a video or
+// photo (views: userdata::http::bar) and the delete buttons on /me/log.
+// The file travels in the request body, never the URL.
 
 const post = (url, body) =>
   fetch(url, {
@@ -52,7 +52,7 @@ if (bar) {
       if (r.ok) {
         const { count } = await r.json();
         came.querySelector("[data-came-count]").textContent = String(count);
-        came.title = `Logged ${count}× for this video (only you can see this)`;
+        came.title = `Logged ${count}× for this ${bar.dataset.kind} (only you can see this)`;
         came.classList.remove("pop");
         void came.offsetWidth; // restart the animation
         came.classList.add("pop");

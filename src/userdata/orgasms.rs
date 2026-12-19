@@ -1,4 +1,4 @@
-//! The orgasm log (#49): which video, and when, per user.
+//! The orgasm log (#49): which video or photo, and when, per user.
 //!
 //! Private to its owner: not shown to other users or to admins, and never
 //! written to the terminal or the logs (nothing here traces an entry, and
@@ -49,7 +49,7 @@ impl std::fmt::Debug for Entry {
     }
 }
 
-/// One video in the user's private playlist.
+/// One video or photo in the user's private playlist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Logged {
     pub id: MediaId,
@@ -120,7 +120,7 @@ impl OrgasmLog {
         self.read(&user_dir(&self.users, user)?)
     }
 
-    /// Every video logged, with how often and when last, most recent first.
+    /// Every video or photo logged, with how often and when last, most recent first.
     pub fn playlist(&self, user: &UserKey) -> io::Result<Vec<Logged>> {
         let mut by_id: HashMap<MediaId, Logged> = HashMap::new();
         for e in self.entries(user)? {

@@ -1,15 +1,19 @@
 //! Regression benchmarks: encode and decode a library-sized snapshot and log.
 //!
-//! Run `cargo bench -p vaultfile -- --save-baseline main` on main, then
-//! `cargo bench -p vaultfile -- --baseline main` on a branch to compare.
-//! Disk writes are left out on purpose: `fsync` time says more about the
-//! machine than about this crate.
+//! Run with `cargo bench -p vaultfile` and compare against the same command
+//! on `main`. Inputs are built deterministically, so numbers are comparable
+//! across commits. Disk writes are left out on purpose: `fsync` time says
+//! more about the machine than about this crate.
 
-use std::{collections::BTreeMap, hint::black_box};
+use std::{collections::BTreeMap, hint::black_box, sync::LazyLock};
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use divan::{Bencher, counter::BytesCount};
 use serde::{Deserialize, Serialize};
 use vaultfile::{Store, log, snapshot};
+
+fn main() {
+    divan::main();
+}
 
 /// Shaped like a metadata store record: strings, options, nested lists, maps.
 #[derive(Clone, Serialize, Deserialize)]
@@ -47,39 +51,52 @@ fn record(i: u64) -> Record {
 }
 
 const STORE: Store = Store::new(*b"PVBENCH\0", 1);
-const SIZES: [u64; 2] = [1_000, 50_000];
+/// 50,000 records: a large library.
+static RECORDS: LazyLock<Vec<Record>> = LazyLock::new(|| (0..50_000).map(record).collect());
+static SNAPSHOT: LazyLock<Vec<u8>> =
+    LazyLock::new(|| snapshot::encode(&STORE, &*RECORDS).unwrap_or_default());
+static LOG: LazyLock<Vec<u8>> =
+    LazyLock::new(|| log::encode(&STORE, &*RECORDS).unwrap_or_default());
 
-fn snapshots(c: &mut Criterion) {
-    let mut g = c.benchmark_group("snapshot");
-    for n in SIZES {
-        let records: Vec<Record> = (0..n).map(record).collect();
-        let file = snapshot::encode(&STORE, &records).unwrap_or_default();
-        g.throughput(Throughput::Bytes(file.len() as u64));
-        g.bench_with_input(BenchmarkId::new("encode", n), &records, |b, r| {
-            b.iter(|| snapshot::encode(&STORE, black_box(r)));
-        });
-        g.bench_with_input(BenchmarkId::new("decode", n), &file, |b, f| {
-            b.iter(|| snapshot::decode::<Vec<Record>>(&STORE, black_box(f)));
-        });
+mod snapshots {
+    use super::*;
+
+    #[divan::bench]
+    fn encode_50k(b: Bencher<'_, '_>) {
+        b.counter(BytesCount::new(SNAPSHOT.len()))
+            .bench(|| snapshot::encode(&STORE, black_box(&*RECORDS)));
     }
-    g.finish();
+
+    #[divan::bench]
+    fn decode_50k(b: Bencher<'_, '_>) {
+        b.counter(BytesCount::new(SNAPSHOT.len()))
+            .bench(|| snapshot::decode::<Vec<Record>>(&STORE, black_box(&SNAPSHOT)));
+    }
 }
 
-fn logs(c: &mut Criterion) {
-    let mut g = c.benchmark_group("log");
-    for n in SIZES {
-        let records: Vec<Record> = (0..n).map(record).collect();
-        let file = log::encode(&STORE, &records).unwrap_or_default();
-        g.throughput(Throughput::Bytes(file.len() as u64));
-        g.bench_with_input(BenchmarkId::new("encode", n), &records, |b, r| {
-            b.iter(|| log::encode(&STORE, black_box(r)));
-        });
-        g.bench_with_input(BenchmarkId::new("decode", n), &file, |b, f| {
-            b.iter(|| log::decode::<Record>(&STORE, black_box(f)));
+mod logs {
+    use super::*;
+
+    #[divan::bench]
+    fn encode_50k(b: Bencher<'_, '_>) {
+        b.counter(BytesCount::new(LOG.len()))
+            .bench(|| log::encode(&STORE, black_box(&*RECORDS)));
+    }
+
+    #[divan::bench]
+    fn decode_50k(b: Bencher<'_, '_>) {
+        b.counter(BytesCount::new(LOG.len()))
+            .bench(|| log::decode::<Record>(&STORE, black_box(&LOG)));
+    }
+
+    /// One frame, as a single append writes it.
+    #[divan::bench]
+    fn encode_frame(b: Bencher<'_, '_>) {
+        let r = record(1);
+        let mut out = Vec::new();
+        b.bench_local(|| {
+            out.clear();
+            log::encode_frame(black_box(&r), &mut out)
         });
     }
-    g.finish();
 }
-
-criterion_group!(benches, snapshots, logs);
-criterion_main!(benches);
