@@ -9,7 +9,8 @@ use crate::{
     index::{FileId, FileRecord},
     mediaid::{MediaId, store::IdStore},
     meta::model::Stamp,
-    search::live::doc_of,
+    search::{doc::SearchDoc, live::doc_of},
+    text::TextFold,
 };
 
 use super::{
@@ -43,12 +44,24 @@ impl ContentIds for IdStore {
     }
 }
 
+/// What the recommender keeps about one file besides its vector.
+#[derive(Debug)]
+struct Known {
+    rel: Arc<str>,
+    stamp: Option<Stamp>,
+    /// When the app first saw it (Unix ns), for "newest".
+    added: i64,
+    /// Its performers and top-level studio, folded, for the per-source cap
+    /// on For you.
+    sources: Box<[Box<str>]>,
+}
+
 /// What the recommender keeps per file: where it is and its metadata
 /// vector.
 #[derive(Debug, Default)]
 pub struct Corpus {
     pub vectors: MetaVectors,
-    files: Vec<Option<(Arc<str>, Option<Stamp>)>>,
+    files: Vec<Option<Known>>,
     by_rel: HashMap<Arc<str>, FileId>,
 }
 
@@ -68,13 +81,20 @@ impl Corpus {
             if self.files.len() <= slot {
                 self.files.resize_with(slot + 1, || None);
             }
-            if let Some((rel, _)) = self.files[slot].take() {
-                self.by_rel.remove(&rel);
+            if let Some(old) = self.files[slot].take() {
+                self.by_rel.remove(&old.rel);
             }
-            self.vectors.set(id, record.as_ref().map(doc_of).as_ref());
+            let doc = record.as_ref().map(doc_of);
+            self.vectors.set(id, doc.as_ref());
+            let sources = doc.as_ref().map(sources_of).unwrap_or_default();
             if let Some(r) = record {
                 self.by_rel.insert(Arc::clone(&r.rel), id);
-                self.files[slot] = Some((r.rel, r.stamp));
+                self.files[slot] = Some(Known {
+                    rel: r.rel,
+                    stamp: r.stamp,
+                    added: r.added,
+                    sources,
+                });
             }
         }
         self.vectors.refresh();
@@ -84,13 +104,49 @@ impl Corpus {
         self.by_rel.get(rel).copied()
     }
 
-    pub fn rel(&self, id: FileId) -> Option<&Arc<str>> {
-        Some(&self.files.get(id.0 as usize)?.as_ref()?.0)
+    fn known(&self, id: FileId) -> Option<&Known> {
+        self.files.get(id.0 as usize)?.as_ref()
     }
 
-    fn stamp(&self, id: FileId) -> Option<Stamp> {
-        self.files.get(id.0 as usize)?.as_ref()?.1
+    pub fn rel(&self, id: FileId) -> Option<&Arc<str>> {
+        Some(&self.known(id)?.rel)
     }
+
+    pub(super) fn stamp(&self, id: FileId) -> Option<Stamp> {
+        self.known(id)?.stamp
+    }
+
+    /// When the app first saw the file (Unix ns); 0 if unknown.
+    pub fn added(&self, id: FileId) -> i64 {
+        self.known(id).map_or(0, |k| k.added)
+    }
+
+    /// The file's performers and top-level studio, folded.
+    pub fn sources(&self, id: FileId) -> &[Box<str>] {
+        self.known(id).map_or(&[], |k| &k.sources)
+    }
+}
+
+/// The performers and the top-level studio of a file, each folded and
+/// marked with what it is, so a performer and a studio of the same name
+/// stay apart.
+fn sources_of(doc: &SearchDoc<'_>) -> Box<[Box<str>]> {
+    let mut out: Vec<Box<str>> = doc
+        .performers
+        .iter()
+        .map(|p| TextFold.fold(p.trim()))
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("performer:{p}").into_boxed_str())
+        .collect();
+    if let Some(s) = doc.studios.first() {
+        let s = TextFold.fold(s.trim());
+        if !s.is_empty() {
+            out.push(format!("studio:{s}").into_boxed_str());
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out.into_boxed_slice()
 }
 
 /// Picks the files most like a given one.

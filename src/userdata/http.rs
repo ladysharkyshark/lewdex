@@ -27,7 +27,7 @@ use crate::{
     clock::Clock,
     library::{Kind, Library},
     mediaid::{MediaId, worker::MediaIds},
-    views,
+    recommend, views,
 };
 
 use super::{
@@ -44,6 +44,44 @@ pub struct UserData {
 }
 
 impl UserData {
+    /// Changes whenever `user`'s votes or log change.
+    pub fn revision(&self, user: &UserKey) -> u64 {
+        // Each part only grows, so the sum changes whenever either does.
+        self.ratings
+            .revision(user)
+            .wrapping_add(self.log.revision(user))
+    }
+
+    /// Everything `user` did, as For you signals. A log that can't be read
+    /// is reported (never its contents) and left out. Blocking.
+    pub fn signals(&self, user: &UserKey) -> Vec<recommend::Event> {
+        use recommend::{Event, Signal};
+        let mut out: Vec<Event> = self
+            .ratings
+            .votes(user)
+            .into_iter()
+            .map(|(id, vote, at)| Event {
+                id,
+                signal: match vote {
+                    Vote::Like => Signal::Like,
+                    Vote::Dislike => Signal::Dislike,
+                },
+                at,
+            })
+            .collect();
+        match self.log.entries(user) {
+            Ok(entries) => out.extend(entries.into_iter().map(|e| Event {
+                id: e.id,
+                signal: Signal::Log,
+                at: e.at,
+            })),
+            Err(error) => {
+                tracing::error!(%error, "cannot read a user's orgasm log for For you");
+            }
+        }
+        out
+    }
+
     /// Deletes what `user` kept. Blocking; for `Auth::on_account_removed`.
     pub fn forget(&self, user: &vaultauth::UserId) {
         let Some(key) = UserKey::new(user.as_str()) else {

@@ -18,7 +18,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::{
     clock::Clock,
-    library::{CardThumb, DirEntry, FileEntry, Kind, Stats},
+    library::{CardThumb, DirEntry, FileEntry, Kind},
     meta::model::Stamp,
     tasks::{Outcome, library::IndexTasks},
     text::SortKey,
@@ -190,14 +190,17 @@ impl Catalogue {
         })
     }
 
-    fn stats(&self, section: &str) -> Stats {
+    /// Files under a section and how many non-empty folders it has (tests
+    /// use it to wait for the catalogue).
+    #[cfg(test)]
+    fn stats(&self, section: &str) -> crate::library::Stats {
         let Some(node) = self.nodes.get(section) else {
-            return Stats {
+            return crate::library::Stats {
                 items: 0,
                 groups: 0,
             };
         };
-        Stats {
+        crate::library::Stats {
             items: node.count,
             groups: node
                 .children
@@ -608,7 +611,8 @@ impl LibraryIndex {
         &self.tasks
     }
 
-    pub fn stats(&self, section: &str) -> Stats {
+    #[cfg(test)]
+    pub fn stats(&self, section: &str) -> crate::library::Stats {
         self.shared.read().stats(section)
     }
 

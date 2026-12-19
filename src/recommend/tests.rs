@@ -18,6 +18,8 @@ use crate::{
     text::SortKey,
 };
 
+mod for_you;
+
 // ------------------------------------------------------------- fixtures
 
 /// A file and what its metadata says.
@@ -30,6 +32,8 @@ struct F {
     performers: Vec<&'static str>,
     /// Metadata still pending.
     pending: bool,
+    /// When the app first saw it.
+    added: i64,
 }
 
 fn f(rel: &'static str) -> F {
@@ -54,6 +58,10 @@ impl F {
     }
     fn description(mut self, d: &'static str) -> Self {
         self.description = Some(d);
+        self
+    }
+    fn added(mut self, at: i64) -> Self {
+        self.added = at;
         self
     }
     fn pending(mut self) -> Self {
@@ -82,7 +90,7 @@ impl F {
             kind: Kind::from_path(std::path::Path::new(name)).unwrap(),
             size: 1,
             stamp: Some(stamp()),
-            added: 0,
+            added: self.added,
             name_key: SortKey::new(name),
             title_key: FileRecord::title_key_of(&meta),
             still: None,

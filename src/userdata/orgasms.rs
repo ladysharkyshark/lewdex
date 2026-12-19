@@ -28,7 +28,7 @@ use statedir::StateDir;
 
 use crate::mediaid::MediaId;
 
-use super::{UserKey, from_ns, to_ns, user_dir};
+use super::{Revisions, UserKey, from_ns, to_ns, user_dir};
 
 const FILE: &str = "orgasms";
 const MAGIC: [u8; 8] = *b"PVOLOG\0\0";
@@ -61,6 +61,7 @@ pub struct OrgasmLog {
     users: StateDir,
     /// One writer at a time; reads may run alongside.
     writing: Mutex<()>,
+    revisions: Revisions,
 }
 
 impl std::fmt::Debug for OrgasmLog {
@@ -75,12 +76,25 @@ impl OrgasmLog {
         OrgasmLog {
             users,
             writing: Mutex::new(()),
+            revisions: Revisions::default(),
         }
     }
 
     /// Adds an entry. Blocking.
     pub fn append(&self, user: &UserKey, id: MediaId, at: SystemTime) -> io::Result<()> {
         let _one = self.lock();
+        // Even a failed write may have changed the file.
+        let done = self.append_locked(user, id, at);
+        self.revisions.bump(user);
+        done
+    }
+
+    /// Changes whenever `user`'s log does (through this value).
+    pub fn revision(&self, user: &UserKey) -> u64 {
+        self.revisions.of(user)
+    }
+
+    fn append_locked(&self, user: &UserKey, id: MediaId, at: SystemTime) -> io::Result<()> {
         let dir = user_dir(&self.users, user)?;
         let path = dir.path().join(FILE);
         let mut f = OpenOptions::new()
@@ -149,8 +163,9 @@ impl OrgasmLog {
             return Ok(false);
         };
         entries.remove(i);
-        user_dir(&self.users, user)?.write(FILE, &encode(&entries))?;
-        Ok(true)
+        let written = user_dir(&self.users, user).and_then(|d| d.write(FILE, &encode(&entries)));
+        self.revisions.bump(user);
+        written.map(|()| true)
     }
 
     /// Deletes the whole log. Blocking.
@@ -161,6 +176,7 @@ impl OrgasmLog {
     /// Deletes the log file (account deletion, or clearing it). Blocking.
     pub fn forget(&self, user: &UserKey) -> io::Result<()> {
         let _one = self.lock();
+        self.revisions.bump(user);
         if self.users.path().join(user.as_str()).is_dir() {
             user_dir(&self.users, user)?.remove(FILE)?;
         }

@@ -105,7 +105,7 @@ struct AppState {
     limiter: Arc<limits::Limiter>,
     /// Who may see each section.
     sections: Arc<sections::Sections>,
-    /// More like this (and later For you).
+    /// More like this and For you.
     recommend: Arc<recommend::Recommender>,
 }
 
@@ -367,6 +367,9 @@ fn router(
     });
     let app = Router::new()
         .route("/", get(home))
+        .route("/for-you/videos", get(for_you_videos))
+        .route("/for-you/photos", get(for_you_photos))
+        .route("/static/foryou.js", get(foryou_js))
         .route("/static/style.css", get(css))
         .route("/robots.txt", get(robots_txt))
         .route("/pro", get(pro_root))
@@ -596,15 +599,153 @@ fn not_found() -> Response {
 
 // ---------------------------------------------------------------- pages
 
-async fn home(
+/// For you as `identity` sees it, for one kind: their own ranking, or the
+/// newest files. Blocking (it may read the user's log).
+fn for_you_list(
+    app: &AppState,
+    identity: &vaultauth::Identity,
+    visible: Option<&[String]>,
+    kind: Kind,
+) -> Arc<recommend::Ranked> {
+    let user = identity
+        .user_id()
+        .and_then(|u| userdata::UserKey::new(u.as_str()));
+    let now = app.clock.now();
+    let Some(user) = user else {
+        return app.recommend.for_you(None, kind, visible, now);
+    };
+    let data = &app.user_data;
+    let signals = || data.signals(&user);
+    let viewer = recommend::Viewer {
+        user: user.as_str(),
+        revision: data.revision(&user),
+        signals: &signals,
+    };
+    app.recommend.for_you(Some(&viewer), kind, visible, now)
+}
+
+/// The catalogue entries of `rels`, in order; files gone since the list was
+/// built are left out.
+fn entries_of(lib: &Library, rels: &[Arc<str>]) -> Vec<library::FileEntry> {
+    lib.index().with_files(|t| {
+        rels.iter()
+            .filter_map(|r| Some(t.get(t.id_of(r)?)?.entry()))
+            .collect()
+    })
+}
+
+async fn home(State(app): State<AppState>, identity: vaultauth::Identity) -> Response {
+    let visible = app.sections.visible_to(&identity);
+    let open = visible.as_ref().is_none_or(|v| !v.is_empty());
+    let lists = blocking(move || {
+        [Kind::Video, Kind::Photo].map(|kind| {
+            let ranked = for_you_list(&app, &identity, visible.as_deref(), kind);
+            let shown = ranked.files.len().min(recommend::foryou::PAGE);
+            let files = entries_of(&app.lib, &ranked.files[..shown]);
+            (kind, files, ranked.newest, ranked.files.len() > shown)
+        })
+    })
+    .await;
+    let sections: Vec<views::ForYou<'_>> = lists
+        .iter()
+        .filter(|(_, files, _, _)| !files.is_empty())
+        .map(|(kind, files, newest, more)| views::ForYou {
+            kind: *kind,
+            files,
+            newest: *newest,
+            more: *more,
+        })
+        .collect();
+    views::home(&sections, open).into_response()
+}
+
+async fn for_you_videos(
     State(app): State<AppState>,
-    Extension(who): Extension<meta::auth::Principal>,
+    identity: vaultauth::Identity,
+    RawQuery(q): RawQuery,
 ) -> Response {
+    for_you_kind(app, identity, Kind::Video, q).await
+}
+
+async fn for_you_photos(
+    State(app): State<AppState>,
+    identity: vaultauth::Identity,
+    RawQuery(q): RawQuery,
+) -> Response {
+    for_you_kind(app, identity, Kind::Photo, q).await
+}
+
+/// `after` is `<list token>.<offset>`: where the last page ended, in which
+/// list. Anything unreadable is the first page.
+fn parse_for_you(query: Option<&str>) -> (Option<(u64, usize)>, bool) {
+    let (mut after, mut partial) = (None, false);
+    for pair in query.unwrap_or("").split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "after" => {
+                after = value
+                    .split_once('.')
+                    .and_then(|(t, o)| Some((t.parse().ok()?, o.parse().ok()?)));
+            }
+            "partial" => partial = value == "1",
+            _ => {}
+        }
+    }
+    (after, partial)
+}
+
+async fn for_you_kind(
+    app: AppState,
+    identity: vaultauth::Identity,
+    kind: Kind,
+    query: Option<String>,
+) -> Response {
+    let (after, partial) = parse_for_you(query.as_deref());
+    let visible = app.sections.visible_to(&identity);
     let lib = Arc::clone(&app.lib);
-    let (pro, amateur) = blocking(move || (lib.stats(PRO), lib.stats(AMATEUR))).await;
-    let pro = who.can_view(PRO).then_some(&pro);
-    let amateur = who.can_view(AMATEUR).then_some(&amateur);
-    views::home(pro, amateur).into_response()
+    let (ranked, start, restarted) = blocking(move || {
+        let ranked = for_you_list(&app, &identity, visible.as_deref(), kind);
+        let (start, restarted) = match after {
+            Some((token, offset)) if token == ranked.token => {
+                (offset.min(ranked.files.len()), false)
+            }
+            Some(_) => (0, true),
+            None => (0, false),
+        };
+        (ranked, start, restarted)
+    })
+    .await;
+    if partial && restarted {
+        return views::for_you_restart(kind).into_response();
+    }
+    let end = (start + recommend::foryou::PAGE).min(ranked.files.len());
+    let files = blocking({
+        let ranked = Arc::clone(&ranked);
+        move || entries_of(&lib, &ranked.files[start..end])
+    })
+    .await;
+    let page = views::ForYouPage {
+        section: views::ForYou {
+            kind,
+            files: &files,
+            newest: ranked.newest,
+            more: end < ranked.files.len(),
+        },
+        next: (end < ranked.files.len()).then(|| format!("{}.{end}", ranked.token)),
+        restarted,
+    };
+    if partial {
+        views::for_you_items(&page).into_response()
+    } else {
+        views::for_you_page(&page).into_response()
+    }
+}
+
+async fn foryou_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../static/foryou.js"),
+    )
 }
 
 async fn robots_txt() -> impl IntoResponse {

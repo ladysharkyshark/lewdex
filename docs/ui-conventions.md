@@ -72,7 +72,7 @@ inline SVG icons.
 | Search field | `div.field.round.fill.small.prefix` holding the search icon and an `input`. |
 | Chips | `a.chip` for filters and links (`.secondary-container` when selected); `button.chip` for removable picks; chip lists are `ul.chipset` of `li > a.chip`. |
 | Card | `article.border` (panels: Details, account) or `article.card.no-padding` for media cards. |
-| Card grid | `div.grid` with each card `.s12.m4.l3` (tiles: `.s12.m6`). |
+| Card grid | `div.grid` with each card `.s12.m4.l3`. A page of several grids (For you) gives each a `section` with an `h2`. |
 | List of rows | `ul.list.border`, where each `li` holds an optional `i`, a `div.max` with the text, then the row's buttons. |
 | Menu | `menu.no-wrap` opened by `popover` + `popovertarget`, not Beer's `:focus-within`, because Safari doesn't focus a tapped button. Hide it while closed with `menu.x:not(:popover-open) { display: none }`, as `.account-menu` does. A suggestion list under a field is a `menu` that our JS shows with `.active`, and its field gets `data-ui=""` so Beer's `:focus-within` rule leaves it alone (the search page's facet pickers). |
 | Dialog or panel | `dialog popover` with `popovertarget` on the trigger (the confirm dialogs in `vaultauth`, the tasks panel). |
