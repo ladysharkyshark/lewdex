@@ -1,7 +1,10 @@
 /* Beer CSS (static/vendor/beercss, loaded before this file) gives the
-   palette, type, components and helpers; this file holds what is ours.
-   Pages not moved to Beer yet (#86-#91) still use the legacy rules further
-   down, through the aliases below; #92 removes both. */
+   palette, type, components and helpers; this file holds only what Beer
+   doesn't: layout, a few extensions of Beer components, and the fixes
+   listed beside them. Colours are always Beer tokens (--primary,
+   --surface-container, --on-surface-variant, ...), never literals, so both
+   themes and a future palette (#93) apply everywhere. Conventions:
+   docs/ui-conventions.md. */
 
 /* Light/dark follows the device. Beer switches only by `body.dark` or its
    JavaScript, so the dark tokens (Beer's own `body.dark` set, unchanged)
@@ -56,20 +59,6 @@
   :root { --speed1: 0s; --speed2: 0s; --speed3: 0s; --speed4: 0s; }
 }
 
-/* Legacy names for the Beer tokens. On `body`, not `:root`, so they
-   follow the dark set above. */
-body {
-  --bg: var(--surface);
-  --panel: var(--surface-container-low);
-  --panel2: var(--surface-container-high);
-  --text: var(--on-surface);
-  --muted: var(--on-surface-variant);
-  --accent: var(--primary);
-  --accent-ink: var(--on-primary);
-  --border: var(--outline-variant);
-  --thumb-stripe1: var(--surface-container);
-  --thumb-stripe2: var(--surface-container-highest);
-}
 a { color: inherit; text-decoration: none; }
 
 /* ------------------------------------------------------------------ menu bar */
@@ -141,7 +130,7 @@ dialog.status-panel::backdrop { display: none !important; }
 main { inline-size: min(100%, 1400px); justify-self: center; padding: 1.5rem; }
 h1 { margin: .25rem 0 1rem; font-size: 1.7rem; }
 h2 {
-  margin: 0; font-size: .95rem; font-weight: 600; color: var(--muted);
+  margin: 0; font-size: .95rem; font-weight: 600; color: var(--on-surface-variant);
   text-transform: uppercase; letter-spacing: .06em;
 }
 
@@ -200,9 +189,7 @@ h2 {
 .more { display: flex; inline-size: max-content; margin: 1.5rem auto 0; }
 .grid[aria-busy="true"] + .more { opacity: .5; }
 
-.btn { background: var(--accent); color: var(--accent-ink); padding: .55rem 1.2rem; border-radius: 8px; font-weight: 600; }
-.btn:hover { filter: brightness(1.1); }
-.empty { color: var(--muted); margin-top: 2rem; }
+.empty { color: var(--on-surface-variant); margin-top: 2rem; }
 
 /* ------------------------------------------------------------------ Liked and My log (Beer list) */
 
@@ -440,16 +427,9 @@ nav.rating > :last-child { border-start-end-radius: 2rem; border-end-end-radius:
   .editor-actions .hint { flex: 1 1 auto; text-align: end; }
 }
 
-/* an underlined text link (the /me/log list; legacy, #90) */
-.link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
-
-/* buttons (the existing .btn is styled for links) */
-button.btn { border: 0; font: inherit; font-weight: 600; cursor: pointer; }
-button.btn:disabled { opacity: .5; cursor: not-allowed; filter: none; }
-.btn.subtle { background: var(--panel2); color: var(--text); border: 1px solid var(--border); }
-button.btn.subtle { border: 1px solid var(--border); }
-.btn.subtle:hover:not(:disabled) { border-color: var(--accent); filter: none; }
-.btn.small { padding: .3rem .8rem; font-size: .85rem; border-radius: 6px; }
+/* Beer's `.link` only colours a link; inline links in text are also
+   underlined */
+.link { text-decoration: underline; text-underline-offset: 2px; }
 
 /* phones: the search box folds into an icon */
 @media (max-width: 720px) {

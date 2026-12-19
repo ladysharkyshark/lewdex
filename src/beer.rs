@@ -95,4 +95,32 @@ mod tests {
         // No CDN fallback left in the stylesheet (see VERSION.md).
         assert!(!CSS.contains("http://") && !CSS.contains("https://"));
     }
+
+    /// #92: our stylesheets use Beer's colour tokens; the pre-Beer names
+    /// are gone.
+    #[test]
+    fn our_css_uses_beer_tokens_only() {
+        for (name, css) in [
+            ("style.css", include_str!("../static/style.css")),
+            ("search.css", include_str!("../static/search.css")),
+        ] {
+            for old in [
+                "--bg)",
+                "--panel)",
+                "--panel2)",
+                "--text)",
+                "--muted)",
+                "--accent)",
+                "--accent-ink)",
+                "--border)",
+                "--thumb-stripe1)",
+                "--thumb-stripe2)",
+            ] {
+                assert!(
+                    !css.contains(&format!("var({old}")),
+                    "{name} uses var({old}"
+                );
+            }
+        }
+    }
 }
