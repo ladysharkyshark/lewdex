@@ -166,6 +166,11 @@ impl IdStore {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub fn rels(&self) -> Vec<String> {
+        self.read().by_rel.keys().cloned().collect()
+    }
+
     /// Whether any library file has this ID now.
     pub fn contains_id(&self, id: MediaId) -> bool {
         self.read().by_id.contains_key(&id)

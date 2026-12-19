@@ -34,6 +34,7 @@ cargo run --release
 | `ALLOWED_HOSTS` | (none)        | Comma-separated host names the server answers to, besides IP addresses and `localhost` (e.g. `vault.home.arpa`) |
 | `THUMB_SIZE` | `480`             | Still thumbnails, in pixels: photos and covers fit within a square this size (never upscaled), frames from videos are this wide. 16 to 4096 |
 | `PREVIEW_SIZE` | `480x300`       | Animated video previews, `WIDTHxHEIGHT` (both even, 16 to 4096); a bare width gives the grid's 16:10. Frames are scaled to fill and centre-cropped. A preview embedded in a file is served as it is |
+| `SIMFEAT_JOBS` | `1`             | How many files the "Similarity features" pass decodes at once. It shares the still-thumbnail ffmpeg slots at background priority, so thumbnails someone is looking at always go first |
 | `EMBEDDED_THUMBS` | `1`         | Use cover art embedded in videos as the thumbnail; `0`/`false`/`no`/`off` always generates a frame |
 | `EDITING`    | `on`             | `off` turns metadata editing off for everyone; when on, only admins edit |
 | `SESSION_TTL` | `30d`           | A login ends after this long without a request (`90m`, `48h`, `30d`, or seconds) |
@@ -274,6 +275,16 @@ gets a new one. Per-user data is keyed by it. A background pass ("Content IDs" i
 status panel) hashes every file once and keeps the results in `<CACHE_DIR>/ids.bin`;
 after that only new or changed files are read, and a moved file (same mtime and size)
 keeps its ID without being read again.
+
+For recommendations, a low-priority pass ("Similarity features") gives every file a
+160-byte [`mediasig`](crates/mediasig) signature, keyed by content ID: its colours,
+layout, edges and brightness from sampled keyframes (about one per 20 seconds, 32 to
+128 per video), its geometry and packet statistics from `ffprobe`, and its sound from
+the whole audio track, streamed from ffmpeg as it is decoded. Photos get one frame
+and no audio. The content-ID pass hands each new ID to it. Results go to
+`<CACHE_DIR>/features.log` as they are made, and are folded into
+`<CACHE_DIR>/features.bin` once at the next start; a file that fails is retried after
+a day, or at once when the task is started from the status panel.
 
 Signed-in users can like or dislike a video or photo (totals for everyone, never who
 voted) and see what they liked at `/liked`, videos and photos in separate sections.

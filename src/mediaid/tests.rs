@@ -832,3 +832,72 @@ fn an_empty_library_drops_nothing() {
         }
     ));
 }
+
+#[derive(Default)]
+struct Sink(Mutex<Vec<(String, MediaId)>>);
+
+impl super::worker::IdSink for Sink {
+    fn ready(&self, rel: &str, _path: &Path, _stamp: Stamp, id: MediaId) {
+        self.0.lock().unwrap().push((rel.to_owned(), id));
+    }
+}
+
+impl Sink {
+    fn take(&self) -> Vec<(String, MediaId)> {
+        let mut v = std::mem::take(&mut *self.0.lock().unwrap());
+        v.sort();
+        v
+    }
+}
+
+#[test]
+fn new_ids_are_handed_off_but_known_ones_are_not() {
+    let dir = scratch();
+    let fake = Arc::new(Fake::default());
+    fake.set("a.mp4", 1, 1);
+    let sink = Arc::new(Sink::default());
+    let start = |sink: &Arc<Sink>| {
+        MediaIds::start_with_sink(
+            Arc::new(IdStore::open(dir.path()).unwrap()),
+            Arc::new(Arc::clone(&fake)),
+            fake.list(),
+            Arc::new(SystemClock),
+            Some(Arc::<Sink>::clone(sink)),
+        )
+        .unwrap()
+    };
+    let ids = start(&sink);
+    ids.wait_idle();
+    assert_eq!(sink.take(), [("a.mp4".to_owned(), MediaId([1; 16]))]);
+
+    // A move: carried over, and handed off under its new name.
+    fake.rename("a.mp4", "b.mp4");
+    ids.notify(MetaChange::Gone {
+        rel: "a.mp4".into(),
+    });
+    ids.notify(seen("b.mp4"));
+    ids.wait_idle();
+    assert_eq!(sink.take(), [("b.mp4".to_owned(), MediaId([1; 16]))]);
+
+    // An edit: hashed again and handed off.
+    fake.set("b.mp4", 2, 3);
+    ids.notify(seen("b.mp4"));
+    ids.wait_idle();
+    assert_eq!(sink.take(), [("b.mp4".to_owned(), MediaId([3; 16]))]);
+
+    // ensure() hands off what it returns.
+    fake.set("c.mp4", 9, 4);
+    assert_eq!(
+        ids.ensure("c.mp4", Path::new("c.mp4")).unwrap(),
+        MediaId([4; 16])
+    );
+    assert_eq!(sink.take(), [("c.mp4".to_owned(), MediaId([4; 16]))]);
+
+    // A restart's scan finds nothing new, so hands off nothing: the
+    // features pass walks the ID store itself.
+    ids.flush().unwrap();
+    drop(ids);
+    let ids = start(&sink);
+    ids.wait_idle();
+    assert_eq!(sink.take(), []);
+}
