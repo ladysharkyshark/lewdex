@@ -1,6 +1,8 @@
 //! Settings, from the environment.
 
-use std::{sync::Arc, time::Duration, time::SystemTime};
+use std::{sync::Arc, time::Duration};
+
+use vaultclock::{Clock, SystemClock};
 
 /// Who may log in with a password (`PASSWORD_LOGIN`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -35,9 +37,6 @@ impl PasswordLogin {
     }
 }
 
-/// The wall clock; tests swap it.
-pub type Now = Arc<dyn Fn() -> SystemTime + Send + Sync>;
-
 /// Everything [`crate::Auth`] can be configured with.
 #[derive(Clone)]
 pub struct Config {
@@ -55,7 +54,7 @@ pub struct Config {
     /// to `http://localhost`, so this is on everywhere; tests turn it off.
     pub secure_cookie: bool,
     /// The clock.
-    pub now: Now,
+    pub clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for Config {
@@ -116,7 +115,7 @@ impl Default for Config {
             guest_pass: PassLifetimes::default(),
             media_link_ttl: MEDIA_LINK_TTL,
             secure_cookie: true,
-            now: Arc::new(SystemTime::now),
+            clock: Arc::new(SystemClock),
         }
     }
 }

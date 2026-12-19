@@ -601,7 +601,7 @@ async fn search_follows_the_catalogue() {
 
 #[tokio::test]
 async fn stored_metadata_drives_release_and_added_sorting() {
-    use crate::meta::{cache::from_ns, model::Snapshot};
+    use crate::{clock::from_unix_ns, meta::model::Snapshot};
 
     let files: Vec<_> = ["x", "y", "z"]
         .iter()
@@ -655,7 +655,7 @@ async fn stored_metadata_drives_release_and_added_sorting() {
     // A remembered date added replaces the file's own times.
     let old = cache.get("pro/S/z.mp4").unwrap();
     cache.update("pro/S/z.mp4", |_| crate::meta::cache::Record {
-        added: from_ns(1),
+        added: from_unix_ns(1),
         ..old.clone()
     });
     eventually("date added in the catalogue", || {
@@ -668,7 +668,10 @@ async fn stored_metadata_drives_release_and_added_sorting() {
 
 #[test]
 fn the_initial_scan_uses_remembered_dates_added() {
-    use crate::meta::cache::{MetaCache, MetaState, Record, from_ns, to_ns};
+    use crate::{
+        clock::{from_unix_ns, unix_ns},
+        meta::cache::{MetaCache, MetaState, Record},
+    };
 
     let dir = crate::testutil::scratch();
     let media = dir.path().join("media");
@@ -679,7 +682,7 @@ fn the_initial_scan_uses_remembered_dates_added() {
         Arc::new(MetaCache::open(dir.path().join("meta.json"), Arc::clone(&clock)).unwrap());
     cache.update("pro/old.mp4", |_| Record {
         stamp: None,
-        added: from_ns(42),
+        added: from_unix_ns(42),
         state: MetaState::Pending,
     });
     let lib =
@@ -689,7 +692,7 @@ fn the_initial_scan_uses_remembered_dates_added() {
             .with_files(|t| t.get(t.id_of(rel).unwrap()).unwrap().added)
     };
     assert_eq!(added("pro/old.mp4"), 42);
-    assert!(added("pro/new.mp4") > to_ns(SystemTime::UNIX_EPOCH));
+    assert!(added("pro/new.mp4") > unix_ns(SystemTime::UNIX_EPOCH));
 }
 
 /// Sends a mutating API request as the editor does.

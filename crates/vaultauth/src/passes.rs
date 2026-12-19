@@ -11,14 +11,14 @@
 //! ends at once for every browser that used it. Expired passes stop working
 //! at their expiry and are dropped from the file at its next write.
 
-use std::{
-    sync::{Arc, RwLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use parking_lot::RwLock;
+use std::{sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use statedir::StateDir;
 use subtle::ConstantTimeEq;
+
+use vaultclock::{Clock, unix_secs};
 
 use crate::{PassId, secret};
 
@@ -66,7 +66,7 @@ struct Data {
 pub struct Passes {
     data: Arc<RwLock<Data>>,
     dir: StateDir,
-    now: crate::config::Now,
+    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for Passes {
@@ -75,10 +75,6 @@ impl std::fmt::Debug for Passes {
             .field("dir", &self.dir)
             .finish_non_exhaustive()
     }
-}
-
-pub(crate) fn unix(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// A label as stored: trimmed, control characters dropped, at most 80
@@ -96,7 +92,7 @@ impl Passes {
     /// Loads `passes.json` from `dir` (none yet: no passes). A file that
     /// can't be parsed is an error rather than an empty store, so a damaged
     /// file is noticed.
-    pub fn open(dir: StateDir, now: crate::config::Now) -> std::io::Result<Passes> {
+    pub fn open(dir: StateDir, clock: Arc<dyn Clock>) -> std::io::Result<Passes> {
         let data = match dir.read(FILE)? {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
                 std::io::Error::new(
@@ -109,22 +105,22 @@ impl Passes {
         Ok(Passes {
             data: Arc::new(RwLock::new(data)),
             dir,
-            now,
+            clock,
         })
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, Data> {
-        self.data.read().unwrap_or_else(|e| e.into_inner())
+    fn read(&self) -> parking_lot::RwLockReadGuard<'_, Data> {
+        self.data.read()
     }
 
     fn now(&self) -> u64 {
-        unix((self.now)())
+        unix_secs(self.clock.now())
     }
 
     /// Applies `change` to a copy without the expired passes, writes the
     /// copy, then makes it current. Blocking (it writes the file).
     fn change<T>(&self, change: impl FnOnce(&mut Vec<Pass>) -> T) -> std::io::Result<T> {
-        let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
+        let mut data = self.data.write();
         let now = self.now();
         let mut next: Vec<Pass> = data
             .passes
@@ -199,20 +195,15 @@ impl Passes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::users::tests::clock;
-    use std::sync::Mutex;
+    use crate::users::tests::{ManualClock, clock};
 
     const HOUR: Duration = Duration::from_secs(3600);
 
-    fn passes() -> (tempfile::TempDir, Passes, Arc<Mutex<SystemTime>>) {
+    fn passes() -> (tempfile::TempDir, Passes, Arc<ManualClock>) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = StateDir::open(tmp.path()).unwrap();
         let (now, t) = clock();
         (tmp, Passes::open(dir, now).unwrap(), t)
-    }
-
-    fn advance(t: &Mutex<SystemTime>, by: Duration) {
-        *t.lock().unwrap() += by;
     }
 
     #[test]
@@ -227,9 +218,9 @@ mod tests {
         assert_eq!(p.check(&id, "wrong"), None);
         assert_eq!(p.check(&id, ""), None);
         assert_eq!(p.check("other", &issued.secret), None);
-        advance(&t, HOUR - Duration::from_secs(1));
+        t.advance(HOUR - Duration::from_secs(1));
         assert!(p.check(&id, &issued.secret).is_some());
-        advance(&t, Duration::from_secs(1));
+        t.advance(Duration::from_secs(1));
         assert_eq!(p.check(&id, &issued.secret), None, "expired");
         assert!(p.live().is_empty());
     }
@@ -268,8 +259,7 @@ mod tests {
         let b = p.issue("b", 2 * HOUR).unwrap();
         drop(p);
         let dir = StateDir::open(tmp.path()).unwrap();
-        let read = Arc::clone(&t);
-        let p = Passes::open(dir, Arc::new(move || *read.lock().unwrap())).unwrap();
+        let p = Passes::open(dir, Arc::<ManualClock>::clone(&t)).unwrap();
         assert!(p.check(a.pass.id.as_str(), &a.secret).is_some());
         assert!(p.revoke(a.pass.id.as_str()).unwrap());
         assert!(!p.revoke(a.pass.id.as_str()).unwrap());
@@ -284,7 +274,7 @@ mod tests {
         let long = p.issue("long", 2 * HOUR).unwrap();
         let short = p.issue("short", HOUR).unwrap();
         assert_eq!(p.live(), vec![short.pass.clone(), long.pass.clone()]);
-        advance(&t, HOUR);
+        t.advance(HOUR);
         assert_eq!(p.live(), vec![long.pass.clone()]);
         p.issue("later", HOUR).unwrap();
         let file = std::fs::read_to_string(tmp.path().join(FILE)).unwrap();
@@ -299,8 +289,7 @@ mod tests {
         drop(p);
         std::fs::write(tmp.path().join(FILE), b"{not json").unwrap();
         let dir = StateDir::open(tmp.path()).unwrap();
-        let read = Arc::clone(&t);
-        let err = Passes::open(dir, Arc::new(move || *read.lock().unwrap())).unwrap_err();
+        let err = Passes::open(dir, Arc::<ManualClock>::clone(&t)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 

@@ -18,11 +18,12 @@
 //! pass goes idle, and every [`PUBLISH_EVERY`] while it is busy, so the
 //! recommender's caches aren't thrown away for every single file.
 
+use parking_lot::Mutex;
 use std::{
     borrow::Cow,
     collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -171,10 +172,7 @@ impl BackgroundTask for Features {
     }
 
     fn status(&self) -> TaskStatus {
-        self.status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.status.lock().clone()
     }
 
     fn detail(&self) -> Option<String> {
@@ -381,7 +379,7 @@ impl Run {
     }
 
     fn set(&self, s: TaskStatus) {
-        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = s;
+        *self.status.lock() = s;
     }
 }
 

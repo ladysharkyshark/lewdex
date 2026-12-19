@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/mediasig", "crates/statedir", "crates/tagpatch", "crates/vaultauth", "crates/vaultfile"]
+members = [".", "crates/mediasig", "crates/statedir", "crates/tagpatch", "crates/vaultauth", "crates/vaultclock", "crates/vaultfile"]
 resolver = "3"
 
 [workspace.package]
@@ -80,6 +80,10 @@ mkv-element = "0.4.0"
 statedir = { path = "crates/statedir" }
 vaultfile = { path = "crates/vaultfile" }
 vaultauth = { path = "crates/vaultauth" }
+vaultclock = { path = "crates/vaultclock" }
+# Leave the send_guard feature off: guards stay !Send, so none can be held
+# across .await in a spawned task (clippy's await_holding_lock checks too).
+parking_lot = "0.12.5"
 tagpatch = { path = "crates/tagpatch" }
 mediasig = { path = "crates/mediasig" }
 xmpkit = "0.1.6"

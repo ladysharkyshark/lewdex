@@ -5,13 +5,14 @@
 //! [`FileId`]s in three pre-sorted orders (name, date added, size) plus cached
 //! aggregates (count, cover, newest date added, total size). Every change to
 //! the table is announced on the [`ChangeFeed`].
+use parking_lot::{RwLock, RwLockReadGuard};
 use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock, RwLockReadGuard, mpsc},
+    sync::{Arc, mpsc},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -70,15 +71,7 @@ impl AddedSource for FirstSeen {
     fn added(&self, file: &ScannedFile) -> i64 {
         file.btime_ns
             .or_else(|| file.stamp.map(|s| s.mtime_ns))
-            .unwrap_or_else(|| epoch_ns(self.0.now()).unwrap_or(0))
-    }
-}
-
-/// Signed nanoseconds since the Unix epoch, as [`Stamp`] counts them.
-pub fn epoch_ns(t: SystemTime) -> Option<i64> {
-    match t.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_nanos()).ok(),
-        Err(e) => i64::try_from(e.duration().as_nanos()).ok().map(|n| -n),
+            .unwrap_or_else(|| crate::clock::unix_ns(self.0.now()))
     }
 }
 
@@ -493,12 +486,12 @@ impl Shared {
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Catalogue> {
-        self.catalogue.read().unwrap_or_else(|e| e.into_inner())
+        self.catalogue.read()
     }
 
     /// Merges finished scans under one lock and announces the changes.
     fn apply(&self, replacements: Vec<(String, ScanTree)>) {
-        let mut cat = self.catalogue.write().unwrap_or_else(|e| e.into_inner());
+        let mut cat = self.catalogue.write();
         for (rel, tree) in replacements {
             cat.files.reclaim(self.feed.acked());
             let generation = self.feed.generation() + 1;
@@ -508,7 +501,7 @@ impl Shared {
     }
 
     fn update_records(&self, updates: Vec<RecordUpdate>) -> usize {
-        let mut cat = self.catalogue.write().unwrap_or_else(|e| e.into_inner());
+        let mut cat = self.catalogue.write();
         let changes = cat.update_records(updates);
         let n = changes.len();
         self.feed.publish(changes);
@@ -1013,7 +1006,7 @@ fn walk(
                 kind,
                 size: meta.len(),
                 stamp: Stamp::of(&meta),
-                btime_ns: meta.created().ok().and_then(epoch_ns),
+                btime_ns: meta.created().ok().map(crate::clock::unix_ns),
                 still: None,
             });
         }

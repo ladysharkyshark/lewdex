@@ -448,9 +448,7 @@ fn valid_token(t: &str) -> bool {
 fn new_token() -> String {
     use std::hash::{BuildHasher, Hasher};
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
+    let now = crate::clock::unix_ns(SystemTime::now()).cast_unsigned();
     let part = |salt: u64| {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u64(now ^ salt);
@@ -893,7 +891,7 @@ mod tests {
             Lookup::Pending,
             "never read on demand"
         );
-        let added = SystemTime::UNIX_EPOCH + Duration::from_secs(42);
+        let added = crate::clock::from_unix_secs(42);
         store.cache().update("clip.mp4", |_| cache::Record {
             stamp: None,
             added,

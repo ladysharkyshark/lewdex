@@ -18,13 +18,14 @@
 //! [`MediaIds::ensure`] hashes one file right away, on the caller's thread,
 //! for someone who needs its ID now.
 
+use parking_lot::Mutex;
 use std::{
     borrow::Cow,
     collections::{HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -89,7 +90,7 @@ struct Shared {
 
 impl Shared {
     fn set(&self, s: TaskStatus) {
-        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = s;
+        *self.status.lock() = s;
     }
 }
 
@@ -235,11 +236,7 @@ impl BackgroundTask for MediaIds {
     }
 
     fn status(&self) -> TaskStatus {
-        self.shared
-            .status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.shared.status.lock().clone()
     }
 
     fn detail(&self) -> Option<String> {

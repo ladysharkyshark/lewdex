@@ -9,18 +9,21 @@
 //! ended by dropping its login ID, and all of an account's by changing its
 //! key.
 
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     convert::Infallible,
     fmt,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use axum_login::{AuthUser, AuthnBackend};
 use serde::{Deserialize, Serialize};
 
-use crate::{UserId, config::Now, secret, users::Account, users::Users};
+use vaultclock::Clock;
+
+use crate::{UserId, secret, users::Account, users::Users};
 
 /// What a session stores through `axum-login`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,8 +88,8 @@ pub struct Logins(Mutex<HashMap<String, Login>>);
 const TOUCH_EVERY: Duration = Duration::from_secs(60);
 
 impl Logins {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Login>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    fn map(&self) -> parking_lot::MutexGuard<'_, HashMap<String, Login>> {
+        self.0.lock()
     }
 
     /// Registers a new session and returns its login ID.
@@ -161,7 +164,7 @@ impl Logins {
 pub struct Backend {
     pub users: Users,
     pub logins: Arc<Logins>,
-    pub now: Now,
+    pub clock: Arc<dyn Clock>,
 }
 
 impl fmt::Debug for Backend {
@@ -180,7 +183,7 @@ impl AuthnBackend for Backend {
     }
 
     async fn get_user(&self, key: &SessionKey) -> Result<Option<SessionUser>, Infallible> {
-        if !self.logins.touch(&key.login, &key.user, (self.now)()) {
+        if !self.logins.touch(&key.login, &key.user, self.clock.now()) {
             return Ok(None);
         }
         Ok(self.users.get(&key.user).map(|account| SessionUser {
@@ -243,7 +246,7 @@ mod tests {
     #[test]
     fn logins_are_per_user() {
         let l = Logins::default();
-        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let t = vaultclock::from_unix_secs(1_000_000);
         let (a, b) = (UserId::random(), UserId::random());
         let a1 = l.start(a.clone(), "x".into(), t);
         let a2 = l.start(a.clone(), "y".into(), t);

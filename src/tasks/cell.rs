@@ -1,4 +1,5 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard};
+use std::sync::Arc;
 
 use crate::clock::Clock;
 
@@ -42,7 +43,7 @@ impl StatusCell {
 
     fn lock(&self) -> MutexGuard<'_, TaskStatus> {
         // A status is always valid on its own; a panic elsewhere can't break it.
-        self.status.lock().unwrap_or_else(|e| e.into_inner())
+        self.status.lock()
     }
 }
 
@@ -80,14 +81,12 @@ impl Drop for Run<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     use super::*;
     use crate::clock::ManualClock;
 
-    fn at(secs: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
-    }
+    use crate::clock::from_unix_secs as at;
 
     #[test]
     fn runs_progress_and_finish_at_clock_time() {

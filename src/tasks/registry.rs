@@ -1,7 +1,4 @@
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::{sync::Arc, time::Duration};
 
 use serde::Serialize;
 use tokio::sync::watch;
@@ -86,9 +83,7 @@ impl From<TaskStatus> for StateView {
             TaskStatus::Idle => StateView::Idle,
             TaskStatus::Running { done, total } => StateView::Running { done, total },
             TaskStatus::Finished { at, outcome } => StateView::Finished {
-                at: at
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                at: crate::clock::unix_ms(at),
                 error: match outcome {
                     Outcome::Ok => None,
                     Outcome::Failed(e) => Some(e),
@@ -304,7 +299,7 @@ pub mod tests {
     fn serializes_states_for_the_client() {
         let (reg, plain, trig) = registry();
         plain.set(TaskStatus::Finished {
-            at: SystemTime::UNIX_EPOCH + Duration::from_millis(1500),
+            at: crate::clock::from_unix_secs(0) + Duration::from_millis(1500),
             outcome: Outcome::Failed("disk on fire".into()),
         });
         trig.set(TaskStatus::Running { done: 3, total: 0 });

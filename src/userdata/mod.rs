@@ -13,12 +13,8 @@ pub mod http;
 pub mod orgasms;
 pub mod ratings;
 
-use std::{
-    collections::HashMap,
-    fmt, fs, io,
-    sync::Mutex,
-    time::{Duration, SystemTime},
-};
+use parking_lot::Mutex;
+use std::{collections::HashMap, fmt, fs, io};
 
 use statedir::StateDir;
 
@@ -61,13 +57,13 @@ struct Revisions(Mutex<HashMap<UserKey, u64>>);
 
 impl Revisions {
     fn bump(&self, user: &UserKey) {
-        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.0.lock();
         let r = m.entry(user.clone()).or_default();
         *r = r.wrapping_add(1);
     }
 
     fn of(&self, user: &UserKey) -> u64 {
-        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let m = self.0.lock();
         m.get(user).copied().unwrap_or(0)
     }
 }
@@ -111,32 +107,13 @@ pub fn forget_user(
     }
 }
 
-/// Nanoseconds since the Unix epoch (negative before it).
-fn to_ns(t: SystemTime) -> i64 {
-    match t.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
-        Err(e) => i64::try_from(e.duration().as_nanos()).map_or(i64::MIN, |n| -n),
-    }
-}
-
-fn from_ns(ns: i64) -> SystemTime {
-    let d = Duration::from_nanos(ns.unsigned_abs());
-    if ns >= 0 {
-        SystemTime::UNIX_EPOCH + d
-    } else {
-        SystemTime::UNIX_EPOCH - d
-    }
-}
-
 #[cfg(test)]
 fn id(n: u8) -> MediaId {
     MediaId([n; 16])
 }
 
 #[cfg(test)]
-fn at(secs: u64) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
-}
+use crate::clock::from_unix_secs as at;
 
 #[cfg(test)]
 mod tests {
@@ -237,16 +214,5 @@ mod tests {
         forget_user(&data.ratings, &data.log, &a).unwrap();
         moved("deleting the account");
         assert_eq!(data.revision(&b), b_before, "other users keep theirs");
-    }
-
-    #[test]
-    fn times_round_trip() {
-        for t in [
-            at(0),
-            at(1_700_000_000),
-            SystemTime::UNIX_EPOCH - Duration::from_secs(5),
-        ] {
-            assert_eq!(from_ns(to_ns(t)), t);
-        }
     }
 }

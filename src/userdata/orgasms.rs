@@ -15,12 +15,12 @@
 //! then records: { id [u8; 16], at i64 ns, check u32 (low half of XXH3-64 of id and at) }
 //! ```
 
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     io::{self, Write as _},
     os::unix::fs::OpenOptionsExt,
-    sync::Mutex,
     time::SystemTime,
 };
 
@@ -28,7 +28,9 @@ use statedir::StateDir;
 
 use crate::mediaid::MediaId;
 
-use super::{Revisions, UserKey, from_ns, to_ns, user_dir};
+use crate::clock::{from_unix_ns, unix_ns};
+
+use super::{Revisions, UserKey, user_dir};
 
 const FILE: &str = "orgasms";
 const MAGIC: [u8; 8] = *b"PVOLOG\0\0";
@@ -107,7 +109,7 @@ impl OrgasmLog {
             // New (or cut short before its header was complete): start over.
             drop(f);
             let mut bytes = header();
-            bytes.extend_from_slice(&record(id, to_ns(at)));
+            bytes.extend_from_slice(&record(id, unix_ns(at)));
             return dir.write(FILE, &bytes);
         }
         let torn = (len - HEADER as u64) % RECORD as u64;
@@ -118,7 +120,7 @@ impl OrgasmLog {
             entries.push(Entry { id, at });
             return dir.write(FILE, &encode(&entries));
         }
-        f.write_all(&record(id, to_ns(at)))?;
+        f.write_all(&record(id, unix_ns(at)))?;
         f.sync_data()?;
         if len == HEADER as u64 {
             File::open(dir.path())?.sync_all()?;
@@ -158,7 +160,7 @@ impl OrgasmLog {
         let mut entries = self.entries(user)?;
         let Some(i) = entries
             .iter()
-            .position(|e| e.id == id && to_ns(e.at) == to_ns(at))
+            .position(|e| e.id == id && unix_ns(e.at) == unix_ns(at))
         else {
             return Ok(false);
         };
@@ -187,8 +189,8 @@ impl OrgasmLog {
         Ok(dir.read(FILE)?.map(|b| decode(&b)).unwrap_or_default())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.writing.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.writing.lock()
     }
 }
 
@@ -210,7 +212,7 @@ fn record(id: MediaId, at: i64) -> [u8; RECORD] {
 fn encode(entries: &[Entry]) -> Vec<u8> {
     let mut v = header();
     for e in entries {
-        v.extend_from_slice(&record(e.id, to_ns(e.at)));
+        v.extend_from_slice(&record(e.id, unix_ns(e.at)));
     }
     v
 }
@@ -246,7 +248,7 @@ fn decode(bytes: &[u8]) -> Vec<Entry> {
         }
         out.push(Entry {
             id: MediaId(*id),
-            at: from_ns(i64::from_le_bytes(*at)),
+            at: from_unix_ns(i64::from_le_bytes(*at)),
         });
     }
     if skipped > 0 {

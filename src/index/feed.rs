@@ -11,8 +11,9 @@
 //! generation once it has applied it. A removed id is only reused after
 //! every subscriber has acknowledged the removal.
 
+use parking_lot::Mutex;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -103,8 +104,8 @@ impl ChangeFeed {
             .fold(generation, u64::min)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Inner> {
+        self.inner.lock()
     }
 }
 

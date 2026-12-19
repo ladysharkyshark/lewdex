@@ -47,7 +47,7 @@ impl Extractor for Arc<Fake> {
         _kind: Kind,
     ) -> BoxFuture<'a, Result<Signature, ExtractError>> {
         Box::pin(async move {
-            self.calls.lock().unwrap().push(path.to_owned());
+            self.calls.lock().push(path.to_owned());
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -55,12 +55,12 @@ impl Extractor for Arc<Fake> {
             if self.no_tools.load(Ordering::SeqCst) {
                 return Err(ExtractError::NoTools(std::io::ErrorKind::NotFound.into()));
             }
-            if self.changing.lock().unwrap().remove(path) {
-                let mut stamps = self.stamps.lock().unwrap();
+            if self.changing.lock().remove(path) {
+                let mut stamps = self.stamps.lock();
                 let s = stamps.get_mut(path).unwrap();
                 s.mtime_ns += 1;
             }
-            if self.broken.lock().unwrap().contains(path) {
+            if self.broken.lock().contains(path) {
                 return Err(ExtractError::Failed("broken".into()));
             }
             Ok(sig(path))
@@ -70,7 +70,7 @@ impl Extractor for Arc<Fake> {
 
 impl Fake {
     fn calls(&self) -> Vec<PathBuf> {
-        let mut v = std::mem::take(&mut *self.calls.lock().unwrap());
+        let mut v = std::mem::take(&mut *self.calls.lock());
         v.sort();
         v
     }
@@ -102,7 +102,6 @@ impl World {
         self.fake
             .stamps
             .lock()
-            .unwrap()
             .insert(PathBuf::from(rel), stamp(i64::from(n)));
         self.ids.put(rel, stamp(i64::from(n)), MediaId([n; 16]));
     }
@@ -139,7 +138,7 @@ impl World {
             slots: Arc::clone(&self.slots),
             jobs,
             clock: Arc::<ManualClock>::clone(&self.clock),
-            stat: Arc::new(move |p| fake.stamps.lock().unwrap().get(p).copied()),
+            stat: Arc::new(move |p| fake.stamps.lock().get(p).copied()),
         })
     }
 
@@ -205,7 +204,7 @@ async fn hand_offs_are_extracted_once() {
 async fn failures_wait_a_day_or_a_trigger() {
     let w = World::new();
     w.file("bad.mp4", 1);
-    w.fake.broken.lock().unwrap().insert("bad.mp4".into());
+    w.fake.broken.lock().insert("bad.mp4".into());
     let f = w.start(w.store(), 1);
     f.wait_idle().await;
     assert_eq!(w.fake.calls(), paths(&["bad.mp4"]));
@@ -234,7 +233,7 @@ async fn failures_wait_a_day_or_a_trigger() {
     assert_eq!(w.fake.calls(), paths(&["bad.mp4"]));
 
     // A trigger tries again at once; this time it works.
-    w.fake.broken.lock().unwrap().clear();
+    w.fake.broken.lock().clear();
     f.trigger().unwrap();
     f.wait_idle().await;
     assert_eq!(w.fake.calls(), paths(&["bad.mp4"]));
@@ -245,7 +244,7 @@ async fn failures_wait_a_day_or_a_trigger() {
 async fn a_file_that_changes_while_read_is_discarded() {
     let w = World::new();
     w.file("a.mp4", 1);
-    w.fake.changing.lock().unwrap().insert("a.mp4".into());
+    w.fake.changing.lock().insert("a.mp4".into());
     let f = w.start(w.store(), 1);
     f.wait_idle().await;
     assert_eq!(w.fake.calls(), paths(&["a.mp4"]));
@@ -258,11 +257,7 @@ async fn a_stale_id_is_skipped_without_decoding() {
     let w = World::new();
     w.file("a.mp4", 1);
     // Edited while the server was down: the ID store hasn't caught up.
-    w.fake
-        .stamps
-        .lock()
-        .unwrap()
-        .insert("a.mp4".into(), stamp(50));
+    w.fake.stamps.lock().insert("a.mp4".into(), stamp(50));
     let f = w.start(w.store(), 1);
     f.wait_idle().await;
     assert!(w.fake.calls().is_empty());
@@ -316,7 +311,7 @@ async fn waits_behind_on_screen_thumbnails() {
     let viewer = tokio::spawn(async move {
         let _p = slots.acquire(Priority::Viewing).await;
         // Got the slot before the queued background extraction.
-        fake.calls.lock().unwrap().len()
+        fake.calls.lock().len()
     });
     for _ in 0..20 {
         tokio::task::yield_now().await;

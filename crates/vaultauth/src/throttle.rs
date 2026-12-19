@@ -2,10 +2,10 @@
 //! in memory only. There is no lockout: a delay always runs out, and a
 //! success clears the account's count.
 
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -68,7 +68,7 @@ pub(crate) struct Throttle {
 impl Throttle {
     /// How long until an attempt for all of `keys` may be made.
     pub(crate) fn wait(&self, keys: &[Key], now: Instant) -> Duration {
-        let map = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.keys.lock();
         keys.iter()
             .filter_map(|k| map.get(k))
             .map(|e| e.open_at().saturating_duration_since(now))
@@ -77,7 +77,7 @@ impl Throttle {
     }
 
     pub(crate) fn failed(&self, keys: &[Key], now: Instant) {
-        let mut map = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.keys.lock();
         if map.len() >= SWEEP_AT {
             map.retain(|_, e| now.saturating_duration_since(e.last) < FORGET);
         }
@@ -97,10 +97,7 @@ impl Throttle {
     /// A success clears the account (not the address: one good password
     /// shouldn't let an address keep guessing others).
     pub(crate) fn succeeded(&self, account: &Key) {
-        self.keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(account);
+        self.keys.lock().remove(account);
     }
 }
 
