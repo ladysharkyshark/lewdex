@@ -88,13 +88,6 @@ struct ScanTree {
     nodes: HashMap<String, ScanNode>,
 }
 
-/// A file's neighbours in its folder, by name.
-#[derive(Debug, Default)]
-pub struct Neighbours {
-    pub prev: Option<FileEntry>,
-    pub next: Option<FileEntry>,
-}
-
 #[derive(Default)]
 struct ScanNode {
     files: Vec<ScannedFile>,
@@ -214,20 +207,21 @@ impl Catalogue {
         }
     }
 
-    /// See [`LibraryIndex::neighbours`]. Only the two entries are built, not
-    /// the whole folder's.
-    fn neighbours(&self, rel: &str) -> Option<Neighbours> {
+    /// See [`LibraryIndex::siblings`].
+    fn siblings(&self, rel: &str, limit: usize) -> Option<Vec<FileEntry>> {
         let id = self.files.id_of(rel)?;
         let node = self.nodes.get(parent_of(rel))?;
         let at = node.by_title.iter().position(|x| *x == id)?;
-        let entry = |i: Option<usize>| {
-            i.and_then(|i| node.by_title.get(i))
-                .and_then(|id| Some(self.files.get(*id)?.entry()))
-        };
-        Some(Neighbours {
-            prev: entry(at.checked_sub(1)),
-            next: entry(at.checked_add(1)),
-        })
+        let (before, after) = node.by_title.split_at(at);
+        Some(
+            after
+                .iter()
+                .skip(1)
+                .chain(before)
+                .take(limit)
+                .filter_map(|id| Some(self.files.get(*id)?.entry()))
+                .collect(),
+        )
     }
 
     /// Whether `rel` is a sidecar image the scanner took out of its folder.
@@ -628,10 +622,11 @@ impl LibraryIndex {
             .collect()
     }
 
-    /// The files before and after `rel` in its folder, by name; `None` if
-    /// the file isn't indexed.
-    pub fn neighbours(&self, rel: &str) -> Option<Neighbours> {
-        self.shared.read().neighbours(rel)
+    /// Up to `limit` other files in `rel`'s folder (not in subfolders), by
+    /// name: the ones after it first, then from the top. `None` if the file
+    /// isn't indexed.
+    pub fn siblings(&self, rel: &str, limit: usize) -> Option<Vec<FileEntry>> {
+        self.shared.read().siblings(rel, limit)
     }
 
     /// Whether `rel` is a sidecar image (a folder cover or a video's still),

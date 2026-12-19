@@ -105,7 +105,14 @@ fn app(files: &[(String, usize)]) -> TestApp {
     let state_dir = statedir::StateDir::open(dir.path().join("state")).unwrap();
     let user_data = super::open_user_data(&state_dir, 2).unwrap();
     let thumbs = Arc::new(Thumbs::new(cache.join("thumbs"), false).unwrap());
+    let recommend = Arc::new(crate::recommend::Recommender::new(
+        crate::recommend::Config::default(),
+        Arc::new(crate::recommend::NoSignatures),
+        Arc::<IdStore>::clone(media_ids.store()),
+    ));
+    recommend.follow(&lib).unwrap();
     let state = AppState {
+        recommend,
         backfill: crate::thumb_jobs::backfill(Arc::clone(&clock), &lib, &meta, &thumbs),
         lib,
         thumbs,
@@ -247,38 +254,89 @@ async fn pages_cover_a_folder_once_in_natural_order() {
     assert_eq!(seen, expected);
 }
 
+/// The links in the page's More like this column, in order.
+fn related_links(html: &str) -> Vec<String> {
+    let Some(start) = html.find("class=\"related\"") else {
+        return Vec::new();
+    };
+    let list = &html[start..];
+    let list = &list[..list.find("</aside>").unwrap()];
+    list.match_indices("href=\"")
+        .map(|(i, m)| {
+            let rest = &list[i + m.len()..];
+            rest[..rest.find('"').unwrap()].to_owned()
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn the_view_page_links_its_neighbours_by_name() {
+async fn more_like_this_replaces_in_this_folder() {
+    // Different sizes, so no two files share a content ID (copies are never
+    // recommended).
     let app = app(&[
         ("pro/S/b.mp4".to_owned(), 1),
-        ("pro/S/a.mp4".to_owned(), 1),
-        ("pro/S/c.mp4".to_owned(), 1),
-        ("pro/T/d.mp4".to_owned(), 1),
+        ("pro/S/a.mp4".to_owned(), 2),
+        ("pro/S/c.mp4".to_owned(), 3),
+        ("pro/S/Sub/nested.mp4".to_owned(), 4),
+        ("pro/S/photo.jpg".to_owned(), 5),
+        ("pro/T/d.mp4".to_owned(), 6),
+        ("pro/T/e.mp4".to_owned(), 7),
+        ("pro/U/alone.mp4".to_owned(), 8),
     ]);
-    let links = |html: &str| -> Vec<String> {
-        let Some(start) = html.find("class=\"upnext\"") else {
-            return Vec::new();
-        };
-        let pager = &html[start..];
-        let pager = &pager[..pager.find("</aside>").unwrap()];
-        pager
-            .match_indices("href=\"")
-            .map(|(i, m)| {
-                let rest = &pager[i + m.len()..];
-                rest[..rest.find('"').unwrap()].to_owned()
-            })
-            .collect()
-    };
+    // The recommender follows the catalogue on its own thread.
+    eventually("the recommender to see the library", || {
+        app.state
+            .recommend
+            .more_like_this("pro/S/b.mp4", None)
+            .len()
+            == 3
+    })
+    .await;
     let (status, html, _) = get(&app, "/view/pro/S/b.mp4").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(links(&html), ["/view/pro/S/a.mp4", "/view/pro/S/c.mp4"]);
-    let (_, html, _) = get(&app, "/view/pro/S/a.mp4").await;
-    assert_eq!(links(&html), ["/view/pro/S/b.mp4"]);
-    // Neighbours never cross into another folder.
-    let (_, html, _) = get(&app, "/view/pro/S/c.mp4").await;
-    assert_eq!(links(&html), ["/view/pro/S/b.mp4"]);
-    let (_, html, _) = get(&app, "/view/pro/T/d.mp4").await;
-    assert!(links(&html).is_empty());
+    assert!(html.contains("More like this"));
+    assert!(!html.contains("In this folder"));
+    assert!(!html.contains(">Previous<") && !html.contains(">Next<"));
+    // The studio links them, even across folders (the nested file also has
+    // its sub-studio, so it is a little less alike). The photo in the same
+    // folder is neither recommended nor used to top up: photos only go
+    // with photos.
+    assert_eq!(
+        related_links(&html),
+        [
+            "/view/pro/S/a.mp4",
+            "/view/pro/S/c.mp4",
+            "/view/pro/S/Sub/nested.mp4"
+        ]
+    );
+    let (_, html, _) = get(&app, "/view/pro/S/photo.jpg").await;
+    assert!(related_links(&html).is_empty());
+    // Nothing else in its studio, nothing else in its folder.
+    let (_, html, _) = get(&app, "/view/pro/U/alone.mp4").await;
+    assert!(related_links(&html).is_empty());
+    assert!(!html.contains("More like this"));
+}
+
+#[tokio::test]
+async fn more_like_this_tops_up_from_the_folder_after_the_file() {
+    // Files straight in a section have no studio: nothing links them, so
+    // the column is the folder, starting after the file and wrapping round.
+    let app = app(&[
+        ("pro/x1.mp4".to_owned(), 1),
+        ("pro/x2.mp4".to_owned(), 1),
+        ("pro/x3.mp4".to_owned(), 1),
+        ("pro/zz.jpg".to_owned(), 1),
+    ]);
+    let (_, html, _) = get(&app, "/view/pro/x2.mp4").await;
+    assert_eq!(
+        related_links(&html),
+        ["/view/pro/x3.mp4", "/view/pro/x1.mp4"]
+    );
+    let (_, html, _) = get(&app, "/view/pro/x3.mp4").await;
+    assert_eq!(
+        related_links(&html),
+        ["/view/pro/x1.mp4", "/view/pro/x2.mp4"]
+    );
 }
 
 #[tokio::test]
@@ -890,14 +948,10 @@ async fn cards_and_item_pages_show_titles_over_file_names() {
         "{body}"
     );
     assert!(body.contains("a.mp4"), "the file line keeps the file name");
-    // Prev/next follow the name sort: b.mp4, c.mp4, Zebra.
-    assert!(
-        body.contains(r#"title="c.mp4">c.mp4</div><div class="sub">Previous</div>"#),
-        "{body}"
-    );
+    // More like this cards show titles too, with the studio below.
     let (_, body, _) = get(&app, &view("pro/S/b.mp4")).await;
     assert!(
-        body.contains(r#"title="c.mp4">c.mp4</div><div class="sub">Next</div>"#),
+        body.contains(r#"title="Zebra">Zebra</div><div class="sub">S</div>"#),
         "{body}"
     );
     assert!(body.contains("<title>b.mp4 · PornVault</title>"), "{body}");
