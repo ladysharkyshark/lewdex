@@ -649,7 +649,7 @@ mod tests {
             let reader = Arc::new(FakeReader::default());
             setup(&reader);
             let cache = Arc::new(
-                MetaCache::open(dir.path().join("meta.json"), {
+                MetaCache::open(dir.path().join(crate::meta::cache::FILE_NAME), {
                     let c: Arc<dyn Clock> = Arc::<crate::clock::ManualClock>::clone(&clock);
                     c
                 })
@@ -910,10 +910,16 @@ mod tests {
             _dir: dir, worker, ..
         } = rig;
         drop(worker); // flushes on the way out
-        assert!(path.join("meta.json").is_file());
+        let file = path.join(crate::meta::cache::FILE_NAME);
+        assert!(file.is_file());
         // Give the thread a moment to finish its final flush.
         for _ in 0..100 {
-            if std::fs::read_to_string(path.join("meta.json")).is_ok_and(|s| s.contains("broken")) {
+            let stored =
+                MetaCache::open(file.clone(), Arc::new(crate::clock::SystemClock)).unwrap();
+            if stored
+                .get("pro/b.mp4")
+                .is_some_and(|r| matches!(r.state, MetaState::Unreadable(_)))
+            {
                 break;
             }
             thread::sleep(Duration::from_millis(10));

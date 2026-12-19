@@ -613,8 +613,13 @@ fn the_initial_scan_uses_remembered_dates_added() {
     write(&media, "pro/old.mp4", 1);
     write(&media, "pro/new.mp4", 1);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let cache =
-        Arc::new(MetaCache::open(dir.path().join("meta.json"), Arc::clone(&clock)).unwrap());
+    let cache = Arc::new(
+        MetaCache::open(
+            dir.path().join(crate::meta::cache::FILE_NAME),
+            Arc::clone(&clock),
+        )
+        .unwrap(),
+    );
     cache.update("pro/old.mp4", |_| Record {
         stamp: None,
         added: from_unix_ns(42),

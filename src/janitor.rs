@@ -7,7 +7,7 @@
 //! setting, for an old key scheme) is an orphan, and [`run`] deletes it:
 //!
 //! * thumbnails and their failure markers in `CACHE_DIR/thumbs`;
-//! * records in the metadata store (`CACHE_DIR/meta.json`) of files the
+//! * records in the metadata store (`CACHE_DIR/meta.bin`) of files the
 //!   library no longer holds (the store is then written out);
 //! * staged cover uploads in `CACHE_DIR/staged` older than their TTL;
 //! * temp files left behind by a crash.
@@ -239,9 +239,13 @@ mod tests {
         assert_eq!(left(), [false; 3]);
         assert!(c.meta.cache().get("pro/S/here.mp4").is_some());
         assert!(c.cache.join("thumbs/recent.jpg").exists());
-        let stored = fs::read_to_string(c.cache.join(crate::meta::cache::FILE_NAME)).unwrap();
-        assert!(stored.contains("pro/S/here.mp4"), "{stored}");
-        assert!(!stored.contains("pro/gone.mp4"), "{stored}");
+        let stored = crate::meta::cache::MetaCache::open(
+            c.cache.join(crate::meta::cache::FILE_NAME),
+            std::sync::Arc::new(crate::clock::SystemClock),
+        )
+        .unwrap();
+        assert!(stored.get("pro/S/here.mp4").is_some());
+        assert!(stored.get("pro/gone.mp4").is_none());
     }
 
     #[test]

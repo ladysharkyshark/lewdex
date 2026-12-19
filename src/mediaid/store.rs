@@ -10,18 +10,16 @@
 //! [`IdStore::remove`]), so a rename or move, which keeps mtime and size, gets
 //! its ID back without reading the file again.
 
-use parking_lot::{Mutex, RwLock};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs, io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 use vaultfile::{Store, snapshot};
 
-use crate::{generation::Generation, meta::model::Stamp};
+use crate::{flushed::Flushed, meta::model::Stamp};
 
 use super::MediaId;
 
@@ -87,11 +85,7 @@ impl Maps {
 
 pub struct IdStore {
     path: PathBuf,
-    maps: RwLock<Maps>,
-    dirty: AtomicBool,
-    /// Bumped whenever an ID is added, changed or forgotten.
-    generation: Generation,
-    flushing: Mutex<()>,
+    maps: Flushed<Maps>,
 }
 
 impl std::fmt::Debug for IdStore {
@@ -124,25 +118,22 @@ impl IdStore {
         }
         Ok(IdStore {
             path,
-            maps: RwLock::new(maps),
-            dirty: AtomicBool::new(false),
-            generation: Generation::default(),
-            flushing: Mutex::new(()),
+            maps: Flushed::new(maps),
         })
     }
 
     pub fn len(&self) -> usize {
-        self.read().by_rel.len()
+        self.maps.read().by_rel.len()
     }
 
     /// Moves whenever an ID is added, changed or forgotten.
     pub fn generation(&self) -> u64 {
-        self.generation.get()
+        self.maps.generation()
     }
 
     /// The ID stored for `rel`, and the version of the file it is for.
     pub fn get(&self, rel: &str) -> Option<(Stamp, MediaId)> {
-        self.read().by_rel.get(rel).copied()
+        self.maps.read().by_rel.get(rel).copied()
     }
 
     /// The ID of `rel` if it was computed for the version `current`.
@@ -153,7 +144,8 @@ impl IdStore {
 
     /// Every file with this ID, sorted. More than one only for duplicates.
     pub fn rels_of(&self, id: MediaId) -> Vec<String> {
-        self.read()
+        self.maps
+            .read()
             .by_id
             .get(&id)
             .map(|rels| rels.iter().cloned().collect())
@@ -162,35 +154,35 @@ impl IdStore {
 
     #[cfg(test)]
     pub fn rels(&self) -> Vec<String> {
-        self.read().by_rel.keys().cloned().collect()
+        self.maps.read().by_rel.keys().cloned().collect()
     }
 
     /// Whether any library file has this ID now.
     pub fn contains_id(&self, id: MediaId) -> bool {
-        self.read().by_id.contains_key(&id)
+        self.maps.read().by_id.contains_key(&id)
     }
 
     pub fn put(&self, rel: &str, stamp: Stamp, id: MediaId) {
-        let mut maps = self.write();
+        let mut maps = self.maps.write();
         if maps.by_rel.get(rel) == Some(&(stamp, id)) {
             return;
         }
         maps.insert(rel, stamp, id);
         drop(maps);
-        self.changed();
+        self.maps.changed();
     }
 
     /// Forgets `rel`, keeping its ID for [`RENAME_GRACE`] for [`Self::adopt`].
     pub fn remove(&self, rel: &str) {
-        if self.write().bury(rel, Instant::now()) {
-            self.changed();
+        if self.maps.write().bury(rel, Instant::now()) {
+            self.maps.changed();
         }
     }
 
     /// Keeps the records `keep` says yes to (the rest as in [`Self::remove`])
     /// and says how many went.
     pub fn retain(&self, mut keep: impl FnMut(&str) -> bool) -> usize {
-        let mut maps = self.write();
+        let mut maps = self.maps.write();
         let doomed: Vec<String> = maps.by_rel.keys().filter(|r| !keep(r)).cloned().collect();
         let now = Instant::now();
         for rel in &doomed {
@@ -198,7 +190,7 @@ impl IdStore {
         }
         drop(maps);
         if !doomed.is_empty() {
-            self.changed();
+            self.maps.changed();
         }
         doomed.len()
     }
@@ -207,45 +199,30 @@ impl IdStore {
     /// same file under a new name, unless something set an identical
     /// nanosecond mtime on a file of identical size on purpose.
     pub fn adopt(&self, stamp: Stamp) -> Option<MediaId> {
-        let maps = self.read();
+        let maps = self.maps.read();
         let (id, at) = maps.gone.get(&stamp)?;
         (at.elapsed() < RENAME_GRACE).then_some(*id)
-    }
-
-    fn changed(&self) {
-        self.dirty.store(true, Ordering::Release);
-        self.generation.bump();
     }
 
     /// Writes the store if anything changed since the last flush; says how
     /// many bytes it wrote. Blocking.
     pub fn flush(&self) -> io::Result<Option<usize>> {
-        let _one_at_a_time = self.flushing.lock();
-        if !self.dirty.swap(false, Ordering::AcqRel) {
-            return Ok(None);
-        }
-        let result = {
-            let maps = self.read();
-            let mut records: Vec<_> = maps
-                .by_rel
-                .iter()
-                .map(|(rel, &(stamp, id))| (rel.as_str(), stamp, id))
-                .collect();
-            records.sort_unstable_by_key(|r| r.0);
-            snapshot::write(&self.path, &STORE, &records, vaultfile::PRIVATE)
-        };
-        if result.is_err() {
-            self.dirty.store(true, Ordering::Release);
-        }
-        Ok(Some(result?))
-    }
-
-    fn read(&self) -> parking_lot::RwLockReadGuard<'_, Maps> {
-        self.maps.read()
-    }
-
-    fn write(&self) -> parking_lot::RwLockWriteGuard<'_, Maps> {
-        self.maps.write()
+        self.maps.flush(
+            |maps| {
+                let mut records: Vec<_> = maps
+                    .by_rel
+                    .iter()
+                    .map(|(rel, &(stamp, id))| (rel.as_str(), stamp, id))
+                    .collect();
+                records.sort_unstable_by_key(|r| r.0);
+                snapshot::encode(&STORE, &records)
+            },
+            |bytes| {
+                let bytes = bytes?;
+                vaultfile::write_atomic(&self.path, &bytes, vaultfile::PRIVATE)?;
+                Ok(bytes.len())
+            },
+        )
     }
 }
 
