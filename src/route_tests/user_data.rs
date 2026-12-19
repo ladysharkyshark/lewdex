@@ -388,7 +388,9 @@ async fn photos_can_be_liked_disliked_and_logged() {
     let (_, body) = came_at(&app, &user(1), "pro/S/photo.jpg").await;
     assert_eq!(body, r#"{"count":2}"#);
     assert_eq!(
-        came_at(&app, &Identity::Stranger, "pro/S/photo.jpg").await.0,
+        came_at(&app, &Identity::Stranger, "pro/S/photo.jpg")
+            .await
+            .0,
         StatusCode::UNAUTHORIZED
     );
 
@@ -401,7 +403,10 @@ async fn photos_can_be_liked_disliked_and_logged() {
         "{page}"
     );
     assert!(page.contains(r#"<span class="count" data-likes>1</span>"#));
-    assert!(page.contains("adds this photo to your private log"), "{page}");
+    assert!(
+        page.contains("adds this photo to your private log"),
+        "{page}"
+    );
     assert!(!page.contains("adds this video"), "{page}");
 }
 
@@ -409,7 +414,10 @@ async fn photos_can_be_liked_disliked_and_logged() {
 async fn video_pages_still_name_a_video() {
     let app = videos();
     let (_, page, _) = send(&app, &user(1), "GET", "/view/pro/S/a.mp4", None).await;
-    assert!(page.contains("adds this video to your private log"), "{page}");
+    assert!(
+        page.contains("adds this video to your private log"),
+        "{page}"
+    );
 }
 
 #[tokio::test]

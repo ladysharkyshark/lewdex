@@ -13,6 +13,7 @@ mod search;
 mod sections;
 mod security;
 mod server;
+mod similarity;
 mod slots;
 mod tasks;
 #[cfg_attr(

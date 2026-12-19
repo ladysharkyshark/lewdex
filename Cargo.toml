@@ -78,6 +78,8 @@ serde_json = "1.0.157"
 mp4ameta = "0.13.0"
 mkv-element = "0.4.0"
 statedir = { path = "crates/statedir" }
+vaultfile = { path = "crates/vaultfile" }
+mediasig = { path = "crates/mediasig" }
 vaultauth = { path = "crates/vaultauth" }
 tagpatch = { path = "crates/tagpatch" }
 xmpkit = "0.1.6"

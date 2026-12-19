@@ -1248,7 +1248,7 @@ async fn run_ffmpeg(args: &[OsString], src: &Path, dst: &Path, timeout: Duration
 
 /// The last non-empty line a tool wrote to stderr: with `-v error`, the
 /// reason it gave up.
-fn last_line(stderr: &[u8]) -> String {
+pub(crate) fn last_line(stderr: &[u8]) -> String {
     String::from_utf8_lossy(stderr)
         .lines()
         .rev()
@@ -1262,8 +1262,8 @@ fn last_line(stderr: &[u8]) -> String {
 
 /// The ffmpeg and ffprobe binaries: `FFMPEG` / `FFPROBE` if set, else looked
 /// up on `PATH`.
-static FFMPEG: LazyLock<OsString> = LazyLock::new(|| tool("FFMPEG", "ffmpeg"));
-static FFPROBE: LazyLock<OsString> = LazyLock::new(|| tool("FFPROBE", "ffprobe"));
+pub(crate) static FFMPEG: LazyLock<OsString> = LazyLock::new(|| tool("FFMPEG", "ffmpeg"));
+pub(crate) static FFPROBE: LazyLock<OsString> = LazyLock::new(|| tool("FFPROBE", "ffprobe"));
 
 fn tool(var: &str, default: &str) -> OsString {
     std::env::var_os(var)
