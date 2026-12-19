@@ -35,10 +35,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -173,8 +170,6 @@ const JPEG_ARGS: [&str; 2] = ["-q:v", "4"];
 /// Encoder options of a WebP still, at the quality covers are transcoded at
 /// ([`crate::meta::cover::WEBP_QUALITY`]; a test keeps them equal).
 const WEBP_STILL_ARGS: [&str; 6] = ["-c:v", "libwebp", "-quality", "88", "-f", "webp"];
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Variant {
@@ -500,7 +495,8 @@ impl Thumbs {
             }
         }
         janitor::sweep_dir(&self.shared.dir, |name, age| {
-            if name.contains(".tmp.") {
+            // One being written now must stay; a crash's leftovers go at startup.
+            if name.starts_with(vaultfile::TEMP_PREFIX) {
                 return age > janitor::TEMP_GRACE;
             }
             match name.strip_suffix(".failed") {
@@ -606,30 +602,28 @@ impl Thumbs {
                 let waiting = shared.queue.enter();
                 let _permit = shared.stills.acquire(Priority::Viewing).await;
                 let mut working = waiting.start();
-                let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let tmp = shared.dir.join(format!("embed.{n}.tmp.webp"));
+                let dir = shared.dir.clone();
+                let Some(tmp) = scratch(dir, ".webp").await else {
+                    working.fail();
+                    return None;
+                };
                 let started = Instant::now();
                 if video_thumb(video, &tmp, false, &WEBP_STILL_ARGS, shared.sizes.still).await
                     != Outcome::Done
                 {
                     working.fail();
-                    remove_temp_async(tmp).await;
+                    blocking(move || drop(tmp)).await;
                     return None;
                 }
-                let read = tmp.clone();
-                let bytes = blocking(move || {
-                    let bytes = std::fs::read(&read);
-                    remove_temp(&read);
-                    bytes
-                })
-                .await;
+                let shown = tmp.to_path_buf();
+                let bytes = blocking(move || std::fs::read(&tmp)).await;
                 return match bytes {
                     Some(Ok(b)) => {
                         tracing::info!(path = %video.display(), elapsed_ms = started.elapsed().as_millis(), "cover still generated");
                         Some(b)
                     }
                     Some(Err(e)) => {
-                        tracing::warn!(path = %tmp.display(), error = %e, "cannot read generated still");
+                        tracing::warn!(path = %shown.display(), error = %e, "cannot read generated still");
                         working.fail();
                         None
                     }
@@ -664,8 +658,16 @@ async fn stamp_of(src: &Path) -> Option<Stamp> {
     .flatten()
 }
 
-async fn remove_temp_async(tmp: PathBuf) {
-    blocking(move || remove_temp(&tmp)).await;
+/// A new [`vaultfile::scratch`] file in `dir`, off the async workers.
+async fn scratch(dir: PathBuf, suffix: &str) -> Option<vaultfile::TempPath> {
+    let suffix = suffix.to_owned();
+    match blocking(move || vaultfile::scratch(&dir, &suffix)).await? {
+        Ok(tmp) => Some(tmp),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot create a temporary thumbnail file");
+            None
+        }
+    }
 }
 
 impl Shared {
@@ -764,14 +766,16 @@ impl Shared {
             Some(Cached::Miss) => {}
         }
 
-        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let Some(name) = out.file_name() else {
+        // The writers go by the extension (`.jpg`, `.cover.png`, ...).
+        let name = out
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let suffix = name.find('.').map_or("", |i| &name[i..]);
+        let Some(tmp) = scratch(self.dir.clone(), suffix).await else {
+            working.fail();
             return Some(None);
         };
-        let name = name
-            .to_string_lossy()
-            .replacen('.', &format!(".{n}.tmp."), 1);
-        let tmp = self.dir.join(name);
         let started = Instant::now();
 
         let cover = if spec.has_cover {
@@ -795,12 +799,12 @@ impl Shared {
                 animated(src, &tmp, cover.as_deref(), self.sizes.preview()).await
             }
             (Variant::Still, _, Some(bytes)) => {
-                let t = tmp.clone();
+                let t = tmp.to_path_buf();
                 image_job(src, "cover thumbnail", move || cover_thumb(&bytes, &t, px)).await
             }
             (Variant::Still, Kind::Photo, None) if is_avif(src) => avif_thumb(src, &tmp, px).await,
             (Variant::Still, Kind::Photo, None) => {
-                let (s, t) = (src.to_owned(), tmp.clone());
+                let (s, t) = (src.to_owned(), tmp.to_path_buf());
                 image_job(src, "photo thumbnail", move || photo_thumb(&s, &t, px)).await
             }
             (Variant::Still, Kind::Video, None) => {
@@ -813,7 +817,7 @@ impl Shared {
             out.to_owned(),
             self.dir.join(latest_name(src, variant, embedded)),
         );
-        let made = blocking(move || publish(&dir, outcome, &tmp, &published, &latest))
+        let made = blocking(move || publish(&dir, outcome, tmp, &published, &latest))
             .await
             .unwrap_or(false);
         let elapsed_ms = started.elapsed().as_millis();
@@ -842,9 +846,15 @@ async fn slot(slots: &Slots, mut viewing: watch::Receiver<bool>) -> Permit<'_> {
 
 /// Moves a finished thumbnail into place and records it as the file's latest,
 /// or records the failure. True if there is now a thumbnail. Blocking.
-fn publish(dir: &Path, outcome: Outcome, tmp: &Path, out: &Path, latest: &Path) -> bool {
+fn publish(
+    dir: &Path,
+    outcome: Outcome,
+    tmp: vaultfile::TempPath,
+    out: &Path,
+    latest: &Path,
+) -> bool {
     match outcome {
-        Outcome::Done => match std::fs::rename(tmp, out) {
+        Outcome::Done => match vaultfile::persist(tmp, out) {
             Ok(()) => {
                 remember(dir, out, latest);
                 return true;
@@ -863,7 +873,6 @@ fn publish(dir: &Path, outcome: Outcome, tmp: &Path, out: &Path, latest: &Path) 
         // Not the file's fault (no ffmpeg): try again next time.
         Outcome::Unavailable => {}
     }
-    remove_temp(tmp);
     false
 }
 
@@ -937,14 +946,6 @@ async fn image_job(
     }
 }
 
-fn remove_temp(tmp: &Path) {
-    if let Err(e) = std::fs::remove_file(tmp)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::debug!(path = %tmp.display(), error = %e, "cannot remove temporary file");
-    }
-}
-
 /// Links `latest` to the thumbnail just published at `out` (copying it where
 /// the cache's filesystem has no hard links), replacing the previous one.
 fn remember(dir: &Path, out: &Path, latest: &Path) {
@@ -956,15 +957,13 @@ fn remember(dir: &Path, out: &Path, latest: &Path) {
 /// Atomically puts `from` at `to` as well, as a hard link (a copy where the
 /// cache's filesystem has none), replacing whatever was there.
 fn link_into(dir: &Path, from: &Path, to: &Path) -> std::io::Result<()> {
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!("link.{n}.tmp"));
-    let linked = std::fs::hard_link(from, &tmp)
-        .or_else(|_| std::fs::copy(from, &tmp).map(drop))
-        .and_then(|()| std::fs::rename(&tmp, to));
-    if linked.is_err() {
-        remove_temp(&tmp);
-    }
-    linked
+    let tmp = tempfile::Builder::new()
+        .prefix(vaultfile::TEMP_PREFIX)
+        .make_in(dir, |tmp| {
+            std::fs::hard_link(from, tmp).or_else(|_| std::fs::copy(from, tmp).map(drop))
+        })?
+        .into_temp_path();
+    vaultfile::persist(tmp, to)
 }
 
 /// The name of the latest thumbnail of `src`'s `variant` made with
@@ -1768,7 +1767,11 @@ mod tests {
         let stray = std::fs::read_dir(dir.join("cache"))
             .unwrap()
             .filter_map(Result::ok)
-            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(vaultfile::TEMP_PREFIX)
+            });
         assert!(!stray);
     }
 
@@ -1842,7 +1845,11 @@ mod tests {
         let stray = std::fs::read_dir(dir.join("cache"))
             .unwrap()
             .filter_map(Result::ok)
-            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(vaultfile::TEMP_PREFIX)
+            });
         assert!(!stray);
     }
 
@@ -2009,7 +2016,7 @@ mod tests {
             format!("{}.failed", name(Variant::Animated, true, true)),
             // Too young to judge: the index may not have caught up yet.
             "0123456789abcdef0123456789abcdef.jpg".to_owned(),
-            "0123456789abcdef.7.tmp.jpg".to_owned(),
+            ".tmp-7f3a.jpg".to_owned(),
         ];
         for (i, n) in keep.iter().enumerate() {
             aged(&cache, n, if i < 4 { old } else { fresh });
@@ -2023,7 +2030,7 @@ mod tests {
             // Old-style 64-bit key.
             "0123456789abcdef.jpg".to_owned(),
             // Abandoned temp file.
-            "0123456789abcdef.3.tmp.cover.png".to_owned(),
+            ".tmp-3b1c.cover.png".to_owned(),
         ];
         for n in &doomed {
             aged(&cache, n, old);
@@ -2445,7 +2452,11 @@ mod tests {
         let stray = std::fs::read_dir(dir.join("cache"))
             .unwrap()
             .filter_map(Result::ok)
-            .any(|e| e.file_name().to_string_lossy().contains(".tmp.jpg"));
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(vaultfile::TEMP_PREFIX)
+            });
         assert!(!stray);
     }
 

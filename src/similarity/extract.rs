@@ -24,7 +24,6 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -87,14 +86,9 @@ pub struct Ffmpeg {
 }
 
 impl Ffmpeg {
-    /// Uses `scratch` (created if needed, emptied of anything a crash left
-    /// behind) for frame files. Blocking.
+    /// Uses `scratch` (created if needed) for frame files; what a crash
+    /// leaves there goes with the startup sweep. Blocking.
     pub fn new(scratch: PathBuf) -> io::Result<Self> {
-        match std::fs::remove_dir_all(&scratch) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
         std::fs::create_dir_all(&scratch)?;
         Ok(Ffmpeg { scratch })
     }
@@ -117,19 +111,14 @@ impl Extractor for Ffmpeg {
             let mut container = ContainerStats::new();
             let mut visual = VisualExtractor::new();
             let mut audio = AudioExtractor::new();
-            let scratch = Scratch::new(&self.scratch);
+            // Removed when dropped. Failing to make one is not the file's
+            // fault either, so it stops the pass like missing tools.
+            let scratch =
+                vaultfile::scratch(&self.scratch, ".rgb").map_err(ExtractError::NoTools)?;
             match kind {
                 Kind::Photo => {
                     container.geometry(video.width, video.height, 0.0, 0.0);
-                    decode(
-                        path,
-                        &photo_args(),
-                        false,
-                        false,
-                        scratch.path(),
-                        &mut audio,
-                    )
-                    .await?;
+                    decode(path, &photo_args(), false, false, &scratch, &mut audio).await?;
                 }
                 Kind::Video => {
                     container.geometry(
@@ -148,13 +137,13 @@ impl Extractor for Ffmpeg {
                         &video_args(video.index, every),
                         true,
                         probe.audio,
-                        scratch.path(),
+                        &scratch,
                         &mut audio,
                     )
                     .await?;
                 }
             }
-            let frames = tokio::fs::read(scratch.path())
+            let frames = tokio::fs::read(&scratch)
                 .await
                 .map_err(|e| ExtractError::Failed(format!("no frames: {e}")))?;
             for frame in frames.chunks_exact(FRAME_BYTES) {
@@ -186,27 +175,6 @@ pub fn frame_interval(duration: f64) -> f64 {
         .round()
         .clamp(f64::from(MIN_FRAMES), f64::from(MAX_FRAMES));
     duration / wanted
-}
-
-/// A scratch file for one extraction, removed when dropped.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(dir: &Path) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        Scratch(dir.join(format!("{n}.rgb")))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 fn probe_args(path: &Path) -> Vec<OsString> {

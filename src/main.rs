@@ -136,6 +136,8 @@ impl App {
         } = settings;
         tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), state_dir = %state_path.display(), embedded_thumbs = settings.embedded_thumbs, sidecar_stills = settings.sidecar_stills, "starting PornVault");
         thumbs::log_tools();
+        // Before anything writes there.
+        remove_crash_leftovers(cache_dir)?;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let stager = if settings.reflink {
             meta::stage::Stager::new()
@@ -161,6 +163,7 @@ impl App {
         // Opened once the cache and media directories exist, so the overlap
         // check sees them.
         let state_dir = open_state_dir(state_path, &[cache_dir, media_root])?;
+        remove_crash_leftovers(state_dir.path())?;
         let auth = vaultauth::Auth::open(&state_dir, settings.auth.clone(), Arc::new(views::page))
             .inspect_err(|error| tracing::error!(%error, "cannot open the account store"))?;
         let sections =
@@ -502,6 +505,19 @@ async fn prune_caches(app: AppState) {
         );
         blocking(move || janitor::run(&lib, &thumbs, &meta)).await;
     }
+}
+
+/// The one sweep of temporary files a crash left in `dir` (`CACHE_DIR` or
+/// `STATE_DIR`): every write there makes its temporary files with
+/// [`vaultfile::TEMP_PREFIX`], and none has started yet.
+fn remove_crash_leftovers(dir: &FsPath) -> std::io::Result<()> {
+    let files = vaultfile::remove_temps(dir).inspect_err(|error| {
+        tracing::error!(dir = %dir.display(), %error, "cannot remove leftover temporary files");
+    })?;
+    if files > 0 {
+        tracing::info!(dir = %dir.display(), files, "removed temporary files a crash left behind");
+    }
+    Ok(())
 }
 
 /// Opens `STATE_DIR`, refusing one that is, contains or sits inside any of
@@ -1258,6 +1274,39 @@ mod local_address_tests {
         assert_eq!(super::local_address("[::]:80"), "localhost:80");
         assert_eq!(super::local_address("127.0.0.1:3000"), "127.0.0.1:3000");
         assert_eq!(super::local_address("vault:3000"), "vault:3000");
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_crash_s_temporary_files_are_removed_at_startup() {
+        let tmp = crate::testutil::scratch();
+        let mut settings = Settings::from_vars(&settings::Vars::from_pairs(&[])).unwrap();
+        settings.media_root = tmp.path().join("media");
+        settings.cache_dir = tmp.path().join("cache");
+        settings.state_dir = tmp.path().join("state");
+        let stale = [
+            settings.cache_dir.join(".tmp-meta"),
+            settings.cache_dir.join("thumbs/.tmp-1.jpg"),
+            settings.cache_dir.join("tmp/.tmp-edit.mp4"),
+            settings.state_dir.join(".tmp-sections"),
+            settings.state_dir.join("users/a/.tmp-ratings"),
+        ];
+        for f in &stale {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"torn").unwrap();
+        }
+        std::fs::create_dir_all(&settings.media_root).unwrap();
+        let kept = settings.cache_dir.join("thumbs/keep.jpg");
+        std::fs::write(&kept, b"").unwrap();
+        let _app = App::open(&settings).unwrap();
+        for f in &stale {
+            assert!(!f.exists(), "{}", f.display());
+        }
+        assert!(kept.exists());
     }
 }
 
