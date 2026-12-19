@@ -427,6 +427,37 @@ async fn date_added_comes_from_the_store() {
     assert!(cards(&body)[0].ends_with("Jane_Doe-Beach.Day.mp4"));
 }
 
+/// The panel's Beer controls show what the URL asked for, without JS.
+#[tokio::test]
+async fn form_shows_the_chosen_filters() {
+    let (app, _) = app();
+    let (_, _, body) = get(
+        &app,
+        "/search?q=doe&sort=size&dir=asc&kind=video&from=2024&performer=Ana",
+    )
+    .await;
+    assert!(body.contains("<option value=\"size\" selected>"), "{body}");
+    assert!(body.contains("<option value=\"asc\" selected>"), "{body}");
+    // Kind: the checked radio sits in its segment.
+    assert!(
+        body.contains(
+            "<input class=\"sr-only\" type=\"radio\" name=\"kind\" value=\"video\" checked>"
+        ),
+        "{body}"
+    );
+    assert!(body.contains("name=\"from\" value=\"2024\""), "{body}");
+    // A picked value: its hidden input and an input chip that removes it.
+    assert!(body.contains("type=\"hidden\" name=\"performer\" value=\"Ana\""));
+    assert!(
+        body.contains("<button class=\"chip unpick\" type=\"button\" aria-label=\"Remove Ana\"")
+    );
+    // Suggestions are a Beer menu that only search.js opens.
+    assert!(body.contains("data-ui=\"\""));
+    assert!(
+        body.contains("<menu class=\"suggestions\" id=\"facet-performer-list\" role=\"listbox\"")
+    );
+}
+
 #[tokio::test]
 async fn rendered_fragment_snapshot() {
     let (app, _) = app();

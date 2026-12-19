@@ -72,6 +72,13 @@ function setupDates() {
     if (a && b && period(a)[0] > period(b)[1]) {
       to.setCustomValidity("The end of the range is before its start.");
     }
+    // Beer shows a field's error by `.invalid` and its `output.invalid`.
+    for (const el of [from, to]) {
+      const field = el.closest(".field");
+      const out = field?.querySelector("output.invalid");
+      field?.classList.toggle("invalid", !el.validity.valid);
+      if (out) out.textContent = el.validationMessage;
+    }
   }
 
   // Granularity from what was typed: the finest of the two values.
@@ -151,6 +158,7 @@ function setupDates() {
     for (const b of grans) {
       b.setAttribute("role", "radio");
       b.setAttribute("aria-checked", String(b.dataset.gran === gran));
+      b.classList.toggle("active", b.dataset.gran === gran); // Beer's selected segment
     }
     if (rewrite) {
       // Widening drops detail the picker can no longer show.
@@ -207,8 +215,12 @@ function setupFacet(facet) {
   const pickedValues = () =>
     new Set([...picked.querySelectorAll(`input[type=hidden][name="${CSS.escape(param)}"]`)].map((i) => i.value));
 
+  // The list is a Beer menu, shown by `.active` (its field has `data-ui`, so
+  // Beer's focus rule leaves it alone).
+  const show = (open) => list.classList.toggle("active", open);
+
   function close() {
-    list.hidden = true;
+    show(false);
     list.replaceChildren();
     options = [];
     active = -1;
@@ -236,14 +248,19 @@ function setupFacet(facet) {
     hidden.type = "hidden";
     hidden.name = param;
     hidden.value = value;
-    const label = document.createElement("span");
-    label.textContent = value;
+    // The same input chip as the server renders (picked_chip in http.rs).
     const remove = document.createElement("button");
     remove.type = "button";
-    remove.className = "unpick";
+    remove.className = "chip unpick";
     remove.setAttribute("aria-label", `Remove ${value}`);
-    remove.textContent = "×";
-    li.append(hidden, label, remove);
+    remove.title = `Remove ${value}`;
+    const label = document.createElement("span");
+    label.textContent = value;
+    const icon = document.createElement("i");
+    icon.setAttribute("aria-hidden", "true");
+    icon.textContent = "close";
+    remove.append(label, icon);
+    li.append(hidden, remove);
     picked.append(li);
   }
 
@@ -267,7 +284,13 @@ function setupFacet(facet) {
       li.id = `${list.id}-${options.length}`;
       li.setAttribute("role", "option");
       li.setAttribute("aria-selected", "false");
-      li.textContent = `${value} (${Number(count) || 0})`;
+      const name = document.createElement("span");
+      name.className = "max";
+      name.textContent = value;
+      const n = document.createElement("span");
+      n.className = "count";
+      n.textContent = String(Number(count) || 0);
+      li.append(name, n);
       const i = options.length;
       li.addEventListener("mousedown", (e) => e.preventDefault()); // keep focus
       li.addEventListener("click", () => pick(i));
@@ -275,7 +298,7 @@ function setupFacet(facet) {
       options.push({ value, count, el: li });
     }
     const open = options.length > 0;
-    list.hidden = !open;
+    show(open);
     input.setAttribute("aria-expanded", String(open));
   }
 
@@ -320,7 +343,7 @@ function setupFacet(facet) {
     switch (e.key) {
       case "ArrowDown":
         e.preventDefault();
-        if (list.hidden) suggest();
+        if (!list.classList.contains("active")) suggest();
         else highlight(Math.min(active + 1, options.length - 1));
         break;
       case "ArrowUp":
@@ -337,7 +360,7 @@ function setupFacet(facet) {
         }
         break;
       case "Escape":
-        if (!list.hidden) {
+        if (list.classList.contains("active")) {
           e.preventDefault();
           close();
         }

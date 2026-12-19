@@ -1,127 +1,110 @@
-/* Search page: query box, filter panel, facet pickers, results. Uses the
-   colour variables from style.css. */
+/* Search page: sort fields, filter panel, facet pickers, results. Beer CSS
+   (loaded first) draws the fields, buttons, chips and menus; this file only
+   lays them out and fills the gaps, in Beer's colour tokens. */
 
-.search { display: grid; gap: .75rem; margin-bottom: 1.5rem; }
-.search .searchhead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; margin-bottom: .75rem; }
-.search .searchhead h1 { margin: 0; }
-.search .sortbar { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; color: var(--muted); font-size: .9rem; }
-.search .sortbar label { display: flex; align-items: center; gap: .4rem; }
-.search input[type=search], .search input[type=text], .search select {
-  padding: .5rem .65rem;
-  background: var(--bg); color: var(--text);
-  border: 1px solid var(--border); border-radius: 8px; font: inherit;
-}
-.search input::placeholder { color: var(--muted); opacity: .8; }
-.search :is(input, select, button, summary, a):focus-visible {
-  outline: 2px solid var(--accent); outline-offset: 1px;
-}
-.search input:user-invalid { border-color: var(--accent); }
-.search button[type=submit] {
-  background: var(--accent); color: var(--accent-ink); border: 0; border-radius: 8px;
-  padding: .5rem 1.2rem; font: inherit; font-weight: 600; cursor: pointer;
+.search { margin-block-end: 1.5rem; }
+
+/* title and sort fields on one line, wrapping on phones */
+.searchhead { align-items: flex-start; row-gap: .5rem; }
+.searchhead h1 { margin: 0; align-self: center; }
+.searchhead .field { margin: 0; inline-size: 11rem; }
+@media (max-width: 600px) {
+  .searchhead > h1.max { flex: 0 0 100%; }
+  .searchhead .field { flex: 1 1 0; inline-size: auto; min-inline-size: 0; }
 }
 
-/* filter panel */
+/* the filter panel: an expansion on a tonal surface */
 .filters {
-  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-  padding: .6rem 1rem;
+  margin-block-start: 1rem;
+  background: var(--surface-container-low); color: var(--on-surface);
+  border: .0625rem solid var(--outline-variant); border-radius: .75rem;
 }
 .filters > summary {
-  cursor: pointer; color: var(--muted); font-weight: 600; font-size: .9rem;
-  text-transform: uppercase; letter-spacing: .06em;
+  display: flex; align-items: center; gap: .75rem;
+  padding: .75rem 1rem; min-block-size: 3rem; border-radius: inherit;
+  font-weight: 500;
 }
-.filters[open] > summary { margin-bottom: .75rem; }
-.filters fieldset { border: 0; margin: 0 0 1rem; padding: 0; min-width: 0; }
-.filters legend, .facet > label {
-  display: block; font-size: .85rem; font-weight: 600; margin-bottom: .35rem; padding: 0;
+.filters > summary:hover { background: color-mix(in srgb, currentColor 6%, transparent); }
+.filters > summary .expand { transition: transform var(--speed2); }
+.filters[open] > summary .expand { transform: rotate(180deg); }
+.filters > :not(summary) { margin-inline: 1rem; }
+.filters > :last-child { margin-block-end: 1rem; }
+
+.filters fieldset { border: 0; padding: 0; min-inline-size: 0; }
+.filters legend {
+  padding: 0; margin: 0 0 .5rem;
+  font-size: .875rem; font-weight: 500; color: var(--on-surface-variant);
 }
-.filters .kind { display: flex; flex-wrap: wrap; gap: .25rem 1rem; }
-.filters .kind legend { width: 100%; }
-.filters .kind label { display: inline-flex; gap: .35rem; align-items: center; color: var(--muted); }
-.filters .kind input:checked + span, .filters .kind label:has(input:checked) { color: var(--text); }
-.filters .actions { display: flex; gap: 1rem; align-items: center; margin: 0; }
-.filters .clear { color: var(--muted); font-size: .9rem; }
-.filters .clear:hover { color: var(--text); }
+
+/* Kind: a connected button group whose segments are radio labels */
+.kind .group > label.button:has(:checked) {
+  background-color: var(--secondary-container); color: var(--on-secondary-container);
+  border-radius: 2rem !important;
+}
+.kind .group > label.button:has(:focus-visible) {
+  outline: .125rem solid var(--primary); outline-offset: .125rem; z-index: 1;
+}
 
 /* release-date range */
-.daterange .dates { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
-.daterange input[type=text] { width: 13rem; font-variant-numeric: tabular-nums; }
-.granularity { display: inline-flex; margin: .5rem 0; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
-.granularity button {
-  border: 0; background: transparent; color: var(--muted); font: inherit; font-size: .85rem;
-  padding: .2rem .8rem; cursor: pointer;
-}
-.granularity button + button { border-left: 1px solid var(--border); }
-.granularity button[aria-checked=true] { background: var(--accent); color: var(--accent-ink); }
+.daterange .dates { align-items: flex-start; }
+.daterange .field { margin: 0; flex: 1 1 13rem; max-inline-size: 17rem; }
+.daterange .field > input { font-variant-numeric: tabular-nums; }
+.granularity { margin-block: .75rem; }
 
-/* air-datepicker in our colours (its CSS reads these variables) */
+/* air-datepicker in Beer's colours (its CSS reads these variables) */
 #date-picker .air-datepicker {
-  --adp-background-color: var(--panel);
-  --adp-border-color: var(--border);
-  --adp-border-color-inner: var(--border);
-  --adp-color: var(--text);
-  --adp-color-secondary: var(--muted);
-  --adp-color-other-month: var(--muted);
-  --adp-day-name-color: var(--accent);
-  --adp-accent-color: var(--accent);
-  --adp-color-current-date: var(--accent);
-  --adp-background-color-hover: var(--panel2);
-  --adp-background-color-active: var(--panel2);
-  --adp-background-color-in-range: color-mix(in srgb, var(--accent) 18%, transparent);
-  --adp-background-color-in-range-focused: color-mix(in srgb, var(--accent) 28%, transparent);
-  --adp-background-color-selected-other-month: var(--accent);
-  --adp-background-color-selected-other-month-focused: var(--accent);
-  --adp-cell-background-color-selected: var(--accent);
-  --adp-cell-background-color-selected-hover: var(--accent);
-  --adp-color-other-month-hover: var(--text);
-  --adp-btn-color: var(--accent);
-  --adp-btn-background-color-hover: var(--panel2);
-  --adp-btn-background-color-active: var(--panel2);
-  --adp-nav-arrow-color: var(--muted);
-  --adp-nav-color-secondary: var(--muted);
+  --adp-background-color: var(--surface-container);
+  --adp-border-color: var(--outline-variant);
+  --adp-border-color-inner: var(--outline-variant);
+  --adp-border-radius: .75rem;
+  --adp-color: var(--on-surface);
+  --adp-color-secondary: var(--on-surface-variant);
+  --adp-color-other-month: var(--on-surface-variant);
+  --adp-day-name-color: var(--primary);
+  --adp-accent-color: var(--primary);
+  --adp-color-current-date: var(--primary);
+  --adp-background-color-hover: var(--surface-container-highest);
+  --adp-background-color-active: var(--surface-container-highest);
+  --adp-background-color-in-range: color-mix(in srgb, var(--primary) 18%, transparent);
+  --adp-background-color-in-range-focused: color-mix(in srgb, var(--primary) 28%, transparent);
+  --adp-background-color-selected-other-month: var(--primary);
+  --adp-background-color-selected-other-month-focused: var(--primary);
+  --adp-cell-background-color-selected: var(--primary);
+  --adp-cell-background-color-selected-hover: var(--primary);
+  --adp-color-other-month-hover: var(--on-surface);
+  --adp-btn-color: var(--primary);
+  --adp-btn-background-color-hover: var(--surface-container-highest);
+  --adp-btn-background-color-active: var(--surface-container-highest);
+  --adp-nav-arrow-color: var(--on-surface-variant);
+  --adp-nav-color-secondary: var(--on-surface-variant);
   --adp-font-family: inherit;
 }
 #date-picker .air-datepicker-cell.-selected-,
-#date-picker .air-datepicker-cell.-selected-.-current- { color: var(--accent-ink); }
+#date-picker .air-datepicker-cell.-selected-.-current- { color: var(--on-primary); }
 
-/* facet pickers */
-.facets { display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: 1rem; margin-bottom: 1rem; }
-.facet { position: relative; min-width: 0; }
-.facet .picked { list-style: none; margin: 0 0 .35rem; padding: 0; display: flex; flex-wrap: wrap; gap: .35rem; }
+/* facet pickers: an outlined field with its suggestions menu, picked
+   values as input chips under it */
+.facets { display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: 1rem; }
+.facets > legend + * { margin: 0 !important; }
+.facet { min-inline-size: 0; margin: 0 !important; }
+.facet .field { margin: 0; }
+.facet .suggestions { max-block-size: 16rem; }
+.facet .suggestions > li { white-space: normal !important; overflow-wrap: break-word; }
+.facet .suggestions > li[aria-selected=true] { background-color: color-mix(in srgb, currentColor 10%, transparent); }
+.facet .suggestions .count { color: var(--on-surface-variant); font-variant-numeric: tabular-nums; }
+.facet .picked { list-style: none; padding: 0; margin: .5rem 0 0; display: flex; flex-wrap: wrap; gap: .5rem; }
 .facet .picked:empty { display: none; }
-.facet .picked li {
-  display: inline-flex; align-items: center; max-width: 100%;
-  padding: .1rem .2rem .1rem .65rem; border: 1px solid var(--border); border-radius: 999px;
-  background: var(--panel2); font-size: .85rem; line-height: 1.4;
-}
-.facet .picked span { overflow-wrap: anywhere; }
-.facet .unpick {
-  flex: none; margin-left: .2rem; width: 1.4rem; height: 1.4rem; padding: 0;
-  display: inline-grid; place-items: center;
-  border: 0; border-radius: 50%; background: transparent; color: var(--muted);
-  font: inherit; font-size: 1.1rem; line-height: 1; cursor: pointer;
-}
-.facet .unpick:hover { background: var(--border); color: var(--text); }
-@media (pointer: coarse) { .facet .unpick { width: 1.9rem; height: 1.9rem; } }
-.facet .facet-input { width: 100%; }
-.facet .suggestions {
-  position: absolute; z-index: 4; left: 0; right: 0; top: 100%;
-  list-style: none; margin: .2rem 0 0; padding: .25rem 0;
-  max-height: 16rem; overflow-y: auto;
-  background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, .25);
-}
-.facet .suggestions li { padding: .3rem .7rem; cursor: pointer; overflow-wrap: anywhere; }
-.facet .suggestions li:hover, .facet .suggestions li[aria-selected=true] { background: var(--panel2); }
+.facet .picked > li { max-inline-size: 100%; }
+.facet .unpick { max-inline-size: 100%; block-size: auto; min-block-size: 2rem; padding-inline: .75rem .5rem; }
+.facet .unpick > span { overflow-wrap: break-word; min-inline-size: 0; white-space: normal; text-align: start; }
+.facet .unpick > i { font-size: 1.125rem; inline-size: 1.125rem; block-size: 1.125rem; }
+@media (pointer: coarse) { .facet .unpick { min-block-size: 2.5rem; } }
+
+.filters .actions { margin-block-start: 1rem; }
 
 /* results */
-.title mark, .sub mark, .snippet mark {
-  background: color-mix(in srgb, var(--accent) 30%, transparent); color: inherit;
-  border-radius: 2px; padding: 0 .05em;
+.title mark, .sub mark {
+  background: color-mix(in srgb, var(--primary) 30%, transparent); color: inherit;
+  border-radius: .125rem; padding: 0 .05em;
 }
-.resultcount { color: var(--muted); font-size: .9rem; margin: 0 0 .75rem; }
-a.more {
-  display: block; width: max-content; margin: 1.5rem auto; padding: .5rem 1.2rem;
-  border: 1px solid var(--border); border-radius: 999px; color: var(--muted);
-}
-a.more:hover { color: var(--text); border-color: var(--accent); }
+.resultcount { color: var(--on-surface-variant); font-size: .875rem; margin: 0 0 .75rem; }
