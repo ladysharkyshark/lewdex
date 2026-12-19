@@ -2,18 +2,8 @@
 //! of the file (its [`Stamp`]), and the reverse map from an ID to its paths.
 //!
 //! Kept in memory and written to `CACHE_DIR/ids.bin` by [`IdStore::flush`]
-//! (temp file, `fsync`, atomic rename). The format is binary (#37), all
-//! integers little-endian:
-//!
-//! ```text
-//! magic   "PVIDS\0\0\0"
-//! version u32
-//! count   u64
-//! count × { rel_len u32, rel (UTF-8), mtime_ns i64, size u64, id [u8; 16] }
-//! check   u64   XXH3-64 of everything before it
-//! ```
-//!
-//! A file that is missing, from another version, or fails its check is
+//! as a [`vaultfile::snapshot`] of `(path, stamp, id)` records, sorted by
+//! path. A file that is missing, from another version, or fails its check is
 //! ignored with a warning: everything in it can be hashed again.
 //!
 //! Records of files that disappear are kept for a while, by stamp only (see
@@ -23,12 +13,13 @@
 use parking_lot::{Mutex, RwLock};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    fs,
-    io::{self, Write as _},
+    fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+
+use vaultfile::{Store, snapshot};
 
 use crate::{generation::Generation, meta::model::Stamp};
 
@@ -36,10 +27,9 @@ use super::MediaId;
 
 /// Name of the store inside `CACHE_DIR`.
 pub const FILE_NAME: &str = "ids.bin";
-const MAGIC: [u8; 8] = *b"PVIDS\0\0\0";
-/// Bump when the layout or what an ID is computed over changes; an older
-/// store is then dropped and everything is hashed again.
-const VERSION: u32 = 1;
+/// Bump the version when the records or what an ID is computed over
+/// change; an older store is then dropped and everything is hashed again.
+const STORE: Store = Store::new(*b"PVIDS\0\0\0", 2);
 /// How long the ID of a vanished file is kept for a file with the same stamp.
 pub const RENAME_GRACE: Duration = Duration::from_secs(2 * 60 * 60);
 
@@ -119,20 +109,18 @@ impl IdStore {
         fs::create_dir_all(cache_dir)?;
         let path = cache_dir.join(FILE_NAME);
         let mut maps = Maps::default();
-        match fs::read(&path) {
-            Ok(bytes) => match decode(&bytes) {
-                Ok(records) => {
-                    for (rel, stamp, id) in records {
-                        maps.insert(&rel, stamp, id);
-                    }
-                    tracing::info!(files = maps.by_rel.len(), "media ID store loaded");
+        match snapshot::read::<Vec<(String, Stamp, MediaId)>>(&path, &STORE) {
+            Ok(Some(records)) => {
+                for (rel, stamp, id) in records {
+                    maps.insert(&rel, stamp, id);
                 }
-                Err(why) => {
-                    tracing::warn!(path = %path.display(), why, "ignoring the media ID store; files will be hashed again");
-                }
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+                tracing::info!(files = maps.by_rel.len(), "media ID store loaded");
+            }
+            Ok(None) => {}
+            Err(vaultfile::Error::Io(e)) => return Err(e),
+            Err(why) => {
+                tracing::warn!(path = %path.display(), %why, "ignoring the media ID store; files will be hashed again");
+            }
         }
         Ok(IdStore {
             path,
@@ -236,21 +224,20 @@ impl IdStore {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(None);
         }
-        let bytes = {
+        let result = {
             let maps = self.read();
-            let mut records: Vec<_> = maps.by_rel.iter().collect();
-            records.sort_unstable_by(|a, b| a.0.cmp(b.0));
-            encode(
-                records
-                    .into_iter()
-                    .map(|(rel, &(stamp, id))| (rel.as_str(), stamp, id)),
-            )
+            let mut records: Vec<_> = maps
+                .by_rel
+                .iter()
+                .map(|(rel, &(stamp, id))| (rel.as_str(), stamp, id))
+                .collect();
+            records.sort_unstable_by_key(|r| r.0);
+            snapshot::write(&self.path, &STORE, &records, vaultfile::PRIVATE)
         };
-        let result = write_atomic(&self.path, &bytes).map(|()| Some(bytes.len()));
         if result.is_err() {
             self.dirty.store(true, Ordering::Release);
         }
-        result
+        Ok(Some(result?))
     }
 
     fn read(&self) -> parking_lot::RwLockReadGuard<'_, Maps> {
@@ -260,95 +247,6 @@ impl IdStore {
     fn write(&self) -> parking_lot::RwLockWriteGuard<'_, Maps> {
         self.maps.write()
     }
-}
-
-fn encode<'a>(records: impl ExactSizeIterator<Item = (&'a str, Stamp, MediaId)>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + records.len() * 96);
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
-    out.extend_from_slice(&(records.len() as u64).to_le_bytes());
-    for (rel, stamp, id) in records {
-        // A path is far below 4 GiB; the cast can't truncate in practice,
-        // and decode would reject the file if it did.
-        out.extend_from_slice(&u32::try_from(rel.len()).unwrap_or(u32::MAX).to_le_bytes());
-        out.extend_from_slice(rel.as_bytes());
-        out.extend_from_slice(&stamp.mtime_ns.to_le_bytes());
-        out.extend_from_slice(&stamp.size.to_le_bytes());
-        out.extend_from_slice(&id.0);
-    }
-    let check = xxhash_rust::xxh3::xxh3_64(&out);
-    out.extend_from_slice(&check.to_le_bytes());
-    out
-}
-
-fn decode(bytes: &[u8]) -> Result<Vec<(String, Stamp, MediaId)>, &'static str> {
-    let (body, check) = bytes.split_last_chunk::<8>().ok_or("truncated")?;
-    if xxhash_rust::xxh3::xxh3_64(body) != u64::from_le_bytes(*check) {
-        return Err("checksum mismatch");
-    }
-    let mut r = Reader(body);
-    if r.take::<8>()? != MAGIC {
-        return Err("not a media ID store");
-    }
-    if u32::from_le_bytes(r.take()?) != VERSION {
-        return Err("another version");
-    }
-    let count = u64::from_le_bytes(r.take()?);
-    // Each record is at least 36 bytes, so a bad count can't allocate much.
-    let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0).min(body.len() / 36));
-    for _ in 0..count {
-        let len = u32::from_le_bytes(r.take()?) as usize;
-        let rel = std::str::from_utf8(r.slice(len)?)
-            .map_err(|_| "path is not UTF-8")?
-            .to_owned();
-        let stamp = Stamp {
-            mtime_ns: i64::from_le_bytes(r.take()?),
-            size: u64::from_le_bytes(r.take()?),
-        };
-        out.push((rel, stamp, MediaId(r.take()?)));
-    }
-    if !r.0.is_empty() {
-        return Err("trailing bytes");
-    }
-    Ok(out)
-}
-
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn slice(&mut self, n: usize) -> Result<&'a [u8], &'static str> {
-        let (head, rest) = self.0.split_at_checked(n).ok_or("truncated")?;
-        self.0 = rest;
-        Ok(head)
-    }
-
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], &'static str> {
-        let (head, rest) = self.0.split_first_chunk::<N>().ok_or("truncated")?;
-        self.0 = rest;
-        Ok(*head)
-    }
-}
-
-/// Temp file in the same directory, `fsync`, rename over `dst`, `fsync` the
-/// directory.
-fn write_atomic(dst: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = dst.with_extension(format!("bin.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        fs::rename(&tmp, dst)?;
-        if let Some(dir) = dst.parent()
-            && let Ok(d) = fs::File::open(dir)
-        {
-            let _ = d.sync_all();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
 }
 
 #[cfg(test)]
@@ -391,11 +289,14 @@ mod tests {
 
         let mut flipped = good.clone();
         flipped[20] ^= 1;
-        let mut wrong_version = good.clone();
-        wrong_version[8] = 9;
+        let older = snapshot::encode(
+            &Store::new(*b"PVIDS\0\0\0", 1),
+            &[("a.mp4", st(1, 1), id(1))],
+        )
+        .unwrap();
         for bad in [
             flipped,
-            wrong_version,
+            older,
             good[..good.len() - 1].to_vec(),
             b"{\"json\": true}".to_vec(),
             Vec::new(),
@@ -403,21 +304,6 @@ mod tests {
             fs::write(&path, &bad).unwrap();
             assert_eq!(IdStore::open(dir.path()).unwrap().len(), 0);
         }
-    }
-
-    #[test]
-    fn the_layout_is_pinned() {
-        let bytes = encode([("a", st(1, 2), id(7))].into_iter());
-        let mut want = b"PVIDS\0\0\0".to_vec();
-        want.extend_from_slice(&1u32.to_le_bytes());
-        want.extend_from_slice(&1u64.to_le_bytes());
-        want.extend_from_slice(&1u32.to_le_bytes());
-        want.push(b'a');
-        want.extend_from_slice(&1i64.to_le_bytes());
-        want.extend_from_slice(&2u64.to_le_bytes());
-        want.extend_from_slice(&[7; 16]);
-        assert_eq!(&bytes[..bytes.len() - 8], &want[..]);
-        assert_eq!(decode(&bytes).unwrap(), [("a".to_owned(), st(1, 2), id(7))]);
     }
 
     #[test]

@@ -26,8 +26,11 @@ mod tests;
 use std::{fmt, str::FromStr};
 
 /// XXH3-128 of a file's media payload. Shown and parsed as 32 lowercase hex
-/// digits.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// digits; stored as its 16 bytes.
+#[derive(
+    Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct MediaId(pub [u8; 16]);
 
 impl MediaId {
