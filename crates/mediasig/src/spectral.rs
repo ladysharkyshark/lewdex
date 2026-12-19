@@ -4,7 +4,8 @@
 //! centred on `k * 31.25` Hz) or its 512 raw samples. None of them needs an
 //! absolute scale for the power: each is a ratio, a position or a log.
 
-use crate::audio::{BIN_HZ, NYQUIST};
+use crate::audio::{BIN_HZ, BINS, NYQUIST};
+use crate::lanes;
 
 /// Below this level (dBFS) a window counts as silent.
 pub(crate) const SILENCE_DBFS: f32 = -50.0;
@@ -22,15 +23,35 @@ fn freq(k: usize) -> f32 {
     k as f32 * BIN_HZ
 }
 
+/// The centre frequency of every bin.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const evaluation: a bad index fails the build"
+)]
+static FREQS: [f32; BINS] = {
+    let mut f = [0.0; BINS];
+    let mut k = 0;
+    while k < BINS {
+        f[k] = freq_const(k);
+        k += 1;
+    }
+    f
+};
+
+#[expect(clippy::cast_precision_loss, reason = "k <= 256")]
+const fn freq_const(k: usize) -> f32 {
+    k as f32 * BIN_HZ
+}
+
 /// The spectrum's centre of mass in Hz (how bright the sound is), or 0 for an
 /// all-zero spectrum.
 #[must_use]
 pub fn centroid(power: &[f32]) -> f32 {
-    let total: f32 = power.iter().sum();
+    let total = lanes::sum(power);
     if total <= 0.0 {
         return 0.0;
     }
-    let weighted: f32 = power.iter().enumerate().map(|(k, p)| freq(k) * p).sum();
+    let weighted = lanes::dot(&FREQS, power);
     weighted / total
 }
 
@@ -38,7 +59,7 @@ pub fn centroid(power: &[f32]) -> f32 {
 /// all-zero spectrum.
 #[must_use]
 pub fn rolloff(power: &[f32]) -> f32 {
-    let total: f32 = power.iter().sum();
+    let total = lanes::sum(power);
     if total <= 0.0 {
         return 0.0;
     }
@@ -63,7 +84,7 @@ pub fn flatness(power: &[f32]) -> f32 {
     }
     #[expect(clippy::cast_precision_loss, reason = "a spectrum has 257 bins")]
     let count = power.len() as f32;
-    let total: f32 = power.iter().sum();
+    let total = lanes::sum(power);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "a mean log of f32 values fits f32"
@@ -144,7 +165,7 @@ pub fn level_dbfs(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return FLOOR_DBFS;
     }
-    let sum_sq: f32 = samples.iter().map(|x| x * x).sum();
+    let sum_sq = lanes::sum_sq(samples);
     #[expect(clippy::cast_precision_loss, reason = "a window has 512 samples")]
     let rms = (sum_sq / samples.len() as f32).sqrt();
     let db = 20.0 * (rms + EPSILON).log10();

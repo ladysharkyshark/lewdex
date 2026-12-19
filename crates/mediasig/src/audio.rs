@@ -221,13 +221,12 @@ impl Onsets {
     pub fn push(&mut self, mags: Option<&[f32; BINS]>) -> bool {
         let flux = match mags {
             Some(mags) => {
-                let flux = mags
-                    .iter()
-                    .zip(&self.prev)
-                    .map(|(m, p)| (m - p).max(0.0))
-                    .sum();
+                let mut rise = [0.0f32; BINS];
+                for ((r, m), p) in rise.iter_mut().zip(mags).zip(&self.prev) {
+                    *r = (m - p).max(0.0);
+                }
                 self.prev = *mags;
-                flux
+                crate::lanes::sum(&rise)
             }
             None => {
                 self.prev = [0.0; BINS];

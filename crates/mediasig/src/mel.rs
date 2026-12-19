@@ -104,7 +104,7 @@ impl MelBank {
     pub fn log_energies(&self, power: &[f32; BINS], out: &mut [f32; BANDS]) {
         for ((o, &(first, len)), row) in out.iter_mut().zip(&self.spans).zip(&self.weights) {
             let bins = power.get(first..).unwrap_or_default();
-            let e: f32 = row.iter().take(len).zip(bins).map(|(w, p)| w * p).sum();
+            let e = crate::lanes::dot(row.get(..len).unwrap_or_default(), bins);
             *o = (e + crate::spectral::EPSILON).ln();
         }
     }
@@ -112,7 +112,7 @@ impl MelBank {
     /// c1 to c13 of the DCT-II of the log band energies.
     pub fn mfcc(&self, log_energy: &[f32; BANDS], out: &mut [f32; MFCCS]) {
         for (o, row) in out.iter_mut().zip(&self.cos) {
-            *o = row.iter().zip(log_energy).map(|(c, e)| c * e).sum();
+            *o = crate::lanes::dot(row, log_energy);
         }
     }
 

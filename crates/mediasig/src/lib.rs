@@ -90,6 +90,7 @@ mod audio;
 mod colour;
 mod container;
 mod edges;
+mod lanes;
 mod layout;
 mod mel;
 mod quant;
