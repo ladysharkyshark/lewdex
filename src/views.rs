@@ -11,6 +11,7 @@ use crate::meta::{
     derived::PathAttrs,
     model::{CoverInfo, CoverSlot, Field, FileInfo, Metadata, Snapshot, StreamInfo, StreamKind},
 };
+use crate::recommend::Reasons;
 
 /// Characters left unescaped inside a URL path segment.
 pub const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -277,6 +278,8 @@ pub struct ForYou<'a> {
     /// Whether there are more than shown (the home sections link to their
     /// own page then).
     pub more: bool,
+    /// `REC_DEBUG` reasons, for admins only.
+    pub reasons: Option<&'a Reasons>,
 }
 
 /// `/for-you/videos` or `/for-you/photos`.
@@ -294,12 +297,28 @@ fn kind_heading(kind: Kind) -> &'static str {
     }
 }
 
-fn for_you_card(f: &FileEntry) -> Html {
-    card(
+/// A recommended file's card. With `reasons` (`REC_DEBUG`, admins only)
+/// its sub-line also shows why it is there; a card with no reason is a
+/// newest pick or a same-folder top-up.
+fn rec_card(f: &FileEntry, reasons: Option<&Reasons>) -> Html {
+    let origin = origin_name(&f.rel);
+    let sub = html! {
+        (origin)
+        @if let Some(reasons) = reasons {
+            div.rec-why {
+                @match reasons.get(f.rel.as_str()) {
+                    Some(why) => (why),
+                    None => "not ranked",
+                }
+            }
+        }
+    };
+    card_marked(
         &url("/view", &f.rel),
         Some(&f.rel),
         f.display_name(),
-        origin_name(&f.rel),
+        html! { (f.display_name()) },
+        sub,
         f.kind == Kind::Video,
     )
 }
@@ -332,7 +351,7 @@ pub fn home(sections: &[ForYou<'_>], open: bool) -> Html {
                     h2 { (kind_heading(s.kind)) }
                     (for_you_note(s.newest))
                     div.grid {
-                        @for f in s.files { (for_you_card(f)) }
+                        @for f in s.files { (rec_card(f, s.reasons)) }
                     }
                     @if s.more {
                         nav.right-align {
@@ -370,7 +389,7 @@ fn for_you_more(p: &ForYouPage<'_>) -> Html {
 /// to a `partial=1` request (static/scroll.js).
 pub fn for_you_items(p: &ForYouPage<'_>) -> Html {
     html! {
-        @for f in p.section.files { (for_you_card(f)) }
+        @for f in p.section.files { (rec_card(f, p.section.reasons)) }
         (for_you_more(p))
     }
 }
@@ -407,7 +426,7 @@ pub fn for_you_page(p: &ForYouPage<'_>) -> Html {
                 p.empty { "Nothing to show yet." }
             }
             div.grid id="items" {
-                @for f in p.section.files { (for_you_card(f)) }
+                @for f in p.section.files { (rec_card(f, p.section.reasons)) }
             }
             (for_you_more(p))
         },
@@ -697,6 +716,8 @@ pub struct Item<'a> {
     pub size: u64,
     /// "More like this": recommendations, then files from the same folder.
     pub related: &'a [FileEntry],
+    /// `REC_DEBUG` reasons for `related`, for admins only.
+    pub reasons: Option<&'a Reasons>,
     pub meta: ItemMeta<'a>,
     /// Whether the editor controls are rendered (otherwise a read-only
     /// summary). Only honoured when the metadata is ready.
@@ -787,9 +808,7 @@ pub fn item(i: &Item<'_>) -> Html {
                     aside.watch-side aria-labelledby="related-h" {
                         h2 #related-h { "More like this" }
                         div.related {
-                            @for f in i.related {
-                                (card(&url("/view", &f.rel), Some(&f.rel), f.display_name(), origin_name(&f.rel), f.kind == Kind::Video))
-                            }
+                            @for f in i.related { (rec_card(f, i.reasons)) }
                         }
                     }
                 }
@@ -1482,6 +1501,7 @@ mod tests {
             kind,
             size: 10,
             related: &related,
+            reasons: None,
             sidecar: false,
             meta: snap.map_or(ItemMeta::Unsupported, |snapshot| ItemMeta::Ready {
                 snapshot,
@@ -1747,6 +1767,7 @@ mod tests {
             kind: Kind::Video,
             size: 10,
             related: &[],
+            reasons: None,
             meta,
             editable: true,
             sidecar: false,

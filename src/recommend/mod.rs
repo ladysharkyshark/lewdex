@@ -12,9 +12,11 @@
 //! [`Recommender`] follows the catalogue like search does and answers
 //! "More like this" for the item page, cached per file until the library,
 //! the content IDs or the signatures change, and For you ([`foryou`]) for
-//! the home page, cached per user and kind.
+//! the home page, cached per user and kind. With `REC_DEBUG` on, admins see
+//! each card's per-family scores ([`explain`]).
 
 pub mod blend;
+pub mod explain;
 pub mod foryou;
 pub mod metadata;
 pub mod ranker;
@@ -41,10 +43,11 @@ use crate::{
 };
 
 pub use blend::Weights;
+pub use explain::Why;
 pub use foryou::{Event, Signal, Tuning};
 pub use metadata::FieldWeights;
 pub use ranker::{ContentIds, ContentRanker, Corpus, Ranker};
-pub use source::{NoSignatures, SignatureSource};
+pub use source::SignatureSource;
 
 /// Cards in "More like this".
 pub const MORE_LIKE_THIS: usize = 24;
@@ -64,6 +67,9 @@ pub struct Config {
     /// For you: signal weights, fading, push-downs, discovery and the
     /// per-source cap (`REC_W_LOG` and the rest, see [`Tuning`]).
     pub tuning: Tuning,
+    /// `REC_DEBUG` (`on`/`off`, default off): admins see each card's
+    /// per-family scores and strongest shared feature.
+    pub debug: bool,
 }
 
 /// A recommender setting that is set but unusable.
@@ -101,6 +107,18 @@ impl Config {
             })?;
         }
         c.tuning = Tuning::from_vars(&get)?;
+        if let Some(v) = get("REC_DEBUG") {
+            c.debug = match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" | "" => false,
+                _ => {
+                    return Err(BadSetting {
+                        var: "REC_DEBUG",
+                        why: format!("{v:?} is not on or off"),
+                    });
+                }
+            };
+        }
         Ok(c)
     }
 }
@@ -121,6 +139,9 @@ struct Cache {
     versions: Option<Versions>,
     answers: HashMap<CacheKey, Arc<[Arc<str>]>>,
 }
+
+/// `REC_DEBUG` reasons for the cards of one page, by path.
+pub type Reasons = HashMap<Arc<str>, Why>;
 
 /// Who For you is for.
 pub struct Viewer<'a> {
@@ -164,6 +185,7 @@ pub struct Recommender {
     ids: Arc<dyn ContentIds>,
     weights: Weights,
     tuning: Tuning,
+    debug: bool,
     cache: Mutex<Cache>,
     lists: Mutex<HashMap<ListKey, Listed>>,
     next_token: AtomicU64,
@@ -191,6 +213,7 @@ impl Recommender {
             ids,
             weights: config.families,
             tuning: config.tuning,
+            debug: config.debug,
             cache: Mutex::default(),
             lists: Mutex::default(),
             next_token: AtomicU64::new(1),
@@ -377,5 +400,72 @@ impl Recommender {
             },
         );
         ranked
+    }
+
+    /// Whether `REC_DEBUG` is on. Callers show [`Why`]s to admins only.
+    pub fn debug(&self) -> bool {
+        self.debug
+    }
+
+    /// Why each of `picks` (More like this for `rel`) is there, by path;
+    /// paths with no family in common with `rel` are left out.
+    pub fn explain_like(&self, rel: &str, picks: &[Arc<str>]) -> Reasons {
+        let corpus = self.corpus.read().unwrap_or_else(|e| e.into_inner());
+        let Some(file) = corpus.id_of(rel) else {
+            return Reasons::new();
+        };
+        let signatures = corpus
+            .vectors
+            .kind(file)
+            .and_then(|k| self.signatures.snapshot(k));
+        let ranker = ContentRanker {
+            corpus: &corpus,
+            signatures: signatures.as_deref(),
+            ids: &*self.ids,
+            weights: &self.weights,
+        };
+        let (rels, ids): (Vec<&Arc<str>>, Vec<FileId>) = picks
+            .iter()
+            .filter_map(|r| Some((r, corpus.id_of(r)?)))
+            .unzip();
+        rels.into_iter()
+            .zip(ranker.explain(file, &ids))
+            .filter_map(|(r, why)| Some((Arc::clone(r), why?)))
+            .collect()
+    }
+
+    /// Why each of `files` is where it is in `viewer`'s For you of `kind`,
+    /// by path; empty when they get the newest list.
+    pub fn explain_for_you(
+        &self,
+        viewer: &Viewer<'_>,
+        kind: crate::library::Kind,
+        files: &[Arc<str>],
+        now: SystemTime,
+    ) -> Reasons {
+        let corpus = self.corpus.read().unwrap_or_else(|e| e.into_inner());
+        let signatures = self.signatures.snapshot(kind);
+        let inputs = foryou::Inputs {
+            corpus: &corpus,
+            kind,
+            // Only ever asked about files the viewer was already shown.
+            allow: &|_| true,
+            signatures: signatures.as_deref(),
+            ids: &*self.ids,
+            weights: &self.weights,
+            tuning: &self.tuning,
+        };
+        let (rels, ids): (Vec<&Arc<str>>, Vec<FileId>) = files
+            .iter()
+            .filter_map(|r| Some((r, corpus.id_of(r)?)))
+            .unzip();
+        let events = (viewer.signals)();
+        let Some(whys) = inputs.explain(&events, now, &ids) else {
+            return Reasons::new();
+        };
+        rels.into_iter()
+            .zip(whys)
+            .filter_map(|(r, why)| Some((Arc::clone(r), why?)))
+            .collect()
     }
 }

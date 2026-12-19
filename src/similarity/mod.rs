@@ -3,9 +3,5 @@
 //! for the recommender's visual, container and audio families.
 
 pub mod extract;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the recommender reads it from #68 on")
-)]
 pub mod store;
 pub mod worker;

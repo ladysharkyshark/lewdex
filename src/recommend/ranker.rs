@@ -15,6 +15,7 @@ use crate::{
 
 use super::{
     blend::{Scores, Weights},
+    explain::Why,
     metadata::{FieldWeights, MetaVectors},
     source::SignatureSet,
 };
@@ -173,22 +174,71 @@ pub struct ContentRanker<'a> {
     pub weights: &'a Weights,
 }
 
-impl ContentRanker<'_> {
+/// What a More like this query compares candidates against.
+struct Query<'r> {
+    file: FileId,
+    /// Metadata cosines with every file sharing a feature.
+    meta: HashMap<FileId, f32>,
+    /// Whether the query has a metadata vector at all.
+    has_meta: bool,
+    /// Every row's mediasig scores, if the query has a signature.
+    sigs: Option<(&'r SignatureSet, Vec<mediasig::Scores>)>,
+}
+
+impl<'a> ContentRanker<'a> {
     fn content_id(&self, id: FileId) -> Option<MediaId> {
         self.ids.id_of(self.corpus.rel(id)?, self.corpus.stamp(id))
     }
 
-    /// Every candidate's mediasig scores, by row, if the query has a
-    /// signature.
-    fn signature_scores(
-        &self,
-        query: Option<MediaId>,
-    ) -> Option<(&SignatureSet, Vec<mediasig::Scores>)> {
-        let set = self.signatures?;
-        let row = *set.row_of.get(&query?)?;
-        let sig = set.index.signatures().get(row as usize)?;
-        let q = set.index.query(sig);
-        Some((set, set.index.scores(&q).collect()))
+    fn query(&self, file: FileId, id: Option<MediaId>) -> Query<'a> {
+        let vectors = &self.corpus.vectors;
+        let sigs = (|| {
+            let set = self.signatures?;
+            let row = *set.row_of.get(&id?)?;
+            let sig = set.index.signatures().get(row as usize)?;
+            let q = set.index.query(sig);
+            Some((set, set.index.scores(&q).collect()))
+        })();
+        Query {
+            file,
+            meta: vectors.similar(file),
+            has_meta: vectors.has_vector(file),
+            sigs,
+        }
+    }
+
+    /// The candidate's similarity to the query in each family.
+    fn scores(&self, q: &Query<'_>, c: FileId) -> Scores {
+        let vectors = &self.corpus.vectors;
+        let metadata =
+            (q.has_meta && vectors.has_vector(c)).then(|| q.meta.get(&c).copied().unwrap_or(0.0));
+        let signatures = q
+            .sigs
+            .as_ref()
+            .and_then(|(set, scores)| {
+                let row = *set.row_of.get(&self.content_id(c)?)?;
+                scores.get(row as usize).copied()
+            })
+            .unwrap_or_default();
+        Scores {
+            metadata,
+            signatures,
+        }
+    }
+
+    /// Why each of `candidates` scores what it does against `file`
+    /// (`REC_DEBUG`); `None` for a candidate with no family in common.
+    pub fn explain(&self, file: FileId, candidates: &[FileId]) -> Vec<Option<Why>> {
+        let q = self.query(file, self.content_id(file));
+        candidates
+            .iter()
+            .map(|&c| {
+                let families = self.scores(&q, c);
+                let score = families.blend(self.weights)?;
+                let shared = self.corpus.vectors.strongest_shared(q.file, c);
+                Some(Why::new(score, families, 1.0, shared, self.weights))
+            })
+            .collect()
     }
 }
 
@@ -208,9 +258,7 @@ impl Ranker for ContentRanker<'_> {
         let same: HashSet<String> = query_id
             .map(|id| self.ids.rels_of(id).into_iter().collect())
             .unwrap_or_default();
-        let meta = vectors.similar(file);
-        let query_meta = vectors.has_vector(file);
-        let sigs = self.signature_scores(query_id);
+        let q = self.query(file, query_id);
 
         let mut out: Vec<(FileId, f32)> = vectors
             .files_of(kind)
@@ -220,20 +268,7 @@ impl Ranker for ContentRanker<'_> {
                 if same.contains(&**rel) || !allow(rel) {
                     return None;
                 }
-                let metadata = (query_meta && vectors.has_vector(c))
-                    .then(|| meta.get(&c).copied().unwrap_or(0.0));
-                let signatures = sigs
-                    .as_ref()
-                    .and_then(|(set, scores)| {
-                        let row = *set.row_of.get(&self.content_id(c)?)?;
-                        scores.get(row as usize).copied()
-                    })
-                    .unwrap_or_default();
-                let score = Scores {
-                    metadata,
-                    signatures,
-                }
-                .blend(self.weights)?;
+                let score = self.scores(&q, c).blend(self.weights)?;
                 (score > 0.0).then_some((c, score))
             })
             .collect();

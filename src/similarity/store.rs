@@ -304,6 +304,7 @@ impl FeatureStore {
     }
 
     /// The signature of `id`, if there is one.
+    #[cfg(test)]
     pub fn get(&self, id: MediaId) -> Option<(Kind, Signature)> {
         self.lock().records.sigs.get(&id).copied()
     }

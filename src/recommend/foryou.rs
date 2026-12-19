@@ -31,6 +31,8 @@ use crate::{index::FileId, library::Kind, mediaid::MediaId};
 use super::{
     BadSetting,
     blend::{Scores, Weights},
+    explain::Why,
+    metadata::MetaProfile,
     ranker::{ContentIds, Corpus},
     source::SignatureSet,
 };
@@ -200,6 +202,24 @@ pub struct Inputs<'a> {
     pub tuning: &'a Tuning,
 }
 
+/// One user's taste for one kind, built in memory for one ranking.
+struct Model {
+    tastes: HashMap<MediaId, Taste>,
+    profile: MetaProfile,
+    /// Metadata cosines with the profile, for files sharing a feature.
+    meta: HashMap<FileId, f32>,
+    /// Every row's mediasig scores against the signature profile.
+    sigs: Option<Vec<mediasig::Scores>>,
+}
+
+/// A candidate's place in one ranking.
+struct Scored {
+    score: f32,
+    families: Scores,
+    factor: f32,
+    taste: Taste,
+}
+
 /// What one user did with one piece of content, summed over their signals.
 #[derive(Clone, Copy, Debug, Default)]
 struct Taste {
@@ -243,10 +263,9 @@ impl Inputs<'_> {
         out
     }
 
-    /// The user's ranking of the kind's visible files, or `None` if none of
-    /// their signals is about a file of this kind (show [`Self::newest`]).
-    /// `seed` orders discovery; pass the same one all day.
-    pub fn personal(&self, events: &[Event], now: SystemTime, seed: u64) -> Option<Vec<FileId>> {
+    /// The user's taste for this kind, or `None` if none of their signals
+    /// is about a file of this kind.
+    fn model(&self, events: &[Event], now: SystemTime) -> Option<Model> {
         let tastes = self.tastes(events, now);
         // A signalled file of this kind, for each content ID that has one.
         let mut signalled: Vec<(FileId, MediaId, Taste)> = Vec::new();
@@ -265,12 +284,12 @@ impl Inputs<'_> {
             return None;
         }
 
-        let meta_profile = self
+        let profile = self
             .corpus
             .vectors
             .profile(signalled.iter().map(|&(f, _, t)| (f, t.weight)));
-        let meta = self.corpus.vectors.profile_scores(&meta_profile);
-        let sig_scores: Option<Vec<mediasig::Scores>> = self.signatures.and_then(|set| {
+        let meta = self.corpus.vectors.profile_scores(&profile);
+        let sigs: Option<Vec<mediasig::Scores>> = self.signatures.and_then(|set| {
             let rows: Vec<_> = signalled
                 .iter()
                 .filter_map(|(_, id, t)| {
@@ -284,43 +303,72 @@ impl Inputs<'_> {
             let q = set.index.profile(rows);
             Some(set.index.scores(&q).collect())
         });
+        Some(Model {
+            tastes,
+            profile,
+            meta,
+            sigs,
+        })
+    }
 
-        let mut scored: Vec<(FileId, f32, Taste)> = Vec::new();
-        for c in self.candidates() {
-            let id = self.content_id(c);
-            let taste = id
-                .and_then(|id| tastes.get(&id))
-                .copied()
-                .unwrap_or_default();
-            if taste.disliked {
-                continue;
-            }
-            let metadata = (!meta_profile.is_empty() && self.corpus.vectors.has_vector(c))
-                .then(|| meta.get(&c).copied().unwrap_or(0.0));
-            let signatures = sig_scores
-                .as_ref()
-                .zip(self.signatures)
-                .and_then(|(scores, set)| scores.get(*set.row_of.get(&id?)? as usize).copied())
-                .unwrap_or_default();
-            let mut score = Scores {
-                metadata,
-                signatures,
-            }
-            .blend(self.weights)
-            .unwrap_or(0.0);
-            let mut factor = 1.0f32;
-            if taste.liked {
-                factor = factor.min(self.tuning.liked_factor);
-            }
-            if taste.recent {
-                factor = factor.min(self.tuning.recent_factor);
-            }
-            // Pushing down a negative score would lift it.
-            if score > 0.0 {
-                score *= factor;
-            }
-            scored.push((c, score, taste));
+    /// One candidate against the user's taste, or `None` if they disliked
+    /// it.
+    fn score(&self, m: &Model, c: FileId) -> Option<Scored> {
+        let id = self.content_id(c);
+        let taste = id
+            .and_then(|id| m.tastes.get(&id))
+            .copied()
+            .unwrap_or_default();
+        if taste.disliked {
+            return None;
         }
+        let metadata = (!m.profile.is_empty() && self.corpus.vectors.has_vector(c))
+            .then(|| m.meta.get(&c).copied().unwrap_or(0.0));
+        let signatures = m
+            .sigs
+            .as_ref()
+            .zip(self.signatures)
+            .and_then(|(scores, set)| scores.get(*set.row_of.get(&id?)? as usize).copied())
+            .unwrap_or_default();
+        let families = Scores {
+            metadata,
+            signatures,
+        };
+        let mut score = families.blend(self.weights).unwrap_or(0.0);
+        let mut factor = 1.0f32;
+        if taste.liked {
+            factor = factor.min(self.tuning.liked_factor);
+        }
+        if taste.recent {
+            factor = factor.min(self.tuning.recent_factor);
+        }
+        // Pushing down a negative score would lift it.
+        if score > 0.0 {
+            score *= factor;
+        } else {
+            factor = 1.0;
+        }
+        Some(Scored {
+            score,
+            families,
+            factor,
+            taste,
+        })
+    }
+
+    /// The user's ranking of the kind's visible files, or `None` if none of
+    /// their signals is about a file of this kind (show [`Self::newest`]).
+    /// `seed` orders discovery; pass the same one all day.
+    pub fn personal(&self, events: &[Event], now: SystemTime, seed: u64) -> Option<Vec<FileId>> {
+        let model = self.model(events, now)?;
+        let mut scored: Vec<(FileId, f32, Taste)> = self
+            .candidates()
+            .into_iter()
+            .filter_map(|c| {
+                let s = self.score(&model, c)?;
+                Some((c, s.score, s.taste))
+            })
+            .collect();
 
         let pool = self.discovery(&scored, seed);
         scored.sort_by(|a, b| {
@@ -336,6 +384,33 @@ impl Inputs<'_> {
             self.tuning.max_per_source,
             PAGE,
         ))
+    }
+
+    /// Why each of `files` scores what it does for the user (`REC_DEBUG`),
+    /// or `None` if they have no signals of this kind.
+    pub fn explain(
+        &self,
+        events: &[Event],
+        now: SystemTime,
+        files: &[FileId],
+    ) -> Option<Vec<Option<Why>>> {
+        let model = self.model(events, now)?;
+        Some(
+            files
+                .iter()
+                .map(|&c| {
+                    let s = self.score(&model, c)?;
+                    let shared = self.corpus.vectors.strongest_in_profile(&model.profile, c);
+                    Some(Why::new(
+                        s.score,
+                        s.families,
+                        s.factor,
+                        shared,
+                        self.weights,
+                    ))
+                })
+                .collect(),
+        )
     }
 
     /// Signals summed per content ID.
