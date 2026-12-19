@@ -220,6 +220,22 @@ h2 {
 .btn:hover { filter: brightness(1.1); }
 .empty { color: var(--muted); margin-top: 2rem; }
 
+/* ------------------------------------------------------------------ Liked and My log (Beer list) */
+
+#liked-videos, #liked-photos, #liked-gone,
+#log-videos, #log-photos, #log-gone, #log-entries { margin-block-start: 2rem; }
+:is(#liked-videos, #liked-photos, #liked-gone, #log-videos, #log-photos, #log-gone, #log-entries) > h2 { margin-block-end: .9rem; }
+.private-note { color: var(--on-surface-variant); margin: 0; }
+/* Rows aren't links (the title is), so no pointer over the whole row. */
+.orgasmlog > li { cursor: auto; padding-inline-end: .25rem; }
+.orgasmlog .max { min-inline-size: 0; }
+.orgasmlog .max > :is(a, .gone, time) { display: block; }
+.orgasmlog .max > a:hover { text-decoration: underline; text-underline-offset: 2px; }
+.orgasmlog time { color: var(--on-surface-variant); }
+.orgasmlog .gone { color: var(--on-surface-variant); font-style: italic; }
+.orgasmlog > li > i { color: var(--primary); }
+.clear-log { margin-block-start: 1rem; }
+
 /* ------------------------------------------------------------------ item page: info + editor */
 
 [hidden] { display: none !important; }
