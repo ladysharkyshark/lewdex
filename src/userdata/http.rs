@@ -1,13 +1,13 @@
-//! Routes for likes and dislikes (#48) and the orgasm log (#49), and the
-//! bar on the view page.
+//! Routes for likes and dislikes (#48) and the orgasm log (#49), for videos
+//! and photos (#64), and the bar on the view page.
 //!
 //! Only signed-in users can vote, log or see their lists; anyone else gets
-//! 404 from these routes, like any hidden section. The video always travels
+//! 404 from these routes, like any hidden section. The file always travels
 //! in the request body, never the URL, so the request log (which records
 //! method and path) can't say who rated or logged what. Nothing here traces
-//! a video, a vote or an entry.
+//! a file, a vote or an entry.
 
-use std::{sync::Arc, time::SystemTime};
+use std::{path::Path, sync::Arc, time::SystemTime};
 
 use axum::{
     Extension, Json, Router,
@@ -97,19 +97,18 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.ok()
 }
 
-/// The ID of the video at `rel`, hashing it now if needed. `None` if there
-/// is no such video, it is in a section `who` may not see (the path comes in
-/// the body, so the guard's per-path check doesn't cover it), or it can't be
-/// read.
-async fn video_id(state: &UserState, who: &Principal, rel: &str) -> Option<MediaId> {
+/// The ID of the video or photo at `rel`, hashing it now if needed. `None`
+/// if there is no such file (sidecars are not media of their own), it is in
+/// a section `who` may not see (the path comes in the body, so the guard's
+/// per-path check doesn't cover it), or it can't be read.
+async fn media_id(state: &UserState, who: &Principal, rel: &str) -> Option<MediaId> {
     let rel = rel.trim_matches('/').to_owned();
     if !who.can_view(&rel) {
         return None;
     }
     let (lib, ids) = (Arc::clone(&state.lib), Arc::clone(&state.ids));
     blocking(move || {
-        let (path, kind) = lib.media_file(&rel)?;
-        (kind == Kind::Video).then_some(())?;
+        let (path, _) = lib.media_file(&rel)?;
         ids.ensure(&rel, &path).ok()
     })
     .await
@@ -163,7 +162,7 @@ async fn rate(
                 .into_response();
         }
     };
-    let Some(id) = video_id(&state, &who, &req.path).await else {
+    let Some(id) = media_id(&state, &who, &req.path).await else {
         return hidden();
     };
     let now = state.clock.now();
@@ -206,7 +205,7 @@ async fn came(
     let Some(user) = user_of(&identity) else {
         return hidden();
     };
-    let Some(id) = video_id(&state, &who, &req.path).await else {
+    let Some(id) = media_id(&state, &who, &req.path).await else {
         return hidden();
     };
     let now = state.clock.now();
@@ -281,7 +280,7 @@ async fn clear_log(State(state): State<UserState>, identity: Identity) -> Respon
 
 // ------------------------------------------------------------------ pages
 
-/// Where a video with `id` is now: the first of its paths that `who` may
+/// Where the file with `id` is now: the first of its paths that `who` may
 /// see, if any.
 fn where_is(ids: &MediaIds, who: &Principal, id: MediaId) -> Option<String> {
     ids.store()
@@ -334,6 +333,85 @@ fn private(page: Html) -> Response {
     resp
 }
 
+/// A file on one of the lists, as `who` may see it: where it is and its
+/// title, or nothing if it is gone or hidden.
+type Named = Option<(String, String)>;
+
+fn named(s: &UserState, who: &Principal, id: MediaId) -> Named {
+    let rel = where_is(&s.ids, who, id)?;
+    let title = title_of(&s.lib, &rel);
+    Some((rel, title))
+}
+
+/// List items split by what they are now. An item that is gone or hidden
+/// goes to `gone`: its kind would say something about a file `who` may not
+/// see.
+struct ByKind<T> {
+    videos: Vec<(T, String, String)>,
+    photos: Vec<(T, String, String)>,
+    gone: Vec<T>,
+}
+
+impl<T> FromIterator<(T, Named)> for ByKind<T> {
+    fn from_iter<I: IntoIterator<Item = (T, Named)>>(items: I) -> Self {
+        let mut out = ByKind {
+            videos: Vec::new(),
+            photos: Vec::new(),
+            gone: Vec::new(),
+        };
+        for (item, named) in items {
+            match named {
+                Some((rel, title)) => match Kind::from_path(Path::new(&rel)) {
+                    Some(Kind::Video) => out.videos.push((item, rel, title)),
+                    Some(Kind::Photo) => out.photos.push((item, rel, title)),
+                    None => out.gone.push(item),
+                },
+                None => out.gone.push(item),
+            }
+        }
+        out
+    }
+}
+
+impl<T> ByKind<T> {
+    fn is_empty(&self) -> bool {
+        self.videos.is_empty() && self.photos.is_empty() && self.gone.is_empty()
+    }
+
+    /// One `<section id="{prefix}-videos|photos|gone">` per non-empty group,
+    /// each a grid of cards; `sub` is the line under a card's title.
+    fn sections(&self, prefix: &str, sub: impl Fn(&T) -> Html) -> Html {
+        let group = |key: &str, heading: &str, items: &[(T, String, String)], video: bool| {
+            html! {
+                @if !items.is_empty() {
+                    section id=(format!("{prefix}-{key}")) {
+                        h2 { (heading) }
+                        div.grid {
+                            @for (item, rel, title) in items {
+                                (views::card_marked(&views::url("/view", rel), Some(rel), title, html! { (title) }, sub(item), video))
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        html! {
+            (group("videos", "Videos", &self.videos, true))
+            (group("photos", "Photos", &self.photos, false))
+            @if !self.gone.is_empty() {
+                section id=(format!("{prefix}-gone")) {
+                    h2 { "Not available" }
+                    div.grid {
+                        @for item in &self.gone {
+                            div.card.gone { div.meta { div.title { "Not available" } div.sub { (sub(item)) } } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn liked_page(
     State(state): State<UserState>,
     Extension(who): Extension<Principal>,
@@ -342,19 +420,14 @@ async fn liked_page(
     let Some(user) = user_of(&identity) else {
         return hidden();
     };
-    let state2 = state.clone();
     let Some(items) = blocking(move || {
-        state2
+        state
             .data
             .ratings
             .liked(&user)
             .into_iter()
-            .map(|(id, _)| {
-                let rel = where_is(&state2.ids, &who, id);
-                let title = rel.as_deref().map(|r| title_of(&state2.lib, r));
-                (rel, title)
-            })
-            .collect::<Vec<_>>()
+            .map(|(id, _)| ((), named(&state, &who, id)))
+            .collect::<ByKind<()>>()
     })
     .await
     else {
@@ -363,22 +436,11 @@ async fn liked_page(
     private(views::page(
         "Liked",
         html! {
-            h1 { "Liked videos" }
+            h1 { "Liked" }
             @if items.is_empty() {
-                p.empty { "Nothing yet. Like a video and it shows up here." }
+                p.empty { "Nothing yet. Like a video or a photo and it shows up here." }
             } @else {
-                div.grid {
-                    @for (rel, title) in &items {
-                        @match (rel, title) {
-                            (Some(rel), Some(title)) => {
-                                (views::card_marked(&views::url("/view", rel), Some(rel), title, html! { (title) }, html! {}, true))
-                            }
-                            _ => {
-                                div.card.gone { div.meta { div.title { "Not available" } } }
-                            }
-                        }
-                    }
-                }
+                (items.sections("liked", |()| html! {}))
             }
         },
     ))
@@ -392,24 +454,21 @@ async fn log_page(
     let Some(user) = user_of(&identity) else {
         return hidden();
     };
-    let state2 = state.clone();
     let Some(Ok((playlist, entries))) = blocking(move || {
-        let s = &state2;
-        let named = |id: MediaId| {
-            let rel = where_is(&s.ids, &who, id);
-            let title = rel.as_deref().map(|r| title_of(&s.lib, r));
-            (rel, title)
-        };
-        let playlist: Vec<_> = s
+        let s = &state;
+        let playlist: ByKind<_> = s
             .data
             .log
             .playlist(&user)?
             .into_iter()
-            .map(|l| (l, named(l.id)))
+            .map(|l| (l, named(s, &who, l.id)))
             .collect();
         let mut entries: Vec<_> = s.data.log.entries(&user)?;
         entries.reverse(); // newest first
-        let entries: Vec<_> = entries.into_iter().map(|e| (e, named(e.id))).collect();
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|e| (e, named(s, &who, e.id)))
+            .collect();
         Ok::<_, std::io::Error>((playlist, entries))
     })
     .await
@@ -425,23 +484,14 @@ async fn log_page(
             @if entries.is_empty() {
                 p.empty { "Nothing logged yet." }
             } @else {
-                h2 { "Videos" }
-                div.grid {
-                    @for (l, (rel, title)) in &playlist {
-                        @if let (Some(rel), Some(title)) = (rel, title) {
-                            (views::card_marked(&views::url("/view", rel), Some(rel), title, html! { (title) }, html! { (l.count) "×" }, true))
-                        } @else {
-                            div.card.gone { div.meta { div.title { "Not available" } div.sub { (l.count) "×" } } }
-                        }
-                    }
-                }
+                (playlist.sections("log", |l| html! { (l.count) "×" }))
                 h2 { "Log" }
                 ul.orgasmlog {
-                    @for (e, (rel, title)) in &entries {
+                    @for (e, named) in &entries {
                         li {
                             time datetime=(when(e.at)) { (when(e.at)) }
                             " · "
-                            @if let (Some(rel), Some(title)) = (rel, title) {
+                            @if let Some((rel, title)) = named {
                                 a.link href=(views::url("/view", rel)) { (title) }
                             } @else {
                                 "Not available"
@@ -466,9 +516,16 @@ async fn script() -> impl IntoResponse {
 
 // ------------------------------------------------------------------ view page
 
-/// The rating and log controls under a video. Totals are shown to everyone
-/// (hidden below the minimum, except to admins); the buttons only to users.
-pub fn bar(state: &UserState, identity: &Identity, rel: &str, id: Option<MediaId>) -> Html {
+/// The rating and log controls under a video or photo. Totals are shown to
+/// everyone (hidden below the minimum, except to admins); the buttons only
+/// to users.
+pub fn bar(
+    state: &UserState,
+    identity: &Identity,
+    rel: &str,
+    kind: Kind,
+    id: Option<MediaId>,
+) -> Html {
     let data = &state.data;
     let totals: Option<Tally> = id.and_then(|id| data.ratings.totals(id, identity.is_admin()));
     let user = user_of(identity);
@@ -483,12 +540,16 @@ pub fn bar(state: &UserState, identity: &Identity, rel: &str, id: Option<MediaId
         (t.likes.to_string(), t.dislikes.to_string())
     });
     let hidden_note = format!("Ratings show after {min} votes");
+    let noun = match kind {
+        Kind::Video => "video",
+        Kind::Photo => "photo",
+    };
     let tip = |what: &str| match totals {
         Some(_) => what.to_owned(),
         None => format!("{what} · {hidden_note}"),
     };
     html! {
-        div.userbar data-path=(rel) data-min-votes=(min) {
+        div.userbar data-path=(rel) data-kind=(noun) data-min-votes=(min) {
             div.ratepill role="group" aria-label="Rating" data-totals title=[totals.is_none().then_some(&hidden_note)] {
                 @if user.is_some() {
                     button.rate type="button" data-vote="like" aria-pressed=(pressed(Vote::Like)) title=(tip("Like")) aria-label="Like" {
@@ -505,7 +566,7 @@ pub fn bar(state: &UserState, identity: &Identity, rel: &str, id: Option<MediaId
                 }
             }
             @if user.is_some() {
-                button.pillbtn.came type="button" data-came title="I came (adds this video to your private log)" aria-label="I came" {
+                button.pillbtn.came type="button" data-came title=(format!("I came (adds this {noun} to your private log)")) aria-label="I came" {
                     (icon(icons::DROPLETS, 20)) span.count data-came-count {}
                 }
             }

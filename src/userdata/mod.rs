@@ -1,12 +1,12 @@
 //! What each user keeps for themselves: likes and dislikes (#48) and the
 //! orgasm log (#49). Both are keyed by content ([`MediaId`]), never by path,
-//! so they stay with a video through renames, moves and tag edits.
+//! so they stay with a video or photo through renames, moves and tag edits.
 //!
 //! Everything lives under `STATE_DIR/users/<user>/`, one directory per
 //! account, so deleting an account is deleting its directory
 //! ([`forget_user`]). Files use small checksummed binary formats (#37).
 //!
-//! Nothing here logs what a user rated or logged, or for which video: the
+//! Nothing here logs what a user rated or logged, or for which file: the
 //! log is private to its owner, and a rating is only ever shown as a total.
 
 pub mod http;

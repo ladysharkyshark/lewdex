@@ -2,10 +2,10 @@
 //!
 //! Each user's votes are one file, `users/<user>/ratings`, rewritten
 //! atomically on every change (it is small: 25 bytes a vote). Totals per
-//! video are rebuilt in memory at startup from every user's file.
+//! file are rebuilt in memory at startup from every user's file.
 //!
 //! Everyone sees totals, never who voted which way. A total is hidden until
-//! a video has [`Ratings::min_votes`] votes (`RATING_MIN_VOTES`), because with
+//! a file has [`Ratings::min_votes`] votes (`RATING_MIN_VOTES`), because with
 //! a handful of users a total that moves right after one person's visit gives
 //! their vote away; admins always see raw totals.
 //!
@@ -59,7 +59,7 @@ impl Vote {
     }
 }
 
-/// How a video was rated, summed over every user.
+/// How a video or photo was rated, summed over every user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tally {
     pub likes: u32,
@@ -194,7 +194,7 @@ impl Ratings {
         self.lock().by_user.get(user)?.get(&id).map(|(v, _)| *v)
     }
 
-    /// The videos `user` liked, most recent first.
+    /// The videos and photos `user` liked, most recent first.
     pub fn liked(&self, user: &UserKey) -> Vec<(MediaId, SystemTime)> {
         let inner = self.lock();
         let mut out: Vec<_> = inner
@@ -244,7 +244,7 @@ fn encode(votes: &UserVotes) -> Vec<u8> {
     let mut out = Vec::with_capacity(24 + votes.len() * 25);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
-    // Far fewer than 4 billion videos in a library.
+    // Far fewer than 4 billion files in a library.
     out.extend_from_slice(&u32::try_from(votes.len()).unwrap_or(u32::MAX).to_le_bytes());
     for (id, (vote, at)) in votes {
         out.extend_from_slice(&id.0);
