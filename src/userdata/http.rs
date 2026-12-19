@@ -403,7 +403,7 @@ impl<T> ByKind<T> {
                     h2 { "Not available" }
                     div.grid {
                         @for item in &self.gone {
-                            div.card.gone { div.meta { div.title { "Not available" } div.sub { (sub(item)) } } }
+                            (views::card_placeholder("Not available", sub(item)))
                         }
                     }
                 }

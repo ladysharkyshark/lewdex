@@ -177,9 +177,10 @@ async fn get(app: &Router, uri: &str) -> (StatusCode, String, String) {
 }
 
 fn cards(html: &str) -> Vec<String> {
-    html.split("<a class=\"card\" href=\"")
+    html.split(r#"<article class="card no-padding "#)
         .skip(1)
-        .map(|s| s.split('"').next().unwrap().to_owned())
+        .filter_map(|s| s.split_once(r#"<a href=""#)?.1.split('"').next())
+        .map(str::to_owned)
         .collect()
 }
 

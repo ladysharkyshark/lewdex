@@ -161,62 +161,60 @@ h2 {
   text-transform: uppercase; letter-spacing: .06em;
 }
 
-.crumbs { display: flex; flex-wrap: wrap; gap: .4rem; color: var(--muted); font-size: .9rem; }
-.crumbs a:hover { color: var(--text); }
-.crumbs .here { color: var(--text); }
+/* breadcrumbs (a Beer `nav`, so already a flex row) */
+.crumbs { flex-wrap: wrap; gap: .4rem; color: var(--on-surface-variant); font-size: .9rem; }
+.crumbs a:hover, .crumbs .here { color: var(--on-surface); }
 
-.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1.25rem; margin-top: 1.5rem; }
-.tile {
-  display: block; padding: 2rem;
-  background: linear-gradient(135deg, var(--panel2), var(--panel));
-  border: 1px solid var(--border); border-radius: 14px;
-  transition: transform .15s, border-color .15s;
-}
-.tile:hover { transform: translateY(-3px); border-color: var(--accent); }
-.tile h2 { font-size: 1.5rem; color: var(--text); text-transform: none; letter-spacing: 0; }
-.tile p { color: var(--muted); margin: .5rem 0 1.25rem; }
-.tile .stat { font-size: .85rem; color: var(--accent); }
+/* ------------------------------------------------------------------ home, browse, cards (#87) */
 
-.group { margin-top: 2rem; }
-.group > h2 { margin-bottom: .9rem; }
-.groupbar { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; margin-bottom: .9rem; }
-.chips { display: flex; gap: .5rem; flex-wrap: wrap; }
-.chip { padding: .25rem .8rem; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: .85rem; }
-.chip:hover { color: var(--text); }
-.chip.active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+/* home: one Beer card per section, the whole card a link */
+.tiles { margin-block-start: 1.5rem; }
+.tile { background-color: var(--surface-container); transition: box-shadow var(--speed2); }
+.tile:hover { box-shadow: var(--elevate2); }
+.tile > a { display: block; padding: 1.5rem; border-radius: inherit; }
+.tile h2 {
+  display: flex; align-items: center; gap: .75rem; margin: 0;
+  font-size: 1.5rem; font-weight: 500; color: var(--on-surface); text-transform: none; letter-spacing: 0;
+}
+.tile h2 > i { color: var(--primary); }
+.tile p { color: var(--on-surface-variant); margin: .5rem 0 1rem; }
+.tile .stat { color: var(--primary); font-weight: 500; }
 
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 1rem; }
-.browsebar { display: flex; gap: .75rem; flex-wrap: wrap; align-items: center; color: var(--muted); font-size: .85rem; }
-.browsebar label { display: flex; align-items: center; gap: .35rem; }
-.browsebar select, .browsebar button {
-  font: inherit; color: var(--text); background: var(--panel);
-  border: 1px solid var(--border); border-radius: 6px; padding: .2rem .4rem;
-}
-.more {
-  display: block; width: max-content; margin: 1.5rem auto 0; padding: .45rem 1.2rem;
-  border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: .9rem;
-}
-.more:hover { color: var(--text); border-color: var(--accent); }
-.grid[aria-busy="true"] + .more { opacity: .5; }
-.card {
-  display: block; overflow: hidden;
-  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-  transition: transform .12s, border-color .12s;
-}
-.card:hover { transform: translateY(-2px); border-color: var(--accent); }
+/* browse: sort fields, then the kind chips */
+.groupbar { justify-content: space-between; flex-wrap: wrap; gap: .75rem 1rem; margin-block-end: 1rem; }
+.browsebar { flex-wrap: wrap; gap: .75rem; }
+.groupbar > :is(.browsebar, .chips) { flex: 0 1 auto; min-inline-size: 0; }
+.browsebar .field { margin: 0; }
+.chips { flex-wrap: wrap; }
+.chip.secondary-container { border-color: transparent; }
+
+/* Cards (views::card_marked): a Beer `article` in a Beer `div.grid`, the
+   spans on the card. Beer stops at 993px; at full width six fit. */
+@media (min-width: 1400px) { .grid > .card { grid-area: auto / span 2; } }
+.card { overflow: hidden; transition: box-shadow var(--speed2), transform var(--speed2); }
+.card:has(> a:hover) { box-shadow: var(--elevate2); transform: translateY(-2px); }
+/* the article clips its link, so the focus ring goes on the article */
+.card > a { display: block; outline: none; }
+.card:has(> a:focus-visible) { outline: .125rem solid var(--primary); outline-offset: .125rem; }
+.card.gone { opacity: .6; box-shadow: none; }
 .thumb {
   position: relative; aspect-ratio: 16 / 10;
-  background: repeating-linear-gradient(45deg, var(--thumb-stripe1), var(--thumb-stripe1) 10px, var(--thumb-stripe2) 10px, var(--thumb-stripe2) 20px);
+  background: repeating-linear-gradient(45deg, var(--surface-container), var(--surface-container) 10px, var(--surface-container-highest) 10px, var(--surface-container-highest) 20px);
 }
 .thumb img, .thumb canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+/* stays dark over any picture, whatever the theme */
 .kind-badge {
   position: absolute; right: .5rem; bottom: .5rem;
-  background: rgba(0, 0, 0, .72); color: #fff; padding: .1rem .45rem; border-radius: 4px;
-  font-size: .7rem; letter-spacing: .06em;
+  background: rgb(0 0 0 / .72); color: #fff; padding: 0 .4rem; border-radius: .25rem;
+  font-size: .6875rem; font-weight: 500; line-height: 1.25rem; letter-spacing: .06em;
 }
-.meta { padding: .6rem .75rem; }
-.title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sub { color: var(--muted); font-size: .82rem; }
+.card .meta { padding: .5rem .75rem .75rem; }
+.card .title { font-weight: 500; font-size: .9375rem; }
+.card .sub { color: var(--on-surface-variant); font-size: .8125rem; line-height: 1.25rem; }
+
+/* the next-page link (static/scroll.js loads it in place) */
+.more { display: flex; inline-size: max-content; margin: 1.5rem auto 0; }
+.grid[aria-busy="true"] + .more { opacity: .5; }
 
 .btn { background: var(--accent); color: var(--accent-ink); padding: .55rem 1.2rem; border-radius: 8px; font-weight: 600; }
 .btn:hover { filter: brightness(1.1); }
@@ -307,8 +305,9 @@ a.linkpill:hover { border-color: var(--accent); color: var(--accent); }
 /* More like this, beside the player on wide screens */
 .watch-side h2 { margin-bottom: .75rem; }
 .related { display: grid; gap: .75rem; }
-.related .card { display: grid; grid-template-columns: 10rem minmax(0, 1fr); align-items: center; }
-.related .card .title { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: .9rem; }
+.related > .card { margin: 0; }
+.related .card > a { display: grid; grid-template-columns: 10rem minmax(0, 1fr); align-items: center; }
+.related .card .title { white-space: normal !important; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: .9rem; }
 @media (min-width: 560px) and (max-width: 1099px) {
   .related { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
