@@ -1,4 +1,4 @@
-//! HTTP-level tests: the real router, driven with `oneshot` against a
+//! HTTP-level tests: the real router, driven with `vaulttest::Req` against a
 //! temporary library of placeholder files.
 use std::{
     collections::HashSet,
@@ -7,20 +7,18 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use axum::{
-    body::Body,
-    http::{Request, StatusCode, header},
-};
-use tower::ServiceExt;
+use axum::http::{Method, StatusCode, header};
+use vaultauth::{AssumeIdentity, Identity};
+use vaulttest::{Req, Resp};
 
-use crate::testutil::have_ffmpeg;
+use crate::testutil::{cards, have_ffmpeg, next_page};
 
-use super::{AppState, Library, MetaStore, Policy, Thumbs, router, task_registry, views};
-use crate::mediaid::{
-    store::IdStore,
-    worker::{FsHasher, MediaIds},
+use super::{App, AppState, Library, Policy, router, views};
+use crate::{
+    meta::auth::CSRF_HEADER,
+    security::AllowedHosts,
+    settings::{Settings, Vars},
 };
-use crate::security::AllowedHosts;
 
 mod access;
 mod api;
@@ -35,7 +33,6 @@ mod sidecars;
 mod user_data;
 use crate::{
     clock::{Clock, SystemClock},
-    meta::worker::{FileList, FsReader, MetadataWorker},
     search::live::SearchService,
     tasks::{TaskRegistry, Triggerable},
 };
@@ -66,166 +63,86 @@ fn app(files: &[(String, usize)]) -> TestApp {
 fn app_with(files: &[(String, usize)], rec_config: crate::recommend::Config) -> TestApp {
     let dir = crate::testutil::scratch();
     let media = dir.path().join("media");
-    let cache = dir.path().join("cache");
     for (rel, len) in files {
         write(&media, rel, *len);
     }
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let meta = Arc::new(MetaStore::new(&cache, Arc::clone(&clock)).unwrap());
-    let lib = Arc::new(
-        Library::with_metadata(
-            media.clone(),
-            &clock,
-            meta.cache(),
-            crate::index::ScanRules::default(),
-        )
-        .unwrap(),
-    );
-    let listing = Arc::clone(&lib);
-    let files: FileList = Arc::new(move || {
-        listing
-            .files()
-            .into_iter()
-            .map(|(path, f)| (f.rel, path))
-            .collect()
-    });
-    let metadata = Arc::new(
-        MetadataWorker::start(
-            Arc::clone(meta.cache()),
-            Arc::new(FsReader),
-            Arc::clone(&files),
-        )
-        .unwrap(),
-    );
-    lib.follow_metadata(&metadata).unwrap();
-    let thumbs = Arc::new(Thumbs::new(cache.join("thumbs"), false).unwrap());
-    let id_store = Arc::new(IdStore::open(&cache).unwrap());
-    let features = Arc::new(
-        super::start_features(
-            &cache,
-            &id_store,
-            Arc::clone(&files),
-            &thumbs,
-            Arc::clone(&clock),
-        )
-        .unwrap(),
-    );
-    let media_ids = Arc::new(
-        MediaIds::start_with_sink(
-            id_store,
-            Arc::new(FsHasher),
-            files,
-            Arc::clone(&clock),
-            Some(Arc::<crate::similarity::worker::Features>::clone(&features)),
-        )
-        .unwrap(),
-    );
-    lib.follow_media_ids(&media_ids).unwrap();
-    let state_dir = statedir::StateDir::open(dir.path().join("state")).unwrap();
-    let user_data = super::open_user_data(&state_dir, 2).unwrap();
-    let recommend = Arc::new(crate::recommend::Recommender::new(
-        rec_config,
-        Arc::<crate::similarity::store::FeatureStore>::clone(features.store()),
-        Arc::<IdStore>::clone(media_ids.store()),
-    ));
-    recommend.follow(&lib).unwrap();
-    let state = AppState {
-        recommend,
-        backfill: crate::thumb_jobs::backfill(Arc::clone(&clock), &lib, &meta, &thumbs),
-        lib,
-        thumbs,
-        meta,
-        metadata,
-        media_ids,
-        features,
-        user_data,
-        clock: Arc::clone(&clock),
-        policy: Policy { editing: false },
-        hosts: AllowedHosts::parse("vault.example"),
-        auth: vaultauth::Auth::open(
-            &state_dir,
-            vaultauth::Config::default(),
-            Arc::new(views::page),
-        )
-        .unwrap(),
-        limiter: Arc::new(crate::limits::Limiter::new(
-            crate::limits::Config::default(),
-            Arc::new(crate::clock::TokioTicker::new()),
-        )),
-        // As a fresh install: new sections are for admins only.
-        sections: crate::sections::Sections::open(
-            state_dir.clone(),
-            crate::sections::Visibility::Admins,
-            &[crate::library::PRO, crate::library::AMATEUR],
-        )
-        .unwrap(),
-    };
-    let search = Arc::new(SearchService::new(clock));
-    search.follow(&state.lib).unwrap();
-    let registry = Arc::new(task_registry(&state, &search));
+    let mut settings = Settings::from_vars(&Vars::from_pairs(&[])).unwrap();
+    settings.media_root = media.clone();
+    settings.cache_dir = dir.path().join("cache");
+    settings.state_dir = dir.path().join("state");
+    settings.embedded_thumbs = false;
+    settings.editing = false;
+    settings.rating_min_votes = 2;
+    settings.allowed_hosts = AllowedHosts::parse("vault.example");
+    settings.recommend = rec_config;
+    let App {
+        state,
+        registry,
+        search,
+        _state_dir,
+    } = App::open(&settings).unwrap();
     TestApp {
-        _state: state_dir,
+        _state: _state_dir,
         _dir: dir,
         media,
         state,
         registry,
         search,
-        identity: Some(crate::testutil::member(true)),
+        identity: Some(vaultauth::fixtures::admin()),
     }
 }
 
-/// Sends `req` through the whole router, security layers included.
-async fn call(app: &TestApp, mut req: Request<Body>) -> axum::response::Response {
-    if let Some(identity) = &app.identity
-        && req
-            .extensions()
-            .get::<vaultauth::AssumeIdentity>()
-            .is_none()
-    {
-        req.extensions_mut()
-            .insert(vaultauth::AssumeIdentity(identity.clone()));
+impl TestApp {
+    /// A request through the whole router, security layers included, from
+    /// [`TestApp::identity`] unless [`As::as_`] says otherwise.
+    fn req(&self, method: Method, uri: &str) -> Req {
+        let router = router(
+            self.state.clone(),
+            Arc::clone(&self.registry),
+            Arc::clone(&self.search),
+        );
+        let req = Req::new(router, method, uri);
+        match &self.identity {
+            Some(who) => req.extension(AssumeIdentity(who.clone())),
+            None => req,
+        }
     }
-    router(
-        app.state.clone(),
-        Arc::clone(&app.registry),
-        Arc::clone(&app.search),
-    )
-    .oneshot(req)
-    .await
-    .unwrap()
+
+    fn get(&self, uri: &str) -> Req {
+        self.req(Method::GET, uri)
+    }
+
+    /// A mutating API request as the editor sends it: with the CSRF header.
+    fn api(&self, method: Method, uri: &str) -> Req {
+        self.req(method, uri).header(CSRF_HEADER, "1")
+    }
 }
 
-async fn get(app: &TestApp, uri: &str) -> (StatusCode, String, Option<String>) {
-    let req = Request::get(uri)
-        .header(header::HOST, "localhost")
-        .body(Body::empty())
-        .unwrap();
-    let resp = call(app, req).await;
-    let status = resp.status();
-    let ctype = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .map(|v| v.to_str().unwrap().to_owned());
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, String::from_utf8(body.to_vec()).unwrap(), ctype)
+/// Sends a request as someone else.
+trait As {
+    fn as_(self, who: &Identity) -> Self;
 }
 
-/// The `href`s of the cards in a page or fragment, in order.
-fn cards(html: &str) -> Vec<String> {
-    html.split(r#"<article class="card no-padding "#)
-        .skip(1)
-        .filter_map(|s| s.split_once(r#"<a href=""#)?.1.split('"').next())
-        .map(str::to_owned)
-        .collect()
+impl As for Req {
+    fn as_(self, who: &Identity) -> Req {
+        self.extension(AssumeIdentity(who.clone()))
+    }
 }
 
-/// The next-page link, unescaped.
-fn next(html: &str) -> Option<String> {
-    let start = html.find(r#"data-next href=""#)? + r#"data-next href=""#.len();
-    let rest = &html[start..];
-    Some(rest[..rest.find('"').unwrap()].replace("&amp;", "&"))
+/// Votes on `path` as `who`, as the player's buttons do.
+async fn rate(
+    app: &TestApp,
+    who: &Identity,
+    path: &str,
+    vote: &str,
+) -> (StatusCode, serde_json::Value) {
+    let r = app
+        .api(Method::POST, "/api/rating")
+        .as_(who)
+        .json(&serde_json::json!({ "path": path, "vote": vote }))
+        .send()
+        .await;
+    (r.status, r.json)
 }
 
 /// Follows `partial=1` pages from `first` (a query string) to the end.
@@ -234,13 +151,13 @@ async fn all_pages(app: &TestApp, path: &str, first: &str) -> (Vec<String>, usiz
     let mut query = first.to_owned();
     let mut pages = 0;
     loop {
-        let (status, body, _) = get(app, &format!("{path}{query}&partial=1")).await;
+        let Resp { status, body, .. } = app.get(&format!("{path}{query}&partial=1")).send().await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let batch = cards(&body);
         assert!(batch.len() <= views::PAGE_SIZE);
         seen.extend(batch);
         pages += 1;
-        match next(&body) {
+        match next_page(&body) {
             Some(q) => query = q,
             None => return (seen, pages),
         }
@@ -312,7 +229,9 @@ async fn more_like_this_replaces_in_this_folder() {
             == 3
     })
     .await;
-    let (status, html, _) = get(&app, "/view/pro/S/b.mp4").await;
+    let Resp {
+        status, body: html, ..
+    } = app.get("/view/pro/S/b.mp4").send().await;
     assert_eq!(status, StatusCode::OK);
     assert!(html.contains("More like this"));
     assert!(!html.contains("In this folder"));
@@ -329,10 +248,10 @@ async fn more_like_this_replaces_in_this_folder() {
             "/view/pro/S/Sub/nested.mp4"
         ]
     );
-    let (_, html, _) = get(&app, "/view/pro/S/photo.jpg").await;
+    let Resp { body: html, .. } = app.get("/view/pro/S/photo.jpg").send().await;
     assert!(related_links(&html).is_empty());
     // Nothing else in its studio, nothing else in its folder.
-    let (_, html, _) = get(&app, "/view/pro/U/alone.mp4").await;
+    let Resp { body: html, .. } = app.get("/view/pro/U/alone.mp4").send().await;
     assert!(related_links(&html).is_empty());
     assert!(!html.contains("More like this"));
 }
@@ -347,12 +266,12 @@ async fn more_like_this_tops_up_from_the_folder_after_the_file() {
         ("pro/x3.mp4".to_owned(), 1),
         ("pro/zz.jpg".to_owned(), 1),
     ]);
-    let (_, html, _) = get(&app, "/view/pro/x2.mp4").await;
+    let Resp { body: html, .. } = app.get("/view/pro/x2.mp4").send().await;
     assert_eq!(
         related_links(&html),
         ["/view/pro/x3.mp4", "/view/pro/x1.mp4"]
     );
-    let (_, html, _) = get(&app, "/view/pro/x3.mp4").await;
+    let Resp { body: html, .. } = app.get("/view/pro/x3.mp4").send().await;
     assert_eq!(
         related_links(&html),
         ["/view/pro/x1.mp4", "/view/pro/x2.mp4"]
@@ -390,9 +309,9 @@ async fn sort_direction_and_folder_placement() {
 #[tokio::test]
 async fn paging_survives_files_added_between_pages() {
     let app = app(&studio(100));
-    let (_, body, _) = get(&app, "/pro/S?sort=name&partial=1").await;
+    let Resp { body, .. } = app.get("/pro/S?sort=name&partial=1").send().await;
     let mut seen = cards(&body);
-    let mut query = next(&body).unwrap();
+    let mut query = next_page(&body).unwrap();
 
     // Files land before and after the cursor while the client is scrolling.
     write(&app.media, "pro/S/clip 0.mp4", 1);
@@ -405,9 +324,9 @@ async fn paging_survives_files_added_between_pages() {
     }
 
     loop {
-        let (_, body, _) = get(&app, &format!("/pro/S{query}&partial=1")).await;
+        let Resp { body, .. } = app.get(&format!("/pro/S{query}&partial=1")).send().await;
         seen.extend(cards(&body));
-        match next(&body) {
+        match next_page(&body) {
             Some(q) => query = q,
             None => break,
         }
@@ -430,7 +349,12 @@ async fn paging_survives_files_added_between_pages() {
 #[tokio::test]
 async fn full_page_has_controls_and_a_no_js_next_link() {
     let app = app(&studio(70));
-    let (status, body, ctype) = get(&app, "/pro/S?sort=added&kind=video").await;
+    let Resp {
+        status,
+        body,
+        content_type: ctype,
+        ..
+    } = app.get("/pro/S?sort=added&kind=video").send().await;
     assert_eq!(status, StatusCode::OK);
     assert!(ctype.unwrap().starts_with("text/html"));
     assert!(body.contains("<form class=\"row browsebar\" method=\"get\" data-browse"));
@@ -445,50 +369,57 @@ async fn full_page_has_controls_and_a_no_js_next_link() {
     ));
     assert_eq!(cards(&body).len(), views::PAGE_SIZE);
     // The next link works as a plain full page too.
-    let (status, rest, _) = get(&app, &format!("/pro/S{}", next(&body).unwrap())).await;
+    let Resp {
+        status, body: rest, ..
+    } = app
+        .get(&format!("/pro/S{}", next_page(&body).unwrap()))
+        .send()
+        .await;
     assert_eq!(status, StatusCode::OK);
     assert!(rest.contains("<!DOCTYPE html>"));
     assert_eq!(cards(&rest).len(), 70 + 3 - views::PAGE_SIZE);
-    assert!(next(&rest).is_none());
+    assert!(next_page(&rest).is_none());
 }
 
 #[tokio::test]
 async fn bad_cursors_are_rejected_and_bad_settings_ignored() {
     let app = app(&studio(70));
-    let (_, body, _) = get(&app, "/pro/S?sort=name&partial=1").await;
-    let cursor = next(&body).unwrap();
+    let Resp { body, .. } = app.get("/pro/S?sort=name&partial=1").send().await;
+    let cursor = next_page(&body).unwrap();
     let after = cursor.rsplit_once("after=").unwrap().1;
 
-    let (status, _, _) = get(&app, "/pro/S?after=not*base64").await;
+    let Resp { status, .. } = app.get("/pro/S?after=not*base64").send().await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     // A cursor only fits the order it was made for.
-    let (status, _, _) = get(&app, &format!("/pro/S?sort=size&after={after}")).await;
+    let Resp { status, .. } = app
+        .get(&format!("/pro/S?sort=size&after={after}"))
+        .send()
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let long = "A".repeat(5000);
-    let (status, _, _) = get(&app, &format!("/pro/S?after={long}")).await;
+    let Resp { status, .. } = app.get(&format!("/pro/S?after={long}")).send().await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    let (status, body, _) = get(
-        &app,
-        "/pro/S?sort=bogus&dir=sideways&folders=%3Cx%3E&kind=x&partial=1",
-    )
-    .await;
+    let Resp { status, body, .. } = app
+        .get("/pro/S?sort=bogus&dir=sideways&folders=%3Cx%3E&kind=x&partial=1")
+        .send()
+        .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cards(&body).len(), views::PAGE_SIZE);
-    let (status, _, _) = get(&app, "/pro/missing?sort=name").await;
+    let Resp { status, .. } = app.get("/pro/missing?sort=name").send().await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _, _) = get(&app, "/pro/..%2F..%2Fetc").await;
+    let Resp { status, .. } = app.get("/pro/..%2F..%2Fetc").send().await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn empty_folder_and_scripts() {
     let app = app(&[]);
-    let (status, body, _) = get(&app, "/amateur").await;
+    let Resp { status, body, .. } = app.get("/amateur").send().await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Nothing here yet"));
     assert!(!body.contains("data-browse"));
-    let (status, body, _) = get(&app, "/amateur?partial=1").await;
+    let Resp { status, body, .. } = app.get("/amateur?partial=1").send().await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.is_empty());
     for js in [
@@ -496,7 +427,11 @@ async fn empty_folder_and_scripts() {
         "/static/scroll.js",
         "/static/preview.js",
     ] {
-        let (status, _, ctype) = get(&app, js).await;
+        let Resp {
+            status,
+            content_type: ctype,
+            ..
+        } = app.get(js).send().await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(ctype.as_deref(), Some("text/javascript; charset=utf-8"));
     }
@@ -534,7 +469,7 @@ async fn library_changes_reach_the_metadata_store() {
 
 /// Search results for `q`, by card link, once the search index has caught up.
 async fn search_for(app: &TestApp, q: &str) -> Vec<String> {
-    let (status, body, _) = get(app, &format!("/search?q={q}&sort=name")).await;
+    let Resp { status, body, .. } = app.get(&format!("/search?q={q}&sort=name")).send().await;
     assert_eq!(status, StatusCode::OK);
     cards(&body)
 }
@@ -601,7 +536,7 @@ async fn search_follows_the_catalogue() {
 
 #[tokio::test]
 async fn stored_metadata_drives_release_and_added_sorting() {
-    use crate::meta::{cache::from_ns, model::Snapshot};
+    use crate::{clock::from_unix_ns, meta::model::Snapshot};
 
     let files: Vec<_> = ["x", "y", "z"]
         .iter()
@@ -655,7 +590,7 @@ async fn stored_metadata_drives_release_and_added_sorting() {
     // A remembered date added replaces the file's own times.
     let old = cache.get("pro/S/z.mp4").unwrap();
     cache.update("pro/S/z.mp4", |_| crate::meta::cache::Record {
-        added: from_ns(1),
+        added: from_unix_ns(1),
         ..old.clone()
     });
     eventually("date added in the catalogue", || {
@@ -668,18 +603,26 @@ async fn stored_metadata_drives_release_and_added_sorting() {
 
 #[test]
 fn the_initial_scan_uses_remembered_dates_added() {
-    use crate::meta::cache::{MetaCache, MetaState, Record, from_ns, to_ns};
+    use crate::{
+        clock::{from_unix_ns, unix_ns},
+        meta::cache::{MetaCache, MetaState, Record},
+    };
 
     let dir = crate::testutil::scratch();
     let media = dir.path().join("media");
     write(&media, "pro/old.mp4", 1);
     write(&media, "pro/new.mp4", 1);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let cache =
-        Arc::new(MetaCache::open(dir.path().join("meta.json"), Arc::clone(&clock)).unwrap());
+    let cache = Arc::new(
+        MetaCache::open(
+            dir.path().join(crate::meta::cache::FILE_NAME),
+            Arc::clone(&clock),
+        )
+        .unwrap(),
+    );
     cache.update("pro/old.mp4", |_| Record {
         stamp: None,
-        added: from_ns(42),
+        added: from_unix_ns(42),
         state: MetaState::Pending,
     });
     let lib =
@@ -689,30 +632,7 @@ fn the_initial_scan_uses_remembered_dates_added() {
             .with_files(|t| t.get(t.id_of(rel).unwrap()).unwrap().added)
     };
     assert_eq!(added("pro/old.mp4"), 42);
-    assert!(added("pro/new.mp4") > to_ns(SystemTime::UNIX_EPOCH));
-}
-
-/// Sends a mutating API request as the editor does.
-async fn send(
-    app: &TestApp,
-    method: &str,
-    uri: &str,
-    json: Option<serde_json::Value>,
-) -> (StatusCode, serde_json::Value) {
-    let req = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header(header::HOST, "localhost")
-        .header("X-PornVault-Request", "1")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(json.map_or_else(Body::empty, |j| Body::from(j.to_string())))
-        .unwrap();
-    let resp = call(app, req).await;
-    let status = resp.status();
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, serde_json::from_slice(&body).unwrap_or_default())
+    assert!(added("pro/new.mp4") > unix_ns(SystemTime::UNIX_EPOCH));
 }
 
 /// A library with a photo and a 3 s video, `pro/S/a.mkv`, whose metadata has
@@ -741,28 +661,6 @@ async fn app_with_video() -> (TestApp, PathBuf) {
     (app, video)
 }
 
-/// Sends a GET and returns the raw response.
-async fn get_bytes(app: &TestApp, uri: &str) -> (StatusCode, header::HeaderMap, Vec<u8>) {
-    get_if(app, uri, None).await
-}
-
-/// [`get_bytes`], revalidating a cached copy tagged `etag` if given.
-async fn get_if(
-    app: &TestApp,
-    uri: &str,
-    etag: Option<&header::HeaderValue>,
-) -> (StatusCode, header::HeaderMap, Vec<u8>) {
-    let mut req = Request::get(uri).header(header::HOST, "localhost");
-    if let Some(etag) = etag {
-        req = req.header(header::IF_NONE_MATCH, etag);
-    }
-    let req = req.body(Body::empty()).unwrap();
-    let resp = call(app, req).await;
-    let (parts, body) = resp.into_parts();
-    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-    (parts.status, parts.headers, body.to_vec())
-}
-
 /// Saves `metadata` (and `action`, an editor cover action, for `slot`:
 /// `cover` for the still, `preview` for the animated one) for `pro/S/a.mkv`.
 async fn save_video(
@@ -771,21 +669,27 @@ async fn save_video(
     slot: &str,
     action: serde_json::Value,
 ) -> serde_json::Value {
-    let (status, current) = send(app, "GET", "/api/meta/pro/S/a.mkv", None).await;
+    let Resp {
+        status,
+        json: current,
+        ..
+    } = app.api(Method::GET, "/api/meta/pro/S/a.mkv").send().await;
     assert_eq!(status, StatusCode::OK);
     let mut metadata = current["snapshot"]["metadata"].clone();
     edit(&mut metadata);
-    let (status, saved) = send(
-        app,
-        "PUT",
-        "/api/meta/pro/S/a.mkv",
-        Some(serde_json::json!({
+    let Resp {
+        status,
+        json: saved,
+        ..
+    } = app
+        .api(Method::PUT, "/api/meta/pro/S/a.mkv")
+        .json(&serde_json::json!({
             "expected_etag": current["etag"],
             "metadata": metadata,
             slot: action,
-        })),
-    )
-    .await;
+        }))
+        .send()
+        .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     saved
 }
@@ -798,32 +702,39 @@ async fn generated_thumbnails_are_embedded_as_webp_covers() {
     let (mut app, _) = app_with_video().await;
 
     let generate = "/api/cover-generate/animated/pro/S/a.mkv";
-    let (status, _) = send(&app, "POST", generate, None).await;
+    let Resp { status, .. } = app.api(Method::POST, generate).send().await;
     assert_eq!(status, StatusCode::FORBIDDEN, "editing is off");
     app.state.policy = Policy { editing: true };
-    let (status, _) = send(
-        &app,
-        "POST",
-        "/api/cover-generate/still/amateur/x/photo.jpg",
-        None,
-    )
-    .await;
+    let Resp { status, .. } = app
+        .api(
+            Method::POST,
+            "/api/cover-generate/still/amateur/x/photo.jpg",
+        )
+        .send()
+        .await;
     assert_eq!(
         status,
         StatusCode::UNSUPPORTED_MEDIA_TYPE,
         "photos have none"
     );
-    let (status, _) = send(&app, "POST", "/api/cover-generate/other/pro/S/a.mkv", None).await;
+    let Resp { status, .. } = app
+        .api(Method::POST, "/api/cover-generate/other/pro/S/a.mkv")
+        .send()
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     for (variant, animated, slot) in [("still", false, "cover"), ("animated", true, "preview")] {
-        let (status, staged) = send(
-            &app,
-            "POST",
-            &format!("/api/cover-generate/{variant}/pro/S/a.mkv"),
-            None,
-        )
-        .await;
+        let Resp {
+            status,
+            json: staged,
+            ..
+        } = app
+            .api(
+                Method::POST,
+                &format!("/api/cover-generate/{variant}/pro/S/a.mkv"),
+            )
+            .send()
+            .await;
         assert_eq!(status, StatusCode::OK, "{variant}: {staged}");
         assert_eq!(staged["cover"]["mime"], "image/webp");
         assert_eq!(staged["cover"]["animated"], animated);
@@ -845,14 +756,28 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
 
     // A preview made from the video itself, then cached by a grid visit. The
     // browser keeps it but asks each time, and is told it still holds it.
-    let (status, headers, made) = get_bytes(&app, preview).await;
+    let Resp {
+        status,
+        headers,
+        bytes: made,
+        ..
+    } = app.get(preview).send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         headers[header::CACHE_CONTROL],
         "private, max-age=0, stale-while-revalidate=604800"
     );
     let etag = headers[header::ETAG].clone();
-    let (status, headers, body) = get_if(&app, preview, Some(&etag)).await;
+    let Resp {
+        status,
+        headers,
+        bytes: body,
+        ..
+    } = app
+        .get(preview)
+        .header(header::IF_NONE_MATCH, etag.clone())
+        .send()
+        .await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert_eq!(
         headers[header::CACHE_CONTROL],
@@ -861,19 +786,28 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     assert!(body.is_empty());
 
     // Embedding a preview: the grid serves those very bytes.
-    let (_, staged) = send(
-        &app,
-        "POST",
-        "/api/cover-generate/animated/pro/S/a.mkv",
-        None,
-    )
-    .await;
-    let (status, _, embedded) = get_bytes(&app, staged["preview_url"].as_str().unwrap()).await;
+    let Resp { json: staged, .. } = app
+        .api(Method::POST, "/api/cover-generate/animated/pro/S/a.mkv")
+        .send()
+        .await;
+    let Resp {
+        status,
+        bytes: embedded,
+        ..
+    } = app
+        .get(staged["preview_url"].as_str().unwrap())
+        .send()
+        .await;
     assert_eq!(status, StatusCode::OK);
     let cover = serde_json::json!({ "action": "set", "token": staged["token"] });
     save_video(&app, |_| {}, "preview", cover).await;
     // Until it is copied out, the one made before stands in for it.
-    let (status, headers, body) = get_bytes(&app, preview).await;
+    let Resp {
+        status,
+        headers,
+        bytes: body,
+        ..
+    } = app.get(preview).send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(body, made);
@@ -882,7 +816,16 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     for _ in 0..100 {
         // A browser holding the old preview keeps it while it stands in
         // (it is the same file), then gets the new one.
-        let (status, headers, b) = get_if(&app, preview, Some(&etag)).await;
+        let Resp {
+            status,
+            headers,
+            bytes: b,
+            ..
+        } = app
+            .get(preview)
+            .header(header::IF_NONE_MATCH, etag.clone())
+            .send()
+            .await;
         if status == StatusCode::OK && headers[header::CACHE_CONTROL] != "no-store" {
             body = b;
             new_etag = Some(headers[header::ETAG].clone());
@@ -901,7 +844,12 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
         serde_json::json!({ "action": "keep" }),
     )
     .await;
-    let (status, headers, body) = get_bytes(&app, preview).await;
+    let Resp {
+        status,
+        headers,
+        bytes: body,
+        ..
+    } = app.get(preview).send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         headers[header::CACHE_CONTROL],
@@ -911,9 +859,15 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
     // Carried over, it is the same file: a browser holding it keeps it.
     let new_etag = new_etag.expect("the extracted preview was served");
     assert_ne!(new_etag, etag);
-    let (status, _, _) = get_if(&app, preview, Some(&new_etag)).await;
+    let Resp { status, .. } = app
+        .get(preview)
+        .header(header::IF_NONE_MATCH, new_etag.clone())
+        .send()
+        .await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
-    let (status, headers, _) = get_bytes(&app, "/thumb/pro/S/a.mkv").await;
+    let Resp {
+        status, headers, ..
+    } = app.get("/thumb/pro/S/a.mkv").send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         headers[header::CACHE_CONTROL],
@@ -957,12 +911,12 @@ async fn cards_and_item_pages_show_titles_over_file_names() {
     })
     .await;
 
-    let (_, body, _) = get(&app, "/pro/S").await;
+    let Resp { body, .. } = app.get("/pro/S").send().await;
     assert!(body.contains(r#"title="Zebra">Zebra</div>"#), "{body}");
     assert!(body.contains(r#"title="b.mp4">b.mp4</div>"#), "{body}");
     assert!(body.contains(r#"title="c.mp4">c.mp4</div>"#), "{body}");
 
-    let (_, body, _) = get(&app, &view("pro/S/a.mp4")).await;
+    let Resp { body, .. } = app.get(&view("pro/S/a.mp4")).send().await;
     assert!(body.contains("<title>Zebra · PornVault</title>"), "{body}");
     assert!(
         body.contains(r#"<span class="here">Zebra</span>"#),
@@ -970,7 +924,7 @@ async fn cards_and_item_pages_show_titles_over_file_names() {
     );
     assert!(body.contains("a.mp4"), "the file line keeps the file name");
     // More like this cards show titles too, with the studio below.
-    let (_, body, _) = get(&app, &view("pro/S/b.mp4")).await;
+    let Resp { body, .. } = app.get(&view("pro/S/b.mp4")).send().await;
     assert!(
         body.contains(r#"title="Zebra">Zebra</div><div class="sub">S</div>"#),
         "{body}"
@@ -985,7 +939,7 @@ async fn cards_and_item_pages_show_titles_over_file_names() {
     assert_eq!(seen, in_order(["a", "c", "b"]));
     let (seen, _) = all_pages(&app, "/pro/S", "?sort=filename").await;
     assert_eq!(seen, in_order(["a", "b", "c"]));
-    let (_, body, _) = get(&app, "/pro/S").await;
+    let Resp { body, .. } = app.get("/pro/S").send().await;
     assert!(
         body.contains(r#"value="filename""#),
         "the sort menu offers it"
@@ -994,7 +948,7 @@ async fn cards_and_item_pages_show_titles_over_file_names() {
     // Search offers both too (it follows the catalogue on its own thread).
     let mut found = Vec::new();
     for _ in 0..500 {
-        let (_, body, _) = get(&app, "/search?q=mp4&sort=name").await;
+        let Resp { body, .. } = app.get("/search?q=mp4&sort=name").send().await;
         found = cards(&body);
         if found == in_order(["b", "c", "a"]) {
             break;
@@ -1002,7 +956,7 @@ async fn cards_and_item_pages_show_titles_over_file_names() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(found, in_order(["b", "c", "a"]));
-    let (_, body, _) = get(&app, "/search?q=mp4&sort=filename").await;
+    let Resp { body, .. } = app.get("/search?q=mp4&sort=filename").send().await;
     assert_eq!(cards(&body), in_order(["a", "b", "c"]), "{body}");
 }
 
@@ -1031,12 +985,16 @@ async fn the_status_panel_generates_every_thumbnail_up_front() {
         )
     };
 
-    let (status, snapshot) = send(&app, "POST", run, None).await;
+    let Resp {
+        status,
+        json: snapshot,
+        ..
+    } = app.api(Method::POST, run).send().await;
     assert_eq!(status, StatusCode::ACCEPTED, "{snapshot}");
     assert_eq!(task(&snapshot)["triggerable"], true);
     eventually("the backfill", finished).await;
     // The video's still and preview; the placeholder photo can't be decoded.
-    let (_, snapshot) = send(&app, "GET", "/api/status", None).await;
+    let Resp { json: snapshot, .. } = app.api(Method::GET, "/api/status").send().await;
     let t = task(&snapshot);
     assert_eq!(t["detail"], "2 made, 0 already there, 1 failed", "{t}");
     assert_eq!(t["error"], "1 thumbnail could not be made", "{t}");
@@ -1059,7 +1017,7 @@ async fn the_status_panel_generates_every_thumbnail_up_front() {
     }
 
     // A second run finds them made, and doesn't retry the photo yet.
-    let (status, _) = send(&app, "POST", run, None).await;
+    let Resp { status, .. } = app.api(Method::POST, run).send().await;
     assert_eq!(status, StatusCode::ACCEPTED);
     eventually("the second backfill", || {
         finished()
@@ -1073,7 +1031,12 @@ async fn the_status_panel_generates_every_thumbnail_up_front() {
 async fn media_files_may_not_be_stored_by_shared_caches() {
     let app = app(&[("pro/S/a.mp4".to_owned(), 16)]);
     for uri in ["/file/pro/S/a.mp4", "/download/pro/S/a.mp4"] {
-        let (status, headers, body) = get_bytes(&app, uri).await;
+        let Resp {
+            status,
+            headers,
+            bytes: body,
+            ..
+        } = app.get(uri).send().await;
         assert_eq!(status, StatusCode::OK, "{uri}");
         assert_eq!(headers[header::CACHE_CONTROL], "private", "{uri}");
         assert_eq!(body.len(), 16, "{uri}");

@@ -4,37 +4,29 @@
 //! written to the terminal or the logs (nothing here traces an entry, and
 //! `Debug` prints none).
 //!
-//! One append-only file per user, `users/<user>/orgasms`. Adding an entry
-//! appends 28 bytes and `fsync`s; deleting entries rewrites the file
-//! atomically. Every record carries its own check, so a crash mid-append
-//! loses at most that entry and never the ones before it.
-//!
-//! ```text
-//! magic   "PVOLOG\0\0"
-//! version u32
-//! then records: { id [u8; 16], at i64 ns, check u32 (low half of XXH3-64 of id and at) }
-//! ```
+//! One append-only [`vaultfile::log`] per user, `users/<user>/orgasms`, of
+//! `(media ID, when in Unix ns)` frames. Adding an entry appends a frame and
+//! `fsync`s; deleting entries rewrites the file atomically. Every frame
+//! carries its own check, so a crash mid-append loses at most that entry and
+//! never the ones before it. A damaged frame hides itself and every frame
+//! after it, and the next append cuts them off.
 
-use std::{
-    collections::HashMap,
-    fs::{File, OpenOptions},
-    io::{self, Write as _},
-    os::unix::fs::OpenOptionsExt,
-    sync::Mutex,
-    time::SystemTime,
-};
+use parking_lot::Mutex;
+use std::{collections::HashMap, io, time::SystemTime};
 
 use statedir::StateDir;
+use vaultfile::{Store, log};
 
 use crate::mediaid::MediaId;
 
-use super::{Revisions, UserKey, from_ns, to_ns, user_dir};
+use crate::clock::{from_unix_ns, unix_ns};
+
+use super::{Revisions, UserKey, user_dir};
 
 const FILE: &str = "orgasms";
-const MAGIC: [u8; 8] = *b"PVOLOG\0\0";
-const VERSION: u32 = 1;
-const HEADER: usize = 12;
-const RECORD: usize = 28;
+const STORE: Store = Store::new(*b"PVOLOG\0\0", 2);
+/// One frame: the media ID and when, in Unix ns.
+type Record = (MediaId, i64);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
@@ -95,33 +87,13 @@ impl OrgasmLog {
     }
 
     fn append_locked(&self, user: &UserKey, id: MediaId, at: SystemTime) -> io::Result<()> {
-        let dir = user_dir(&self.users, user)?;
-        let path = dir.path().join(FILE);
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(vaultfile::PRIVATE)
-            .open(&path)?;
-        let len = f.metadata()?.len();
-        if len < HEADER as u64 {
-            // New (or cut short before its header was complete): start over.
-            drop(f);
-            let mut bytes = header();
-            bytes.extend_from_slice(&record(id, to_ns(at)));
-            return dir.write(FILE, &bytes);
-        }
-        let torn = (len - HEADER as u64) % RECORD as u64;
-        if torn != 0 {
-            // A crash mid-append left part of a record: rewrite without it.
-            drop(f);
-            let mut entries = self.read(&dir)?;
-            entries.push(Entry { id, at });
-            return dir.write(FILE, &encode(&entries));
-        }
-        f.write_all(&record(id, to_ns(at)))?;
-        f.sync_data()?;
-        if len == HEADER as u64 {
-            File::open(dir.path())?.sync_all()?;
+        let path = user_dir(&self.users, user)?.path().join(FILE);
+        let record = (id, unix_ns(at));
+        match log::open::<Record>(&path, &STORE, vaultfile::PRIVATE) {
+            Ok(mut opened) => opened.appender.push(&record)?,
+            Err(vaultfile::Error::Io(e)) => return Err(e),
+            // Not a log of this version: start a new one.
+            Err(_) => drop(log::rewrite(&path, &STORE, vaultfile::PRIVATE, [&record])?),
         }
         Ok(())
     }
@@ -158,12 +130,16 @@ impl OrgasmLog {
         let mut entries = self.entries(user)?;
         let Some(i) = entries
             .iter()
-            .position(|e| e.id == id && to_ns(e.at) == to_ns(at))
+            .position(|e| e.id == id && unix_ns(e.at) == unix_ns(at))
         else {
             return Ok(false);
         };
         entries.remove(i);
-        let written = user_dir(&self.users, user).and_then(|d| d.write(FILE, &encode(&entries)));
+        let records: Vec<Record> = entries.iter().map(|e| (e.id, unix_ns(e.at))).collect();
+        let written = user_dir(&self.users, user).and_then(|d| {
+            log::rewrite(d.path().join(FILE), &STORE, vaultfile::PRIVATE, &records)?;
+            Ok(())
+        });
         self.revisions.bump(user);
         written.map(|()| true)
     }
@@ -183,77 +159,36 @@ impl OrgasmLog {
         Ok(())
     }
 
+    /// Every intact entry. A file that isn't a log of this version reads as
+    /// empty. Nothing about the entries is logged: they are private.
     fn read(&self, dir: &StateDir) -> io::Result<Vec<Entry>> {
-        Ok(dir.read(FILE)?.map(|b| decode(&b)).unwrap_or_default())
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.writing.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-fn header() -> Vec<u8> {
-    let mut v = MAGIC.to_vec();
-    v.extend_from_slice(&VERSION.to_le_bytes());
-    v
-}
-
-fn record(id: MediaId, at: i64) -> [u8; RECORD] {
-    let mut r = [0u8; RECORD];
-    r[..16].copy_from_slice(&id.0);
-    r[16..24].copy_from_slice(&at.to_le_bytes());
-    let check = xxhash_rust::xxh3::xxh3_64(&r[..24]) as u32;
-    r[24..].copy_from_slice(&check.to_le_bytes());
-    r
-}
-
-fn encode(entries: &[Entry]) -> Vec<u8> {
-    let mut v = header();
-    for e in entries {
-        v.extend_from_slice(&record(e.id, to_ns(e.at)));
-    }
-    v
-}
-
-/// Every intact record. A record that fails its check (or a torn tail) is
-/// skipped; a file that isn't a log at all reads as empty.
-fn decode(bytes: &[u8]) -> Vec<Entry> {
-    let Some(rest) = bytes
-        .strip_prefix(&MAGIC[..])
-        .and_then(|b| b.strip_prefix(&VERSION.to_le_bytes()[..]))
-    else {
-        if !bytes.is_empty() {
-            tracing::error!("an orgasm log file is not in a known format; showing it as empty");
-        }
-        return Vec::new();
-    };
-    let mut skipped = 0usize;
-    let mut out = Vec::with_capacity(rest.len() / RECORD);
-    for r in rest.chunks(RECORD) {
-        let Some((id, tail)) = r.split_first_chunk::<16>() else {
-            skipped += 1;
-            continue;
+        let Some(bytes) = dir.read(FILE)? else {
+            return Ok(Vec::new());
         };
-        let Some((at, check)) = tail.split_first_chunk::<8>() else {
-            skipped += 1;
-            continue;
+        let records = match log::decode::<Record>(&STORE, &bytes) {
+            Ok(decoded) => {
+                if decoded.tail != log::Tail::Clean {
+                    tracing::warn!(tail = ?decoded.tail, "an orgasm log has a damaged tail");
+                }
+                decoded.entries
+            }
+            Err(why) => {
+                tracing::error!(%why, "an orgasm log is not in a known format; showing it as empty");
+                Vec::new()
+            }
         };
-        let ok = check.len() == 4
-            && check == ((xxhash_rust::xxh3::xxh3_64(&r[..24]) as u32).to_le_bytes());
-        if !ok {
-            skipped += 1;
-            continue;
-        }
-        out.push(Entry {
-            id: MediaId(*id),
-            at: from_ns(i64::from_le_bytes(*at)),
-        });
+        Ok(records
+            .into_iter()
+            .map(|(id, at)| Entry {
+                id,
+                at: from_unix_ns(at),
+            })
+            .collect())
     }
-    if skipped > 0 {
-        // A count only: what was in them is private.
-        tracing::warn!(records = skipped, "skipped damaged orgasm log records");
+
+    fn lock(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.writing.lock()
     }
-    out
 }
 
 #[cfg(test)]
@@ -320,10 +255,6 @@ mod tests {
             ]
         );
         let f = file(dir.path(), "a");
-        assert_eq!(
-            std::fs::metadata(&f).unwrap().len(),
-            (HEADER + 3 * RECORD) as u64
-        );
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
@@ -375,8 +306,8 @@ mod tests {
         l.append(&a, id(2), at(2)).unwrap();
         let f = file(dir.path(), "a");
         let full = std::fs::read(&f).unwrap();
-        // The second record half written.
-        std::fs::write(&f, &full[..HEADER + RECORD + 10]).unwrap();
+        // The second frame half written.
+        std::fs::write(&f, &full[..full.len() - 10]).unwrap();
         assert_eq!(
             l.entries(&a).unwrap(),
             [Entry {
@@ -399,19 +330,35 @@ mod tests {
                 }
             ]
         );
-        assert_eq!(
-            std::fs::metadata(&f).unwrap().len(),
-            (HEADER + 2 * RECORD) as u64
-        );
-        // A flipped bit costs one record.
+        // A flipped bit in the last frame costs that frame.
         let mut bytes = std::fs::read(&f).unwrap();
-        bytes[HEADER + 3] ^= 1;
+        let last = bytes.len() - 3;
+        bytes[last] ^= 1;
         std::fs::write(&f, &bytes).unwrap();
         assert_eq!(
             l.entries(&a).unwrap(),
             [Entry {
-                id: id(3),
-                at: at(3)
+                id: id(1),
+                at: at(1)
+            }]
+        );
+    }
+
+    #[test]
+    fn an_older_version_is_ignored_and_replaced() {
+        let dir = scratch();
+        let l = log(dir.path());
+        let a = key("a");
+        l.append(&a, id(1), at(1)).unwrap();
+        let older = log::encode(&Store::new(*b"PVOLOG\0\0", 1), [&(id(1), 1i64)]).unwrap();
+        std::fs::write(file(dir.path(), "a"), older).unwrap();
+        assert_eq!(l.entries(&a).unwrap(), []);
+        l.append(&a, id(2), at(2)).unwrap();
+        assert_eq!(
+            l.entries(&a).unwrap(),
+            [Entry {
+                id: id(2),
+                at: at(2)
             }]
         );
     }

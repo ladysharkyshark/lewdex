@@ -1,10 +1,6 @@
-//! The metadata store: one JSON document, `CACHE_DIR/meta.json`, with a
-//! record for every media file the library holds.
-//!
-//! ```text
-//! { "version": 4,
-//!   "entries": { "<rel>": { "stamp": {..} | null, "added": <ns>, "snapshot"?: {..}, "error"?: ".." } } }
-//! ```
+//! The metadata store: one [`vaultfile::snapshot`], `CACHE_DIR/meta.bin`,
+//! with a record for every media file the library holds: its path, when it
+//! was first seen (Unix ns) and its [`MetaState`] with the stamp it is for.
 //!
 //! A record knows when the file was first seen (`added`, never written to the
 //! file itself) and what the metadata pass made of it, for one version of the
@@ -14,39 +10,39 @@
 //!
 //! The document is loaded once at startup, before the first pass, so date
 //! added is known straight away. Changes are kept in memory and written out
-//! by [`MetaCache::flush`] (temp file, `fsync`, atomic rename), which the
+//! by [`MetaCache::flush`] (atomically, see [`vaultfile::write_atomic`]), which the
 //! worker calls every few seconds while busy and at the end of every pass.
 //! Losing the last few seconds in a crash costs nothing but a re-read: date
 //! added is seeded from the file's birth time, so it comes back the same.
 
+use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, HashMap},
-    fs,
-    io::{self, Write as _},
+    collections::HashMap,
+    fs, io,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    time::{Duration, SystemTime},
+    sync::{Arc, mpsc},
+    time::SystemTime,
 };
 
 use serde::{Deserialize, Serialize};
+use vaultfile::{Store, snapshot};
 
-use crate::{clock::Clock, generation::Generation};
+use crate::{
+    clock::{Clock, from_unix_ns, unix_ns},
+    flushed::Flushed,
+};
 
 use super::model::{Snapshot, Stamp};
 
-/// Bump whenever `Snapshot`, a schema or this layout changes meaning; an
-/// older document is then dropped and rebuilt by the next pass.
-const VERSION: u32 = 4;
+/// Bump the version whenever `Snapshot`, a schema or the records change
+/// meaning; an older store is then dropped and rebuilt by the next pass.
+const STORE: Store = Store::new(*b"PVMETA\0\0", 5);
 
-/// Name of the document inside `CACHE_DIR`.
-pub const FILE_NAME: &str = "meta.json";
+/// Name of the store inside `CACHE_DIR`.
+pub const FILE_NAME: &str = "meta.bin";
 
 /// What the metadata pass knows about one file.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum MetaState {
     /// Not read yet (or the file changed since).
     Pending,
@@ -68,88 +64,32 @@ pub struct Record {
     pub state: MetaState,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Document {
-    version: u32,
-    entries: BTreeMap<String, DiskRecord>,
-}
+/// One record on disk: path, stamp, date added in Unix ns, state.
+type DiskRecord = (String, Option<Stamp>, i64, MetaState);
 
-#[derive(Serialize, Deserialize)]
-struct DiskRecord {
-    stamp: Option<Stamp>,
-    /// Nanoseconds since the Unix epoch (negative before it).
-    added: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    snapshot: Option<Arc<Snapshot>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    error: Option<Arc<str>>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    unsupported: bool,
-}
-
-impl DiskRecord {
-    fn of(r: &Record) -> DiskRecord {
-        let mut d = DiskRecord {
-            stamp: r.stamp,
-            added: to_ns(r.added),
-            snapshot: None,
-            error: None,
-            unsupported: false,
-        };
-        match &r.state {
-            MetaState::Pending => d.stamp = None,
-            MetaState::Ready(s) => d.snapshot = Some(Arc::clone(s)),
-            MetaState::Unreadable(e) => d.error = Some(Arc::clone(e)),
-            MetaState::Unsupported => d.unsupported = true,
-        }
-        d
-    }
-
-    fn into_record(self) -> Record {
-        let state = match (self.snapshot, self.error, self.unsupported) {
-            _ if self.stamp.is_none() => MetaState::Pending,
-            (Some(s), _, _) => MetaState::Ready(s),
-            (None, Some(e), _) => MetaState::Unreadable(e),
-            (None, None, true) => MetaState::Unsupported,
-            (None, None, false) => MetaState::Pending,
-        };
+fn from_disk((rel, stamp, added, state): DiskRecord) -> (String, Record) {
+    // A pending record has no stamp, and a record without one is pending.
+    let (stamp, state) = match (stamp, state) {
+        (Some(_), MetaState::Pending) | (None, _) => (None, MetaState::Pending),
+        (stamp, state) => (stamp, state),
+    };
+    let added = from_unix_ns(added);
+    (
+        rel,
         Record {
-            stamp: if state == MetaState::Pending {
-                None
-            } else {
-                self.stamp
-            },
-            added: from_ns(self.added),
+            stamp,
+            added,
             state,
-        }
-    }
-}
-
-pub fn to_ns(t: SystemTime) -> i64 {
-    match t.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
-        Err(e) => i64::try_from(e.duration().as_nanos()).map_or(i64::MIN, |n| -n),
-    }
-}
-
-pub fn from_ns(ns: i64) -> SystemTime {
-    let d = Duration::from_nanos(ns.unsigned_abs());
-    if ns >= 0 {
-        SystemTime::UNIX_EPOCH + d
-    } else {
-        SystemTime::UNIX_EPOCH - d
-    }
+        },
+    )
 }
 
 pub struct MetaCache {
     path: PathBuf,
     clock: Arc<dyn Clock>,
-    records: RwLock<HashMap<String, Record>>,
-    dirty: AtomicBool,
-    /// Serialises writers of the document.
-    flushing: Mutex<()>,
-    /// Bumped on every change; readers can tell whether they are behind.
-    generation: Generation,
+    /// Its generation moves on every change; readers can tell whether they
+    /// are behind.
+    records: Flushed<HashMap<String, Record>>,
     /// Told the relative path of every record that changed or went away.
     subscribers: Mutex<Vec<mpsc::Sender<String>>>,
 }
@@ -159,7 +99,6 @@ impl std::fmt::Debug for MetaCache {
         f.debug_struct("MetaCache")
             .field("path", &self.path)
             .field("records", &self.len())
-            .field("dirty", &self.dirty.load(Ordering::Relaxed))
             .field("generation", &self.generation())
             .finish_non_exhaustive()
     }
@@ -173,37 +112,20 @@ impl MetaCache {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let records = match fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<Document>(&bytes) {
-                Ok(doc) if doc.version == VERSION => doc
-                    .entries
-                    .into_iter()
-                    .map(|(rel, d)| (rel, d.into_record()))
-                    .collect(),
-                Ok(doc) => {
-                    tracing::info!(
-                        found = doc.version,
-                        want = VERSION,
-                        "metadata store is from another version; rebuilding"
-                    );
-                    HashMap::new()
-                }
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "metadata store is unreadable; rebuilding");
-                    HashMap::new()
-                }
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => HashMap::new(),
-            Err(e) => return Err(e),
+        let records = match snapshot::read::<Vec<DiskRecord>>(&path, &STORE) {
+            Ok(Some(records)) => records.into_iter().map(from_disk).collect(),
+            Ok(None) => HashMap::new(),
+            Err(vaultfile::Error::Io(e)) => return Err(e),
+            Err(why) => {
+                tracing::info!(path = %path.display(), %why, "metadata store is old or unreadable; rebuilding");
+                HashMap::new()
+            }
         };
         tracing::info!(records = records.len(), "metadata store loaded");
         Ok(Self {
             path,
             clock,
-            records: RwLock::new(records),
-            dirty: AtomicBool::new(false),
-            flushing: Mutex::new(()),
-            generation: Generation::default(),
+            records: Flushed::new(records),
             subscribers: Mutex::default(),
         })
     }
@@ -213,26 +135,26 @@ impl MetaCache {
     }
 
     pub fn len(&self) -> usize {
-        self.read().len()
+        self.records.read().len()
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation.get()
+        self.records.generation()
     }
 
     #[cfg(test)]
     pub fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
+        self.records.is_dirty()
     }
 
     /// The record for `rel`, if the pass has seen it.
     pub fn get(&self, rel: &str) -> Option<Record> {
-        self.read().get(rel).cloned()
+        self.records.read().get(rel).cloned()
     }
 
     /// Date added, if known.
     pub fn added(&self, rel: &str) -> Option<SystemTime> {
-        self.read().get(rel).map(|r| r.added)
+        self.records.read().get(rel).map(|r| r.added)
     }
 
     /// Records the outcome of an edit: the file at `rel` is now `stamp` and
@@ -248,7 +170,7 @@ impl MetaCache {
 
     /// Replaces the record for `rel` with whatever `f` makes of the old one.
     pub fn update(&self, rel: &str, f: impl FnOnce(Option<&Record>) -> Record) {
-        let mut records = self.write();
+        let mut records = self.records.write();
         let new = f(records.get(rel));
         if records.get(rel) == Some(&new) {
             return;
@@ -268,7 +190,7 @@ impl MetaCache {
         still_valid: impl FnOnce(Option<&Record>) -> bool,
         f: impl FnOnce(Option<&Record>) -> Record,
     ) -> bool {
-        let mut records = self.write();
+        let mut records = self.records.write();
         if !still_valid(records.get(rel)) {
             return false;
         }
@@ -282,7 +204,7 @@ impl MetaCache {
     }
 
     pub fn remove(&self, rel: &str) {
-        if self.write().remove(rel).is_some() {
+        if self.records.write().remove(rel).is_some() {
             self.changed(rel);
         }
     }
@@ -290,7 +212,7 @@ impl MetaCache {
     /// Drops every record for which `keep` is false; returns how many went.
     pub fn retain(&self, mut keep: impl FnMut(&str) -> bool) -> usize {
         let mut gone = Vec::new();
-        self.write().retain(|rel, _| {
+        self.records.write().retain(|rel, _| {
             let k = keep(rel);
             if !k {
                 gone.push(rel.clone());
@@ -308,79 +230,42 @@ impl MetaCache {
     /// search index.
     pub fn subscribe(&self) -> mpsc::Receiver<String> {
         let (tx, rx) = mpsc::channel();
-        self.subscribers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(tx);
+        self.subscribers.lock().push(tx);
         rx
     }
 
     fn changed(&self, rel: &str) {
-        self.dirty.store(true, Ordering::Release);
-        self.generation.bump();
+        self.records.changed();
         self.subscribers
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .retain(|tx| tx.send(rel.to_owned()).is_ok());
     }
 
-    /// Writes the document if anything changed since the last flush, and
+    /// Writes the store if anything changed since the last flush, and
     /// says how many bytes it wrote (`None`: nothing to write).
     /// Blocking: a full serialisation and an `fsync`.
     pub fn flush(&self) -> io::Result<Option<usize>> {
-        let _one_at_a_time = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.dirty.swap(false, Ordering::AcqRel) {
-            return Ok(None);
-        }
         // Copy out under the lock (cheap: snapshots are shared), serialise
         // outside it so the worker and edits are never held up.
-        let entries: BTreeMap<String, DiskRecord> = self
-            .read()
-            .iter()
-            .map(|(rel, r)| (rel.clone(), DiskRecord::of(r)))
-            .collect();
-        let result = serde_json::to_vec(&Document {
-            version: VERSION,
-            entries,
-        })
-        .map_err(io::Error::other)
-        .and_then(|json| write_atomic(&self.path, &json).map(|()| Some(json.len())));
-        if result.is_err() {
-            // Try again next time.
-            self.dirty.store(true, Ordering::Release);
-        }
-        result
+        self.records.flush(
+            |records| {
+                let mut out: Vec<DiskRecord> = records
+                    .iter()
+                    .map(|(rel, r)| (rel.clone(), r.stamp, unix_ns(r.added), r.state.clone()))
+                    .collect();
+                out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                out
+            },
+            |records| {
+                Ok(snapshot::write(
+                    &self.path,
+                    &STORE,
+                    &records,
+                    vaultfile::PRIVATE,
+                )?)
+            },
+        )
     }
-
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, Record>> {
-        self.records.read().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, Record>> {
-        self.records.write().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-/// Temp file in the same directory, `fsync`, rename over `dst`, `fsync` the
-/// directory: readers see the old document or the new one, never a mix.
-fn write_atomic(dst: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = dst.with_extension(format!("json.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        fs::rename(&tmp, dst)?;
-        if let Some(dir) = dst.parent()
-            && let Ok(d) = fs::File::open(dir)
-        {
-            let _ = d.sync_all();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
 }
 
 pub fn stamp_of(path: &Path) -> Result<Stamp, super::MetaError> {
@@ -394,9 +279,7 @@ mod tests {
     use super::*;
     use crate::meta::model::Metadata;
 
-    fn at(secs: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
-    }
+    use crate::clock::from_unix_secs as at;
 
     fn open(dir: &Path) -> MetaCache {
         MetaCache::open(
@@ -452,9 +335,6 @@ mod tests {
             let r = again.get(rel).unwrap();
             assert_eq!((r.stamp, r.added, &r.state), (*stamp, at(i as u64), state));
         }
-        // Readable for debugging: one document, plain JSON.
-        let text = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
-        assert!(text.starts_with("{\"version\":4,"), "{text}");
         let leftovers: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
         assert_eq!(leftovers.len(), 1, "no temp files left behind");
     }
@@ -484,9 +364,16 @@ mod tests {
     fn other_versions_and_garbage_start_empty() {
         let dir = crate::testutil::scratch();
         let p = dir.path().join(FILE_NAME);
-        fs::write(&p, br#"{"version":1,"entries":{}}"#).unwrap();
+        let older: Vec<DiskRecord> = vec![("pro/a.mp4".into(), None, 0, MetaState::Pending)];
+        snapshot::write(
+            &p,
+            &Store::new(*b"PVMETA\0\0", 4),
+            &older,
+            vaultfile::PRIVATE,
+        )
+        .unwrap();
         assert_eq!(open(dir.path()).len(), 0);
-        fs::write(&p, b"{not json").unwrap();
+        fs::write(&p, br#"{"version":5,"entries":{}}"#).unwrap();
         let cache = open(dir.path());
         assert_eq!(cache.len(), 0);
         cache.put("pro/a.mp4", stamp(1), snap("A"));
@@ -544,17 +431,6 @@ mod tests {
         assert_eq!(got, ["pro/a.mp4", "pro/b.mp4", "pro/a.mp4", "pro/b.mp4"]);
         drop(rx);
         cache.put("pro/c.mp4", stamp(1), snap("C")); // a dropped receiver is forgotten
-        assert!(cache.subscribers.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn times_before_the_epoch_round_trip() {
-        for t in [
-            at(0),
-            at(1_700_000_000),
-            SystemTime::UNIX_EPOCH - Duration::from_secs(86_400),
-        ] {
-            assert_eq!(from_ns(to_ns(t)), t);
-        }
+        assert!(cache.subscribers.lock().is_empty());
     }
 }

@@ -8,7 +8,7 @@ use vaultauth::{Identity, Role, UserId};
 use crate::sections::Visibility;
 
 use super::*;
-use crate::{meta::auth::CSRF_HEADER, testutil::member};
+use vaultauth::fixtures::{admin, user};
 
 fn library() -> TestApp {
     open_to_guests(app(&[
@@ -26,33 +26,6 @@ fn open_to_guests(app: TestApp) -> TestApp {
     app
 }
 
-/// Sends a request with `cookie` and no assumed identity: the cookie
-/// decides who it comes from.
-async fn with_cookie(
-    app: &TestApp,
-    method: Method,
-    uri: &str,
-    cookie: Option<&str>,
-) -> axum::response::Response {
-    let mut b = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header(header::HOST, "localhost")
-        .header(CSRF_HEADER, "1");
-    if let Some(c) = cookie {
-        b = b.header(header::COOKIE, c);
-    }
-    assert!(app.identity.is_none(), "the cookie must decide");
-    call(app, b.body(Body::empty()).unwrap()).await
-}
-
-async fn body_of(resp: axum::response::Response) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
 /// Opens a fresh pass's link and returns the guest cookie it sets.
 async fn guest_cookie(app: &TestApp) -> String {
     let issued = app
@@ -61,19 +34,10 @@ async fn guest_cookie(app: &TestApp) -> String {
         .passes()
         .issue("test", std::time::Duration::from_secs(3600))
         .unwrap();
-    let resp = with_cookie(app, Method::GET, &issued.link(), None).await;
-    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-    assert_eq!(resp.headers()[header::LOCATION], "/");
-    resp.headers()
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .map(|v| v.to_str().unwrap())
-        .find(|v| v.starts_with(vaultauth::GUEST_COOKIE))
-        .expect("a guest cookie")
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned()
+    let r = app.get(&issued.link()).send().await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.location.as_deref(), Some("/"));
+    r.cookie(vaultauth::GUEST_COOKIE).expect("a guest cookie")
 }
 
 /// Every page and media route a guest may use, with a path that exists.
@@ -97,16 +61,14 @@ async fn guests_browse_stream_and_search_but_never_download_or_share() {
     app.identity = None;
     let guest = guest_cookie(&app).await;
     for uri in GUEST_ROUTES {
-        let status = with_cookie(&app, Method::GET, uri, Some(&guest))
-            .await
-            .status();
+        let status = app.get(uri).cookie(&guest).send().await.status;
         assert_ne!(status, StatusCode::SEE_OTHER, "{uri}");
         assert_ne!(status, StatusCode::UNAUTHORIZED, "{uri}");
         assert_ne!(status, StatusCode::FORBIDDEN, "{uri}");
     }
-    let resp = with_cookie(&app, Method::GET, "/file/pro/S/a.mp4", Some(&guest)).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers()[header::CACHE_CONTROL], "private");
+    let resp = app.get("/file/pro/S/a.mp4").cookie(&guest).send().await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(resp.headers[header::CACHE_CONTROL], "private");
 
     for (method, uri, want) in [
         (Method::GET, "/download/pro/S/a.mp4", StatusCode::FORBIDDEN),
@@ -116,25 +78,27 @@ async fn guests_browse_stream_and_search_but_never_download_or_share() {
         (Method::GET, "/admin/users", StatusCode::NOT_FOUND),
         (Method::GET, "/api/status", StatusCode::NOT_FOUND),
     ] {
-        let status = with_cookie(&app, method.clone(), uri, Some(&guest))
+        let status = app
+            .api(method.clone(), uri)
+            .cookie(&guest)
+            .send()
             .await
-            .status();
+            .status;
         assert_eq!(status, want, "{method} {uri}");
     }
-    let req = Request::put("/api/meta/pro/S/a.mp4")
-        .header(header::HOST, "localhost")
-        .header(header::COOKIE, &guest)
-        .header(CSRF_HEADER, "1")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"metadata":{}}"#))
-        .unwrap();
-    assert_eq!(
-        call(&app, req).await.status(),
-        StatusCode::FORBIDDEN,
-        "no edits"
-    );
-    let page =
-        body_of(with_cookie(&app, Method::GET, "/view/pro/S/a.mp4", Some(&guest)).await).await;
+    let r = app
+        .api(Method::PUT, "/api/meta/pro/S/a.mp4")
+        .cookie(&guest)
+        .json(&serde_json::json!({ "metadata": {} }))
+        .send()
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "no edits");
+    let page = app
+        .get("/view/pro/S/a.mp4")
+        .cookie(&guest)
+        .send()
+        .await
+        .body;
     assert!(!page.contains("/download/"), "no download button: {page}");
     assert!(!page.contains("/share/"), "no share button");
 }
@@ -147,9 +111,7 @@ async fn revoking_a_pass_shuts_its_guests_out() {
     let id = app.state.auth.passes().live()[0].id.clone();
     assert!(app.state.auth.passes().revoke(id.as_str()).unwrap());
     for uri in GUEST_ROUTES {
-        let status = with_cookie(&app, Method::GET, uri, Some(&guest))
-            .await
-            .status();
+        let status = app.get(uri).cookie(&guest).send().await.status;
         assert!(
             matches!(status, StatusCode::SEE_OTHER | StatusCode::UNAUTHORIZED),
             "{uri}: {status}"
@@ -161,14 +123,14 @@ async fn revoking_a_pass_shuts_its_guests_out() {
 async fn strangers_reach_pass_links_and_robots_txt_but_no_media() {
     let mut app = library();
     app.identity = None;
-    let resp = with_cookie(&app, Method::GET, "/pass/nope/nope", None).await;
+    let resp = app.get("/pass/nope/nope").send().await;
     assert_eq!(
-        resp.status(),
+        resp.status,
         StatusCode::NOT_FOUND,
         "the page, not a login redirect"
     );
-    let resp = with_cookie(&app, Method::GET, "/robots.txt", None).await;
-    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app.get("/robots.txt").send().await;
+    assert_eq!(resp.status, StatusCode::OK);
     for uri in [
         "/file/pro/S/a.mp4",
         "/thumb/amateur/P/b.jpg",
@@ -178,17 +140,19 @@ async fn strangers_reach_pass_links_and_robots_txt_but_no_media() {
         "/download/pro/S/a.mp4",
         "/share/pro/S/a.mp4",
     ] {
-        let resp = with_cookie(&app, Method::GET, uri, None).await;
-        assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{uri}");
+        let resp = app.get(uri).send().await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{uri}");
     }
 }
 
 #[tokio::test]
 async fn users_and_admins_download() {
-    for who in [member(true), member(false)] {
+    for who in [admin(), user(1)] {
         let mut app = library();
         app.identity = Some(who.clone());
-        let (status, headers, _) = get_bytes(&app, "/download/pro/S/a.mp4").await;
+        let Resp {
+            status, headers, ..
+        } = app.get("/download/pro/S/a.mp4").send().await;
         assert_eq!(status, StatusCode::OK, "{who:?}");
         assert!(
             headers[header::CONTENT_DISPOSITION]
@@ -221,7 +185,9 @@ fn as_new_user(mut app: TestApp) -> (TestApp, UserId) {
 
 /// The signed link the share page hands out for `rel`.
 async fn share(app: &TestApp, rel: &str) -> String {
-    let (status, html, _) = get(app, &views::url("/share", rel)).await;
+    let Resp {
+        status, body: html, ..
+    } = app.get(&views::url("/share", rel)).send().await;
     assert_eq!(status, StatusCode::OK, "{html}");
     let start = html.find("href=\"/file/").expect("the link is shown") + 6;
     let end = start + html[start..].find('"').unwrap();
@@ -231,37 +197,42 @@ async fn share(app: &TestApp, rel: &str) -> String {
 #[tokio::test]
 async fn a_signed_link_opens_one_file_for_anyone() {
     let (mut app, _) = as_new_user(library());
-    let page = get(&app, "/view/pro/S/a.mp4").await.1;
+    let page = app.get("/view/pro/S/a.mp4").send().await.body;
     assert!(page.contains(r#"href="/share/pro/S/a.mp4""#), "{page}");
     assert!(page.contains(r#"href="/download/pro/S/a.mp4""#));
     let link = share(&app, "pro/S/a.mp4").await;
     assert!(link.starts_with("/file/pro/S/a.mp4?exp="), "{link}");
-    let (status, _, _) = get(&app, "/share/pro/S/missing.mp4").await;
+    let Resp { status, .. } = app.get("/share/pro/S/missing.mp4").send().await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     app.identity = Some(Identity::Stranger);
-    let (status, headers, body) = get_bytes(&app, &link).await;
+    let Resp {
+        status,
+        headers,
+        bytes: body,
+        ..
+    } = app.get(&link).send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, vec![0; 3]);
     assert_eq!(headers[header::CACHE_CONTROL], "private");
     assert_eq!(headers["x-robots-tag"], "noindex, nofollow, noarchive");
-    let req = Request::head(&link)
-        .header(header::HOST, "localhost")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(call(&app, req).await.status(), StatusCode::OK);
+    let r = app.req(Method::HEAD, &link).send().await;
+    assert_eq!(r.status, StatusCode::OK);
     // Range requests work, so a shared video seeks.
-    let req = Request::get(&link)
-        .header(header::HOST, "localhost")
+    let r = app
+        .get(&link)
         .header(header::RANGE, "bytes=1-")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(call(&app, req).await.status(), StatusCode::PARTIAL_CONTENT);
+        .send()
+        .await;
+    assert_eq!(r.status, StatusCode::PARTIAL_CONTENT);
 
     // The same signature opens the file's thumbnail and preview too…
     let query = link.split_once('?').unwrap().1;
     for prefix in ["/thumb", "/preview"] {
-        let (status, _, _) = get_bytes(&app, &format!("{prefix}/pro/S/a.mp4?{query}")).await;
+        let Resp { status, .. } = app
+            .get(&format!("{prefix}/pro/S/a.mp4?{query}"))
+            .send()
+            .await;
         assert_ne!(status, StatusCode::SEE_OTHER, "{prefix}");
     }
     // …but nothing else.
@@ -274,19 +245,18 @@ async fn a_signed_link_opens_one_file_for_anyone() {
         format!("/pro/S?{query}"),
         "/file/pro/S/a.mp4".to_owned(),
     ] {
-        let (status, _, _) = get_bytes(&app, &uri).await;
+        let Resp { status, .. } = app.get(&uri).send().await;
         assert!(
             matches!(status, StatusCode::SEE_OTHER | StatusCode::UNAUTHORIZED),
             "{uri}: {status}"
         );
     }
     // Writes never pass on a signed link.
-    let req = Request::put(format!("/api/meta/pro/S/a.mp4?{query}"))
-        .header(header::HOST, "localhost")
-        .header(CSRF_HEADER, "1")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(call(&app, req).await.status(), StatusCode::UNAUTHORIZED);
+    let r = app
+        .api(Method::PUT, &format!("/api/meta/pro/S/a.mp4?{query}"))
+        .send()
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -307,7 +277,7 @@ async fn a_tampered_link_is_refused() {
         link.replace("a.mp4", "other.mp4"),
         format!("{link}&sig=AAAA"),
     ] {
-        let (status, _, _) = get_bytes(&app, &bad).await;
+        let Resp { status, .. } = app.get(&bad).send().await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{bad}");
     }
 }
@@ -317,9 +287,9 @@ async fn removing_the_user_ends_their_links() {
     let (mut app, id) = as_new_user(library());
     let link = share(&app, "pro/S/a.mp4").await;
     app.identity = Some(Identity::Stranger);
-    assert_eq!(get_bytes(&app, &link).await.0, StatusCode::OK);
+    assert_eq!(app.get(&link).send().await.status, StatusCode::OK);
     app.state.auth.users().remove(&id).unwrap();
-    assert_eq!(get_bytes(&app, &link).await.0, StatusCode::SEE_OTHER);
+    assert_eq!(app.get(&link).send().await.status, StatusCode::SEE_OTHER);
 }
 
 #[tokio::test]
@@ -334,16 +304,21 @@ async fn a_link_with_query_characters_in_the_path_works() {
         "{link}"
     );
     app.identity = Some(Identity::Stranger);
-    assert_eq!(get_bytes(&app, &link).await.0, StatusCode::OK);
+    assert_eq!(app.get(&link).send().await.status, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn the_share_page_is_not_cached() {
     let (app, _) = as_new_user(library());
-    let (status, headers, _) = get_bytes(&app, "/share/pro/S/a.mp4").await;
+    let Resp {
+        status, headers, ..
+    } = app.get("/share/pro/S/a.mp4").send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-    assert_eq!(get(&app, "/static/share.js").await.0, StatusCode::OK);
+    assert_eq!(
+        app.get("/static/share.js").send().await.status,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -352,7 +327,7 @@ async fn a_link_never_shows_more_than_its_user_can_see() {
     let link = share(&app, "pro/S/a.mp4").await;
     let thumb = link.replacen("/file/", "/thumb/", 1);
     app.identity = Some(Identity::Stranger);
-    assert_eq!(get_bytes(&app, &link).await.0, StatusCode::OK);
+    assert_eq!(app.get(&link).send().await.status, StatusCode::OK);
     // Hidden from users: the user who shared it can't see it now, so
     // neither can the link's holder.
     app.state
@@ -360,7 +335,7 @@ async fn a_link_never_shows_more_than_its_user_can_see() {
         .set(crate::library::PRO, Visibility::Admins)
         .unwrap();
     for uri in [&link, &thumb] {
-        let (status, _, _) = get_bytes(&app, uri).await;
+        let Resp { status, .. } = app.get(uri).send().await;
         assert!(
             matches!(status, StatusCode::SEE_OTHER | StatusCode::NOT_FOUND),
             "{uri}: {status}"
@@ -372,7 +347,7 @@ async fn a_link_never_shows_more_than_its_user_can_see() {
         admin: false,
     });
     assert_eq!(
-        get(&app, "/share/pro/S/a.mp4").await.0,
+        app.get("/share/pro/S/a.mp4").send().await.status,
         StatusCode::NOT_FOUND
     );
     // Opening it to users again revives the link.
@@ -381,7 +356,7 @@ async fn a_link_never_shows_more_than_its_user_can_see() {
         .set(crate::library::PRO, Visibility::Users)
         .unwrap();
     app.identity = Some(Identity::Stranger);
-    assert_eq!(get_bytes(&app, &link).await.0, StatusCode::OK);
+    assert_eq!(app.get(&link).send().await.status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -399,13 +374,9 @@ async fn guests_only_see_sections_open_to_guests() {
         "/file/pro/S/a.mp4",
         "/download/pro/S/a.mp4",
     ] {
-        let status = with_cookie(&app, Method::GET, uri, Some(&guest))
-            .await
-            .status();
+        let status = app.get(uri).cookie(&guest).send().await.status;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
     }
-    let status = with_cookie(&app, Method::GET, "/amateur/P", Some(&guest))
-        .await
-        .status();
+    let status = app.get("/amateur/P").cookie(&guest).send().await.status;
     assert_eq!(status, StatusCode::OK);
 }

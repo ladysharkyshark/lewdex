@@ -34,10 +34,13 @@ cargo run --release
 | `ALLOWED_HOSTS` | (none)        | Comma-separated host names the server answers to, besides IP addresses and `localhost` (e.g. `vault.home.arpa`) |
 | `THUMB_SIZE` | `480`             | Still thumbnails, in pixels: photos and covers fit within a square this size (never upscaled), frames from videos are this wide. 16 to 4096 |
 | `PREVIEW_SIZE` | `480x300`       | Animated video previews, `WIDTHxHEIGHT` (both even, 16 to 4096); a bare width gives the grid's 16:10. Frames are scaled to fill and centre-cropped. A preview embedded in a file is served as it is |
+| `THUMB_JOBS` | number of CPUs  | Still thumbnails ffmpeg makes at once |
+| `PREVIEW_JOBS` | half the CPUs  | Animated previews ffmpeg makes at once (at least 1) |
+| `FFMPEG` / `FFPROBE` | `ffmpeg` / `ffprobe` | The programs to run, looked up on `PATH` unless a path is given |
 | `SIMFEAT_JOBS` | `1`             | How many files the "Similarity features" pass decodes at once. It shares the still-thumbnail ffmpeg slots at background priority, so thumbnails someone is looking at always go first |
 | `EMBEDDED_THUMBS` | `1`         | Use cover art embedded in videos as the thumbnail; `0`/`false`/`no`/`off` always generates a frame |
 | `EDITING`    | `on`             | `off` turns metadata editing off for everyone; when on, only admins edit |
-| `SESSION_TTL` | `30d`           | A login ends after this long without a request (`90m`, `48h`, `30d`, or seconds) |
+| `SESSION_TTL` | `30d`           | A login ends after this long without a request (`90m`, `48h`, `30d`; a bare number is refused) |
 | `SETUP_LINK_TTL` | `48h`        | How long a one-time setup link (new account or password reset) works |
 | `PASSWORD_LOGIN` | `all`        | Who may log in with a password: `all`, `admins` or `off` |
 | `GUEST_PASS_DEFAULT` | `14d`    | Lifetime pre-filled when an admin makes a guest pass |
@@ -46,6 +49,11 @@ cargo run --release
 | `NEW_SECTION_VISIBILITY` | `admins` | Who may see a section the first time the server sees it: `guests`, `users` or `admins` |
 | `REFLINK`    | `1`              | Try a reflink (instant copy-on-write clone) when staging an edit; `0`/`false`/`no`/`off` always copies |
 | `SIDECAR_STILLS` | `1`          | Treat an image with a video's file name (`clip.jpg` beside `clip.mp4`) as that video's still, hidden from the library; `0`/`false`/`no`/`off` lists it as a photo |
+
+A setting that is set but can't be used, such as `REFLINK=maybe` or a duration
+without a unit (`SESSION_TTL=30`), stops the server at startup with an error
+naming the variable. Switches take `on`/`off`, `1`/`0`, `true`/`false` or
+`yes`/`no`; durations take a unit (`500ms`, `90s`, `15m`, `48h`, `30d`, `1h 30m`).
 
 Changing `THUMB_SIZE` or `PREVIEW_SIZE` makes new thumbnails as they are next
 viewed (or all at once with "Generate all thumbnails" in the status panel); the
@@ -321,7 +329,7 @@ JSON API (all under the same-origin guard, mutating calls need `X-PornVault-Requ
 requests pass through `meta::auth::guard` and handlers ask the `Principal` for
 permission, so it can be added without touching them.
 
-Metadata is read by a background pass and kept in one document, `<CACHE_DIR>/meta.json`,
+Metadata is read by a background pass and kept in one binary file, `<CACHE_DIR>/meta.bin`,
 with a record per file (its `(mtime, size)`, date added, and the metadata or the read
 error). Pages never read files for metadata: until the pass reaches a new or changed
 file, its page says "metadata pending". Date added is the file's birth time (else its

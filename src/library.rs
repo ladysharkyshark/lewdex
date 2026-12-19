@@ -138,7 +138,7 @@ impl AddedSource for StoredAdded {
     fn added(&self, file: &ScannedFile) -> i64 {
         self.cache
             .added(&file.rel)
-            .map_or_else(|| self.fallback.added(file), cache::to_ns)
+            .map_or_else(|| self.fallback.added(file), crate::clock::unix_ns)
     }
 }
 
@@ -154,7 +154,7 @@ fn stored_updates(cache: &MetaCache, ids: Vec<(FileId, String)>) -> Vec<RecordUp
                     Some(cache::MetaState::Ready(s)) => MetaState::Ready(Arc::clone(s)),
                     _ => MetaState::Pending,
                 }),
-                added: record.map(|r| cache::to_ns(r.added)),
+                added: record.map(|r| crate::clock::unix_ns(r.added)),
             }
         })
         .collect()

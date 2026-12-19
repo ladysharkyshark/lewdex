@@ -4,67 +4,8 @@
 use super::*;
 use crate::mediaid::MediaId;
 use crate::sections::Visibility;
+use vaultauth::fixtures::{admin, user};
 use vaultauth::{Identity, UserId};
-
-fn user(n: u8) -> Identity {
-    Identity::User {
-        id: format!("{n:032x}").parse::<UserId>().unwrap(),
-        admin: false,
-    }
-}
-
-fn admin() -> Identity {
-    Identity::User {
-        id: format!("{:032x}", 0xadu8).parse::<UserId>().unwrap(),
-        admin: true,
-    }
-}
-
-async fn send(
-    app: &TestApp,
-    who: &Identity,
-    method: &str,
-    uri: &str,
-    body: Option<serde_json::Value>,
-) -> (StatusCode, String, axum::http::HeaderMap) {
-    let mut req = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header(header::HOST, "localhost")
-        .header(header::ORIGIN, "http://localhost")
-        .header("X-PornVault-Request", "1");
-    if body.is_some() {
-        req = req.header(header::CONTENT_TYPE, "application/json");
-    }
-    let mut req = req
-        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
-        .unwrap();
-    req.extensions_mut()
-        .insert(vaultauth::AssumeIdentity(who.clone()));
-    let resp = call(app, req).await;
-    let (status, headers) = (resp.status(), resp.headers().clone());
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, String::from_utf8(bytes.to_vec()).unwrap(), headers)
-}
-
-async fn rate(
-    app: &TestApp,
-    who: &Identity,
-    path: &str,
-    vote: &str,
-) -> (StatusCode, serde_json::Value) {
-    let (s, body, _) = send(
-        app,
-        who,
-        "POST",
-        "/api/rating",
-        Some(serde_json::json!({ "path": path, "vote": vote })),
-    )
-    .await;
-    (s, serde_json::from_str(&body).unwrap_or_default())
-}
 
 /// Three files in `pro`, which plain users may see.
 fn videos() -> TestApp {
@@ -90,12 +31,12 @@ async fn only_users_can_vote_and_totals_hide_below_the_minimum() {
     assert!(r["likes"].is_null(), "one vote must not show a total: {r}");
 
     // An admin sees the raw count on the page; another user doesn't.
-    let (_, page, _) = send(&app, &admin(), "GET", "/view/pro/S/a.mp4", None).await;
+    let Resp { body: page, .. } = app.get("/view/pro/S/a.mp4").as_(&admin()).send().await;
     assert!(
         page.contains(r#"<span class="count" data-likes>1</span>"#),
         "{page}"
     );
-    let (_, page, _) = send(&app, &user(3), "GET", "/view/pro/S/a.mp4", None).await;
+    let Resp { body: page, .. } = app.get("/view/pro/S/a.mp4").as_(&user(3)).send().await;
     assert!(page.contains("Ratings show after 2 votes"));
     assert!(
         page.contains(r#"<span class="count" data-likes></span>"#),
@@ -108,7 +49,7 @@ async fn only_users_can_vote_and_totals_hide_below_the_minimum() {
         (r["likes"].as_u64(), r["dislikes"].as_u64()),
         (Some(1), Some(1))
     );
-    let (_, page, _) = send(&app, &user(3), "GET", "/view/pro/S/a.mp4", None).await;
+    let Resp { body: page, .. } = app.get("/view/pro/S/a.mp4").as_(&user(3)).send().await;
     assert!(page.contains(r#"<span class="count" data-likes>1</span>"#));
     assert!(
         !page.contains(&format!("{:032x}", 1)),
@@ -134,14 +75,13 @@ async fn only_users_can_vote_and_totals_hide_below_the_minimum() {
 #[tokio::test]
 async fn votes_need_the_same_origin_header() {
     let app = videos();
-    let mut req = Request::post("/api/rating")
-        .header(header::HOST, "localhost")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"path":"pro/S/a.mp4","vote":"like"}"#))
-        .unwrap();
-    req.extensions_mut()
-        .insert(vaultauth::AssumeIdentity(user(1)));
-    assert_eq!(call(&app, req).await.status(), StatusCode::FORBIDDEN);
+    let r = app
+        .req(Method::POST, "/api/rating")
+        .as_(&user(1))
+        .json(&serde_json::json!({ "path": "pro/S/a.mp4", "vote": "like" }))
+        .send()
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -158,21 +98,27 @@ async fn ratings_follow_the_video_through_a_move() {
     let ids = Arc::clone(app.state.media_ids.store());
     eventually("the move", || ids.get("pro/T/moved.mp4").is_some()).await;
 
-    let (_, liked, headers) = send(&app, &user(1), "GET", "/liked", None).await;
+    let Resp {
+        body: liked,
+        headers,
+        ..
+    } = app.get("/liked").as_(&user(1)).send().await;
     assert!(liked.contains("/view/pro/T/moved.mp4"), "{liked}");
     assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
-    let (_, page, _) = send(&app, &user(1), "GET", "/view/pro/T/moved.mp4", None).await;
+    let Resp { body: page, .. } = app.get("/view/pro/T/moved.mp4").as_(&user(1)).send().await;
     assert!(
         page.contains(r#"data-vote="like" aria-pressed="true""#),
         "{page}"
     );
     // Someone else's list is their own.
-    let (_, other, _) = send(&app, &user(2), "GET", "/liked", None).await;
+    let Resp { body: other, .. } = app.get("/liked").as_(&user(2)).send().await;
     assert!(!other.contains("moved.mp4"));
     assert_eq!(
-        send(&app, &Identity::Stranger, "GET", "/liked", None)
+        app.get("/liked")
+            .as_(&Identity::Stranger)
+            .send()
             .await
-            .0,
+            .status,
         StatusCode::SEE_OTHER
     );
 }
@@ -183,28 +129,32 @@ async fn the_log_is_private_to_its_owner() {
     let came = |who: Identity, path: &'static str| {
         let app = &app;
         async move {
-            send(
-                app,
-                &who,
-                "POST",
-                "/api/came",
-                Some(serde_json::json!({ "path": path })),
-            )
-            .await
+            app.api(Method::POST, "/api/came")
+                .as_(&who)
+                .json(&serde_json::json!({ "path": path }))
+                .send()
+                .await
         }
     };
-    let (s, body, _) = came(user(1), "pro/S/a.mp4").await;
+    let Resp {
+        status: s, body, ..
+    } = came(user(1), "pro/S/a.mp4").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(body, r#"{"count":1}"#);
-    let (_, body, _) = came(user(1), "pro/S/a.mp4").await;
+    let Resp { body, .. } = came(user(1), "pro/S/a.mp4").await;
     assert_eq!(body, r#"{"count":2}"#);
     came(user(1), "pro/S/b.mp4").await;
     assert_eq!(
-        came(Identity::Stranger, "pro/S/a.mp4").await.0,
+        came(Identity::Stranger, "pro/S/a.mp4").await.status,
         StatusCode::UNAUTHORIZED
     );
 
-    let (s, mine, headers) = send(&app, &user(1), "GET", "/me/log", None).await;
+    let Resp {
+        status: s,
+        body: mine,
+        headers,
+        ..
+    } = app.get("/me/log").as_(&user(1)).send().await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
     assert!(
@@ -214,13 +164,15 @@ async fn the_log_is_private_to_its_owner() {
     assert_eq!(mine.matches("data-delete-id").count(), 3);
     // Not other users, not admins.
     for who in [user(2), admin()] {
-        let (_, theirs, _) = send(&app, &who, "GET", "/me/log", None).await;
+        let Resp { body: theirs, .. } = app.get("/me/log").as_(&who).send().await;
         assert!(theirs.contains("Nothing logged yet"), "{theirs}");
     }
     assert_eq!(
-        send(&app, &Identity::Stranger, "GET", "/me/log", None)
+        app.get("/me/log")
+            .as_(&Identity::Stranger)
+            .send()
             .await
-            .0,
+            .status,
         StatusCode::SEE_OTHER
     );
 
@@ -241,45 +193,44 @@ async fn the_log_is_private_to_its_owner() {
         .unwrap();
     let del = serde_json::json!({ "id": id, "at": at });
     assert_eq!(
-        send(
-            &app,
-            &user(2),
-            "POST",
-            "/api/came/delete",
-            Some(del.clone())
-        )
-        .await
-        .0,
+        app.api(Method::POST, "/api/came/delete")
+            .as_(&user(2))
+            .json(&del.clone())
+            .send()
+            .await
+            .status,
         StatusCode::NOT_FOUND,
         "not theirs to delete"
     );
     assert_eq!(
-        send(
-            &app,
-            &user(1),
-            "POST",
-            "/api/came/delete",
-            Some(del.clone())
-        )
-        .await
-        .0,
+        app.api(Method::POST, "/api/came/delete")
+            .as_(&user(1))
+            .json(&del.clone())
+            .send()
+            .await
+            .status,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        send(&app, &user(1), "POST", "/api/came/delete", Some(del))
+        app.api(Method::POST, "/api/came/delete")
+            .as_(&user(1))
+            .json(&del)
+            .send()
             .await
-            .0,
+            .status,
         StatusCode::NOT_FOUND
     );
-    let (_, mine, _) = send(&app, &user(1), "GET", "/me/log", None).await;
+    let Resp { body: mine, .. } = app.get("/me/log").as_(&user(1)).send().await;
     assert_eq!(mine.matches("data-delete-id").count(), 2);
     assert_eq!(
-        send(&app, &user(1), "POST", "/api/came/clear", None)
+        app.api(Method::POST, "/api/came/clear")
+            .as_(&user(1))
+            .send()
             .await
-            .0,
+            .status,
         StatusCode::NO_CONTENT
     );
-    let (_, mine, _) = send(&app, &user(1), "GET", "/me/log", None).await;
+    let Resp { body: mine, .. } = app.get("/me/log").as_(&user(1)).send().await;
     assert!(mine.contains("Nothing logged yet"));
 }
 
@@ -288,20 +239,17 @@ async fn removing_an_account_removes_its_votes_and_log() {
     let app = videos();
     rate(&app, &user(1), "pro/S/a.mp4", "like").await;
     rate(&app, &user(2), "pro/S/a.mp4", "like").await;
-    send(
-        &app,
-        &user(1),
-        "POST",
-        "/api/came",
-        Some(serde_json::json!({ "path": "pro/S/a.mp4" })),
-    )
-    .await;
+    app.api(Method::POST, "/api/came")
+        .as_(&user(1))
+        .json(&serde_json::json!({ "path": "pro/S/a.mp4" }))
+        .send()
+        .await;
     let id = format!("{:032x}", 1).parse::<UserId>().unwrap();
     app.state.user_data.forget(&id);
     let a: MediaId = app.state.media_ids.store().get("pro/S/a.mp4").unwrap().1;
     let totals = app.state.user_data.ratings.totals(a, true).unwrap();
     assert_eq!(totals.likes, 1);
-    let (_, mine, _) = send(&app, &user(1), "GET", "/me/log", None).await;
+    let Resp { body: mine, .. } = app.get("/me/log").as_(&user(1)).send().await;
     assert!(mine.contains("Nothing logged yet"));
 }
 
@@ -314,31 +262,28 @@ async fn hidden_sections_stay_hidden_through_the_body_and_the_lists() {
         rate(&app, &user(1), hidden, "like").await.0,
         StatusCode::NOT_FOUND
     );
-    let (s, _, _) = send(
-        &app,
-        &user(1),
-        "POST",
-        "/api/came",
-        Some(serde_json::json!({ "path": hidden })),
-    )
-    .await;
+    let Resp { status: s, .. } = app
+        .api(Method::POST, "/api/came")
+        .as_(&user(1))
+        .json(&serde_json::json!({ "path": hidden }))
+        .send()
+        .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     assert_eq!(rate(&app, &admin(), hidden, "like").await.0, StatusCode::OK);
 
     // Liked while visible, then the section is hidden: the list keeps the
     // entry but says nothing about the file.
     rate(&app, &user(1), "pro/S/a.mp4", "like").await;
-    send(
-        &app,
-        &user(1),
-        "POST",
-        "/api/came",
-        Some(serde_json::json!({ "path": "pro/S/a.mp4" })),
-    )
-    .await;
+    app.api(Method::POST, "/api/came")
+        .as_(&user(1))
+        .json(&serde_json::json!({ "path": "pro/S/a.mp4" }))
+        .send()
+        .await;
     app.state.sections.set("pro", Visibility::Admins).unwrap();
     for page in ["/liked", "/me/log"] {
-        let (s, body, _) = send(&app, &user(1), "GET", page, None).await;
+        let Resp {
+            status: s, body, ..
+        } = app.get(page).as_(&user(1)).send().await;
         assert_eq!(s, StatusCode::OK, "{page}");
         assert!(
             !body.contains("pro/S/a.mp4") && body.contains("Not available"),
@@ -350,14 +295,14 @@ async fn hidden_sections_stay_hidden_through_the_body_and_the_lists() {
 // ------------------------------------------------------------------ photos (#64)
 
 async fn came_at(app: &TestApp, who: &Identity, path: &str) -> (StatusCode, String) {
-    let (s, body, _) = send(
-        app,
-        who,
-        "POST",
-        "/api/came",
-        Some(serde_json::json!({ "path": path })),
-    )
-    .await;
+    let Resp {
+        status: s, body, ..
+    } = app
+        .api(Method::POST, "/api/came")
+        .as_(who)
+        .json(&serde_json::json!({ "path": path }))
+        .send()
+        .await;
     (s, body)
 }
 
@@ -396,7 +341,7 @@ async fn photos_can_be_liked_disliked_and_logged() {
 
     // The photo page has the bar, with the user's own vote pressed and the
     // tooltip naming a photo, not a video.
-    let (_, page, _) = send(&app, &user(1), "GET", "/view/pro/S/photo.jpg", None).await;
+    let Resp { body: page, .. } = app.get("/view/pro/S/photo.jpg").as_(&user(1)).send().await;
     assert!(page.contains(r#"class="userbar""#), "{page}");
     assert!(
         page.contains(r#"data-vote="like" aria-pressed="true""#),
@@ -413,7 +358,7 @@ async fn photos_can_be_liked_disliked_and_logged() {
 #[tokio::test]
 async fn video_pages_still_name_a_video() {
     let app = videos();
-    let (_, page, _) = send(&app, &user(1), "GET", "/view/pro/S/a.mp4", None).await;
+    let Resp { body: page, .. } = app.get("/view/pro/S/a.mp4").as_(&user(1)).send().await;
     assert!(
         page.contains("adds this video to your private log"),
         "{page}"
@@ -423,13 +368,18 @@ async fn video_pages_still_name_a_video() {
 #[tokio::test]
 async fn liked_lists_videos_and_photos_separately() {
     let app = videos();
-    let (_, empty, _) = send(&app, &user(1), "GET", "/liked", None).await;
+    let Resp { body: empty, .. } = app.get("/liked").as_(&user(1)).send().await;
     assert!(empty.contains("Nothing yet"), "{empty}");
 
     rate(&app, &user(1), "pro/S/a.mp4", "like").await;
     rate(&app, &user(1), "pro/S/photo.jpg", "like").await;
     rate(&app, &user(1), "pro/S/b.mp4", "dislike").await;
-    let (s, liked, headers) = send(&app, &user(1), "GET", "/liked", None).await;
+    let Resp {
+        status: s,
+        body: liked,
+        headers,
+        ..
+    } = app.get("/liked").as_(&user(1)).send().await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
     let videos = section(&liked, "liked-videos").expect("a Videos section");
@@ -443,9 +393,9 @@ async fn liked_lists_videos_and_photos_separately() {
     assert!(!liked.contains("b.mp4"), "a dislike is not a like: {liked}");
 
     // Only photos liked: no empty Videos heading.
-    let (_, other, _) = {
+    let Resp { body: other, .. } = {
         rate(&app, &user(2), "pro/S/photo.jpg", "like").await;
-        send(&app, &user(2), "GET", "/liked", None).await
+        app.get("/liked").as_(&user(2)).send().await
     };
     assert!(section(&other, "liked-videos").is_none(), "{other}");
     assert!(section(&other, "liked-photos").is_some(), "{other}");
@@ -457,7 +407,11 @@ async fn the_log_lists_videos_and_photos_separately() {
     came_at(&app, &user(1), "pro/S/a.mp4").await;
     came_at(&app, &user(1), "pro/S/photo.jpg").await;
     came_at(&app, &user(1), "pro/S/photo.jpg").await;
-    let (_, mine, headers) = send(&app, &user(1), "GET", "/me/log", None).await;
+    let Resp {
+        body: mine,
+        headers,
+        ..
+    } = app.get("/me/log").as_(&user(1)).send().await;
     assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
     let videos = section(&mine, "log-videos").expect("a Videos section");
     let photos = section(&mine, "log-photos").expect("a Photos section");
@@ -472,7 +426,7 @@ async fn the_log_lists_videos_and_photos_separately() {
     assert_eq!(mine.matches("data-delete-id").count(), 3);
     // Nobody else sees it.
     for who in [user(2), admin()] {
-        let (_, theirs, _) = send(&app, &who, "GET", "/me/log", None).await;
+        let Resp { body: theirs, .. } = app.get("/me/log").as_(&who).send().await;
         assert!(theirs.contains("Nothing logged yet"), "{theirs}");
         assert!(!theirs.contains("photo.jpg"), "{theirs}");
     }
@@ -493,13 +447,13 @@ async fn photo_ratings_and_log_follow_the_photo_through_a_move() {
     let ids = Arc::clone(app.state.media_ids.store());
     eventually("the move", || ids.get("pro/T/moved.jpg").is_some()).await;
 
-    let (_, liked, _) = send(&app, &user(1), "GET", "/liked", None).await;
+    let Resp { body: liked, .. } = app.get("/liked").as_(&user(1)).send().await;
     let photos = section(&liked, "liked-photos").expect("a Photos section");
     assert!(photos.contains("/view/pro/T/moved.jpg"), "{liked}");
-    let (_, mine, _) = send(&app, &user(1), "GET", "/me/log", None).await;
+    let Resp { body: mine, .. } = app.get("/me/log").as_(&user(1)).send().await;
     let photos = section(&mine, "log-photos").expect("a Photos section");
     assert!(photos.contains("/view/pro/T/moved.jpg"), "{mine}");
-    let (_, page, _) = send(&app, &user(1), "GET", "/view/pro/T/moved.jpg", None).await;
+    let Resp { body: page, .. } = app.get("/view/pro/T/moved.jpg").as_(&user(1)).send().await;
     assert!(
         page.contains(r#"data-vote="like" aria-pressed="true""#),
         "{page}"
@@ -540,7 +494,7 @@ async fn hidden_photos_and_sidecars_cannot_be_rated_or_logged() {
     came_at(&app, &user(1), "pro/S/photo.jpg").await;
     app.state.sections.set("pro", Visibility::Admins).unwrap();
     for page in ["/liked", "/me/log"] {
-        let (_, body, _) = send(&app, &user(1), "GET", page, None).await;
+        let Resp { body, .. } = app.get(page).as_(&user(1)).send().await;
         assert!(
             !body.contains("photo.jpg") && body.contains("Not available"),
             "{page}: {body}"

@@ -70,32 +70,6 @@ pub struct Policy {
     pub editing: bool,
 }
 
-impl Policy {
-    /// `EDITING=on|off` (default `on`): an off switch for metadata edits.
-    pub fn from_env() -> Policy {
-        Policy::from_setting(std::env::var("EDITING").ok().as_deref())
-    }
-
-    /// [`Policy::from_env`] for a given `EDITING` value (`None` when unset).
-    pub fn from_setting(setting: Option<&str>) -> Policy {
-        let editing = match setting.map(|s| s.trim().to_ascii_lowercase()) {
-            None => true,
-            Some(v) => match v.as_str() {
-                "1" | "true" | "yes" | "on" => true,
-                "0" | "false" | "no" | "off" => false,
-                other => {
-                    tracing::warn!(
-                        value = other,
-                        "EDITING is on or off; treating it as on (only admins can edit)"
-                    );
-                    true
-                }
-            },
-        };
-        Policy { editing }
-    }
-}
-
 pub const CSRF_HEADER: &str = "x-pornvault-request";
 
 /// What [`guard`] needs.
@@ -339,18 +313,6 @@ mod tests {
         ])));
     }
 
-    #[test]
-    fn editing_is_an_off_switch() {
-        let editing = |setting| Policy::from_setting(setting).editing;
-        assert!(editing(None));
-        for on in ["1", "true", "YES", " on ", "auto", "whatever"] {
-            assert!(editing(Some(on)), "{on}");
-        }
-        for off in ["0", "false", "No", "OFF "] {
-            assert!(!editing(Some(off)), "{off}");
-        }
-    }
-
     fn sections(pro: sections::Visibility) -> (tempfile::TempDir, Arc<Sections>) {
         let tmp = crate::testutil::scratch();
         let dir = statedir::StateDir::open(tmp.path()).unwrap();
@@ -364,8 +326,8 @@ mod tests {
         let (_tmp, s) = sections(sections::Visibility::Users);
         let on = Policy { editing: true };
         let off = Policy { editing: false };
-        let admin = Principal::new(crate::testutil::member(true), Arc::clone(&s));
-        let user = Principal::new(crate::testutil::member(false), Arc::clone(&s));
+        let admin = Principal::new(vaultauth::fixtures::admin(), Arc::clone(&s));
+        let user = Principal::new(vaultauth::fixtures::user(1), Arc::clone(&s));
         let stranger = Principal::new(Identity::Stranger, s);
         assert!(admin.can_edit(&on, "pro/x.mp4") && admin.can_manage_tasks());
         assert!(!admin.can_edit(&off, "pro/x.mp4"));
@@ -377,8 +339,8 @@ mod tests {
     #[test]
     fn hidden_sections_are_hidden_from_paths_however_spelled() {
         let (_tmp, s) = sections(sections::Visibility::Admins);
-        let user = crate::testutil::member(false);
-        let admin = crate::testutil::member(true);
+        let user = vaultauth::fixtures::user(1);
+        let admin = vaultauth::fixtures::admin();
         for rel in [
             "pro/S/a.mp4",
             "pr%6f/S/a.mp4",

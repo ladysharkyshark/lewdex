@@ -28,6 +28,7 @@
 //!   without the stamp, the file's latest thumbnail of that variant. When the
 //!   current one is missing, that is served while the new one is made.
 
+use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
@@ -35,7 +36,7 @@ use std::{
     pin::Pin,
     process::Stdio,
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -128,39 +129,10 @@ impl Default for Sizes {
 }
 
 /// Smallest and largest edge accepted from the environment.
-const MIN_EDGE: u32 = 16;
-const MAX_EDGE: u32 = 4096;
+pub(crate) const MIN_EDGE: u32 = 16;
+pub(crate) const MAX_EDGE: u32 = 4096;
 
 impl Sizes {
-    /// `THUMB_SIZE` and `PREVIEW_SIZE` over the defaults; an unset variable
-    /// keeps its default, an invalid one keeps it with a warning.
-    pub fn from_env() -> Sizes {
-        let mut sizes = Sizes::default();
-        if let Ok(v) = std::env::var("THUMB_SIZE") {
-            match parse_edge(&v) {
-                Some(n) => sizes.still = n,
-                None => tracing::warn!(
-                    var = "THUMB_SIZE",
-                    value = %v,
-                    default = sizes.still,
-                    "ignoring invalid size: want a whole number of pixels from {MIN_EDGE} to {MAX_EDGE}"
-                ),
-            }
-        }
-        if let Ok(v) = std::env::var("PREVIEW_SIZE") {
-            match parse_preview(&v) {
-                Some(wh) => sizes.preview = wh,
-                None => tracing::warn!(
-                    var = "PREVIEW_SIZE",
-                    value = %v,
-                    default = %format_args!("{}x{}", sizes.preview.0, sizes.preview.1),
-                    "ignoring invalid size: want WIDTHxHEIGHT (or WIDTH for 16:10), even, from {MIN_EDGE} to {MAX_EDGE}"
-                ),
-            }
-        }
-        sizes
-    }
-
     fn preview(self) -> Preview {
         let (width, height) = self.preview;
         Preview {
@@ -172,7 +144,7 @@ impl Sizes {
 }
 
 /// One edge in pixels, within [`MIN_EDGE`]..=[`MAX_EDGE`].
-fn parse_edge(s: &str) -> Option<u32> {
+pub(crate) fn parse_edge(s: &str) -> Option<u32> {
     s.trim()
         .parse()
         .ok()
@@ -181,7 +153,7 @@ fn parse_edge(s: &str) -> Option<u32> {
 
 /// `WIDTHxHEIGHT`, or a bare `WIDTH` for the grid's 16:10 (height rounded to
 /// even). Both must be even.
-fn parse_preview(s: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_preview(s: &str) -> Option<(u32, u32)> {
     let s = s.trim().to_ascii_lowercase();
     let (w, h) = match s.split_once('x') {
         Some((w, h)) => (parse_edge(w)?, parse_edge(h)?),
@@ -285,8 +257,8 @@ impl Drop for Refresh {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+fn lock<T>(m: &Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
+    m.lock()
 }
 
 /// Which thumbnail of which file, as one generation job sees it.
@@ -1266,14 +1238,7 @@ pub(crate) fn last_line(stderr: &[u8]) -> String {
 
 /// The ffmpeg and ffprobe binaries: `FFMPEG` / `FFPROBE` if set, else looked
 /// up on `PATH`.
-pub(crate) static FFMPEG: LazyLock<OsString> = LazyLock::new(|| tool("FFMPEG", "ffmpeg"));
-pub(crate) static FFPROBE: LazyLock<OsString> = LazyLock::new(|| tool("FFPROBE", "ffprobe"));
-
-fn tool(var: &str, default: &str) -> OsString {
-    std::env::var_os(var)
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| default.into())
-}
+pub(crate) use crate::settings::{FFMPEG, FFPROBE};
 
 /// Logs which ffmpeg and ffprobe will be used, once at startup.
 pub fn log_tools() {

@@ -13,9 +13,7 @@ pub const MIN_PASSWORD: usize = 8;
 pub const MAX_PASSWORD: usize = 256;
 
 pub(crate) fn when(t: SystemTime) -> String {
-    let secs = t
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let secs = vaultclock::unix_secs(t);
     let Ok(t) = time::OffsetDateTime::from_unix_timestamp(i64::try_from(secs).unwrap_or(0)) else {
         return String::new();
     };
@@ -349,7 +347,7 @@ pub(crate) fn admin_passes(
     error_text: Option<&str>,
     issued: Option<(&crate::Pass, &str)>,
 ) -> Html {
-    let at = |unix: u64| when(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(unix));
+    let at = |unix: u64| when(vaultclock::from_unix_secs(unix));
     let days = bounds.default.as_secs().is_multiple_of(86_400);
     let (amount, unit) = if days {
         (bounds.default.as_secs() / 86_400, "days")
@@ -439,7 +437,7 @@ mod tests {
 
     #[test]
     fn times_are_utc_minutes() {
-        let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let t = vaultclock::from_unix_secs(1_800_000_000);
         assert_eq!(super::when(t), "2027-01-15 08:00 UTC");
     }
 }

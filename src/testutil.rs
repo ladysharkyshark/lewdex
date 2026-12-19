@@ -135,7 +135,7 @@ pub fn guarded(
 ) -> (axum::Router, tempfile::TempDir) {
     let dir = scratch();
     let state = statedir::StateDir::open(dir.path()).unwrap();
-    let now: vaultauth::Now = std::sync::Arc::new(std::time::SystemTime::now);
+    let now: std::sync::Arc<dyn vaultauth::Clock> = std::sync::Arc::new(vaultauth::SystemClock);
     let auth_dir = state.subdir("auth").unwrap();
     let users = vaultauth::Users::open(auth_dir.clone(), std::sync::Arc::clone(&now)).unwrap();
     let links = vaultauth::MediaLinks::open(
@@ -164,10 +164,17 @@ pub fn guarded(
     (router, dir)
 }
 
-/// An admin, or a user who isn't one.
-pub fn member(admin: bool) -> vaultauth::Identity {
-    vaultauth::Identity::User {
-        id: if admin { "a" } else { "b" }.repeat(32).parse().unwrap(),
-        admin,
-    }
+/// The `href`s of the cards in a page or fragment, in order.
+pub fn cards(html: &str) -> Vec<String> {
+    html.split(r#"<article class="card no-padding "#)
+        .skip(1)
+        .filter_map(|s| s.split_once(r#"<a href=""#)?.1.split('"').next())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The next-page link of a page or fragment, unescaped.
+pub fn next_page(html: &str) -> Option<String> {
+    let (_, rest) = html.split_once(r#"data-next href=""#)?;
+    Some(rest.split('"').next()?.replace("&amp;", "&"))
 }

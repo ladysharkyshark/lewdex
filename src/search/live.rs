@@ -7,11 +7,12 @@
 //! and the folder performer come from the path ([`PathAttrs`]), never from
 //! metadata.
 
+use parking_lot::RwLock;
 use std::{
     borrow::Cow,
     collections::BTreeSet,
     sync::{
-        Arc, RwLock,
+        Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
@@ -178,8 +179,8 @@ impl SearchService {
         self.queries.acquire().await.ok()
     }
 
-    pub fn read(&self) -> std::sync::RwLockReadGuard<'_, Searchable> {
-        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    pub fn read(&self) -> parking_lot::RwLockReadGuard<'_, Searchable> {
+        self.inner.read()
     }
 
     /// Indexes the given records (`None` removes the file) and returns how
@@ -238,8 +239,8 @@ impl SearchService {
         changed
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Searchable> {
-        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    fn write(&self) -> parking_lot::RwLockWriteGuard<'_, Searchable> {
+        self.inner.write()
     }
 
     /// Copies what the status panel shows out of the lock.

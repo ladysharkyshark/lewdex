@@ -60,7 +60,9 @@ impl Auth {
     /// `Set-Cookie` for `pass`: lasts exactly as long as the pass.
     fn guest_cookie_for(&self, pass: &Pass, secret: &str) -> HeaderValue {
         let mut cookie = self.guest_cookie(format!("{}.{secret}", pass.id));
-        let left = pass.expires.saturating_sub(crate::passes::unix(self.now()));
+        let left = pass
+            .expires
+            .saturating_sub(vaultclock::unix_secs(self.now()));
         cookie.set_max_age(time::Duration::seconds(
             i64::try_from(left).unwrap_or(i64::MAX),
         ));
@@ -132,7 +134,7 @@ impl Auth {
             pages::admin_passes(
                 &passes,
                 self.inner.config.guest_pass,
-                crate::passes::unix(self.now()),
+                vaultclock::unix_secs(self.now()),
                 error,
                 issued,
             ),
@@ -279,28 +281,26 @@ mod http_tests {
     //! stranger opens its link, becomes a guest, and stops being one when
     //! the pass is revoked or expires.
 
-    use std::{
-        sync::{Arc, Mutex},
-        time::SystemTime,
-    };
+    use std::sync::Arc;
 
     use axum::{
         Router,
-        body::Body,
-        http::{Request, StatusCode, header},
+        http::{StatusCode, header},
         routing::get,
     };
-    use http_body_util::BodyExt;
     use statedir::StateDir;
-    use tower::ServiceExt;
+    use vaulttest::{Req, Resp};
 
-    use crate::{Auth, Config, GUEST_COOKIE, Identity, users::tests::clock};
+    use crate::{
+        Auth, Config, GUEST_COOKIE, Identity,
+        users::tests::{ManualClock, clock},
+    };
 
     struct T {
         _tmp: tempfile::TempDir,
         auth: Auth,
         app: Router,
-        t: Arc<Mutex<SystemTime>>,
+        t: Arc<ManualClock>,
     }
 
     const PASSWORD: &str = "correct horse";
@@ -311,7 +311,7 @@ mod http_tests {
         let (now, t) = clock();
         let config = Config {
             secure_cookie: false,
-            now,
+            clock: now,
             ..Config::default()
         };
         let auth = Auth::open(&state, config, Arc::new(|_, body| body)).unwrap();
@@ -338,64 +338,43 @@ mod http_tests {
         }
     }
 
-    async fn send(t: &T, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, String) {
-        let resp = t.app.clone().oneshot(req).await.unwrap();
-        let (parts, body) = resp.into_parts();
-        let body = body.collect().await.unwrap().to_bytes();
-        (
-            parts.status,
-            parts.headers,
-            String::from_utf8_lossy(&body).into_owned(),
-        )
-    }
-
-    fn get_req(uri: &str, cookie: Option<&str>) -> Request<Body> {
-        let mut r = Request::get(uri).header(header::HOST, "vault.example");
-        if let Some(c) = cookie {
-            r = r.header(header::COOKIE, c);
+    impl T {
+        fn get(&self, uri: &str, cookie: Option<&str>) -> Req {
+            let req = Req::get(self.app.clone(), uri).header(header::HOST, "vault.example");
+            match cookie {
+                Some(c) => req.cookie(c),
+                None => req,
+            }
         }
-        r.body(Body::empty()).unwrap()
-    }
 
-    fn post_req(uri: &str, cookie: Option<&str>, form: &str) -> Request<Body> {
-        let mut r = Request::post(uri)
-            .header(header::HOST, "vault.example")
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
-        if let Some(c) = cookie {
-            r = r.header(header::COOKIE, c);
+        fn post(&self, uri: &str, cookie: Option<&str>, form: &str) -> Req {
+            let req = Req::post(self.app.clone(), uri)
+                .header(header::HOST, "vault.example")
+                .form(form);
+            match cookie {
+                Some(c) => req.cookie(c),
+                None => req,
+            }
         }
-        r.body(Body::from(form.to_owned())).unwrap()
-    }
-
-    /// `name=value` of the first `Set-Cookie` for `name`.
-    fn set_cookie(h: &axum::http::HeaderMap, name: &str) -> Option<String> {
-        h.get_all(header::SET_COOKIE)
-            .iter()
-            .map(|v| v.to_str().unwrap().to_owned())
-            .find(|v| v.starts_with(&format!("{name}=")))
-    }
-
-    fn pair(set_cookie: &str) -> String {
-        set_cookie.split(';').next().unwrap().to_owned()
     }
 
     async fn admin_cookie(t: &T) -> String {
-        let (status, h, _) = send(
-            t,
-            post_req(
+        let r = t
+            .post(
                 "/login",
                 None,
                 &format!("username=admin&password={}", PASSWORD.replace(' ', "+")),
-            ),
-        )
-        .await;
+            )
+            .send()
+            .await;
+        let status = r.status;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        pair(&set_cookie(&h, crate::COOKIE).expect("a session cookie"))
+        r.cookie(crate::COOKIE).expect("a session cookie")
     }
 
     /// Makes a pass through the admin page and returns its link.
     async fn make_pass(t: &T, admin: &str, form: &str) -> String {
-        let (status, _, body) = send(t, post_req("/admin/passes", Some(admin), form)).await;
+        let Resp { status, body, .. } = t.post("/admin/passes", Some(admin), form).send().await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let start = body.find("href=\"/pass/").expect("the link is shown") + 6;
         let end = start + body[start..].find('"').unwrap();
@@ -403,7 +382,7 @@ mod http_tests {
     }
 
     async fn whoami(t: &T, cookie: Option<&str>) -> String {
-        send(t, get_req("/whoami", cookie)).await.2
+        t.get("/whoami", cookie).send().await.body
     }
 
     #[tokio::test]
@@ -415,42 +394,44 @@ mod http_tests {
         assert_eq!(pass.label, "Sam");
         assert_eq!(pass.expires - pass.created, 14 * 86_400);
 
-        let (status, h, _) = send(&t, get_req(&link, None)).await;
+        let r = t.get(&link, None).send().await;
+        let status = r.status;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(
-            h[header::LOCATION],
+            r.headers[header::LOCATION],
             "/",
             "the secret leaves the address bar"
         );
-        assert_eq!(h[header::CACHE_CONTROL], "no-store");
-        assert_eq!(h[header::REFERRER_POLICY], "no-referrer");
-        let set = set_cookie(&h, GUEST_COOKIE).expect("a guest cookie");
+        assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(r.headers[header::REFERRER_POLICY], "no-referrer");
+        let set = r.set_cookie(GUEST_COOKIE).expect("a guest cookie");
         assert!(set.contains("HttpOnly"), "{set}");
         assert!(set.contains("SameSite=Lax"), "{set}");
         assert!(set.contains("Path=/"), "{set}");
         assert!(set.contains(&format!("Max-Age={}", 14 * 86_400)), "{set}");
-        let guest = pair(&set);
+        let guest = r.cookie(GUEST_COOKIE).unwrap();
         assert_eq!(whoami(&t, Some(&guest)).await, format!("guest {}", pass.id));
 
         // Revoking ends it at once, and the stale cookie is cleared.
-        let (status, _, _) = send(
-            &t,
-            post_req(
+        let Resp { status, .. } = t
+            .post(
                 &format!("/admin/passes/{}/revoke", pass.id),
                 Some(&admin),
                 "",
-            ),
-        )
-        .await;
+            )
+            .send()
+            .await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        let (_, h, body) = send(&t, get_req("/whoami", Some(&guest))).await;
+        let r = t.get("/whoami", Some(&guest)).send().await;
+        let body = &r.body;
         assert_eq!(body, "stranger");
-        let cleared = set_cookie(&h, GUEST_COOKIE).expect("the cookie is removed");
+        let cleared = r.set_cookie(GUEST_COOKIE).expect("the cookie is removed");
         assert!(cleared.contains("Max-Age=0"), "{cleared}");
         // And the link no longer works.
-        let (status, h, _) = send(&t, get_req(&link, None)).await;
+        let r = t.get(&link, None).send().await;
+        let status = r.status;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(set_cookie(&h, GUEST_COOKIE).is_none());
+        assert!(r.set_cookie(GUEST_COOKIE).is_none());
     }
 
     #[tokio::test]
@@ -458,14 +439,14 @@ mod http_tests {
         let t = setup();
         let admin = admin_cookie(&t).await;
         let link = make_pass(&t, &admin, "label=&amount=2&unit=hours").await;
-        let (_, h, _) = send(&t, get_req(&link, None)).await;
-        let guest = pair(&set_cookie(&h, GUEST_COOKIE).unwrap());
-        *t.t.lock().unwrap() += std::time::Duration::from_secs(7199);
+        let r = t.get(&link, None).send().await;
+        let guest = r.cookie(GUEST_COOKIE).unwrap();
+        t.t.advance(std::time::Duration::from_secs(7199));
         assert!(whoami(&t, Some(&guest)).await.starts_with("guest "));
-        *t.t.lock().unwrap() += std::time::Duration::from_secs(1);
+        t.t.advance(std::time::Duration::from_secs(1));
         assert_eq!(whoami(&t, Some(&guest)).await, "stranger");
         assert_eq!(
-            send(&t, get_req(&link, None)).await.0,
+            t.get(&link, None).send().await.status,
             StatusCode::NOT_FOUND
         );
     }
@@ -483,15 +464,14 @@ mod http_tests {
         };
         assert_eq!(life("long"), 90 * 86_400);
         assert_eq!(life("short"), 3600);
-        let (status, _, body) = send(
-            &t,
-            post_req(
+        let Resp { status, body, .. } = t
+            .post(
                 "/admin/passes",
                 Some(&admin),
                 "label=x&amount=1.5&unit=days",
-            ),
-        )
-        .await;
+            )
+            .send()
+            .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.contains("whole number"), "{body}");
     }
@@ -501,8 +481,8 @@ mod http_tests {
         let t = setup();
         let admin = admin_cookie(&t).await;
         let link = make_pass(&t, &admin, "label=a&amount=1&unit=days").await;
-        let (_, h, _) = send(&t, get_req(&link, None)).await;
-        let guest = pair(&set_cookie(&h, GUEST_COOKIE).unwrap());
+        let r = t.get(&link, None).send().await;
+        let guest = r.cookie(GUEST_COOKIE).unwrap();
         let (id, secret) = guest
             .strip_prefix(&format!("{GUEST_COOKIE}="))
             .unwrap()
@@ -519,9 +499,10 @@ mod http_tests {
         }
         // A wrong secret in the link sets nothing.
         let wrong = format!("/pass/{id}/{}", "A".repeat(43));
-        let (status, h, _) = send(&t, get_req(&wrong, None)).await;
+        let r = t.get(&wrong, None).send().await;
+        let status = r.status;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(set_cookie(&h, GUEST_COOKIE).is_none());
+        assert!(r.set_cookie(GUEST_COOKIE).is_none());
     }
 
     #[tokio::test]
@@ -530,11 +511,12 @@ mod http_tests {
         let admin = admin_cookie(&t).await;
         let link = make_pass(&t, &admin, "label=a&amount=1&unit=days").await;
         // Opening a pass while logged in changes nothing.
-        let (status, h, _) = send(&t, get_req(&link, Some(&admin))).await;
+        let r = t.get(&link, Some(&admin)).send().await;
+        let status = r.status;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        assert!(set_cookie(&h, GUEST_COOKIE).is_none());
-        let (_, h, _) = send(&t, get_req(&link, None)).await;
-        let guest = pair(&set_cookie(&h, GUEST_COOKIE).unwrap());
+        assert!(r.set_cookie(GUEST_COOKIE).is_none());
+        let r = t.get(&link, None).send().await;
+        let guest = r.cookie(GUEST_COOKIE).unwrap();
         let both = format!("{admin}; {guest}");
         assert_eq!(whoami(&t, Some(&both)).await, "user admin=true");
     }
@@ -544,32 +526,31 @@ mod http_tests {
         let t = setup();
         let admin = admin_cookie(&t).await;
         let link = make_pass(&t, &admin, "label=a&amount=1&unit=days").await;
-        let (_, h, _) = send(&t, get_req(&link, None)).await;
-        let guest = pair(&set_cookie(&h, GUEST_COOKIE).unwrap());
+        let r = t.get(&link, None).send().await;
+        let guest = r.cookie(GUEST_COOKIE).unwrap();
         let id = t.auth.passes().live()[0].id.clone();
         for who in [None, Some(guest.as_str())] {
             assert_eq!(
-                send(&t, get_req("/admin/passes", who)).await.0,
+                t.get("/admin/passes", who).send().await.status,
                 StatusCode::NOT_FOUND
             );
             assert_eq!(
-                send(
-                    &t,
-                    post_req("/admin/passes", who, "label=x&amount=1&unit=days")
-                )
-                .await
-                .0,
-                StatusCode::NOT_FOUND
-            );
-            assert_eq!(
-                send(&t, post_req(&format!("/admin/passes/{id}/revoke"), who, ""))
+                t.post("/admin/passes", who, "label=x&amount=1&unit=days")
+                    .send()
                     .await
-                    .0,
+                    .status,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                t.post(&format!("/admin/passes/{id}/revoke"), who, "")
+                    .send()
+                    .await
+                    .status,
                 StatusCode::NOT_FOUND
             );
         }
         assert_eq!(t.auth.passes().live().len(), 1, "nothing changed");
-        let (status, _, body) = send(&t, get_req("/admin/passes", Some(&admin))).await;
+        let Resp { status, body, .. } = t.get("/admin/passes", Some(&admin)).send().await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Revoke"), "{body}");
         assert!(!body.contains("/pass/"), "the secret is never shown again");
@@ -579,22 +560,27 @@ mod http_tests {
     async fn pass_forms_from_another_site_are_refused() {
         let t = setup();
         let admin = admin_cookie(&t).await;
-        let mut req = post_req("/admin/passes", Some(&admin), "label=x&amount=1&unit=days");
-        req.headers_mut()
-            .insert(header::ORIGIN, "https://evil.example".parse().unwrap());
-        assert_eq!(send(&t, req).await.0, StatusCode::FORBIDDEN);
+        let r = t
+            .post("/admin/passes", Some(&admin), "label=x&amount=1&unit=days")
+            .header(header::ORIGIN, "https://evil.example")
+            .send()
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
         assert!(t.auth.passes().live().is_empty());
         make_pass(&t, &admin, "label=a&amount=1&unit=days").await;
         let id = t.auth.passes().live()[0].id.clone();
-        let mut req = post_req(&format!("/admin/passes/{id}/revoke"), Some(&admin), "");
-        req.headers_mut()
-            .insert("sec-fetch-site", "cross-site".parse().unwrap());
-        assert_eq!(send(&t, req).await.0, StatusCode::FORBIDDEN);
+        let r = t
+            .post(&format!("/admin/passes/{id}/revoke"), Some(&admin), "")
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
         assert_eq!(t.auth.passes().live().len(), 1);
         assert_eq!(
-            send(&t, post_req("/admin/passes/nope/revoke", Some(&admin), ""))
+            t.post("/admin/passes/nope/revoke", Some(&admin), "")
+                .send()
                 .await
-                .0,
+                .status,
             StatusCode::NOT_FOUND
         );
     }

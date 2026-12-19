@@ -25,11 +25,12 @@ pub mod source;
 #[cfg(test)]
 mod tests;
 
+use parking_lot::{Mutex, RwLock};
 use std::{
     collections::HashMap,
     fmt,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::SystemTime,
@@ -41,6 +42,7 @@ use crate::{
     library::Library,
     search::live::{follow_feed, updates},
     sections::section_of,
+    settings::{BadSetting, Vars},
 };
 
 pub use blend::Weights;
@@ -56,8 +58,7 @@ pub const MORE_LIKE_THIS: usize = 24;
 /// Cached answers kept before the cache starts over.
 const CACHE_CAP: usize = 4096;
 
-/// The recommender's settings, from environment variables. A value that is
-/// set but can't be read stops startup with an error naming the variable.
+/// The recommender's settings, read through [`crate::settings`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Config {
     /// `REC_FAMILY_WEIGHTS`: metadata, visual, audio.
@@ -73,54 +74,15 @@ pub struct Config {
     pub debug: bool,
 }
 
-/// A recommender setting that is set but unusable.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BadSetting {
-    pub var: &'static str,
-    pub why: String,
-}
-
-impl fmt::Display for BadSetting {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.var, self.why)
-    }
-}
-
-impl std::error::Error for BadSetting {}
-
 impl Config {
-    pub fn from_env() -> Result<Config, BadSetting> {
-        Config::from_vars(|var| std::env::var(var).ok())
-    }
-
-    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Config, BadSetting> {
-        let mut c = Config::default();
-        if let Some(v) = get("REC_FAMILY_WEIGHTS") {
-            c.families = Weights::parse(&v).map_err(|why| BadSetting {
-                var: "REC_FAMILY_WEIGHTS",
-                why,
-            })?;
-        }
-        if let Some(v) = get("REC_FIELD_WEIGHTS") {
-            c.fields = FieldWeights::parse(&v).map_err(|why| BadSetting {
-                var: "REC_FIELD_WEIGHTS",
-                why,
-            })?;
-        }
-        c.tuning = Tuning::from_vars(&get)?;
-        if let Some(v) = get("REC_DEBUG") {
-            c.debug = match v.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => true,
-                "0" | "false" | "no" | "off" | "" => false,
-                _ => {
-                    return Err(BadSetting {
-                        var: "REC_DEBUG",
-                        why: format!("{v:?} is not on or off"),
-                    });
-                }
-            };
-        }
-        Ok(c)
+    pub fn from_vars(vars: &Vars<'_>) -> Result<Config, BadSetting> {
+        let d = Config::default();
+        Ok(Config {
+            families: vars.get("REC_FAMILY_WEIGHTS", d.families, Weights::parse)?,
+            fields: vars.get("REC_FIELD_WEIGHTS", d.fields, FieldWeights::parse)?,
+            tuning: Tuning::from_vars(vars)?,
+            debug: vars.switch("REC_DEBUG", d.debug)?,
+        })
     }
 }
 
@@ -228,7 +190,7 @@ impl Recommender {
         }
         let started = std::time::Instant::now();
         let changed = updates.len();
-        let mut corpus = self.corpus.write().unwrap_or_else(|e| e.into_inner());
+        let mut corpus = self.corpus.write();
         corpus.apply(updates);
         let files = corpus.vectors.len();
         drop(corpus);
@@ -280,13 +242,13 @@ impl Recommender {
     /// section). Empty for a file the recommender doesn't know yet.
     pub fn more_like_this(&self, rel: &str, visible: Option<&[String]>) -> Arc<[Arc<str>]> {
         let versions = self.versions();
-        let corpus = self.corpus.read().unwrap_or_else(|e| e.into_inner());
+        let corpus = self.corpus.read();
         let Some(file) = corpus.id_of(rel) else {
             return Arc::from([]);
         };
         let key: CacheKey = (file, visible.map(<[String]>::to_vec));
         {
-            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = self.cache.lock();
             if cache.versions != Some(versions) {
                 cache.versions = Some(versions);
                 cache.answers.clear();
@@ -314,7 +276,7 @@ impl Recommender {
             .filter_map(|(id, _)| corpus.rel(id).cloned())
             .collect();
         drop(corpus);
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.cache.lock();
         if cache.versions == Some(versions) {
             if cache.answers.len() >= CACHE_CAP {
                 cache.answers.clear();
@@ -347,7 +309,7 @@ impl Recommender {
             visible.map(<[String]>::to_vec),
         );
         {
-            let lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+            let lists = self.lists.lock();
             if let Some(l) = lists.get(&key) {
                 let fresh = now
                     .duration_since(l.built)
@@ -360,7 +322,7 @@ impl Recommender {
         let allow = |r: &str| {
             visible.is_none_or(|v| section_of(r).is_some_and(|s| v.iter().any(|x| x == s)))
         };
-        let corpus = self.corpus.read().unwrap_or_else(|e| e.into_inner());
+        let corpus = self.corpus.read();
         let signatures = self.signatures.snapshot(kind);
         let inputs = foryou::Inputs {
             corpus: &corpus,
@@ -387,7 +349,7 @@ impl Recommender {
             newest,
             files,
         });
-        let mut lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lists = self.lists.lock();
         if lists.len() >= CACHE_CAP {
             lists.clear();
         }
@@ -411,7 +373,7 @@ impl Recommender {
     /// Why each of `picks` (More like this for `rel`) is there, by path;
     /// paths with no family in common with `rel` are left out.
     pub fn explain_like(&self, rel: &str, picks: &[Arc<str>]) -> Reasons {
-        let corpus = self.corpus.read().unwrap_or_else(|e| e.into_inner());
+        let corpus = self.corpus.read();
         let Some(file) = corpus.id_of(rel) else {
             return Reasons::new();
         };
@@ -444,7 +406,7 @@ impl Recommender {
         files: &[Arc<str>],
         now: SystemTime,
     ) -> Reasons {
-        let corpus = self.corpus.read().unwrap_or_else(|e| e.into_inner());
+        let corpus = self.corpus.read();
         let signatures = self.signatures.snapshot(kind);
         let inputs = foryou::Inputs {
             corpus: &corpus,

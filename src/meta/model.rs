@@ -439,12 +439,8 @@ pub struct Stamp {
 impl Stamp {
     pub fn of(meta: &std::fs::Metadata) -> Option<Stamp> {
         let mtime = meta.modified().ok()?;
-        let ns = match mtime.duration_since(std::time::UNIX_EPOCH) {
-            Ok(d) => i64::try_from(d.as_nanos()).ok()?,
-            Err(e) => -i64::try_from(e.duration().as_nanos()).ok()?,
-        };
         Some(Stamp {
-            mtime_ns: ns,
+            mtime_ns: crate::clock::unix_ns(mtime),
             size: meta.len(),
         })
     }

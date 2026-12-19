@@ -1,10 +1,10 @@
-//! The limits' settings, all from environment variables. A value that is
-//! set but can't be read stops startup with an error naming the variable:
-//! a typo in a limit should never quietly fall back to something else.
+//! The limits' settings, read through [`crate::settings`]: a value that is
+//! set but can't be read stops startup with an error naming the variable.
 
-use std::{fmt, time::Duration};
+use std::time::Duration;
 
 use super::client::Cidr;
+use crate::settings::{BadSetting, Vars};
 
 /// Whether local, unforwarded requests are limited (`RATE_LIMIT_LOCAL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,94 +60,33 @@ impl Default for Config {
     }
 }
 
-/// A setting that couldn't be read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BadSetting {
-    pub var: &'static str,
-    pub value: String,
-    pub why: String,
-}
-
-impl fmt::Display for BadSetting {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}={:?}: {}", self.var, self.value, self.why)
-    }
-}
-
-impl std::error::Error for BadSetting {}
-
 impl Config {
-    pub fn from_env() -> Result<Config, BadSetting> {
-        Config::from_vars(|var| std::env::var(var).ok())
-    }
-
-    /// Reads every setting through `var`; unset (or empty) means the default.
-    pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Config, BadSetting> {
+    /// Reads every setting; unset (or blank) means the default.
+    pub fn from_vars(vars: &Vars<'_>) -> Result<Config, BadSetting> {
         let d = Config::default();
-        let read = |name: &'static str| var(name).filter(|v| !v.trim().is_empty());
-        fn setting<T>(
-            name: &'static str,
-            value: Option<String>,
-            default: T,
-            parse: impl Fn(&str) -> Result<T, String>,
-        ) -> Result<T, BadSetting> {
-            match value {
-                None => Ok(default),
-                Some(v) => parse(v.trim()).map_err(|why| BadSetting {
-                    var: name,
-                    value: v,
-                    why,
-                }),
-            }
-        }
         Ok(Config {
-            trusted_proxies: setting(
-                "TRUSTED_PROXIES",
-                read("TRUSTED_PROXIES"),
-                d.trusted_proxies,
-                parse_cidrs,
-            )?,
-            local: setting(
-                "RATE_LIMIT_LOCAL",
-                read("RATE_LIMIT_LOCAL"),
-                d.local,
-                |v| match v.to_ascii_lowercase().as_str() {
+            trusted_proxies: vars.get("TRUSTED_PROXIES", d.trusted_proxies, parse_cidrs)?,
+            local: vars.get("RATE_LIMIT_LOCAL", d.local, |v| {
+                match v.to_ascii_lowercase().as_str() {
                     "exempt" => Ok(LocalMode::Exempt),
                     "limit" => Ok(LocalMode::Limit),
                     _ => Err("expected `exempt` or `limit`".into()),
-                },
-            )?,
-            guest_rps: setting("GUEST_RPS", read("GUEST_RPS"), d.guest_rps, positive)?,
-            guest_burst: setting("GUEST_BURST", read("GUEST_BURST"), d.guest_burst, count)?,
-            global_rps: setting("GLOBAL_RPS", read("GLOBAL_RPS"), d.global_rps, positive)?,
-            global_burst: setting("GLOBAL_BURST", read("GLOBAL_BURST"), d.global_burst, count)?,
-            stream_factor: setting(
-                "GUEST_STREAM_FACTOR",
-                read("GUEST_STREAM_FACTOR"),
-                d.stream_factor,
-                positive,
-            )?,
-            stream_burst: setting(
-                "GUEST_STREAM_BURST",
-                read("GUEST_STREAM_BURST"),
-                d.stream_burst,
-                parse_duration,
-            )?,
-            fallback_rate: setting(
-                "GUEST_FALLBACK_RATE",
-                read("GUEST_FALLBACK_RATE"),
-                d.fallback_rate,
-                parse_rate,
-            )?,
-            streams: setting("GUEST_STREAMS", read("GUEST_STREAMS"), d.streams, |v| {
-                count(v).map(|n| n as usize)
+                }
             })?,
-            ceiling: setting(
-                "GUEST_BANDWIDTH_CEILING",
-                read("GUEST_BANDWIDTH_CEILING"),
-                d.ceiling,
-                parse_rate,
+            guest_rps: vars.get("GUEST_RPS", d.guest_rps, positive)?,
+            guest_burst: vars.count("GUEST_BURST", d.guest_burst)?,
+            global_rps: vars.get("GLOBAL_RPS", d.global_rps, positive)?,
+            global_burst: vars.count("GLOBAL_BURST", d.global_burst)?,
+            stream_factor: vars.get("GUEST_STREAM_FACTOR", d.stream_factor, positive)?,
+            stream_burst: vars.duration(
+                "GUEST_STREAM_BURST",
+                d.stream_burst,
+                Duration::from_millis(1),
+                Duration::MAX,
             )?,
+            fallback_rate: vars.get("GUEST_FALLBACK_RATE", d.fallback_rate, parse_rate)?,
+            streams: vars.count("GUEST_STREAMS", d.streams)?,
+            ceiling: vars.get("GUEST_BANDWIDTH_CEILING", d.ceiling, parse_rate)?,
         })
     }
 }
@@ -168,14 +107,6 @@ fn positive(v: &str) -> Result<f64, String> {
     }
 }
 
-/// A whole number above zero that fits a `u32`.
-fn count(v: &str) -> Result<u32, String> {
-    match v.parse::<u32>() {
-        Ok(n) if n > 0 => Ok(n),
-        _ => Err("expected a whole number above zero".into()),
-    }
-}
-
 /// Splits `20Mbit` into `(20.0, "Mbit")`.
 fn number_and_unit(v: &str) -> Result<(f64, &str), String> {
     let end = v
@@ -189,22 +120,6 @@ fn number_and_unit(v: &str) -> Result<(f64, &str), String> {
         return Err("expected a number above zero".into());
     }
     Ok((number, unit.trim()))
-}
-
-/// `500ms`, `20s`, `5m`, `2h`, `1d`. A bare number is refused: seconds or
-/// minutes is too easy to get wrong.
-pub fn parse_duration(v: &str) -> Result<Duration, String> {
-    let (n, unit) = number_and_unit(v)?;
-    let secs = match unit {
-        "ms" => n / 1000.0,
-        "s" => n,
-        "m" => n * 60.0,
-        "h" => n * 3600.0,
-        "d" => n * 86400.0,
-        "" => return Err("missing unit: use ms, s, m, h or d".into()),
-        _ => return Err(format!("unknown unit {unit:?}: use ms, s, m, h or d")),
-    };
-    Duration::try_from_secs_f64(secs).map_err(|e| e.to_string())
 }
 
 /// A rate, in bytes a second. Bits: `bit`, `kbit`, `Mbit`, `Gbit` (powers of
@@ -241,16 +156,10 @@ pub fn parse_rate(v: &str) -> Result<f64, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
 
     fn with(pairs: &[(&str, &str)]) -> Result<Config, BadSetting> {
-        let vars: HashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        Config::from_vars(|k| vars.get(k).cloned())
+        Config::from_vars(&Vars::from_pairs(pairs))
     }
 
     #[test]
@@ -316,6 +225,7 @@ mod tests {
             ("GUEST_STREAMS", "lots"),
             ("GUEST_STREAM_BURST", "20"),
             ("GUEST_STREAM_BURST", "20 fortnights"),
+            ("GUEST_STREAM_BURST", "0s"),
             ("GUEST_FALLBACK_RATE", "20"),
             ("GUEST_BANDWIDTH_CEILING", "fast"),
             ("RATE_LIMIT_LOCAL", "maybe"),
@@ -327,19 +237,6 @@ mod tests {
             assert_eq!(err.value, value);
             assert!(err.to_string().starts_with(var), "{err}");
         }
-    }
-
-    #[test]
-    fn durations_take_units() {
-        assert_eq!(parse_duration("250ms"), Ok(Duration::from_millis(250)));
-        assert_eq!(parse_duration("20s"), Ok(Duration::from_secs(20)));
-        assert_eq!(parse_duration("1.5m"), Ok(Duration::from_secs(90)));
-        assert_eq!(parse_duration("2h"), Ok(Duration::from_secs(7200)));
-        assert_eq!(parse_duration("1d"), Ok(Duration::from_secs(86400)));
-        assert_eq!(parse_duration("1 d"), Ok(Duration::from_secs(86400)));
-        assert!(parse_duration("0s").is_err());
-        assert!(parse_duration("s").is_err());
-        assert!(parse_duration("1e400s").is_err());
     }
 
     #[test]

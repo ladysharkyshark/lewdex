@@ -14,10 +14,7 @@
 //! Anything in a section someone may not see answers 404, never 403: only
 //! people with access learn that it exists.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, RwLock},
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     Extension, Form, Router,
@@ -28,7 +25,7 @@ use axum::{
 };
 use maud::{Html, html};
 use serde::{Deserialize, Serialize};
-use statedir::StateDir;
+use statedir::{JsonDoc, StateDir};
 use vaultauth::Identity;
 
 use crate::{beer, meta::auth::Principal, views};
@@ -80,8 +77,7 @@ impl Visibility {
 /// effect, and a failed write changes nothing.
 #[derive(Debug)]
 pub struct Sections {
-    map: RwLock<BTreeMap<String, Visibility>>,
-    dir: StateDir,
+    map: JsonDoc<BTreeMap<String, Visibility>>,
     default: Visibility,
 }
 
@@ -94,65 +90,31 @@ impl Sections {
         default: Visibility,
         known: &[&str],
     ) -> std::io::Result<Arc<Sections>> {
-        let map: BTreeMap<String, Visibility> = match dir.read(FILE)? {
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{}/{FILE}: {e}", dir.path().display()),
-                )
-            })?,
-            None => BTreeMap::new(),
+        let map: JsonDoc<BTreeMap<String, Visibility>> = JsonDoc::open(dir, FILE)?;
+        let added: Vec<&str> = {
+            let map = map.read();
+            known
+                .iter()
+                .copied()
+                .filter(|name| !map.contains_key(*name))
+                .collect()
         };
-        let sections = Sections {
-            map: RwLock::new(map),
-            dir,
-            default,
-        };
-        let mut added = Vec::new();
-        {
-            let map = sections.map.read().unwrap_or_else(|e| e.into_inner());
-            for name in known {
-                if !map.contains_key(*name) {
-                    added.push((*name).to_owned());
-                }
-            }
-        }
         if !added.is_empty() {
-            let mut next = sections.all().into_iter().collect::<BTreeMap<_, _>>();
-            for name in &added {
-                next.insert(name.clone(), default);
-            }
-            sections.save(next)?;
+            map.change(|m| {
+                for name in &added {
+                    m.insert((*name).to_owned(), default);
+                }
+                Ok::<_, std::io::Error>(())
+            })?;
             tracing::info!(sections = ?added, visibility = default.as_str(), "new sections, visible to");
         }
-        Ok(Arc::new(sections))
-    }
-
-    /// `NEW_SECTION_VISIBILITY` (`guests`, `users` or `admins`; default
-    /// `admins`).
-    pub fn default_from_env() -> Visibility {
-        match std::env::var("NEW_SECTION_VISIBILITY") {
-            Ok(v) => Visibility::parse(&v).unwrap_or_else(|| {
-                tracing::warn!(value = %v, "ignoring invalid NEW_SECTION_VISIBILITY (guests, users or admins); using admins");
-                Visibility::Admins
-            }),
-            Err(_) => Visibility::Admins,
-        }
-    }
-
-    fn save(&self, next: BTreeMap<String, Visibility>) -> std::io::Result<()> {
-        let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
-        let bytes = serde_json::to_vec_pretty(&next).map_err(std::io::Error::other)?;
-        self.dir.write(FILE, &bytes)?;
-        *map = next;
-        Ok(())
+        Ok(Arc::new(Sections { map, default }))
     }
 
     /// The visibility of `section`; one never seen gets the default.
     pub fn get(&self, section: &str) -> Visibility {
         self.map
             .read()
-            .unwrap_or_else(|e| e.into_inner())
             .get(section)
             .copied()
             .unwrap_or(self.default)
@@ -162,7 +124,6 @@ impl Sections {
     pub fn all(&self) -> Vec<(String, Visibility)> {
         self.map
             .read()
-            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|(k, v)| (k.clone(), *v))
             .collect()
@@ -170,13 +131,13 @@ impl Sections {
 
     /// Changes one known section. Blocking (it writes the file).
     pub fn set(&self, section: &str, visibility: Visibility) -> std::io::Result<bool> {
-        let mut next: BTreeMap<_, _> = self.all().into_iter().collect();
-        match next.get_mut(section) {
-            Some(v) => *v = visibility,
-            None => return Ok(false),
+        if !self.map.read().contains_key(section) {
+            return Ok(false);
         }
-        self.save(next)?;
-        Ok(true)
+        self.map.change(|m| {
+            m.insert(section.to_owned(), visibility);
+            Ok(true)
+        })
     }
 
     /// The sections `who` may see, or `None` for all of them (admins).
@@ -327,18 +288,11 @@ async fn change(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::member;
-
-    fn guest() -> Identity {
-        Identity::Guest {
-            pass: vaultauth::PassId::test("p"),
-        }
-    }
+    use vaultauth::fixtures::{admin, guest, user};
 
     #[test]
     fn who_sees_what() {
-        let (admin, user, guest, stranger) =
-            (member(true), member(false), guest(), Identity::Stranger);
+        let (admin, user, guest, stranger) = (admin(), user(1), guest(), Identity::Stranger);
         assert!(
             Visibility::Guests.admits(&guest)
                 && Visibility::Guests.admits(&user)
@@ -388,9 +342,9 @@ mod tests {
         assert_eq!(s.get("pro"), Visibility::Guests);
         assert_eq!(s.get("amateur"), Visibility::Admins);
         assert_eq!(s.get("new"), Visibility::Users);
-        assert_eq!(s.visible_to(&member(false)).unwrap(), vec!["new", "pro"]);
+        assert_eq!(s.visible_to(&user(1)).unwrap(), vec!["new", "pro"]);
         assert_eq!(s.visible_to(&guest()).unwrap(), vec!["pro"]);
-        assert_eq!(s.visible_to(&member(true)), None);
+        assert_eq!(s.visible_to(&admin()), None);
     }
 
     #[test]

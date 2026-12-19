@@ -23,11 +23,8 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::{
-    collections::HashSet,
-    net::IpAddr,
-    sync::{Arc, Mutex},
-};
+use parking_lot::Mutex;
+use std::{collections::HashSet, net::IpAddr, sync::Arc};
 
 /// Hostnames accepted on top of IP literals and `localhost`.
 #[derive(Clone, Debug, Default)]
@@ -45,7 +42,7 @@ const WARN_HOSTS: usize = 256;
 impl Warned {
     /// True the first time `host` is refused.
     fn first(&self, host: &str) -> bool {
-        let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = self.0.lock();
         seen.len() < WARN_HOSTS && seen.insert(host.to_owned())
     }
 }
@@ -61,12 +58,6 @@ impl AllowedHosts {
                 .collect(),
             Arc::default(),
         )
-    }
-
-    pub fn from_env() -> AllowedHosts {
-        let hosts = AllowedHosts::parse(&std::env::var("ALLOWED_HOSTS").unwrap_or_default());
-        tracing::info!(hosts = ?hosts.0, "host names allowed besides IP addresses and localhost");
-        hosts
     }
 
     /// Is a request with this `Host` header value (port included) acceptable?

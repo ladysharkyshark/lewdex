@@ -12,14 +12,19 @@
 //! the account store. Whether the user may still see the file (section
 //! visibility) is the app's to check, on every use.
 
-use std::time::{Duration, SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use statedir::StateDir;
 
-use crate::{UserId, Users, passes::unix, secret};
+use vaultclock::{Clock, unix_secs};
+
+use crate::{UserId, Users, secret};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -35,7 +40,7 @@ pub struct MediaLinks {
     key: [u8; 32],
     users: Users,
     ttl: Duration,
-    now: crate::config::Now,
+    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for MediaLinks {
@@ -64,7 +69,7 @@ impl MediaLinks {
         dir: &StateDir,
         users: Users,
         ttl: Duration,
-        now: crate::config::Now,
+        clock: Arc<dyn Clock>,
     ) -> std::io::Result<MediaLinks> {
         let key = match dir.read(KEY_FILE)? {
             Some(bytes) => <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
@@ -86,7 +91,7 @@ impl MediaLinks {
             key,
             users,
             ttl,
-            now,
+            clock,
         })
     }
 
@@ -109,15 +114,15 @@ impl MediaLinks {
     /// A link to `rel` (a library path; slashes at either end don't count)
     /// for `user`, lasting [`MediaLinks::ttl`].
     pub fn mint(&self, rel: &str, user: &UserId) -> Minted {
-        let now = (self.now)();
-        let expires = unix(now).saturating_add(self.ttl.as_secs());
+        let now = self.clock.now();
+        let expires = unix_secs(now).saturating_add(self.ttl.as_secs());
         let tag = self
             .mac(rel.trim_matches('/'), expires, user.as_str())
             .finalize()
             .into_bytes();
         Minted {
             query: format!("exp={expires}&u={user}&sig={}", URL_SAFE_NO_PAD.encode(tag)),
-            expires: SystemTime::UNIX_EPOCH + Duration::from_secs(expires),
+            expires: vaultclock::from_unix_secs(expires),
         }
     }
 
@@ -141,7 +146,7 @@ impl MediaLinks {
         let expires: u64 = exp?.parse().ok()?;
         let user: UserId = user?.parse().ok()?;
         let sig = URL_SAFE_NO_PAD.decode(sig?.as_bytes()).ok()?;
-        if unix((self.now)()) >= expires {
+        if unix_secs(self.clock.now()) >= expires {
             return None;
         }
         self.mac(rel.trim_matches('/'), expires, user.as_str())
@@ -154,8 +159,10 @@ impl MediaLinks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Role, users::tests::clock};
-    use std::sync::{Arc, Mutex};
+    use crate::{
+        Role,
+        users::tests::{ManualClock, clock},
+    };
 
     const DAY: Duration = Duration::from_secs(86_400);
 
@@ -164,7 +171,7 @@ mod tests {
         links: MediaLinks,
         users: Users,
         user: UserId,
-        t: Arc<Mutex<SystemTime>>,
+        t: Arc<ManualClock>,
     }
 
     fn fixture() -> Fixture {
@@ -184,19 +191,11 @@ mod tests {
         }
     }
 
-    fn advance(t: &Mutex<SystemTime>, by: Duration) {
-        *t.lock().unwrap() += by;
-    }
-
     #[test]
     fn a_link_works_until_it_expires() {
         let f = fixture();
         let m = f.links.mint("pro/a b.mp4", &f.user);
-        assert_eq!(
-            m.expires,
-            *f.t.lock().unwrap() + 7 * DAY,
-            "MEDIA_LINK_TTL from now"
-        );
+        assert_eq!(m.expires, f.t.now() + 7 * DAY, "MEDIA_LINK_TTL from now");
         assert_eq!(
             f.links.verify("pro/a b.mp4", &m.query),
             Some(f.user.clone())
@@ -205,9 +204,9 @@ mod tests {
             f.links.verify("/pro/a b.mp4/", &m.query),
             Some(f.user.clone())
         );
-        advance(&f.t, 7 * DAY - Duration::from_secs(1));
+        f.t.advance(7 * DAY - Duration::from_secs(1));
         assert!(f.links.verify("pro/a b.mp4", &m.query).is_some());
-        advance(&f.t, Duration::from_secs(1));
+        f.t.advance(Duration::from_secs(1));
         assert_eq!(f.links.verify("pro/a b.mp4", &m.query), None);
     }
 

@@ -1060,6 +1060,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 
 [[package]]
+name = "humantime"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1993,6 +1999,7 @@ dependencies = [
  "governor",
  "http-body",
  "http-body-util",
+ "humantime",
  "hyper-util",
  "icu_casemap",
  "icu_collator",
@@ -2010,6 +2017,7 @@ dependencies = [
  "mp4parse",
  "notify",
  "nucleo-matcher",
+ "parking_lot",
  "percent-encoding",
  "proptest",
  "reflink-copy",
@@ -2025,7 +2033,9 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vaultauth",
+ "vaultclock",
  "vaultfile",
+ "vaulttest",
  "webp",
  "xmpkit",
  "xxhash-rust",
@@ -2568,6 +2578,9 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "statedir"
 version = "0.1.0"
 dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
  "tempfile",
  "tracing",
  "vaultfile",
@@ -3122,6 +3135,7 @@ dependencies = [
  "hmac",
  "http-body-util",
  "maud",
+ "parking_lot",
  "password-auth",
  "serde",
  "serde_json",
@@ -3134,6 +3148,15 @@ dependencies = [
  "tower",
  "tower-sessions",
  "tracing",
+ "vaultclock",
+ "vaulttest",
+]
+
+[[package]]
+name = "vaultclock"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
 ]
 
 [[package]]
@@ -3146,6 +3169,16 @@ dependencies = [
  "serde",
  "tempfile",
  "xxhash-rust",
+]
+
+[[package]]
+name = "vaulttest"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde_json",
+ "tokio",
+ "tower",
 ]
 
 [[package]]

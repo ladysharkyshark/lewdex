@@ -3,10 +3,8 @@
 //! waiters only when nobody is viewing. Each queue is first come, first
 //! served.
 
-use std::{
-    collections::VecDeque,
-    sync::{Mutex, MutexGuard},
-};
+use parking_lot::{Mutex, MutexGuard};
+use std::collections::VecDeque;
 
 use tokio::sync::oneshot;
 
@@ -68,7 +66,7 @@ impl Slots {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock()
     }
 
     /// Waits for a slot. Cancel-safe: dropping the future gives up its place

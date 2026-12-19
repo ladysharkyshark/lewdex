@@ -2,14 +2,12 @@
 //! role, a password hash and a linked single sign-on subject. Nothing else
 //! about a person is kept.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, RwLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
-use statedir::StateDir;
+use statedir::{JsonDoc, StateDir};
+
+use vaultclock::{Clock, unix_secs};
 
 use crate::{UserId, secret};
 
@@ -63,7 +61,7 @@ struct SetupLink {
     expires: u64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Data {
     #[serde(default)]
     users: Vec<Account>,
@@ -86,6 +84,12 @@ pub enum Refused {
     Io(String),
 }
 
+impl From<std::io::Error> for Refused {
+    fn from(e: std::io::Error) -> Refused {
+        Refused::Io(e.to_string())
+    }
+}
+
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -105,15 +109,14 @@ impl std::fmt::Display for Refused {
 /// nothing.
 #[derive(Clone)]
 pub struct Users {
-    data: Arc<RwLock<Data>>,
-    dir: StateDir,
-    now: crate::config::Now,
+    doc: Arc<JsonDoc<Data>>,
+    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for Users {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Users")
-            .field("dir", &self.dir)
+            .field("doc", &self.doc)
             .finish_non_exhaustive()
     }
 }
@@ -128,33 +131,19 @@ pub fn valid_username(name: &str) -> Option<String> {
     ok.then_some(name)
 }
 
-fn unix(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
-}
-
 impl Users {
     /// Loads `users.json` from `dir` (none yet: no accounts). A file that
     /// can't be parsed is an error: starting with no accounts would hand
     /// the first-admin link to whoever is local.
-    pub fn open(dir: StateDir, now: crate::config::Now) -> std::io::Result<Users> {
-        let data = match dir.read(FILE)? {
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{}/{FILE}: {e}", dir.path().display()),
-                )
-            })?,
-            None => Data::default(),
-        };
+    pub fn open(dir: StateDir, clock: Arc<dyn Clock>) -> std::io::Result<Users> {
         Ok(Users {
-            data: Arc::new(RwLock::new(data)),
-            dir,
-            now,
+            doc: Arc::new(JsonDoc::open(dir, FILE)?),
+            clock,
         })
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, Data> {
-        self.data.read().unwrap_or_else(|e| e.into_inner())
+    fn read(&self) -> parking_lot::RwLockReadGuard<'_, Data> {
+        self.doc.read()
     }
 
     /// Applies `change` to a copy, writes the copy, then makes it current.
@@ -163,21 +152,11 @@ impl Users {
         &self,
         change: impl FnOnce(&mut Data) -> Result<T, Refused>,
     ) -> Result<T, Refused> {
-        let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
-        let mut next = Data {
-            users: data.users.clone(),
-            setup_links: data.setup_links.clone(),
-        };
-        let now = unix((self.now)());
-        next.setup_links.retain(|l| l.expires > now);
-        let out = change(&mut next)?;
-        let bytes = serde_json::to_vec_pretty(&next).map_err(|e| Refused::Io(e.to_string()))?;
-        self.dir.write(FILE, &bytes).map_err(|e| {
-            tracing::error!(error = %e, "cannot write the account store");
-            Refused::Io(e.to_string())
-        })?;
-        *data = next;
-        Ok(out)
+        let now = unix_secs(self.clock.now());
+        self.doc.change(|data| {
+            data.setup_links.retain(|l| l.expires > now);
+            change(data)
+        })
     }
 
     /// No accounts at all: the first admin still has to be made.
@@ -219,7 +198,7 @@ impl Users {
         ttl: Duration,
     ) -> Result<(UserId, String), Refused> {
         let name = valid_username(username).ok_or(Refused::BadName)?;
-        let expires = unix((self.now)()) + ttl.as_secs();
+        let expires = unix_secs(self.clock.now()) + ttl.as_secs();
         self.change(|d| {
             if d.users.iter().any(|a| a.username == name) {
                 return Err(Refused::Taken);
@@ -272,7 +251,7 @@ impl Users {
     /// stay as they are until the link is used; older links for it stop
     /// working.
     pub fn reset(&self, id: &UserId, ttl: Duration) -> Result<String, Refused> {
-        let expires = unix((self.now)()) + ttl.as_secs();
+        let expires = unix_secs(self.clock.now()) + ttl.as_secs();
         self.change(|d| {
             if !d.users.iter().any(|a| a.id == *id) {
                 return Err(Refused::NoSuchUser);
@@ -291,7 +270,7 @@ impl Users {
     /// The account a live setup link is for, without using it up.
     pub fn setup_link(&self, token: &str) -> Option<Account> {
         let digest = secret::digest(token);
-        let now = unix((self.now)());
+        let now = unix_secs(self.clock.now());
         let d = self.read();
         let link = d
             .setup_links
@@ -304,7 +283,7 @@ impl Users {
     /// the account.
     pub fn redeem(&self, token: &str, password_hash: String) -> Result<Account, Refused> {
         let digest = secret::digest(token);
-        let now = unix((self.now)());
+        let now = unix_secs(self.clock.now());
         self.change(|d| {
             let i = d
                 .setup_links
@@ -386,7 +365,7 @@ impl Users {
 
     /// Accounts with an unused, unexpired setup link.
     pub fn pending_setup(&self) -> Vec<UserId> {
-        let now = unix((self.now)());
+        let now = unix_secs(self.clock.now());
         self.read()
             .setup_links
             .iter()
@@ -410,16 +389,15 @@ impl Users {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::Mutex;
+    pub(crate) use vaultclock::ManualClock;
 
     /// A clock tests can move.
-    pub(crate) fn clock() -> (crate::config::Now, Arc<Mutex<SystemTime>>) {
-        let t = Arc::new(Mutex::new(UNIX_EPOCH + Duration::from_secs(1_800_000_000)));
-        let read = Arc::clone(&t);
-        (Arc::new(move || *read.lock().unwrap()), t)
+    pub(crate) fn clock() -> (Arc<dyn Clock>, Arc<ManualClock>) {
+        let t = Arc::new(ManualClock::at_secs(1_800_000_000));
+        (Arc::<ManualClock>::clone(&t), t)
     }
 
-    fn users() -> (tempfile::TempDir, Users, Arc<Mutex<SystemTime>>) {
+    fn users() -> (tempfile::TempDir, Users, Arc<ManualClock>) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = StateDir::open(tmp.path()).unwrap();
         let (now, t) = clock();
@@ -472,7 +450,7 @@ pub(crate) mod tests {
         assert!(u.redeem(&token, "again".into()).is_err());
 
         let late = u.reset(&id, HOUR).unwrap();
-        *t.lock().unwrap() += HOUR * 2;
+        t.advance(HOUR * 2);
         assert!(u.setup_link(&late).is_none());
         assert!(u.redeem(&late, "x".into()).is_err());
         assert_eq!(u.get(&id).unwrap().password_hash.as_deref(), Some("hash"));

@@ -132,11 +132,12 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use axum::{
-        body::{Body, to_bytes},
+        body::Body,
         http::{Method, Request},
     };
     use futures_util::StreamExt;
     use tower::ServiceExt;
+    use vaulttest::{Req, Resp};
 
     use super::*;
     use crate::{
@@ -151,23 +152,25 @@ mod tests {
         let router = super::router(TasksState {
             registry: Arc::clone(&reg),
         });
-        let (router, dir) = crate::testutil::guarded(router, crate::testutil::member(admin));
+        let (router, dir) = crate::testutil::guarded(
+            router,
+            if admin {
+                vaultauth::fixtures::admin()
+            } else {
+                vaultauth::fixtures::user(1)
+            },
+        );
         (router, reg, dir)
     }
 
-    fn request(method: Method, uri: &str, csrf: bool) -> Request<Body> {
-        let mut b = Request::builder().method(method).uri(uri);
+    /// A request to `app`, with the CSRF header if `csrf`.
+    fn req(app: &Router, method: Method, uri: &str, csrf: bool) -> Req {
+        let req = Req::new(app.clone(), method, uri);
         if csrf {
-            b = b.header(CSRF_HEADER, "1");
+            req.header(CSRF_HEADER, "1")
+        } else {
+            req
         }
-        b.body(Body::empty()).unwrap()
-    }
-
-    async fn send(app: &Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
-        let resp = app.clone().oneshot(req).await.unwrap();
-        let status = resp.status();
-        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-        (status, serde_json::from_slice(&body).unwrap_or_default())
     }
 
     #[tokio::test]
@@ -178,12 +181,14 @@ mod tests {
             (Method::GET, "/api/status/events", false),
             (Method::POST, "/api/tasks/trig/run", true),
         ] {
-            let (status, _) = send(&app, request(method.clone(), uri, csrf)).await;
+            let Resp { status, .. } = req(&app, method.clone(), uri, csrf).send().await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri} csrf={csrf}");
         }
         // The guard refuses a write without the header before any route is
         // looked at, for every path alike, so that says nothing either.
-        let (status, _) = send(&app, request(Method::POST, "/api/tasks/trig/run", false)).await;
+        let Resp { status, .. } = req(&app, Method::POST, "/api/tasks/trig/run", false)
+            .send()
+            .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(!reg.snapshot().busy, "nothing was triggered");
     }
@@ -191,14 +196,14 @@ mod tests {
     #[tokio::test]
     async fn status_returns_the_snapshot() {
         let (app, _, _dir) = app(true);
-        let resp = app
-            .clone()
-            .oneshot(request(Method::GET, "/api/status", false))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
-        let (_, body) = send(&app, request(Method::GET, "/api/status", false)).await;
+        let Resp {
+            status,
+            headers,
+            json: body,
+            ..
+        } = req(&app, Method::GET, "/api/status", false).send().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(body["busy"], false);
         assert_eq!(body["tasks"][1]["id"], "trig");
         assert_eq!(body["tasks"][1]["triggerable"], true);
@@ -207,7 +212,9 @@ mod tests {
     #[tokio::test]
     async fn run_needs_the_csrf_header() {
         let (app, reg, _dir) = app(true);
-        let (status, _) = send(&app, request(Method::POST, "/api/tasks/trig/run", false)).await;
+        let Resp { status, .. } = req(&app, Method::POST, "/api/tasks/trig/run", false)
+            .send()
+            .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(!reg.snapshot().busy);
     }
@@ -215,21 +222,31 @@ mod tests {
     #[tokio::test]
     async fn run_starts_once_and_rejects_the_rest() {
         let (app, _, _dir) = app(true);
-        let (status, body) = send(&app, request(Method::POST, "/api/tasks/trig/run", true)).await;
+        let Resp {
+            status, json: body, ..
+        } = req(&app, Method::POST, "/api/tasks/trig/run", true)
+            .send()
+            .await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(body["busy"], true);
         assert_eq!(body["tasks"][1]["state"], "running");
 
-        let (status, body) = send(&app, request(Method::POST, "/api/tasks/trig/run", true)).await;
+        let Resp {
+            status, json: body, ..
+        } = req(&app, Method::POST, "/api/tasks/trig/run", true)
+            .send()
+            .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"], "already running");
 
         for id in ["plain", "missing"] {
             let uri = format!("/api/tasks/{id}/run");
-            let (status, _) = send(&app, request(Method::POST, &uri, true)).await;
+            let Resp { status, .. } = req(&app, Method::POST, &uri, true).send().await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
         }
-        let (status, _) = send(&app, request(Method::GET, "/api/tasks/trig/run", true)).await;
+        let Resp { status, .. } = req(&app, Method::GET, "/api/tasks/trig/run", true)
+            .send()
+            .await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     }
 
@@ -256,7 +273,11 @@ mod tests {
     async fn events_stream_the_current_state_then_changes() {
         let (app, reg, _dir) = app(true);
         let resp = app
-            .oneshot(request(Method::GET, "/api/status/events", false))
+            .oneshot(
+                Request::get("/api/status/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);

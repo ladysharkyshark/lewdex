@@ -425,11 +425,7 @@ async fn setup(
         Err(e) => return again(&e.to_string()),
     };
     if matches!(kind, Setup::FirstAdmin) {
-        *auth
-            .inner
-            .bootstrap
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *auth.inner.bootstrap.lock() = None;
         tracing::info!(user = %account.id, "first admin created");
     }
     auth.inner.logins.end_all(&account.id);

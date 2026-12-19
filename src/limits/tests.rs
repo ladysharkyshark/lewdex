@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use axum::{Router, body::Body, http::Request as HttpRequest, middleware, routing::get};
-use tower::ServiceExt;
+use vaulttest::Req;
 
 use super::*;
 use crate::clock::ManualTicker;
@@ -57,23 +57,14 @@ impl Harness {
         peer: &str,
         headers: &[(&str, &str)],
     ) -> (StatusCode, Option<u64>, String) {
-        let mut req = HttpRequest::get("/");
+        let addr: SocketAddr = peer.parse().unwrap();
+        let mut req = Req::get(self.app(), "/").extension(ConnectInfo(addr));
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
-        let mut req = req.body(Body::empty()).unwrap();
-        let addr: SocketAddr = peer.parse().unwrap();
-        req.extensions_mut().insert(ConnectInfo(addr));
-        let resp = self.app().oneshot(req).await.unwrap();
-        let status = resp.status();
-        let retry = resp
-            .headers()
-            .get(header::RETRY_AFTER)
-            .map(|v| v.to_str().unwrap().parse().unwrap());
-        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
-            .await
-            .unwrap();
-        (status, retry, String::from_utf8(body.to_vec()).unwrap())
+        let r = req.send().await;
+        let retry = r.header(header::RETRY_AFTER).map(|v| v.parse().unwrap());
+        (r.status, retry, r.body)
     }
 
     async fn status(&self, peer: &str) -> StatusCode {
@@ -194,22 +185,16 @@ async fn identify_hands_vaultauth_the_real_client() {
             Arc::clone(&h.limiter),
             identify,
         ));
-    let ask = |peer: &str, xff: Option<&str>| {
-        let mut req = HttpRequest::get("/");
-        if let Some(v) = xff {
-            req = req.header("x-forwarded-for", v);
+    let ask = async |peer: &str, xff: Option<&str>| {
+        let req =
+            Req::get(app.clone(), "/").extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        match xff {
+            Some(v) => req.header("x-forwarded-for", v),
+            None => req,
         }
-        let mut req = req.body(Body::empty()).unwrap();
-        req.extensions_mut()
-            .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
-        let app = app.clone();
-        async move {
-            let resp = app.oneshot(req).await.unwrap();
-            let body = axum::body::to_bytes(resp.into_body(), 1 << 10)
-                .await
-                .unwrap();
-            String::from_utf8(body.to_vec()).unwrap()
-        }
+        .send()
+        .await
+        .body
     };
     assert_eq!(ask(LOCAL, None).await, "Some(127.0.0.1) true");
     assert_eq!(
@@ -228,7 +213,11 @@ async fn identify_hands_vaultauth_the_real_client() {
 async fn signed_in_accounts_are_exempt_and_nobody_else() {
     let user = |admin| {
         let mut req = HttpRequest::get("/").body(Body::empty()).unwrap();
-        req.extensions_mut().insert(crate::testutil::member(admin));
+        req.extensions_mut().insert(if admin {
+            vaultauth::fixtures::admin()
+        } else {
+            vaultauth::fixtures::user(1)
+        });
         req
     };
     assert!(signed_in(&user(false)));
