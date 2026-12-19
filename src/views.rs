@@ -1343,6 +1343,48 @@ mod tests {
         assert!(!other.contains("autofocus"));
     }
 
+    /// #74: between the phone breakpoint and full desktop width the search
+    /// box covered the menu bar icons, because the side tracks of `.top`
+    /// could shrink to nothing while the box kept its 40rem. The sides must
+    /// keep a `max-content` minimum so only the box gives way. (Checked in
+    /// Chromium at every width from 721 to 1400 px when this was fixed; CI
+    /// has no browser, so this pins the rule itself.)
+    #[test]
+    fn menu_bar_sides_never_shrink_under_the_search_box() {
+        let css = include_str!("../static/style.css");
+        let block = css
+            .split("\n.top {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("a .top rule");
+        let value = block
+            .split("grid-template-columns:")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .expect(".top sets grid-template-columns")
+            .trim();
+        // Split into tracks on spaces outside parentheses.
+        let (mut tracks, mut depth, mut cur) = (Vec::new(), 0, String::new());
+        for c in value.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ' ' if depth == 0 => {
+                    tracks.push(std::mem::take(&mut cur));
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(c);
+        }
+        tracks.push(cur);
+        assert_eq!(tracks.len(), 3, "{value}");
+        for side in [&tracks[0], &tracks[2]] {
+            assert!(side.starts_with("minmax(max-content,"), "{value}");
+        }
+        assert!(tracks[1].starts_with("minmax(0,"), "{value}");
+    }
+
     #[test]
     fn status_panel_renders_an_icon_with_a_popover() {
         let html = status_panel().into_string();
