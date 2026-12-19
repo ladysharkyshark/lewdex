@@ -326,8 +326,8 @@ mod tests {
         let (_tmp, s) = sections(sections::Visibility::Users);
         let on = Policy { editing: true };
         let off = Policy { editing: false };
-        let admin = Principal::new(crate::testutil::member(true), Arc::clone(&s));
-        let user = Principal::new(crate::testutil::member(false), Arc::clone(&s));
+        let admin = Principal::new(vaultauth::fixtures::admin(), Arc::clone(&s));
+        let user = Principal::new(vaultauth::fixtures::user(1), Arc::clone(&s));
         let stranger = Principal::new(Identity::Stranger, s);
         assert!(admin.can_edit(&on, "pro/x.mp4") && admin.can_manage_tasks());
         assert!(!admin.can_edit(&off, "pro/x.mp4"));
@@ -339,8 +339,8 @@ mod tests {
     #[test]
     fn hidden_sections_are_hidden_from_paths_however_spelled() {
         let (_tmp, s) = sections(sections::Visibility::Admins);
-        let user = crate::testutil::member(false);
-        let admin = crate::testutil::member(true);
+        let user = vaultauth::fixtures::user(1);
+        let admin = vaultauth::fixtures::admin();
         for rel in [
             "pro/S/a.mp4",
             "pr%6f/S/a.mp4",

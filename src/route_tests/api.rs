@@ -4,27 +4,10 @@
 use image::{AnimationDecoder as _, Delay, Frame, RgbaImage, codecs::gif::GifEncoder};
 
 use super::*;
-use crate::meta::auth;
 use crate::meta::{
     cache::MetaState,
     photo::testutil::{insert_after_ihdr, plain_jpeg, plain_png, png_chunk},
 };
-
-/// Posts raw bytes to `/api/cover-stage` as the editor does.
-async fn stage(app: &TestApp, bytes: Vec<u8>) -> (StatusCode, serde_json::Value) {
-    let req = Request::post("/api/cover-stage")
-        .header(header::HOST, "localhost")
-        .header(auth::CSRF_HEADER, "1")
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .body(Body::from(bytes))
-        .unwrap();
-    let resp = call(app, req).await;
-    let status = resp.status();
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, serde_json::from_slice(&body).unwrap_or_default())
-}
 
 fn animated_gif() -> Vec<u8> {
     let mut out = Vec::new();
@@ -73,7 +56,16 @@ async fn cover_uploads_are_validated_transcoded_and_staged() {
     let mut app = app(&[]);
     app.state.policy = Policy { editing: true };
 
-    let (status, staged) = stage(&app, plain_png(40, 30)).await;
+    let Resp {
+        status,
+        json: staged,
+        ..
+    } = app
+        .api(Method::POST, "/api/cover-stage")
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(plain_png(40, 30))
+        .send()
+        .await;
     assert_eq!(status, StatusCode::OK, "{staged}");
     let token = staged["token"].as_str().unwrap();
     assert_eq!(token.len(), 32);
@@ -83,14 +75,31 @@ async fn cover_uploads_are_validated_transcoded_and_staged() {
     assert_eq!(staged["cover"]["animated"], false);
     assert_eq!(staged["preview_url"], format!("/api/cover-stage/{token}"));
 
-    let (status, headers, body) = get_bytes(&app, staged["preview_url"].as_str().unwrap()).await;
+    let Resp {
+        status,
+        headers,
+        bytes: body,
+        ..
+    } = app
+        .get(staged["preview_url"].as_str().unwrap())
+        .send()
+        .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "image/webp");
     assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
     assert!(headers.get(header::ETAG).is_none());
     assert!(body.starts_with(b"RIFF") && &body[8..12] == b"WEBP");
 
-    let (status, staged) = stage(&app, plain_jpeg(16, 16)).await;
+    let Resp {
+        status,
+        json: staged,
+        ..
+    } = app
+        .api(Method::POST, "/api/cover-stage")
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(plain_jpeg(16, 16))
+        .send()
+        .await;
     assert_eq!(status, StatusCode::OK, "{staged}");
     assert_eq!(staged["cover"]["mime"], "image/webp");
 
@@ -111,7 +120,14 @@ async fn cover_uploads_are_validated_transcoded_and_staged() {
             "cannot decode",
         ),
     ] {
-        let (status, body) = stage(&app, bytes).await;
+        let Resp {
+            status, json: body, ..
+        } = app
+            .api(Method::POST, "/api/cover-stage")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes)
+            .send()
+            .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {body}");
         let error = body["error"].as_str().unwrap();
         assert!(error.contains(message), "{what}: {error}");
@@ -123,7 +139,12 @@ async fn cover_uploads_are_validated_transcoded_and_staged() {
 async fn staged_covers_are_only_reachable_by_a_well_formed_token() {
     let mut app = app(&[]);
     app.state.policy = Policy { editing: true };
-    let (_, staged) = stage(&app, plain_png(8, 8)).await;
+    let Resp { json: staged, .. } = app
+        .api(Method::POST, "/api/cover-stage")
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(plain_png(8, 8))
+        .send()
+        .await;
     let token = staged["token"].as_str().unwrap().to_owned();
     // The file the token names exists; other spellings of a path must not reach it.
     let staged_dir = app.media.parent().unwrap().join("cache/staged");
@@ -139,7 +160,11 @@ async fn staged_covers_are_only_reachable_by_a_well_formed_token() {
         "0123456789abcdef0123456789abcdef".to_owned(),
         format!("{token}.img"),
     ] {
-        let (status, _, body) = get_bytes(&app, &format!("/api/cover-stage/{bad}")).await;
+        let Resp {
+            status,
+            bytes: body,
+            ..
+        } = app.get(&format!("/api/cover-stage/{bad}")).send().await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{bad}");
         assert_ne!(body, b"secret");
     }
@@ -164,7 +189,10 @@ async fn meta_api_errors_have_their_statuses() {
     .await;
     read_everything(&app, 3).await;
 
-    let status_of = async |uri: &str| send(&app, "GET", uri, None).await;
+    let status_of = async |uri: &str| {
+        let r = app.api(Method::GET, uri).send().await;
+        (r.status, r.json)
+    };
     let (status, body) = status_of("/api/meta/pro/S/junk.mp4").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert!(
@@ -183,14 +211,19 @@ async fn meta_api_errors_have_their_statuses() {
     assert_eq!(status, StatusCode::OK, "{current}");
     assert_eq!(current["editable"], false, "editing is off");
     // Photos have no cover.
-    let (status, _, _) = get_bytes(&app, "/cover/amateur/P/real.jpg").await;
+    let Resp { status, .. } = app.get("/cover/amateur/P/real.jpg").send().await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _, _) = get_bytes(&app, "/cover/amateur/P/later.webp").await;
+    let Resp { status, .. } = app.get("/cover/amateur/P/later.webp").send().await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
     app.state.policy = Policy { editing: true };
     let put = async |body: serde_json::Value| {
-        send(&app, "PUT", "/api/meta/amateur/P/real.jpg", Some(body)).await
+        let r = app
+            .api(Method::PUT, "/api/meta/amateur/P/real.jpg")
+            .json(&body)
+            .send()
+            .await;
+        (r.status, r.json)
     };
     let etag = current["etag"].clone();
     for (field, value, message) in [
@@ -249,22 +282,46 @@ async fn stored_covers_are_served_with_an_etag() {
     }
     let (mut app, _) = app_with_video().await;
     let cover = "/cover/pro/S/a.mkv";
-    let (status, _, _) = get_bytes(&app, cover).await;
+    let Resp { status, .. } = app.get(cover).send().await;
     assert_eq!(status, StatusCode::NOT_FOUND, "no cover yet");
 
     app.state.policy = Policy { editing: true };
-    let (_, staged) = stage(&app, plain_png(30, 20)).await;
-    let (_, _, staged_bytes) = get_bytes(&app, staged["preview_url"].as_str().unwrap()).await;
+    let Resp { json: staged, .. } = app
+        .api(Method::POST, "/api/cover-stage")
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .body(plain_png(30, 20))
+        .send()
+        .await;
+    let Resp {
+        bytes: staged_bytes,
+        ..
+    } = app
+        .get(staged["preview_url"].as_str().unwrap())
+        .send()
+        .await;
     let set = serde_json::json!({ "action": "set", "token": staged["token"] });
     save_video(&app, |_| {}, "cover", set).await;
 
-    let (status, headers, body) = get_bytes(&app, cover).await;
+    let Resp {
+        status,
+        headers,
+        bytes: body,
+        ..
+    } = app.get(cover).send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "image/webp");
     assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
     assert_eq!(body, staged_bytes);
     let etag = headers[header::ETAG].clone();
-    let (status, _, body) = get_if(&app, cover, Some(&etag)).await;
+    let Resp {
+        status,
+        bytes: body,
+        ..
+    } = app
+        .get(cover)
+        .header(header::IF_NONE_MATCH, etag.clone())
+        .send()
+        .await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert!(body.is_empty());
 
@@ -276,7 +333,11 @@ async fn stored_covers_are_served_with_an_etag() {
         serde_json::json!({ "action": "keep" }),
     )
     .await;
-    let (status, _, _) = get_if(&app, cover, Some(&etag)).await;
+    let Resp { status, .. } = app
+        .get(cover)
+        .header(header::IF_NONE_MATCH, etag.clone())
+        .send()
+        .await;
     assert_eq!(status, StatusCode::OK);
 
     save_video(
@@ -286,6 +347,6 @@ async fn stored_covers_are_served_with_an_etag() {
         serde_json::json!({ "action": "remove" }),
     )
     .await;
-    let (status, _, _) = get_bytes(&app, cover).await;
+    let Resp { status, .. } = app.get(cover).send().await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }

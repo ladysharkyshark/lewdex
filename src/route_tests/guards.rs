@@ -2,7 +2,7 @@
 //! traversal, the `Host` allowlist (DNS rebinding), the API's CSRF gate and
 //! the headers every response carries.
 
-use axum::http::{HeaderValue, Method, Uri};
+use axum::http::HeaderValue;
 
 use super::*;
 use crate::meta::auth;
@@ -30,7 +30,7 @@ const FILE_ROUTES: [&str; 5] = ["/file", "/download", "/thumb", "/preview", "/vi
 async fn paths_cannot_escape_the_library_or_reach_hidden_files() {
     let app = hostile_app();
     for route in ["/file", "/download", "/view"] {
-        let (status, _, _) = get_bytes(&app, &format!("{route}/pro/S/a.mp4")).await;
+        let Resp { status, .. } = app.get(&format!("{route}/pro/S/a.mp4")).send().await;
         assert_eq!(status, StatusCode::OK, "{route}: control");
     }
     for rel in [
@@ -60,7 +60,11 @@ async fn paths_cannot_escape_the_library_or_reach_hidden_files() {
     ] {
         for route in FILE_ROUTES {
             let uri = format!("{route}/{rel}");
-            let (status, _, body) = get_bytes(&app, &uri).await;
+            let Resp {
+                status,
+                bytes: body,
+                ..
+            } = app.get(&uri).send().await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
             assert_ne!(body, b"secret", "{uri}");
             assert_ne!(body, [0, 0, 0], "{uri} served a file");
@@ -70,16 +74,8 @@ async fn paths_cannot_escape_the_library_or_reach_hidden_files() {
 
 /// A GET for `/` with the given `Host` header.
 async fn home_for_host(app: &TestApp, host: HeaderValue) -> (StatusCode, String) {
-    let req = Request::get("/")
-        .header(header::HOST, host)
-        .body(Body::empty())
-        .unwrap();
-    let resp = call(app, req).await;
-    let status = resp.status();
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, String::from_utf8_lossy(&body).into_owned())
+    let r = app.get("/").header(header::HOST, host).send().await;
+    (r.status, r.body)
 }
 
 #[tokio::test]
@@ -120,12 +116,7 @@ async fn only_known_host_names_are_served() {
 #[tokio::test]
 async fn the_host_guard_also_reads_the_uri_authority_and_covers_the_api() {
     let app = hostile_app();
-    let send_uri = async |uri: &str| {
-        let req = Request::get(uri.parse::<Uri>().unwrap())
-            .body(Body::empty())
-            .unwrap();
-        call(&app, req).await.status()
-    };
+    let send_uri = async |uri: &str| app.get(uri).without(header::HOST).send().await.status;
     // HTTP/2 carries the host in the URI instead of a header.
     assert_eq!(send_uri("http://localhost:3000/").await, StatusCode::OK);
     assert_eq!(
@@ -136,15 +127,12 @@ async fn the_host_guard_also_reads_the_uri_authority_and_covers_the_api() {
     assert_eq!(send_uri("/").await, StatusCode::OK);
 
     // The guard runs before the API's own checks.
-    let req = Request::put("/api/meta/pro/S/a.mp4")
+    let r = app
+        .api(Method::PUT, "/api/meta/pro/S/a.mp4")
         .header(header::HOST, "evil.example")
-        .header(auth::CSRF_HEADER, "1")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        call(&app, req).await.status(),
-        StatusCode::MISDIRECTED_REQUEST
-    );
+        .send()
+        .await;
+    assert_eq!(r.status, StatusCode::MISDIRECTED_REQUEST);
 }
 
 #[tokio::test]
@@ -172,28 +160,27 @@ async fn every_response_carries_the_security_headers() {
         "/api/meta/pro/S/missing.mp4",
         "/search?q=a",
     ] {
-        let (_, headers, _) = get_bytes(&app, uri).await;
+        let Resp { headers, .. } = app.get(uri).send().await;
         check(uri, &headers);
     }
-    let req = Request::get("/")
+    let r = app
+        .get("/")
         .header(header::HOST, "evil.example")
-        .body(Body::empty())
-        .unwrap();
-    check("refused host", call(&app, req).await.headers());
+        .send()
+        .await;
+    check("refused host", &r.headers);
 }
 
 /// A mutating API request with exactly these headers (plus `Host: localhost`).
 async fn mutate(app: &TestApp, method: Method, uri: &str, headers: &[(&str, &str)]) -> StatusCode {
-    let mut req = Request::builder()
-        .method(method)
-        .uri(uri)
+    let mut req = app
+        .req(method, uri)
         .header(header::HOST, "localhost:3000")
-        .header(header::CONTENT_TYPE, "application/json");
+        .json(&serde_json::json!({ "metadata": {} }));
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
-    let body = Body::from(r#"{"metadata":{}}"#);
-    call(app, req.body(body).unwrap()).await.status()
+    req.send().await.status
 }
 
 #[tokio::test]
@@ -240,7 +227,7 @@ async fn mutating_api_requests_need_the_csrf_header_and_a_matching_origin() {
         assert_ne!(status, StatusCode::FORBIDDEN, "{headers:?}");
     }
     // Reads need neither.
-    let (status, _, _) = get_bytes(&app, meta).await;
+    let Resp { status, .. } = app.get(meta).send().await;
     assert_ne!(status, StatusCode::FORBIDDEN);
 }
 
@@ -257,7 +244,10 @@ async fn edits_are_refused_while_editing_is_off() {
         mutate(&app, Method::POST, "/api/cover-stage", &csrf).await,
         StatusCode::FORBIDDEN
     );
-    let (status, _, _) = get_bytes(&app, "/api/cover-stage/0123456789abcdef0123456789abcdef").await;
+    let Resp { status, .. } = app
+        .get("/api/cover-stage/0123456789abcdef0123456789abcdef")
+        .send()
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -277,7 +267,7 @@ async fn pages_have_nothing_inline_the_csp_would_block() {
         "/search",
         "/no/such/page",
     ] {
-        let (_, _, body) = get_bytes(&app, uri).await;
+        let Resp { bytes: body, .. } = app.get(uri).send().await;
         let html = String::from_utf8_lossy(&body).to_ascii_lowercase();
         for (at, _) in html.match_indices("<script") {
             let tag = &html[at..at + html[at..].find('>').unwrap()];
@@ -300,7 +290,12 @@ async fn pages_have_nothing_inline_the_csp_would_block() {
 #[tokio::test]
 async fn robots_txt_disallows_everything() {
     let app = hostile_app();
-    let (status, headers, body) = get_bytes(&app, "/robots.txt").await;
+    let Resp {
+        status,
+        headers,
+        bytes: body,
+        ..
+    } = app.get("/robots.txt").send().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
     assert_eq!(body, b"User-agent: *\nDisallow: /\n");

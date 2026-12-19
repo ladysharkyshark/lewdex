@@ -233,6 +233,36 @@ impl Auth {
 #[derive(Clone, Debug)]
 pub struct AssumeIdentity(pub Identity);
 
+/// Identities for tests (feature `test-support`, and this crate's own
+/// tests): the one set every test uses.
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures {
+    use crate::{Identity, PassId};
+
+    /// The admin.
+    pub fn admin() -> Identity {
+        Identity::User {
+            id: format!("{:032x}", 0xad).parse().expect("a valid user ID"),
+            admin: true,
+        }
+    }
+
+    /// User number `n`, not an admin.
+    pub fn user(n: u8) -> Identity {
+        Identity::User {
+            id: format!("{n:032x}").parse().expect("a valid user ID"),
+            admin: false,
+        }
+    }
+
+    /// A guest, on pass `p`.
+    pub fn guest() -> Identity {
+        Identity::Guest {
+            pass: PassId::new("p".to_owned()),
+        }
+    }
+}
+
 /// Fills in [`Client`] (unless an outer layer did) and [`Identity`]: a
 /// logged-in session wins, then a valid guest pass cookie. A guest cookie
 /// whose pass was revoked or has expired is cleared on the way out.

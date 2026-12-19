@@ -4,30 +4,14 @@
 use super::*;
 
 use mediasig::{Family, SIGNATURE_LEN, Signature};
-use vaultauth::{Identity, UserId};
+use vaultauth::{Identity, fixtures::user};
 
 use crate::{library::Kind, meta::model::Stamp, recommend::Config, sections::Visibility};
 
-fn user() -> Identity {
-    Identity::User {
-        id: format!("{:032x}", 7).parse::<UserId>().unwrap(),
-        admin: false,
-    }
-}
-
 async fn get_as(app: &TestApp, who: &Identity, uri: &str) -> String {
-    let mut req = Request::get(uri)
-        .header(header::HOST, "localhost")
-        .body(Body::empty())
-        .unwrap();
-    req.extensions_mut()
-        .insert(vaultauth::AssumeIdentity(who.clone()));
-    let resp = call(app, req).await;
-    assert_eq!(resp.status(), StatusCode::OK, "{uri}");
-    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    String::from_utf8(body.to_vec()).unwrap()
+    let r = app.get(uri).as_(who).send().await;
+    assert_eq!(r.status, StatusCode::OK, "{uri}");
+    r.body
 }
 
 /// A signature with only the visual family, its values following `look`.
@@ -117,7 +101,7 @@ async fn rec_debug_scores_are_for_admins_only() {
                 == 2
         })
         .await;
-        let admin = crate::testutil::member(true);
+        let admin = vaultauth::fixtures::admin();
         let html = get_as(&app, &admin, "/view/pro/S/a.mp4").await;
         assert_eq!(
             html.contains(r#"class="rec-why""#),
@@ -131,7 +115,7 @@ async fn rec_debug_scores_are_for_admins_only() {
             assert!(html.contains("metadata 1.00 · visual – · container – · audio –"));
             assert!(html.contains("studio &quot;s&quot;"), "{html}");
         }
-        let html = get_as(&app, &user(), "/view/pro/S/a.mp4").await;
+        let html = get_as(&app, &user(7), "/view/pro/S/a.mp4").await;
         assert!(!html.contains("rec-why"), "a user never sees them");
     }
 }
@@ -154,23 +138,13 @@ async fn rec_debug_explains_for_you_to_the_admin_it_is_for() {
     })
     .await;
     content_id(&app, "pro/S1/a.mp4").await;
-    let admin = crate::testutil::member(true);
+    let admin = vaultauth::fixtures::admin();
     // No signals yet: the newest list has nothing to explain.
     let html = get_as(&app, &admin, "/").await;
     assert!(!html.contains("rec-why"));
 
-    let mut req = Request::post("/api/rating")
-        .header(header::HOST, "localhost")
-        .header(header::ORIGIN, "http://localhost")
-        .header("X-PornVault-Request", "1")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            serde_json::json!({ "path": "pro/S1/a.mp4", "vote": "like" }).to_string(),
-        ))
-        .unwrap();
-    req.extensions_mut()
-        .insert(vaultauth::AssumeIdentity(admin.clone()));
-    assert_eq!(call(&app, req).await.status(), StatusCode::OK);
+    let (status, _) = rate(&app, &admin, "pro/S1/a.mp4", "like").await;
+    assert_eq!(status, StatusCode::OK);
 
     for uri in ["/", "/for-you/videos"] {
         let html = get_as(&app, &admin, uri).await;

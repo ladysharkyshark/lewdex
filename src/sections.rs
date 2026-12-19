@@ -288,18 +288,11 @@ async fn change(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::member;
-
-    fn guest() -> Identity {
-        Identity::Guest {
-            pass: vaultauth::PassId::test("p"),
-        }
-    }
+    use vaultauth::fixtures::{admin, guest, user};
 
     #[test]
     fn who_sees_what() {
-        let (admin, user, guest, stranger) =
-            (member(true), member(false), guest(), Identity::Stranger);
+        let (admin, user, guest, stranger) = (admin(), user(1), guest(), Identity::Stranger);
         assert!(
             Visibility::Guests.admits(&guest)
                 && Visibility::Guests.admits(&user)
@@ -349,9 +342,9 @@ mod tests {
         assert_eq!(s.get("pro"), Visibility::Guests);
         assert_eq!(s.get("amateur"), Visibility::Admins);
         assert_eq!(s.get("new"), Visibility::Users);
-        assert_eq!(s.visible_to(&member(false)).unwrap(), vec!["new", "pro"]);
+        assert_eq!(s.visible_to(&user(1)).unwrap(), vec!["new", "pro"]);
         assert_eq!(s.visible_to(&guest()).unwrap(), vec!["pro"]);
-        assert_eq!(s.visible_to(&member(true)), None);
+        assert_eq!(s.visible_to(&admin()), None);
     }
 
     #[test]
