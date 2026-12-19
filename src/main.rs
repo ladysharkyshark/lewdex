@@ -9,10 +9,6 @@ mod library;
 mod limits;
 mod mediaid;
 mod meta;
-#[expect(
-    dead_code,
-    reason = "the More like this ranker (#65) and the blend (#68) read signatures through it"
-)]
 mod recommend;
 mod search;
 mod sections;
@@ -109,6 +105,8 @@ struct AppState {
     limiter: Arc<limits::Limiter>,
     /// Who may see each section.
     sections: Arc<sections::Sections>,
+    /// More like this (and later For you).
+    recommend: Arc<recommend::Recommender>,
 }
 
 #[tokio::main]
@@ -124,6 +122,10 @@ async fn main() -> std::io::Result<()> {
     let cache_dir = env_path("CACHE_DIR", "cache");
     let state_path = env_path("STATE_DIR", "state");
     let bind = std::env::var("BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
+    let rec_config = recommend::Config::from_env().map_err(|e| {
+        tracing::error!(error = %e, "invalid recommendation setting");
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+    })?;
     let limit_config = limits::Config::from_env().map_err(|e| {
         tracing::error!(error = %e, "invalid limit setting");
         std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
@@ -217,7 +219,14 @@ async fn main() -> std::io::Result<()> {
         let data = Arc::clone(&user_data);
         move |id| data.forget(id)
     });
+    let recommender = Arc::new(recommend::Recommender::new(
+        rec_config,
+        Arc::new(recommend::NoSignatures),
+        Arc::<IdStore>::clone(media_ids.store()),
+    ));
+    recommender.follow(&lib)?;
     let state = AppState {
+        recommend: recommender,
         backfill: thumb_jobs::backfill(Arc::clone(&clock), &lib, &meta, &thumbs),
         lib,
         thumbs,
@@ -752,22 +761,23 @@ async fn view(
     Path(rel): Path<String>,
 ) -> Response {
     let lib = Arc::clone(&app.lib);
+    let rec = Arc::clone(&app.recommend);
+    let visible = app.sections.visible_to(&identity);
     let r = rel.clone();
     let found = blocking(move || {
         let (path, kind) = lib.media_file(&r)?;
         let stat = std::fs::metadata(&path).ok()?;
-        // Not indexed yet (just added): no neighbours to link.
-        let around = lib.neighbours(&r).unwrap_or_default();
+        let related = related(&lib, &rec, &r, kind, visible.as_deref());
         Some((
             path,
             kind,
             stat.len(),
             meta::model::Stamp::of(&stat),
-            around,
+            related,
         ))
     })
     .await;
-    let Some((path, kind, size, stamp, around)) = found else {
+    let Some((path, kind, size, stamp, related)) = found else {
         tracing::debug!(path = %rel, "media view unavailable");
         return not_found();
     };
@@ -812,7 +822,6 @@ async fn view(
     };
 
     tracing::debug!(path = %rel, ?kind, size, "media view resolved");
-    let (prev, next) = (around.prev.as_ref(), around.next.as_ref());
     let name = rel.rsplit('/').next().unwrap_or(&rel);
 
     views::item(&views::Item {
@@ -820,14 +829,45 @@ async fn view(
         name,
         kind,
         size,
-        prev,
-        next,
+        related: &related,
         editable: who.can_edit(&app.policy, &rel) && matches!(looked_up, Lookup::Ready(..)),
         sidecar: kind == Kind::Video && app.lib.index().still_of(&rel).is_some(),
         meta: item_meta,
         user_bar,
     })
     .into_response()
+}
+
+/// "More like this" for the file at `rel`: recommendations from the
+/// sections the viewer may see, topped up with the files of the same kind
+/// after it in its own folder (which the viewer can see, being on this
+/// page) until there are [`recommend::MORE_LIKE_THIS`].
+fn related(
+    lib: &Library,
+    rec: &recommend::Recommender,
+    rel: &str,
+    kind: Kind,
+    visible: Option<&[String]>,
+) -> Vec<library::FileEntry> {
+    let key = rel.trim_matches('/');
+    let picks = rec.more_like_this(key, visible);
+    let mut out: Vec<library::FileEntry> = lib.index().with_files(|t| {
+        picks
+            .iter()
+            .filter_map(|r| Some(t.get(t.id_of(r)?)?.entry()))
+            .collect()
+    });
+    let want = recommend::MORE_LIKE_THIS.saturating_sub(out.len());
+    if want > 0 {
+        let fill = lib
+            .siblings(key, recommend::MORE_LIKE_THIS)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| f.kind == kind && !picks.iter().any(|p| **p == *f.rel))
+            .take(want);
+        out.extend(fill);
+    }
+    out
 }
 
 /// Mints a signed link to one file for the logged-in user (#44). Minting

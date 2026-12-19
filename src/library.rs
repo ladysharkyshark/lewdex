@@ -458,10 +458,11 @@ impl Library {
         &self.index
     }
 
-    /// The files before and after `rel` in its folder, by name.
-    pub fn neighbours(&self, rel: &str) -> Option<crate::index::Neighbours> {
+    /// Up to `limit` other files in `rel`'s folder; see
+    /// [`LibraryIndex::siblings`](crate::index::LibraryIndex::siblings).
+    pub fn siblings(&self, rel: &str, limit: usize) -> Option<Vec<FileEntry>> {
         self.safe_join(rel)?;
-        self.index.neighbours(rel.trim_matches('/'))
+        self.index.siblings(rel.trim_matches('/'), limit)
     }
 
     /// The index's background work, for the status panel.

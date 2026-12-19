@@ -679,7 +679,7 @@ fn publication_replaces_entire_snapshot() {
 }
 
 #[test]
-fn neighbours_are_by_name_and_skip_nested_files() {
+fn siblings_start_after_the_file_wrap_round_and_skip_nested_files() {
     let (sender, _rx) = mpsc::channel();
     let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::SystemClock);
     let index = LibraryIndex {
@@ -687,15 +687,19 @@ fn neighbours_are_by_name_and_skip_nested_files() {
         tasks: IndexTasks::new(&clock, || false),
         _sender: sender,
     };
-    let name = |f: Option<FileEntry>| f.map(|f| f.name);
-    let first = index.neighbours("pro/Studio/first.mp4").unwrap();
-    assert_eq!(name(first.prev), None);
-    assert_eq!(name(first.next).as_deref(), Some("second.png"));
-    let second = index.neighbours("pro/Studio/second.png").unwrap();
-    assert_eq!(name(second.prev).as_deref(), Some("first.mp4"));
-    // Nested files are not neighbours.
-    assert_eq!(name(second.next), None);
-    assert!(index.neighbours("pro/Studio/absent.mp4").is_none());
+    let names = |rel: &str, limit: usize| -> Vec<String> {
+        index
+            .siblings(rel, limit)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect()
+    };
+    // Nested files are not siblings.
+    assert_eq!(names("pro/Studio/first.mp4", 10), ["second.png"]);
+    assert_eq!(names("pro/Studio/second.png", 10), ["first.mp4"]);
+    assert!(names("pro/Studio/first.mp4", 0).is_empty());
+    assert!(index.siblings("pro/Studio/absent.mp4", 10).is_none());
     assert_eq!(index.stats("pro").items, 4);
     assert_eq!(index.stats("pro").groups, 2);
     assert_eq!(index.files().len(), 5);

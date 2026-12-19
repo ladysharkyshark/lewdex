@@ -529,8 +529,8 @@ pub struct Item<'a> {
     pub name: &'a str,
     pub kind: Kind,
     pub size: u64,
-    pub prev: Option<&'a FileEntry>,
-    pub next: Option<&'a FileEntry>,
+    /// "More like this": recommendations, then files from the same folder.
+    pub related: &'a [FileEntry],
     pub meta: ItemMeta<'a>,
     /// Whether the editor controls are rendered (otherwise a read-only
     /// summary). Only honoured when the metadata is ready.
@@ -581,7 +581,6 @@ pub fn item(i: &Item<'_>) -> Html {
         .snapshot()
         .and_then(|s| s.metadata.display_title())
         .unwrap_or(i.name);
-    let up_next = [(i.prev, "Previous"), (i.next, "Next")];
     page(
         shown,
         html! {
@@ -618,14 +617,12 @@ pub fn item(i: &Item<'_>) -> Html {
                     }
                     @if !matches!(i.meta, ItemMeta::Unsupported) { (details_panel(i)) }
                 }
-                @if i.prev.is_some() || i.next.is_some() {
-                    aside.watch-side aria-labelledby="upnext-h" {
-                        h2 #upnext-h { "In this folder" }
-                        div.upnext {
-                            @for (entry, label) in up_next {
-                                @if let Some(f) = entry {
-                                    (card(&url("/view", &f.rel), Some(&f.rel), f.display_name(), label, f.kind == Kind::Video))
-                                }
+                @if !i.related.is_empty() {
+                    aside.watch-side aria-labelledby="related-h" {
+                        h2 #related-h { "More like this" }
+                        div.related {
+                            @for f in i.related {
+                                (card(&url("/view", &f.rel), Some(&f.rel), f.display_name(), origin_name(&f.rel), f.kind == Kind::Video))
                             }
                         }
                     }
@@ -648,6 +645,23 @@ fn item_head(s: Option<&Snapshot>, name: &str) -> Html {
             h1.itemtitle { (title) }
         }
     }
+}
+
+/// A card's sub-line: where the file comes from, like a channel name. The
+/// innermost studio or collection, else the folder performer, else the
+/// folder.
+fn origin_name(rel: &str) -> &str {
+    let attrs = PathAttrs::of(rel);
+    attrs
+        .studios
+        .last()
+        .or_else(|| attrs.collections.last())
+        .copied()
+        .or(attrs.performer)
+        .unwrap_or_else(|| {
+            let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
+            parent.rsplit('/').next().unwrap_or(parent)
+        })
 }
 
 /// Where the file sits, like a channel name: its studios (`pro/`) or
@@ -1274,21 +1288,20 @@ mod tests {
     fn render(kind: Kind, snap: Option<&Snapshot>, editable: bool) -> String {
         let name = format!("n {HOSTILE}.mp4");
         let rel = format!("pro/S/{name}");
-        let prev = FileEntry {
+        let related = [FileEntry {
             name: format!("prev {HOSTILE}"),
             title: None,
-            rel: "pro/S/p".into(),
+            rel: format!("pro/{HOSTILE}/p"),
             kind,
             size: 1,
             stamp: None,
-        };
+        }];
         item(&Item {
             rel: &rel,
             name: &name,
             kind,
             size: 10,
-            prev: Some(&prev),
-            next: None,
+            related: &related,
             sidecar: false,
             meta: snap.map_or(ItemMeta::Unsupported, |snapshot| ItemMeta::Ready {
                 snapshot,
@@ -1341,6 +1354,48 @@ mod tests {
             "{other}"
         );
         assert!(!other.contains("autofocus"));
+    }
+
+    /// #74: between the phone breakpoint and full desktop width the search
+    /// box covered the menu bar icons, because the side tracks of `.top`
+    /// could shrink to nothing while the box kept its 40rem. The sides must
+    /// keep a `max-content` minimum so only the box gives way. (Checked in
+    /// Chromium at every width from 721 to 1400 px when this was fixed; CI
+    /// has no browser, so this pins the rule itself.)
+    #[test]
+    fn menu_bar_sides_never_shrink_under_the_search_box() {
+        let css = include_str!("../static/style.css");
+        let block = css
+            .split("\n.top {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("a .top rule");
+        let value = block
+            .split("grid-template-columns:")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .expect(".top sets grid-template-columns")
+            .trim();
+        // Split into tracks on spaces outside parentheses.
+        let (mut tracks, mut depth, mut cur) = (Vec::new(), 0, String::new());
+        for c in value.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ' ' if depth == 0 => {
+                    tracks.push(std::mem::take(&mut cur));
+                    continue;
+                }
+                _ => {}
+            }
+            cur.push(c);
+        }
+        tracks.push(cur);
+        assert_eq!(tracks.len(), 3, "{value}");
+        for side in [&tracks[0], &tracks[2]] {
+            assert!(side.starts_with("minmax(max-content,"), "{value}");
+        }
+        assert!(tracks[1].starts_with("minmax(0,"), "{value}");
     }
 
     #[test]
@@ -1466,8 +1521,7 @@ mod tests {
             name: rel.rsplit('/').next().unwrap(),
             kind: Kind::Video,
             size: 10,
-            prev: None,
-            next: None,
+            related: &[],
             meta,
             editable: true,
             sidecar: false,

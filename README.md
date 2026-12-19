@@ -167,6 +167,27 @@ Durations take a unit: `ms`, `s`, `m`, `h` or `d`. Rates take one too: bits
 `GiB`), optionally followed by `/s`. A value that can't be read stops the
 server at startup, naming the variable.
 
+## More like this
+
+Every photo and video page shows up to 24 **More like this** cards beside the
+player: videos for a video, photos for a photo, only from sections the viewer
+may see, never the file itself or another copy of it (same content ID). Files
+are compared by one score blended from every similarity family both have.
+Today that is metadata alone: tags, performers, every level of the studio and
+collection chains, and the words of titles and descriptions, weighted by how
+rare they are (TF-IDF). Visual and audio signatures from `crates/mediasig`
+join the blend once the features pass stores them. A family a file lacks is
+left out and the others fill its share. When fewer than 24 files match, the
+rest are the files after this one in its own folder.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `REC_FAMILY_WEIGHTS` | `0.6,0.25,0.15` | Metadata, visual, audio. The visual share is split 4:1 between what the frames look like and the container (geometry, duration, motion) |
+| `REC_FIELD_WEIGHTS` | `1,1,0.7,0.7,0.5,0.3` | Tags, performers, studios, collections, title words, description words |
+
+Weights are finite numbers of at least 0, not all 0; only ratios matter. A
+value that can't be read stops the server at startup, naming the variable.
+
 ## Routes
 
 | Path                       | What it does                                              |

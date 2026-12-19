@@ -45,32 +45,37 @@ impl RecordSource for LiveSource {
     type Id = FileId;
 
     fn doc(&self, id: FileId) -> Option<SearchDoc<'_>> {
-        let r = self.get(id)?;
-        let attrs = PathAttrs::of(&r.rel);
-        let meta = r.meta.snapshot().map(|s| &s.metadata);
-        Some(SearchDoc {
-            kind: r.kind,
-            section: crate::sections::section_of(&r.rel).unwrap_or(""),
-            filename: r.name(),
-            title: meta.and_then(|m| m.title.as_deref()),
-            performers: match meta {
-                Some(m) => attrs.performers(m),
-                None => attrs.performer.into_iter().collect(),
-            },
-            studios: attrs.studios,
-            collections: attrs.collections,
-            tags: meta.map_or_else(Vec::new, |m| m.tags.iter().map(String::as_str).collect()),
-            description: meta.and_then(|m| m.description.as_deref()),
-            date: meta.and_then(|m| m.date.as_deref()),
-            added: r.added,
-            size: r.size,
-            name_key: r.display_key().as_bytes(),
-            filename_key: r.name_key.as_bytes(),
-        })
+        self.get(id).map(doc_of)
     }
 
     fn sort_fields(&self, id: FileId) -> Option<SortFields<'_>> {
         self.sort_fields_of(id)
+    }
+}
+
+/// What search (and the recommender) reads of a catalogue record: its
+/// metadata plus what the path says.
+pub fn doc_of(r: &FileRecord) -> SearchDoc<'_> {
+    let attrs = PathAttrs::of(&r.rel);
+    let meta = r.meta.snapshot().map(|s| &s.metadata);
+    SearchDoc {
+        kind: r.kind,
+        section: crate::sections::section_of(&r.rel).unwrap_or(""),
+        filename: r.name(),
+        title: meta.and_then(|m| m.title.as_deref()),
+        performers: match meta {
+            Some(m) => attrs.performers(m),
+            None => attrs.performer.into_iter().collect(),
+        },
+        studios: attrs.studios,
+        collections: attrs.collections,
+        tags: meta.map_or_else(Vec::new, |m| m.tags.iter().map(String::as_str).collect()),
+        description: meta.and_then(|m| m.description.as_deref()),
+        date: meta.and_then(|m| m.date.as_deref()),
+        added: r.added,
+        size: r.size,
+        name_key: r.display_key().as_bytes(),
+        filename_key: r.name_key.as_bytes(),
     }
 }
 
@@ -258,21 +263,28 @@ impl SearchService {
             .name("search-index".into())
             .spawn(move || {
                 search.apply(records);
-                follow_feed(&search, feed, |batches| {
-                    let lib = lib.upgrade()?;
-                    Some(lib.index().with_files(|t| updates(t, batches)))
-                });
+                follow_feed(
+                    feed,
+                    |batches| {
+                        let lib = lib.upgrade()?;
+                        Some(lib.index().with_files(|t| updates(t, batches)))
+                    },
+                    |updates| {
+                        search.apply(updates);
+                    },
+                );
             })?;
         Ok(())
     }
 }
 
 /// Applies batches until the feed closes or `read` gives up (the catalogue
-/// is gone), acknowledging each run of batches once it is indexed.
-fn follow_feed(
-    search: &SearchService,
+/// is gone), acknowledging each run of batches once `apply` has taken it.
+/// Shared by every follower of the catalogue that keeps per-file state.
+pub fn follow_feed(
     mut feed: Subscription,
     read: impl Fn(&[Batch]) -> Option<Vec<(FileId, Option<FileRecord>)>>,
+    apply: impl Fn(Vec<(FileId, Option<FileRecord>)>),
 ) {
     while let Some(first) = feed.blocking_recv() {
         let mut batches = vec![first];
@@ -280,7 +292,7 @@ fn follow_feed(
             batches.push(more);
         }
         let Some(updates) = read(&batches) else { break };
-        search.apply(updates);
+        apply(updates);
         if let Some(last) = batches.last() {
             feed.ack(last.generation);
         }
@@ -292,7 +304,7 @@ fn follow_feed(
 /// an id the batches name still belongs to the same file, because the
 /// catalogue only reuses an id after this follower has acknowledged its
 /// removal.
-fn updates(table: &FileTable, batches: &[Batch]) -> Vec<(FileId, Option<FileRecord>)> {
+pub fn updates(table: &FileTable, batches: &[Batch]) -> Vec<(FileId, Option<FileRecord>)> {
     let touched: BTreeSet<FileId> = batches
         .iter()
         .flat_map(|b| b.changes.iter())
