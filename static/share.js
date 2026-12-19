@@ -4,11 +4,12 @@ for (const button of document.querySelectorAll("button[data-copy]")) {
   button.hidden = false;
   button.addEventListener("click", async () => {
     const url = new URL(button.dataset.copy, location.href).href;
+    const label = button.querySelector("span") ?? button;
     try {
       await navigator.clipboard.writeText(url);
-      button.textContent = "Copied";
+      label.textContent = "Copied";
     } catch {
-      button.textContent = "Couldn't copy: use the link above";
+      label.textContent = "Couldn't copy: use the link above";
     }
   });
 }

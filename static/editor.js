@@ -141,7 +141,7 @@ class ChipField {
   #bind() {
     const { root, input, list } = this;
     root.addEventListener("click", (e) => {
-      const btn = e.target.closest?.(".pillx");
+      const btn = e.target.closest?.(".chip-x");
       if (btn) {
         const li = btn.closest("li");
         const idx = [...list.children].indexOf(li);
@@ -229,16 +229,20 @@ class ChipField {
   render() {
     const lis = this.items.map((v) => {
       const li = document.createElement("li");
-      li.className = "pill";
+      li.className = "chip";
       li.dataset.value = v;
       const text = document.createElement("span");
-      text.className = "pilltext";
+      text.className = "chiptext";
       text.textContent = v;
+      // Same markup as views::chip_field: a Beer icon button.
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "pillx";
+      btn.className = "transparent circle chip-x";
       btn.setAttribute("aria-label", `Remove ${v}`);
-      btn.textContent = "\u00d7";
+      const icon = document.createElement("i");
+      icon.setAttribute("aria-hidden", "true");
+      icon.textContent = "close";
+      btn.append(icon);
       li.append(text, btn);
       return li;
     });
@@ -475,6 +479,8 @@ function init(form) {
     el.hidden = false;
     const wrap = el.closest("[data-field]");
     wrap?.classList.add("has-error");
+    // Beer shows the error output in place of the hint.
+    wrap?.querySelector(".field")?.classList.add("invalid");
     const control = wrap?.querySelector("input, textarea");
     control?.setAttribute("aria-invalid", "true");
     return true;
@@ -487,6 +493,7 @@ function init(form) {
     el.hidden = true;
     const wrap = el.closest("[data-field]");
     wrap?.classList.remove("has-error");
+    wrap?.querySelector(".field")?.classList.remove("invalid");
     wrap?.querySelector("input, textarea")?.removeAttribute("aria-invalid");
   }
 
