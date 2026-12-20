@@ -30,6 +30,10 @@ cargo run --release
 # → http://127.0.0.1:3000
 ```
 
+or `nix run` (the flake pins the toolchain and an ffmpeg).
+`pornvault settings` lists the variables below, with their defaults;
+`pornvault --help` lists the commands.
+
 | Variable     | Default          | Meaning                                  |
 |--------------|------------------|------------------------------------------|
 | `MEDIA_ROOT` | `./media`        | Library root, created if missing. Only its folders with a `section.toml` are served (see [Sections](#sections)) |
@@ -140,6 +144,10 @@ and manage accounts; **users** browse and watch.
   loopback with no `X-Forwarded-For`/`Forwarded`/`X-Real-IP`, so not through a
   reverse proxy) and choose a username and password. The link is new on every
   start and stops working once an account exists.
+  Where that isn't possible (a container, a remote server), stop the server
+  and run `pornvault create-admin <username>` instead: it asks for the
+  password twice and exits (`--password-stdin` reads one line from standard
+  input). It is refused once an account exists.
 * **More accounts** (`/admin/users`): an admin picks a username and a role and
   gets a one-time setup link (valid for `SETUP_LINK_TTL`) to send to the
   person, who chooses their own password. "New setup link" does the same for a

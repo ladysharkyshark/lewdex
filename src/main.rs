@@ -2,6 +2,7 @@
 
 mod beer;
 mod cachekey;
+mod cli;
 mod clock;
 mod ffmpeg;
 mod flushed;
@@ -303,8 +304,32 @@ impl App {
     }
 }
 
+fn main() -> std::process::ExitCode {
+    use clap::Parser;
+    let result = match cli::Cli::parse().command {
+        None | Some(cli::Command::Serve) => serve(),
+        Some(cli::Command::CreateAdmin {
+            username,
+            password_stdin,
+        }) => cli::create_admin(&username, password_stdin),
+        Some(cli::Command::Settings) => cli::print_settings(&mut std::io::stdout().lock())
+            // `pornvault settings | head`
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::BrokenPipe => Ok(()),
+                _ => Err(e),
+            }),
+    };
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
+async fn serve() -> std::io::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG)),
@@ -327,7 +352,7 @@ async fn main() -> std::io::Result<()> {
     if let Some(token) = app.state.auth.bootstrap_token() {
         // Logged at `error` so no RUST_LOG setting short of `off` hides it.
         tracing::error!(
-            "no accounts yet: to create the first admin, open http://{}/setup/{token} on this machine (not through a proxy)",
+            "no accounts yet: to create the first admin, open http://{}/setup/{token} on this machine (not through a proxy), or stop the server and run `pornvault create-admin <username>`",
             local_address(bind)
         );
     }

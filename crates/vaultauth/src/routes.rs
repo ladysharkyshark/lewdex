@@ -123,7 +123,7 @@ async fn verify(password: String, hash: String) -> bool {
 }
 
 /// Checks a new password and its confirmation.
-fn new_password(password: &str, confirm: &str) -> Result<(), &'static str> {
+pub(crate) fn new_password(password: &str, confirm: &str) -> Result<(), &'static str> {
     if password != confirm {
         return Err("The two passwords differ.");
     }

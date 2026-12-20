@@ -12,6 +12,43 @@ use std::{
 
 use crate::{limits, recommend, sections::Visibility, security::AllowedHosts, thumbs};
 
+/// One row of the README's settings tables, in the README's words.
+#[derive(Debug)]
+pub struct Documented {
+    /// `A`, or `A` and `B` for a row of `A` / `B`.
+    pub names: Vec<&'static str>,
+    pub default: &'static str,
+    pub meaning: &'static str,
+}
+
+/// Every setting the README documents, in its order: each table row whose
+/// first cell is one or more `NAME`s. A test checks these are exactly the
+/// variables [`Settings::from_vars`] reads, so `pornvault settings` can
+/// print them.
+pub fn documented() -> impl Iterator<Item = Documented> {
+    include_str!("../README.md").lines().filter_map(|line| {
+        let mut cells = line.strip_prefix('|')?.split('|').map(str::trim);
+        let names = cells
+            .next()?
+            .split('/')
+            .map(|name| name.trim().strip_prefix('`')?.strip_suffix('`'))
+            .collect::<Option<Vec<_>>>()?;
+        let is_name = |n: &&str| {
+            !n.is_empty()
+                && n.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        };
+        if !names.iter().all(is_name) {
+            return None;
+        }
+        Some(Documented {
+            names,
+            default: cells.next()?,
+            meaning: cells.next()?,
+        })
+    })
+}
+
 /// A setting that is set but unusable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BadSetting {
@@ -438,35 +475,6 @@ mod tests {
         }
     }
 
-    /// The variable names in the README's settings tables: the first cell
-    /// of each row, `A` or `A` / `B`.
-    fn documented() -> BTreeSet<String> {
-        let readme = include_str!("../README.md");
-        let mut out = BTreeSet::new();
-        for line in readme.lines() {
-            let Some(cell) = line.strip_prefix('|').and_then(|l| l.split('|').next()) else {
-                continue;
-            };
-            for name in cell.split('/') {
-                let Some(name) = name
-                    .trim()
-                    .strip_prefix('`')
-                    .and_then(|n| n.strip_suffix('`'))
-                else {
-                    continue;
-                };
-                if !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                {
-                    out.insert(name.to_owned());
-                }
-            }
-        }
-        out
-    }
-
     #[test]
     fn the_readme_lists_every_setting_and_nothing_else() {
         let vars = Vars::from_pairs(&[]);
@@ -478,7 +486,10 @@ mod tests {
             .map(|s| (*s).to_owned())
             .collect();
         read.extend(TOOLS.iter().map(|s| (*s).to_owned()));
-        let documented = documented();
+        let documented: BTreeSet<String> = documented()
+            .flat_map(|row| row.names)
+            .map(str::to_owned)
+            .collect();
         let missing: Vec<_> = read.difference(&documented).collect();
         let extra: Vec<_> = documented.difference(&read).collect();
         assert!(
