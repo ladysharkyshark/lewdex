@@ -92,6 +92,7 @@ impl F {
             title_key: FileRecord::title_key_of(&meta),
             still: None,
             meta,
+            content: None,
         }
     }
 }
@@ -100,49 +101,6 @@ fn stamp() -> Stamp {
     Stamp {
         mtime_ns: 1,
         size: 1,
-    }
-}
-
-/// Content IDs by path. Paths not listed have no ID yet.
-#[derive(Default)]
-struct Ids {
-    by_rel: Mutex<HashMap<String, MediaId>>,
-    generation: Generation,
-}
-
-impl Ids {
-    fn set(&self, rel: &str, id: u128) {
-        self.by_rel
-            .lock()
-            .unwrap()
-            .insert(rel.into(), MediaId::from_u128(id));
-        self.generation.bump();
-    }
-}
-
-impl ContentIds for Ids {
-    fn id_of(&self, rel: &str, stamp: Option<Stamp>) -> Option<MediaId> {
-        assert_eq!(
-            stamp,
-            Some(super::tests::stamp()),
-            "the record's stamp is passed on"
-        );
-        self.by_rel.lock().unwrap().get(rel).copied()
-    }
-    fn rels_of(&self, id: MediaId) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .by_rel
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, i)| **i == id)
-            .map(|(r, _)| r.clone())
-            .collect();
-        v.sort();
-        v
-    }
-    fn generation(&self) -> u64 {
-        self.generation.get()
     }
 }
 
@@ -189,7 +147,9 @@ fn visual(look: u8) -> Signature {
 
 struct World {
     rec: Recommender,
-    ids: Arc<Ids>,
+    /// Content IDs by path, as the catalogue's records carry them. Paths
+    /// not listed have no ID yet.
+    ids: Mutex<HashMap<&'static str, MediaId>>,
     sigs: Arc<Sigs>,
     files: Vec<F>,
 }
@@ -200,9 +160,8 @@ impl World {
     }
 
     fn with(config: Config, files: Vec<F>) -> Self {
-        let ids = Arc::new(Ids::default());
         let sigs = Arc::new(Sigs::default());
-        let rec = Recommender::new(config, Arc::<Sigs>::clone(&sigs), Arc::<Ids>::clone(&ids));
+        let rec = Recommender::new(config, Arc::<Sigs>::clone(&sigs));
         rec.apply(
             (0..)
                 .zip(&files)
@@ -211,10 +170,27 @@ impl World {
         );
         World {
             rec,
-            ids,
+            ids: Mutex::default(),
             sigs,
             files,
         }
+    }
+
+    /// `file`'s catalogue record, with its content ID if it has one.
+    fn record(&self, file: &F) -> FileRecord {
+        let content = self.ids.lock().unwrap().get(file.rel).copied();
+        FileRecord {
+            content: content.map(|id| (stamp(), id)),
+            ..file.record()
+        }
+    }
+
+    /// The hashing pass found `rel`'s content ID.
+    fn set_id(&self, rel: &'static str, id: u128) {
+        self.ids.lock().unwrap().insert(rel, MediaId::from_u128(id));
+        let file = &self.files[self.id(rel).0 as usize];
+        self.rec
+            .apply(vec![(self.id(rel), Some(self.record(file)))]);
     }
 
     fn id(&self, rel: &str) -> FileId {
@@ -223,7 +199,7 @@ impl World {
 
     fn change(&mut self, file: F) {
         let id = self.id(file.rel);
-        self.rec.apply(vec![(id, Some(file.record()))]);
+        self.rec.apply(vec![(id, Some(self.record(&file)))]);
     }
 
     fn remove(&self, rel: &str) {
@@ -308,9 +284,9 @@ fn the_file_itself_and_copies_of_it_are_excluded() {
     files.extend(filler(4));
     let w = World::new(files);
     assert_eq!(w.like("pro/A/q.mp4"), ["pro/A/copy.mp4", "pro/B/other.mp4"]);
-    w.ids.set("pro/A/q.mp4", 7);
-    w.ids.set("pro/A/copy.mp4", 7);
-    w.ids.set("pro/B/other.mp4", 8);
+    w.set_id("pro/A/q.mp4", 7);
+    w.set_id("pro/A/copy.mp4", 7);
+    w.set_id("pro/B/other.mp4", 8);
     assert_eq!(
         w.like("pro/A/q.mp4"),
         ["pro/B/other.mp4"],
@@ -540,7 +516,7 @@ fn visual_similarity_breaks_metadata_ties() {
         ("pro/A/looks-different.mp4", 3),
         ("pro/Z/z.mp4", 4),
     ] {
-        w.ids.set(rel, id);
+        w.set_id(rel, id);
     }
     // Swap the names' looks so the path order would be wrong.
     w.sigs.set(
@@ -576,7 +552,7 @@ fn a_file_with_no_metadata_match_can_still_rank_by_its_look() {
         ("pro/C/other.mp4", 3),
         ("pro/D/third.mp4", 4),
     ] {
-        w.ids.set(rel, id);
+        w.set_id(rel, id);
     }
     w.sigs.set(
         Kind::Video,
@@ -599,8 +575,8 @@ fn signatures_of_the_other_kind_are_not_used() {
     ];
     files.extend(filler(4));
     let w = World::new(files);
-    w.ids.set("pro/A/q.mp4", 1);
-    w.ids.set("pro/A/a.mp4", 2);
+    w.set_id("pro/A/q.mp4", 1);
+    w.set_id("pro/A/a.mp4", 2);
     w.sigs.set(Kind::Photo, &[(1, visual(1)), (2, visual(1))]);
     assert_eq!(w.like("pro/A/q.mp4"), ["pro/A/a.mp4"]);
 }
@@ -614,8 +590,8 @@ fn metadata_only_weights_ignore_signatures() {
     let mut files = vec![f("pro/A/q.mp4").tags(&["red"]), f("pro/B/twin.mp4")];
     files.extend(filler(4));
     let w = World::with(config, files);
-    w.ids.set("pro/A/q.mp4", 1);
-    w.ids.set("pro/B/twin.mp4", 2);
+    w.set_id("pro/A/q.mp4", 1);
+    w.set_id("pro/B/twin.mp4", 2);
     w.sigs.set(
         Kind::Video,
         &[(1, visual(1)), (2, visual(1)), (3, visual(4))],
@@ -628,9 +604,9 @@ fn new_signatures_drop_the_cache() {
     let mut files = vec![f("pro/A/q.mp4"), f("pro/B/twin.mp4"), f("pro/C/c.mp4")];
     files.extend(filler(4));
     let w = World::new(files);
-    w.ids.set("pro/A/q.mp4", 1);
-    w.ids.set("pro/B/twin.mp4", 2);
-    w.ids.set("pro/C/c.mp4", 3);
+    w.set_id("pro/A/q.mp4", 1);
+    w.set_id("pro/B/twin.mp4", 2);
+    w.set_id("pro/C/c.mp4", 3);
     assert!(w.like("pro/A/q.mp4").is_empty());
     w.sigs.set(
         Kind::Video,
@@ -643,42 +619,52 @@ fn new_signatures_drop_the_cache() {
 }
 
 #[test]
-fn a_changed_content_id_drops_the_cache_even_at_the_same_count() {
-    // The real ID store, not the fake: its generation is what's under test.
-    let dir = crate::testutil::scratch();
-    let ids = Arc::new(crate::mediaid::store::IdStore::open(dir.path()).unwrap());
-    let sigs = Arc::new(Sigs::default());
-    let rec = Recommender::new(
-        Config::default(),
-        Arc::<Sigs>::clone(&sigs),
-        Arc::<crate::mediaid::store::IdStore>::clone(&ids),
-    );
+fn a_changed_content_id_drops_the_cache() {
     let mut files = vec![f("pro/A/q.mp4"), f("pro/B/twin.mp4"), f("pro/C/c.mp4")];
     files.extend(filler(4));
-    rec.apply(
-        (0..)
-            .zip(&files)
-            .map(|(i, f)| (FileId(i), Some(f.record())))
-            .collect(),
-    );
-    let set = |rel: &str, id: u128| ids.put(rel, stamp(), MediaId::from_u128(id));
-    set("pro/A/q.mp4", 1);
-    set("pro/B/twin.mp4", 2);
-    set("pro/C/c.mp4", 3);
-    sigs.set(
+    let w = World::new(files);
+    w.set_id("pro/A/q.mp4", 1);
+    w.set_id("pro/B/twin.mp4", 2);
+    w.set_id("pro/C/c.mp4", 3);
+    w.sigs.set(
         Kind::Video,
         &[(1, visual(1)), (2, visual(1)), (3, visual(5))],
     );
-    let first = |rec: &Recommender| rec.more_like_this("pro/A/q.mp4", None).first().cloned();
-    assert_eq!(first(&rec).as_deref(), Some("pro/B/twin.mp4"));
+    let first = || w.like("pro/A/q.mp4").first().cloned();
+    assert_eq!(first().as_deref(), Some("pro/B/twin.mp4"));
 
-    // Swap two IDs: the count stays at three.
-    let (count, before) = (ids.len(), rec.versions());
-    set("pro/B/twin.mp4", 3);
-    set("pro/C/c.mp4", 2);
-    assert_eq!(ids.len(), count);
-    assert_ne!(rec.versions(), before, "For you compares the same versions");
-    assert_eq!(first(&rec).as_deref(), Some("pro/C/c.mp4"));
+    // Swap two IDs.
+    let before = w.rec.versions();
+    w.set_id("pro/B/twin.mp4", 3);
+    w.set_id("pro/C/c.mp4", 2);
+    assert_ne!(
+        w.rec.versions(),
+        before,
+        "For you compares the same versions"
+    );
+    assert_eq!(first().as_deref(), Some("pro/C/c.mp4"));
+}
+
+#[test]
+fn an_id_for_an_older_version_of_a_file_is_not_used() {
+    let mut files = vec![f("pro/A/q.mp4"), f("pro/B/twin.mp4")];
+    files.extend(filler(4));
+    let w = World::new(files);
+    w.set_id("pro/A/q.mp4", 1);
+    w.sigs.set(Kind::Video, &[(1, visual(1)), (2, visual(1))]);
+    // Hashed before the file changed again: the record's stamp moved on.
+    let stale = FileRecord {
+        content: Some((
+            Stamp {
+                mtime_ns: 0,
+                size: 1,
+            },
+            MediaId::from_u128(2),
+        )),
+        ..w.files[1].record()
+    };
+    w.rec.apply(vec![(w.id("pro/B/twin.mp4"), Some(stale))]);
+    assert!(w.like("pro/A/q.mp4").is_empty());
 }
 
 // ------------------------------------------------------------ REC_DEBUG
@@ -693,9 +679,9 @@ fn explain_names_each_family_and_the_strongest_shared_feature() {
     ];
     files.extend(filler(4));
     let w = World::new(files);
-    w.ids.set("pro/A/q.mp4", 1);
-    w.ids.set("pro/A/a.mp4", 2);
-    w.ids.set("pro/C/c.mp4", 3);
+    w.set_id("pro/A/q.mp4", 1);
+    w.set_id("pro/A/a.mp4", 2);
+    w.set_id("pro/C/c.mp4", 3);
     w.sigs.set(
         Kind::Video,
         &[(1, visual(1)), (2, visual(1)), (3, visual(4))],

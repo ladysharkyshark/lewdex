@@ -69,6 +69,7 @@ impl Meta {
             title_key: FileRecord::title_key_of(&meta),
             still: None,
             meta,
+            content: None,
         }
     }
 

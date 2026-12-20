@@ -47,7 +47,7 @@ pub use blend::Weights;
 pub use explain::Why;
 pub use foryou::{Event, Signal, Tuning};
 pub use metadata::FieldWeights;
-pub use ranker::{ContentIds, ContentRanker, Corpus, Ranker};
+pub use ranker::{ContentRanker, Corpus, Ranker};
 pub use source::SignatureSource;
 
 /// Cards in "More like this".
@@ -89,7 +89,6 @@ impl Config {
 struct Versions {
     corpus: u64,
     signatures: u64,
-    ids: u64,
 }
 
 /// A query: the file, and the sections the viewer may see (`None`: all).
@@ -143,7 +142,6 @@ pub struct Recommender {
     /// Bumped after every applied batch.
     generation: Generation,
     signatures: Arc<dyn SignatureSource>,
-    ids: Arc<dyn ContentIds>,
     weights: Weights,
     tuning: Tuning,
     debug: bool,
@@ -162,16 +160,11 @@ impl fmt::Debug for Recommender {
 }
 
 impl Recommender {
-    pub fn new(
-        config: Config,
-        signatures: Arc<dyn SignatureSource>,
-        ids: Arc<dyn ContentIds>,
-    ) -> Self {
+    pub fn new(config: Config, signatures: Arc<dyn SignatureSource>) -> Self {
         Self {
             corpus: RwLock::new(Corpus::new(config.fields)),
             generation: Generation::default(),
             signatures,
-            ids,
             weights: config.families,
             tuning: config.tuning,
             debug: config.debug,
@@ -205,7 +198,6 @@ impl Recommender {
         Versions {
             corpus: self.generation.get(),
             signatures: self.signatures.generation(),
-            ids: self.ids.generation(),
         }
     }
 
@@ -239,7 +231,6 @@ impl Recommender {
         let ranker = ContentRanker {
             corpus: &corpus,
             signatures: signatures.as_deref(),
-            ids: &*self.ids,
             weights: &self.weights,
         };
         let answer: Arc<[Arc<str>]> = ranker
@@ -301,7 +292,6 @@ impl Recommender {
             kind,
             allow: &allow,
             signatures: signatures.as_deref(),
-            ids: &*self.ids,
             weights: &self.weights,
             tuning: &self.tuning,
         };
@@ -356,7 +346,6 @@ impl Recommender {
         let ranker = ContentRanker {
             corpus: &corpus,
             signatures: signatures.as_deref(),
-            ids: &*self.ids,
             weights: &self.weights,
         };
         let (rels, ids): (Vec<&Arc<str>>, Vec<FileId>) = picks
@@ -386,7 +375,6 @@ impl Recommender {
             // Only ever asked about files the viewer was already shown.
             allow: &|_| true,
             signatures: signatures.as_deref(),
-            ids: &*self.ids,
             weights: &self.weights,
             tuning: &self.tuning,
         };

@@ -721,7 +721,12 @@ fn metadata_and_date_added_updates_are_announced() {
     let second = index
         .with_files(|t| t.id_of("pro/Studio/second.png"))
         .unwrap();
-    let update = |id, meta, added| RecordUpdate { id, meta, added };
+    let update = |id, meta, added| RecordUpdate {
+        id,
+        meta,
+        added,
+        content: None,
+    };
     let snapshot = Arc::new(crate::meta::model::Snapshot::default());
     // first.mp4 (added 20) is older than second.png (30); make it the newest.
     assert_eq!(
@@ -1438,6 +1443,7 @@ fn followers_get_the_table_then_changes_removals_first() {
         id,
         meta: None,
         added: Some(1),
+        content: None,
     }]);
     assert_eq!(
         rec.call(2),

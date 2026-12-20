@@ -14,7 +14,8 @@ use crate::{
         AddedSource, FileId, FirstSeen, LibraryIndex, MetaState, Page, PageRequest, RecordUpdate,
         ScanRules, ScannedFile, Sidecar,
     },
-    meta::{cache::MetaCache, model::Stamp, worker::MetadataWorker},
+    mediaid::{MediaId, store::IdStore, worker::IdSink},
+    meta::{cache::MetaCache, model::Stamp},
     tasks::library::IndexTasks,
 };
 use std::{
@@ -192,10 +193,16 @@ impl AddedSource for StoredAdded {
     }
 }
 
-/// Catalogue updates from the store's records for `ids` (paths without a
-/// record go back to pending; their date added stays).
-fn stored_updates(cache: &MetaCache, ids: Vec<(FileId, String)>) -> Vec<RecordUpdate> {
-    ids.into_iter()
+/// Catalogue updates from the metadata store's records for `files` (paths
+/// without a record go back to pending; their date added stays), and from
+/// the content-ID store if given.
+fn stored_updates(
+    cache: &MetaCache,
+    ids: Option<&IdStore>,
+    files: Vec<(FileId, String)>,
+) -> Vec<RecordUpdate> {
+    files
+        .into_iter()
         .map(|(id, rel)| {
             let record = cache.get(&rel);
             RecordUpdate {
@@ -206,6 +213,7 @@ fn stored_updates(cache: &MetaCache, ids: Vec<(FileId, String)>) -> Vec<RecordUp
                         .map_or(MetaState::Pending, |r| r.state.clone()),
                 ),
                 added: record.map(|r| crate::clock::unix_ns(r.added)),
+                content: ids.and_then(|ids| ids.get(&rel)),
             }
         })
         .collect()
@@ -222,6 +230,21 @@ fn stat(path: &Path) -> Option<Stamp> {
 pub struct Library {
     root: PathBuf,
     index: LibraryIndex,
+}
+
+/// The hashing pass's new IDs go into the catalogue's records.
+impl IdSink for Library {
+    fn ready(&self, rel: &str, _path: &Path, stamp: Stamp, id: MediaId) {
+        let Some(file) = self.index.with_files(|t| t.id_of(rel)) else {
+            return;
+        };
+        self.index.update_records(vec![RecordUpdate {
+            id: file,
+            meta: None,
+            added: None,
+            content: Some((stamp, id)),
+        }]);
+    }
 }
 
 impl Library {
@@ -256,24 +279,25 @@ impl Library {
         Ok(Self { root, index })
     }
 
-    /// Keeps the catalogue and the background metadata pass in step, on two
-    /// threads that stop once the library or the worker is dropped:
-    ///
-    /// * catalogue → worker: files added or changed on disk are queued for
-    ///   reading (`Seen`), removed ones are dropped from the store (`Gone`);
-    /// * store → catalogue: every record the store gains, changes or loses
-    ///   updates the file's metadata and date added in the catalogue, so
-    ///   sorting by release date and date added follows the pass.
-    pub fn follow_metadata(self: &Arc<Self>, worker: &Arc<MetadataWorker>) -> std::io::Result<()> {
-        let cache = Arc::clone(worker.pass().cache());
-
-        // Store → catalogue. Subscribe before the sweep, so nothing that
-        // changes in between is missed (a repeat is harmless).
+    /// Makes the catalogue's records carry what the stores know: their
+    /// metadata, date added and content ID as stored now, then every record
+    /// the metadata store gains, changes or loses (edits included), on a
+    /// thread that stops once the library is dropped. New content IDs
+    /// arrive through [`IdSink`].
+    pub fn mirror_stores(
+        self: &Arc<Self>,
+        cache: &Arc<MetaCache>,
+        ids: &IdStore,
+    ) -> std::io::Result<()> {
+        let cache = Arc::clone(cache);
+        // Subscribe before the sweep, so nothing that changes in between is
+        // missed (a repeat is harmless).
         let changed = cache.subscribe();
-        let ids = self
+        let files = self
             .index
             .with_files(|t| t.iter().map(|(id, r)| (id, r.rel.to_string())).collect());
-        self.index.update_records(stored_updates(&cache, ids));
+        self.index
+            .update_records(stored_updates(&cache, Some(ids), files));
         let lib = Arc::downgrade(self);
         thread::Builder::new()
             .name("metadata-to-index".into())
@@ -287,12 +311,10 @@ impl Library {
                             .filter_map(|rel| Some((t.id_of(&rel)?, rel)))
                             .collect()
                     });
-                    lib.index.update_records(stored_updates(&cache, ids));
+                    lib.index.update_records(stored_updates(&cache, None, ids));
                 }
             })?;
-
-        // Catalogue → worker.
-        worker.follow(&self.index)
+        Ok(())
     }
 
     /// The media root, canonical.
@@ -477,5 +499,47 @@ mod tests {
         // Every photo comes before every video: the sidecar preference.
         let kinds: Vec<Kind> = TYPES.iter().map(|(_, t)| t.kind()).collect();
         assert!(kinds.is_sorted_by_key(|k| *k == Kind::Video));
+    }
+
+    #[test]
+    fn records_carry_stored_content_ids_and_new_ones() {
+        let dir = crate::testutil::scratch();
+        let media = dir.path().join("media");
+        for rel in ["pro/S/a.mp4", "pro/S/b.mp4"] {
+            let path = media.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        let clock: Arc<dyn Clock> = Arc::new(crate::clock::SystemClock);
+        let cache = Arc::new(
+            MetaCache::open(
+                dir.path().join(crate::meta::cache::FILE_NAME),
+                Arc::clone(&clock),
+            )
+            .unwrap(),
+        );
+        let lib = Arc::new(
+            Library::with_metadata(media.clone(), &clock, &cache, ScanRules::default()).unwrap(),
+        );
+        let stamp = |rel: &str| stat(&media.join(rel)).unwrap();
+        let content = |rel: &str| lib.index.with_files(|t| t.get(t.id_of(rel)?)?.content_id());
+        // Known from before (a restart).
+        let ids = IdStore::open(&dir.path().join("cache")).unwrap();
+        ids.put("pro/S/a.mp4", stamp("pro/S/a.mp4"), MediaId([1; 16]));
+        lib.mirror_stores(&cache, &ids).unwrap();
+        assert_eq!(content("pro/S/a.mp4"), Some(MediaId([1; 16])));
+        assert_eq!(content("pro/S/b.mp4"), None);
+
+        // Found by the hashing pass.
+        let b = stamp("pro/S/b.mp4");
+        lib.ready("pro/S/b.mp4", Path::new(""), b, MediaId([2; 16]));
+        assert_eq!(content("pro/S/b.mp4"), Some(MediaId([2; 16])));
+        // For another version of the file: not its ID now.
+        let older = Stamp {
+            mtime_ns: b.mtime_ns - 1,
+            ..b
+        };
+        lib.ready("pro/S/b.mp4", Path::new(""), older, MediaId([3; 16]));
+        assert_eq!(content("pro/S/b.mp4"), None);
     }
 }

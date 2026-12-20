@@ -178,7 +178,6 @@ impl App {
             lib.root().to_owned(),
             Arc::clone(&clock),
         )?);
-        lib.follow_metadata(&metadata)?;
         let thumbs = Arc::new(Thumbs::with_jobs(
             cache_dir.join("thumbs"),
             settings.embedded_thumbs,
@@ -199,12 +198,17 @@ impl App {
             Arc::new(IdPass::new(
                 id_store,
                 Arc::new(FsHasher),
-                Some(Arc::<Features>::clone(&features)),
+                vec![
+                    Arc::<Library>::clone(&lib),
+                    Arc::<Features>::clone(&features),
+                ],
             )),
             1,
             lib.root().to_owned(),
             Arc::clone(&clock),
         )?);
+        lib.mirror_stores(meta.cache(), media_ids.pass().store())?;
+        metadata.follow(lib.index())?;
         media_ids.follow(lib.index())?;
         features.follow(lib.index())?;
         let user_data = open_user_data(&state_dir, settings.rating_min_votes)?;
@@ -216,7 +220,6 @@ impl App {
         let recommender = Arc::new(recommend::Recommender::new(
             settings.recommend,
             Arc::<similarity::store::FeatureStore>::clone(features.pass().store()),
-            Arc::<IdStore>::clone(media_ids.pass().store()),
         ));
         lib.index().follow("recommender", &recommender)?;
         let policy = Policy {
