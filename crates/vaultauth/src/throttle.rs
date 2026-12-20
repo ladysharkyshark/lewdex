@@ -3,9 +3,10 @@
 //! success clears the account's count.
 
 use parking_lot::Mutex;
+
+use crate::ClientKey;
 use std::{
     collections::HashMap,
-    net::IpAddr,
     time::{Duration, Instant},
 };
 
@@ -21,21 +22,8 @@ const SWEEP_AT: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
     Account(String),
-    Client(IpAddr),
-}
-
-impl Key {
-    /// IPv6 clients are counted per /64: one host usually has a whole one.
-    pub(crate) fn client(ip: IpAddr) -> Key {
-        Key::Client(match ip.to_canonical() {
-            IpAddr::V6(v6) => {
-                let mut o = v6.octets();
-                o[8..].fill(0);
-                IpAddr::V6(o.into())
-            }
-            v4 => v4,
-        })
-    }
+    /// IPv6 clients are counted per /64 (see [`ClientKey`]).
+    Client(ClientKey),
 }
 
 #[derive(Debug)]
@@ -120,8 +108,8 @@ mod tests {
     fn failures_delay_the_account_and_the_address() {
         let t = Throttle::default();
         let now = Instant::now();
-        let ip: IpAddr = "10.0.0.1".parse().unwrap();
-        let (acct, client) = (Key::Account("aya".into()), Key::client(ip));
+        let ip: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let (acct, client) = (Key::Account("aya".into()), Key::Client(ClientKey::of(ip)));
         for _ in 0..FREE {
             t.failed(&[acct.clone(), client.clone()], now);
         }
@@ -147,19 +135,6 @@ mod tests {
         t.succeeded(&acct);
         assert_eq!(t.wait(&[acct], now), Duration::ZERO);
         assert_eq!(t.wait(&[client], now), Duration::from_secs(1));
-    }
-
-    #[test]
-    fn ipv6_is_counted_per_64() {
-        let a = Key::client("2001:db8:1:2:aaaa::1".parse().unwrap());
-        let b = Key::client("2001:db8:1:2:bbbb::2".parse().unwrap());
-        let c = Key::client("2001:db8:1:3::1".parse().unwrap());
-        assert_eq!(a, b);
-        assert_ne!(a, c);
-        assert_eq!(
-            Key::client("::ffff:10.0.0.1".parse().unwrap()),
-            Key::client("10.0.0.1".parse().unwrap())
-        );
     }
 
     #[test]
