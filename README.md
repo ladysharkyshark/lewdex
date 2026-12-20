@@ -333,8 +333,9 @@ admin; see `src/http/access.rs`), and library paths in URLs go through one extra
 that answers 404 for a section the visitor may not see. Cross-site writes are refused
 for every route by tower-http's `CsrfLayer` (Sec-Fetch-Site, else Origin against Host).
 
-Metadata is read by a background pass and kept in one binary file, `<CACHE_DIR>/meta.bin`,
-with a record per file (its `(mtime, size)`, date added, and the metadata or the read
+Metadata is read by a background pass and kept in `<CACHE_DIR>/meta.bin`, a snapshot,
+plus `meta.log`, the records changed since (folded into a new snapshot once it outgrows
+it), with a record per file (its `(mtime, size)`, date added, and the metadata or the read
 error). Pages never read files for metadata: until the pass reaches a new or changed
 file, its page says "metadata pending". Date added is the file's birth time (else its
 mtime) when the library first sees it, and edits keep it.

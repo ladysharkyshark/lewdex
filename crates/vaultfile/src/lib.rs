@@ -8,6 +8,9 @@
 //! * a **log**: a sequence of values, each appended as its own checksummed
 //!   frame ([`log`]).
 //!
+//! [`journal`] pairs the two for a store that changes a few records at a
+//! time: a snapshot of every record, and a log of changes since.
+//!
 //! Values are any [`serde`] type, encoded with [postcard]. The caller picks a
 //! [`Store`] (an 8-byte magic and a schema version) for each kind of file, and
 //! a file written for one store, or for an older version of it, is refused
@@ -176,6 +179,7 @@ struct ReadmeDoctests;
 mod atomic;
 mod check;
 mod header;
+pub mod journal;
 pub mod log;
 pub mod snapshot;
 

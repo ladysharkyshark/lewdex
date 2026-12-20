@@ -1,6 +1,7 @@
-//! The metadata store: one [`vaultfile::snapshot`], `CACHE_DIR/meta.bin`,
-//! with a record for every media file the library holds: its path, when it
-//! was first seen (Unix ns) and its [`MetaState`] with the stamp it is for.
+//! The metadata store: a [`vaultfile::journal`] in `CACHE_DIR`, the snapshot
+//! `meta.bin` plus the log `meta.log`, with a record for every media file the
+//! library holds: its path, when it was first seen (Unix ns) and its
+//! [`MetaState`] with the stamp it is for.
 //!
 //! A record knows when the file was first seen (`added`, never written to the
 //! file itself) and what the metadata pass made of it, for one version of the
@@ -8,16 +9,19 @@
 //! ([`super::worker`]) and by edits ([`MetaCache::put`]); nothing here reads a
 //! media file.
 //!
-//! The document is loaded once at startup, before the first pass, so date
-//! added is known straight away. Changes are kept in memory and written out
-//! by [`MetaCache::flush`] (atomically, see [`vaultfile::write_atomic`]), which the
-//! worker calls every few seconds while busy and at the end of every pass.
-//! Losing the last few seconds in a crash costs nothing but a re-read: date
-//! added is seeded from the file's birth time, so it comes back the same.
+//! The store is loaded once at startup, before the first pass, so date added
+//! is known straight away. Changes are kept in memory, and
+//! [`MetaCache::flush`], which the worker calls every few seconds while busy
+//! and at the end of every pass, appends the records that changed since the
+//! last flush to the log. Once the log outgrows the snapshot
+//! ([`Journal::should_fold`]) a flush writes a new snapshot of every record
+//! instead and empties the log. Losing the last few seconds in a crash costs
+//! nothing but a re-read: date added is seeded from the file's birth time,
+//! so it comes back the same.
 
 use parking_lot::Mutex;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
@@ -25,7 +29,10 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use vaultfile::{Store, snapshot};
+use vaultfile::{
+    Store,
+    journal::{self, Journal},
+};
 
 use crate::{
     clock::{Clock, from_unix_ns, unix_ns},
@@ -36,9 +43,10 @@ use super::model::{Snapshot, Stamp};
 
 /// Bump the version whenever `Snapshot`, a schema or the records change
 /// meaning; an older store is then dropped and rebuilt by the next pass.
-const STORE: Store = Store::new(*b"PVMETA\0\0", 6);
+const STORE: Store = Store::new(*b"PVMETA\0\0", 7);
 
-/// Name of the store inside `CACHE_DIR`.
+/// Name of the store's snapshot inside `CACHE_DIR`; the log is beside it,
+/// with the extension `log`.
 pub const FILE_NAME: &str = "meta.bin";
 
 /// What the metadata pass knows about one file.
@@ -84,6 +92,18 @@ pub struct Record {
 /// One record on disk: path, stamp, date added in Unix ns, state.
 type DiskRecord = (String, Option<Stamp>, i64, MetaState);
 
+/// One entry of the snapshot (only `Put`) or the log.
+#[derive(Debug, Serialize, Deserialize)]
+enum Entry {
+    Put(DiskRecord),
+    /// The record for this path went away.
+    Gone(String),
+}
+
+fn to_disk(rel: &str, r: &Record) -> Entry {
+    Entry::Put((rel.to_owned(), r.stamp, unix_ns(r.added), r.state.clone()))
+}
+
 fn from_disk((rel, stamp, added, state): DiskRecord) -> (String, Record) {
     // A pending record has no stamp, and a record without one is pending.
     let (stamp, state) = match (stamp, state) {
@@ -107,6 +127,9 @@ pub struct MetaCache {
     /// Its generation moves on every change; readers can tell whether they
     /// are behind.
     records: Flushed<HashMap<String, Record>>,
+    /// Paths changed since the last flush.
+    unsaved: Mutex<HashSet<String>>,
+    journal: Mutex<Journal<Entry>>,
     /// Told the relative path of every record that changed or went away.
     subscribers: Mutex<Vec<mpsc::Sender<String>>>,
 }
@@ -122,27 +145,44 @@ impl std::fmt::Debug for MetaCache {
 }
 
 impl MetaCache {
-    /// Loads `path` if it holds a current document; anything else (missing,
-    /// unparsable, an older version) starts empty and is replaced on the
-    /// next flush.
+    /// Loads the store whose snapshot is `path`. Anything unreadable
+    /// (damaged, an older version) is ignored: the store starts without it
+    /// and the next flush writes a new snapshot.
     pub fn open(path: PathBuf, clock: Arc<dyn Clock>) -> io::Result<Self> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let records = match snapshot::read::<Vec<DiskRecord>>(&path, &STORE) {
-            Ok(Some(records)) => records.into_iter().map(from_disk).collect(),
-            Ok(None) => HashMap::new(),
-            Err(vaultfile::Error::Io(e)) => return Err(e),
-            Err(why) => {
-                tracing::info!(path = %path.display(), %why, "metadata store is old or unreadable; rebuilding");
-                HashMap::new()
+        let opened = journal::open::<Entry>(
+            &path,
+            path.with_extension("log"),
+            &STORE,
+            vaultfile::PRIVATE,
+        )?;
+        for (path, why) in &opened.ignored {
+            tracing::info!(path = %path.display(), %why, "metadata store is old or unreadable; rebuilding");
+        }
+        if opened.tail != vaultfile::log::Tail::Clean {
+            tracing::warn!(tail = ?opened.tail, "metadata log had a damaged tail; cut back");
+        }
+        let mut records = HashMap::new();
+        for entry in opened.entries {
+            match entry {
+                Entry::Put(disk) => {
+                    let (rel, record) = from_disk(disk);
+                    records.insert(rel, record);
+                }
+                Entry::Gone(rel) => {
+                    records.remove(&rel);
+                }
             }
-        };
+        }
         tracing::info!(records = records.len(), "metadata store loaded");
         Ok(Self {
             path,
             clock,
             records: Flushed::new(records),
+            unsaved: Mutex::default(),
+            journal: Mutex::new(opened.journal),
             subscribers: Mutex::default(),
         })
     }
@@ -252,34 +292,52 @@ impl MetaCache {
     }
 
     fn changed(&self, rel: &str) {
+        self.unsaved.lock().insert(rel.to_owned());
         self.records.changed();
         self.subscribers
             .lock()
             .retain(|tx| tx.send(rel.to_owned()).is_ok());
     }
 
-    /// Writes the store if anything changed since the last flush, and
-    /// says how many bytes it wrote (`None`: nothing to write).
-    /// Blocking: a full serialisation and an `fsync`.
+    /// Saves what changed since the last flush, if anything did, and says
+    /// how many bytes it wrote (`None`: nothing to write). That is one
+    /// append to the log, or, once the log has outgrown the snapshot, a new
+    /// snapshot of every record. Blocking: a write and an `fsync`.
     pub fn flush(&self) -> io::Result<Option<usize>> {
-        // Copy out under the lock (cheap: snapshots are shared), serialise
+        // Copy out under the lock (cheap: snapshots are shared), write
         // outside it so the worker and edits are never held up.
         self.records.flush(
             |records| {
-                let mut out: Vec<DiskRecord> = records
-                    .iter()
-                    .map(|(rel, r)| (rel.clone(), r.stamp, unix_ns(r.added), r.state.clone()))
-                    .collect();
-                out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                out
+                let rels = std::mem::take(&mut *self.unsaved.lock());
+                let fold = self.journal.lock().should_fold();
+                let entries: Vec<Entry> = if fold {
+                    let mut all: Vec<_> = records.iter().collect();
+                    all.sort_unstable_by_key(|(rel, _)| *rel);
+                    all.into_iter().map(|(rel, r)| to_disk(rel, r)).collect()
+                } else {
+                    rels.iter()
+                        .map(|rel| match records.get(rel) {
+                            Some(r) => to_disk(rel, r),
+                            None => Entry::Gone(rel.clone()),
+                        })
+                        .collect()
+                };
+                (fold, rels, entries)
             },
-            |records| {
-                Ok(snapshot::write(
-                    &self.path,
-                    &STORE,
-                    &records,
-                    vaultfile::PRIVATE,
-                )?)
+            |(fold, rels, entries)| {
+                let mut journal = self.journal.lock();
+                let before = journal.log_len();
+                let written = if fold {
+                    journal.fold(&entries)
+                } else {
+                    journal
+                        .append(&entries)
+                        .map(|_| usize::try_from(journal.log_len() - before).unwrap_or(usize::MAX))
+                };
+                if written.is_err() {
+                    self.unsaved.lock().extend(rels);
+                }
+                Ok(written?)
             },
         )
     }
@@ -293,6 +351,8 @@ pub fn stamp_of(path: &Path) -> Result<Stamp, super::MetaError> {
 
 #[cfg(test)]
 mod tests {
+    use vaultfile::snapshot;
+
     use super::*;
     use crate::meta::model::Metadata;
 
@@ -402,8 +462,7 @@ mod tests {
     fn flush_only_writes_when_something_changed() {
         let dir = crate::testutil::scratch();
         let cache = open(dir.path());
-        cache.flush().unwrap();
-        assert!(!dir.path().join(FILE_NAME).exists());
+        assert_eq!(cache.flush().unwrap(), None);
         cache.put("pro/a.mp4", stamp(1), snap("A"));
         let g = cache.generation();
         // Writing the same record again is not a change.
@@ -421,8 +480,41 @@ mod tests {
             ),
         );
         assert_eq!(cache.generation(), g);
+        assert!(cache.flush().unwrap().is_some_and(|n| n > 0));
+        assert_eq!(cache.flush().unwrap(), None);
+    }
+
+    #[test]
+    fn an_unreadable_log_is_replaced_by_a_snapshot_on_the_next_flush() {
+        let dir = crate::testutil::scratch();
+        let log = dir.path().join(FILE_NAME).with_extension("log");
+        fs::write(&log, b"garbage").unwrap();
+        let cache = open(dir.path());
+        cache.put("pro/a.mp4", stamp(1), snap("A"));
         cache.flush().unwrap();
-        assert!(dir.path().join(FILE_NAME).exists());
+        assert!(dir.path().join(FILE_NAME).is_file());
+        cache.put("pro/b.mp4", stamp(1), snap("B"));
+        cache.flush().unwrap();
+        assert_eq!(open(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn changes_and_removals_are_logged_and_replayed() {
+        let dir = crate::testutil::scratch();
+        let cache = open(dir.path());
+        cache.put("pro/a.mp4", stamp(1), snap("A"));
+        cache.put("pro/b.mp4", stamp(1), snap("B"));
+        cache.flush().unwrap();
+        cache.remove("pro/a.mp4");
+        cache.put("pro/b.mp4", stamp(2), snap("B2"));
+        cache.flush().unwrap();
+        assert!(
+            !dir.path().join(FILE_NAME).exists(),
+            "small changes only append to the log"
+        );
+        let again = open(dir.path());
+        assert_eq!(again.len(), 1);
+        assert_eq!(again.get("pro/b.mp4").unwrap().stamp, Some(stamp(2)));
     }
 
     #[test]

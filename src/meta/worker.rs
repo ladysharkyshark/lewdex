@@ -720,7 +720,6 @@ mod tests {
         } = rig;
         drop(worker); // flushes on the way out
         let file = path.join(crate::meta::cache::FILE_NAME);
-        assert!(file.is_file());
         // Give the thread a moment to finish its final flush.
         for _ in 0..100 {
             let stored =

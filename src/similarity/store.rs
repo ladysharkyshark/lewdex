@@ -34,7 +34,10 @@ use std::{
 
 use mediasig::{Index, SIGNATURE_LEN, Signature};
 use serde::{Deserialize, Serialize};
-use vaultfile::{Store, log, snapshot};
+use vaultfile::{
+    Store,
+    journal::{self, Journal},
+};
 
 use crate::{
     clock::{from_unix_secs, unix_secs},
@@ -128,9 +131,9 @@ impl Records {
 
 struct Inner {
     records: Records,
-    /// `None` after an append failed beyond repair: the store then keeps
-    /// working in memory and the next start recomputes what was lost.
-    log: Option<log::Appender<Entry>>,
+    /// After an append failed beyond repair the store keeps working in
+    /// memory and the next start recomputes what was lost.
+    journal: Journal<Entry>,
 }
 
 #[derive(Default)]
@@ -167,51 +170,43 @@ impl FeatureStore {
     /// Blocking.
     pub fn open(cache_dir: &Path, live: Live, prune: bool, now: SystemTime) -> io::Result<Self> {
         std::fs::create_dir_all(cache_dir)?;
-        let snap_path = cache_dir.join(SNAPSHOT_FILE);
-        let log_path = cache_dir.join(LOG_FILE);
-        let mut records = Records::default();
-        match snapshot::read::<Vec<Entry>>(&snap_path, &STORE) {
-            Ok(Some(entries)) => entries.into_iter().for_each(|e| records.apply(e)),
-            Ok(None) => {}
-            Err(vaultfile::Error::Io(e)) => return Err(e),
-            Err(why) => tracing::warn!(
-                path = %snap_path.display(), %why,
-                "ignoring the feature store; signatures will be computed again"
-            ),
+        let journal::Opened {
+            mut journal,
+            entries,
+            logged,
+            ignored,
+            tail,
+        } = journal::open::<Entry>(
+            cache_dir.join(SNAPSHOT_FILE),
+            cache_dir.join(LOG_FILE),
+            &STORE,
+            vaultfile::PRIVATE,
+        )?;
+        for (path, why) in ignored {
+            tracing::warn!(
+                path = %path.display(), %why,
+                "ignoring part of the feature store; signatures will be computed again"
+            );
         }
-        let (logged, appender) = match log::open::<Entry>(&log_path, &STORE, vaultfile::PRIVATE) {
-            Ok(opened) => {
-                if opened.tail != log::Tail::Clean {
-                    tracing::warn!(tail = ?opened.tail, "feature log had a damaged tail; cut back");
-                }
-                (opened.entries, Some(opened.appender))
-            }
-            Err(vaultfile::Error::Io(e)) => return Err(e),
-            Err(why) => {
-                tracing::warn!(path = %log_path.display(), %why, "ignoring the feature log");
-                (Vec::new(), None)
-            }
-        };
-        let fold = !logged.is_empty() || appender.is_none();
-        logged.into_iter().for_each(|e| records.apply(e));
-        let log = if fold {
+        if tail != vaultfile::log::Tail::Clean {
+            tracing::warn!(?tail, "feature log had a damaged tail; cut back");
+        }
+        let mut records = Records::default();
+        entries.into_iter().for_each(|e| records.apply(e));
+        if logged > 0 || journal.should_fold() {
             if prune {
                 records.sigs.retain(|id, _| live(*id));
             }
             records
                 .failed
                 .retain(|_, at| now.duration_since(*at).unwrap_or_default() < FAILURE_MEMORY);
-            let bytes =
-                snapshot::write(&snap_path, &STORE, &records.entries(), vaultfile::PRIVATE)?;
+            let bytes = journal.fold(&records.entries())?;
             tracing::info!(bytes, "feature log folded into the snapshot");
-            Some(log::rewrite(&log_path, &STORE, vaultfile::PRIVATE, [])?)
-        } else {
-            appender
-        };
+        }
         tracing::info!(signatures = records.sigs.len(), "feature store loaded");
         Ok(FeatureStore {
             dir: cache_dir.to_owned(),
-            inner: Mutex::new(Inner { records, log }),
+            inner: Mutex::new(Inner { records, journal }),
             live,
             generation: Published::default(),
             slabs: Mutex::new(Slabs::default()),
@@ -282,13 +277,12 @@ impl FeatureStore {
 
     fn record(&self, entry: Entry) {
         let mut inner = self.lock();
-        if let Some(appender) = inner.log.as_mut()
-            && let Err(error) = appender.push(&entry)
+        // After the first failure that leaves the log unusable, later
+        // appends fail with `Poisoned`; that one warning is enough.
+        if let Err(error) = inner.journal.append([&entry])
+            && !matches!(error, vaultfile::Error::Poisoned)
         {
             tracing::warn!(%error, "cannot append to the feature log; keeping results in memory only");
-            if matches!(error, vaultfile::Error::Poisoned) {
-                inner.log = None;
-            }
         }
         inner.records.apply(entry);
         drop(inner);
