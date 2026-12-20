@@ -38,9 +38,7 @@ use std::{
 
 use crate::{
     generation::Generation,
-    index::{FileId, FileRecord},
-    library::Library,
-    search::live::{follow_feed, updates},
+    index::{FileId, FileRecord, Follower, Source, Update},
     sections::section_of,
     settings::{BadSetting, Vars},
 };
@@ -201,32 +199,6 @@ impl Recommender {
             elapsed_ms = started.elapsed().as_millis(),
             "recommender updated"
         );
-    }
-
-    /// Keeps the recommender in step with the catalogue: loads every file
-    /// it has now (before returning, so the first page already has
-    /// recommendations), then follows its change feed on a thread of its own.
-    pub fn follow(self: &Arc<Self>, lib: &Arc<Library>) -> std::io::Result<()> {
-        let (feed, records) = lib.index().subscribe_with(|t| {
-            t.iter()
-                .map(|(id, r)| (id, Some(r.clone())))
-                .collect::<Vec<_>>()
-        });
-        self.apply(records);
-        let (rec, lib) = (Arc::clone(self), Arc::downgrade(lib));
-        std::thread::Builder::new()
-            .name("recommender".into())
-            .spawn(move || {
-                follow_feed(
-                    feed,
-                    |batches| {
-                        let lib = lib.upgrade()?;
-                        Some(lib.index().with_files(|t| updates(t, batches)))
-                    },
-                    |u| rec.apply(u),
-                );
-            })?;
-        Ok(())
     }
 
     fn versions(&self) -> Versions {
@@ -430,5 +402,11 @@ impl Recommender {
             .zip(whys)
             .filter_map(|(r, why)| Some((Arc::clone(r), why?)))
             .collect()
+    }
+}
+
+impl Follower for Recommender {
+    fn apply(&self, _: Source, updates: Vec<Update>) {
+        Recommender::apply(self, updates.into_iter().map(Update::into_record).collect());
     }
 }

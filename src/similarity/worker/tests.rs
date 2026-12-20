@@ -119,27 +119,33 @@ impl World {
         )
     }
 
+    /// The library, as the catalogue hands it over: rel = path.
+    fn files(&self) -> Vec<(String, PathBuf)> {
+        let mut v: Vec<(String, PathBuf)> = self
+            .ids
+            .rels()
+            .into_iter()
+            .map(|r| (r.clone(), PathBuf::from(r)))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Starts the pass, with the catalogue's first batch.
     fn start(&self, store: Arc<FeatureStore>, jobs: usize) -> Features {
-        let ids = Arc::clone(&self.ids);
         let fake = Arc::clone(&self.fake);
-        Features::start(Setup {
+        let f = Features::start(Setup {
             store,
             ids: Arc::clone(&self.ids),
-            files: Arc::new(move || {
-                let mut v: Vec<(String, PathBuf)> = ids
-                    .rels()
-                    .into_iter()
-                    .map(|r| (r.clone(), PathBuf::from(r)))
-                    .collect();
-                v.sort();
-                v
-            }),
+            root: PathBuf::new(),
             extractor: Arc::new(Arc::clone(&self.fake)),
             slots: Arc::clone(&self.slots),
             jobs,
             clock: Arc::<ManualClock>::clone(&self.clock),
             stat: Arc::new(move |p| fake.stamps.lock().get(p).copied()),
-        })
+        });
+        f.walk(self.files());
+        f
     }
 
     fn hand_off(&self, f: &Features, rel: &str, n: u8) {
@@ -234,7 +240,7 @@ async fn failures_wait_a_day_or_a_trigger() {
 
     // A trigger tries again at once; this time it works.
     w.fake.broken.lock().clear();
-    f.trigger().unwrap();
+    f.rescan_with(w.files()).unwrap();
     f.wait_idle().await;
     assert_eq!(w.fake.calls(), paths(&["bad.mp4"]));
     assert!(f.store().has(MediaId([1; 16])));
@@ -279,7 +285,7 @@ async fn missing_ffmpeg_stops_the_pass_until_triggered() {
     assert_eq!(f.store().failures(w.clock.now()), 0);
 
     w.fake.no_tools.store(false, Ordering::SeqCst);
-    f.trigger().unwrap();
+    f.rescan_with(w.files()).unwrap();
     f.wait_idle().await;
     assert_eq!(w.fake.calls(), paths(&["a.mp4", "b.mp4"]));
 }
@@ -334,6 +340,6 @@ async fn trigger_while_running_is_refused() {
     while !f.status().is_running() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    assert_eq!(f.trigger(), Err(AlreadyRunning));
+    assert_eq!(f.rescan_with(w.files()), Err(AlreadyRunning));
     f.wait_idle().await;
 }

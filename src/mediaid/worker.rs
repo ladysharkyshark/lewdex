@@ -1,9 +1,9 @@
 //! The hashing pass: the background task that keeps the [`IdStore`] in step
 //! with the library.
 //!
-//! [`MediaIds`] owns one thread with a queue, like the metadata pass. Change
-//! events from the catalogue go to the front; a full scan (at startup) goes
-//! behind them. For every file it
+//! [`MediaIds`] follows the catalogue and owns one thread with a queue, like
+//! the metadata pass. Change events go to the front; the full scan (the
+//! catalogue's first batch) goes behind them. For every file it
 //!
 //! 1. stats it, and stops if the store already has an ID for that stamp, so a
 //!    restart only hashes what is new or changed;
@@ -35,9 +35,10 @@ use std::{
 
 use crate::{
     clock::Clock,
+    index::{Follower, LibraryIndex, Source, Update},
     meta::{
         model::Stamp,
-        worker::{FileList, FileStat, MetaChange},
+        worker::{FileStat, MetaChange},
     },
     tasks::{BackgroundTask, Outcome, TaskId, TaskStatus},
 };
@@ -77,7 +78,8 @@ pub trait IdSink: Send + Sync {
 
 enum Msg {
     Change(MetaChange),
-    Scan,
+    /// The catalogue's first batch: every file, as `(rel, path on disk)`.
+    All(Vec<(String, PathBuf)>),
     #[cfg(test)]
     Idle(mpsc::Sender<()>),
 }
@@ -100,6 +102,8 @@ pub struct MediaIds {
     store: Arc<IdStore>,
     hasher: Arc<dyn Hasher>,
     sink: Option<Arc<dyn IdSink>>,
+    /// Where catalogue paths are on disk.
+    root: PathBuf,
 }
 
 impl std::fmt::Debug for MediaIds {
@@ -111,23 +115,24 @@ impl std::fmt::Debug for MediaIds {
 }
 
 impl MediaIds {
-    /// Starts the hashing thread and queues the startup scan. The thread
+    /// Starts the hashing thread for the library at `root`; the startup scan
+    /// comes with the catalogue's first batch ([`Self::follow`]). The thread
     /// writes the store and stops once this is dropped.
     #[cfg(test)]
     pub fn start(
         store: Arc<IdStore>,
         hasher: Arc<dyn Hasher>,
-        files: FileList,
+        root: PathBuf,
         clock: Arc<dyn Clock>,
     ) -> io::Result<Self> {
-        Self::start_with_sink(store, hasher, files, clock, None)
+        Self::start_with_sink(store, hasher, root, clock, None)
     }
 
     /// [`Self::start`], handing every new ID to `sink`.
     pub fn start_with_sink(
         store: Arc<IdStore>,
         hasher: Arc<dyn Hasher>,
-        files: FileList,
+        root: PathBuf,
         clock: Arc<dyn Clock>,
         sink: Option<Arc<dyn IdSink>>,
     ) -> io::Result<Self> {
@@ -139,7 +144,6 @@ impl MediaIds {
         let mut run = Run {
             store: Arc::clone(&store),
             hasher: Arc::clone(&hasher),
-            files,
             clock,
             sink: sink.clone(),
             shared: Arc::clone(&shared),
@@ -149,7 +153,6 @@ impl MediaIds {
             done: 0,
             busy: false,
             failed: 0,
-            failure: None,
             last_flush: Instant::now(),
             #[cfg(test)]
             idle_waiters: Vec::new(),
@@ -157,14 +160,19 @@ impl MediaIds {
         thread::Builder::new()
             .name("media-ids".into())
             .spawn(move || run.run(&rx))?;
-        let _ = tx.send(Msg::Scan);
         Ok(MediaIds {
             tx,
             shared,
             store,
             hasher,
             sink,
+            root,
         })
+    }
+
+    /// Follows `index` from now on: its first batch is the startup scan.
+    pub fn follow(self: &Arc<Self>, index: &LibraryIndex) -> io::Result<()> {
+        index.follow("index-to-media-ids", self).map(drop)
     }
     pub fn store(&self) -> &Arc<IdStore> {
         &self.store
@@ -211,6 +219,13 @@ impl MediaIds {
         self.store.flush()
     }
 
+    /// Queues the startup scan of `files` (`(rel, path)`), as the
+    /// catalogue's first batch does.
+    #[cfg(test)]
+    pub fn scan(&self, files: Vec<(String, PathBuf)>) {
+        self.send(Msg::All(files));
+    }
+
     /// Blocks until everything queued so far has been processed.
     #[cfg(test)]
     pub fn wait_idle(&self) {
@@ -220,9 +235,37 @@ impl MediaIds {
     }
 }
 
-impl crate::library::ChangeSink for MediaIds {
-    fn notify(&self, change: MetaChange) {
-        MediaIds::notify(self, change);
+impl Follower for MediaIds {
+    fn apply(&self, source: Source, updates: Vec<Update>) {
+        let path = |rel: &str| self.root.join(rel);
+        match source {
+            Source::Changes => {
+                for u in updates {
+                    match u {
+                        Update::Seen(_, r) => self.notify(MetaChange::Seen {
+                            rel: r.rel.to_string(),
+                            path: path(&r.rel),
+                        }),
+                        Update::Gone(_, rel) => self.notify(MetaChange::Gone {
+                            rel: rel.to_string(),
+                        }),
+                        Update::Touched(..) => {}
+                    }
+                }
+            }
+            Source::Startup => {
+                let files = updates
+                    .into_iter()
+                    .filter_map(|u| match u {
+                        Update::Seen(_, r) => Some((r.rel.to_string(), path(&r.rel))),
+                        Update::Touched(..) | Update::Gone(..) => None,
+                    })
+                    .collect();
+                self.send(Msg::All(files));
+            }
+            // Nothing to retry by hand: a file is hashed again when it changes.
+            Source::Replay => {}
+        }
     }
 }
 
@@ -268,7 +311,6 @@ fn human(bytes: u64) -> String {
 struct Run {
     store: Arc<IdStore>,
     hasher: Arc<dyn Hasher>,
-    files: FileList,
     clock: Arc<dyn Clock>,
     sink: Option<Arc<dyn IdSink>>,
     shared: Arc<Shared>,
@@ -279,7 +321,6 @@ struct Run {
     done: u64,
     busy: bool,
     failed: u64,
-    failure: Option<String>,
     last_flush: Instant,
     #[cfg(test)]
     idle_waiters: Vec<mpsc::Sender<()>>,
@@ -321,20 +362,15 @@ impl Run {
                 self.queued.remove(&rel);
                 self.store.remove(&rel);
             }
-            Msg::Scan => self.plan_scan(),
+            Msg::All(files) => self.plan(files),
             #[cfg(test)]
             Msg::Idle(tx) => self.idle_waiters.push(tx),
         }
     }
 
-    fn plan_scan(&mut self) {
+    /// Queues every file of the library; IDs of files not in it go.
+    fn plan(&mut self, files: Vec<(String, PathBuf)>) {
         self.busy = true;
-        let files = (self.files)();
-        if files.is_empty() {
-            tracing::info!("library is empty (media drive not mounted?); hashing skipped");
-            self.failure = Some("the library is empty; is the media drive mounted?".into());
-            return;
-        }
         let listed: HashSet<&str> = files.iter().map(|(rel, _)| rel.as_str()).collect();
         let dropped = self.store.retain(|rel| listed.contains(rel));
         if dropped > 0 {
@@ -375,10 +411,9 @@ impl Run {
                 failed = self.failed,
                 "media IDs up to date"
             );
-            let outcome = match (self.failure.take(), self.failed) {
-                (Some(why), _) => Outcome::Failed(why),
-                (None, 0) => Outcome::Ok,
-                (None, n) => Outcome::Failed(format!("{n} files could not be read")),
+            let outcome = match self.failed {
+                0 => Outcome::Ok,
+                n => Outcome::Failed(format!("{n} files could not be read")),
             };
             self.shared.set(TaskStatus::Finished {
                 at: self.clock.now(),

@@ -70,7 +70,7 @@ use meta::{
     auth::Policy,
     cache::MetaState,
     store::MetaStore,
-    worker::{FileList, FsReader, MetaChange, MetadataWorker},
+    worker::{FsReader, MetaChange, MetadataWorker},
 };
 use settings::Settings;
 use similarity::{store::FeatureStore, worker::Features};
@@ -171,18 +171,10 @@ impl App {
         let sections =
             sections::Sections::open(state_dir.clone(), settings.new_sections, &[PRO, AMATEUR])
                 .inspect_err(|error| tracing::error!(%error, "cannot open the section settings"))?;
-        let listing = Arc::clone(&lib);
-        let files: FileList = Arc::new(move || {
-            listing
-                .files()
-                .into_iter()
-                .map(|(path, f)| (f.rel, path))
-                .collect()
-        });
         let metadata = Arc::new(MetadataWorker::start(
             Arc::clone(meta.cache()),
             Arc::new(FsReader),
-            Arc::clone(&files),
+            lib.root().to_owned(),
         )?);
         lib.follow_metadata(&metadata)?;
         let thumbs = Arc::new(Thumbs::with_jobs(
@@ -196,7 +188,7 @@ impl App {
         let features = Arc::new(start_features(
             cache_dir,
             &id_store,
-            Arc::clone(&files),
+            lib.root(),
             &thumbs,
             settings.simfeat_jobs,
             Arc::clone(&clock),
@@ -204,11 +196,12 @@ impl App {
         let media_ids = Arc::new(MediaIds::start_with_sink(
             id_store,
             Arc::new(FsHasher),
-            files,
+            lib.root().to_owned(),
             Arc::clone(&clock),
             Some(Arc::<Features>::clone(&features)),
         )?);
-        lib.follow_media_ids(&media_ids)?;
+        media_ids.follow(lib.index())?;
+        features.follow(lib.index())?;
         let user_data = open_user_data(&state_dir, settings.rating_min_votes)?;
         // A removed account takes its votes and its log with it.
         auth.on_account_removed({
@@ -220,7 +213,7 @@ impl App {
             Arc::<similarity::store::FeatureStore>::clone(features.store()),
             Arc::<IdStore>::clone(media_ids.store()),
         ));
-        recommender.follow(&lib)?;
+        lib.index().follow("recommender", &recommender)?;
         let policy = Policy {
             editing: settings.editing,
         };
@@ -248,7 +241,7 @@ impl App {
         };
         state.limiter.log();
         let search = Arc::new(search::live::SearchService::new(clock));
-        search.follow(&state.lib)?;
+        state.lib.index().follow("search-index", &search)?;
         let registry = Arc::new(task_registry(&state, &search));
         Ok(App {
             state,
@@ -572,7 +565,7 @@ fn open_user_data(
 fn start_features(
     cache_dir: &FsPath,
     ids: &Arc<IdStore>,
-    files: FileList,
+    root: &FsPath,
     thumbs: &Thumbs,
     jobs: usize,
     clock: Arc<dyn Clock>,
@@ -589,7 +582,7 @@ fn start_features(
     Ok(Features::start(similarity::worker::Setup {
         store: Arc::new(store),
         ids: Arc::clone(ids),
-        files,
+        root: root.to_owned(),
         extractor: Arc::new(similarity::extract::Ffmpeg::new(
             cache_dir.join("features-scratch"),
         )?),

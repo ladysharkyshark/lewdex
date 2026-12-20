@@ -11,21 +11,15 @@
 use crate::{
     clock::Clock,
     index::{
-        AddedSource, Change, FileId, FirstSeen, LibraryIndex, MetaState, Page, PageRequest,
-        RecordUpdate, ScanRules, ScannedFile, Sidecar,
+        AddedSource, FileId, FirstSeen, LibraryIndex, MetaState, Page, PageRequest, RecordUpdate,
+        ScanRules, ScannedFile, Sidecar,
     },
-    mediaid::worker::MediaIds,
-    meta::{
-        cache::MetaCache,
-        model::Stamp,
-        worker::{MetaChange, MetadataWorker},
-    },
+    meta::{cache::MetaCache, model::Stamp, worker::MetadataWorker},
     tasks::library::IndexTasks,
 };
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::Arc,
     thread,
 };
 
@@ -123,18 +117,6 @@ impl MediaType {
             | MediaType::Asf
             | MediaType::Mpeg => Kind::Video,
         }
-    }
-}
-
-/// A background pass that follows the catalogue's changes (see
-/// [`Library::follow_metadata`], [`Library::follow_media_ids`]).
-pub trait ChangeSink: Send + Sync {
-    fn notify(&self, change: MetaChange);
-}
-
-impl ChangeSink for MetadataWorker {
-    fn notify(&self, change: MetaChange) {
-        MetadataWorker::notify(self, change);
     }
 }
 
@@ -310,96 +292,12 @@ impl Library {
             })?;
 
         // Catalogue → worker.
-        self.feed_changes("index-to-metadata", worker)
+        worker.follow(&self.index)
     }
 
-    /// Keeps the background hashing pass in step with the catalogue: files
-    /// added or changed on disk are queued for hashing, removed ones are
-    /// dropped from the ID store. Stops once the library or the worker is
-    /// dropped.
-    pub fn follow_media_ids(self: &Arc<Self>, worker: &Arc<MediaIds>) -> std::io::Result<()> {
-        self.feed_changes("index-to-media-ids", worker)
-    }
-
-    /// Sends every catalogue change `sink` needs to hear about, on a thread
-    /// named `name`, until the library or the sink is dropped.
-    fn feed_changes<S: ChangeSink + 'static>(
-        self: &Arc<Self>,
-        name: &str,
-        sink: &Arc<S>,
-    ) -> std::io::Result<()> {
-        let (mut feed, mut known) = self.index.subscribe_with(|t| {
-            t.iter()
-                .map(|(id, r)| (id, (Arc::clone(&r.rel), r.stamp)))
-                .collect::<HashMap<_, _>>()
-        });
-        let (lib, sink): (Weak<Library>, Weak<S>) = (Arc::downgrade(self), Arc::downgrade(sink));
-        thread::Builder::new().name(name.into()).spawn(move || {
-            while let Some(batch) = feed.blocking_recv() {
-                let (Some(lib), Some(sink)) = (lib.upgrade(), sink.upgrade()) else {
-                    break;
-                };
-                // Removals first: the hashing pass then finds a moved
-                // file's old ID when the new path arrives in the same batch.
-                let (gone, seen): (Vec<_>, Vec<_>) = lib
-                    .changes_for_metadata(&batch.changes, &mut known)
-                    .into_iter()
-                    .partition(|c| matches!(c, MetaChange::Gone { .. }));
-                for change in gone.into_iter().chain(seen) {
-                    sink.notify(change);
-                }
-                // The removed ids are forgotten: they may be reused now.
-                feed.ack(batch.generation);
-            }
-        })?;
-        Ok(())
-    }
-
-    /// What the metadata pass needs to hear about a batch of catalogue
-    /// changes. `known` maps the ids this follower has seen to their path
-    /// and stamp; a `Changed` that leaves both alone (metadata or date added
-    /// arriving from the store itself) is not sent back.
-    fn changes_for_metadata(
-        &self,
-        changes: &[Change],
-        known: &mut HashMap<FileId, (Arc<str>, Option<Stamp>)>,
-    ) -> Vec<MetaChange> {
-        let now: Vec<_> = self.index.with_files(|t| {
-            changes
-                .iter()
-                .map(|c| match c {
-                    Change::Added(id) | Change::Changed(id) => {
-                        (*c, t.get(*id).map(|r| (Arc::clone(&r.rel), r.stamp)))
-                    }
-                    Change::Removed(_) => (*c, None),
-                })
-                .collect()
-        });
-        let mut out = Vec::new();
-        for (change, current) in now {
-            match change {
-                Change::Added(id) | Change::Changed(id) => {
-                    // Gone again in a later batch; its Removed follows.
-                    let Some(current) = current else { continue };
-                    if known.get(&id) == Some(&current) {
-                        continue;
-                    }
-                    let rel = current.0.to_string();
-                    known.insert(id, current);
-                    if let Some(path) = self.safe_join(&rel) {
-                        out.push(MetaChange::Seen { rel, path });
-                    }
-                }
-                Change::Removed(id) => {
-                    if let Some((rel, _)) = known.remove(&id) {
-                        out.push(MetaChange::Gone {
-                            rel: rel.to_string(),
-                        });
-                    }
-                }
-            }
-        }
-        out
+    /// The media root, canonical.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     /// Maps a URL-derived relative path onto disk. Rejects empty segments,

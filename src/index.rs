@@ -30,8 +30,7 @@ mod page;
 mod sidecar;
 mod table;
 
-pub use feed::{Batch, Subscription};
-pub use feed::{Change, ChangeFeed};
+pub use feed::{Change, ChangeFeed, Follower, Replay, Source, Update};
 pub use page::{
     BadCursor, Cursor, Direction, FolderPlacement, Item, Order, Page, PageRequest, Position,
     SortBy, Tie,
@@ -682,18 +681,6 @@ impl LibraryIndex {
     /// files that changed. Returns how many did.
     pub fn update_records(&self, updates: Vec<RecordUpdate>) -> usize {
         self.shared.update_records(updates)
-    }
-
-    /// Subscribes to the change feed as a holder of [`FileId`]s (see
-    /// [`ChangeFeed::subscribe_holding_ids`]) and runs `f` on the file table
-    /// as it is at that moment: no batch can be published in between, so
-    /// `f`'s view plus the batches received are the whole story.
-    pub fn subscribe_with<R>(&self, f: impl FnOnce(&FileTable) -> R) -> (Subscription, R) {
-        // Batches are published under the write lock; holding the read lock
-        // makes subscribing and reading one step.
-        let cat = self.shared.read();
-        let sub = self.shared.feed.subscribe_holding_ids();
-        (sub, f(&cat.files))
     }
 }
 

@@ -714,7 +714,7 @@ fn metadata_and_date_added_updates_are_announced() {
         tasks: IndexTasks::new(&clock, || false),
         _sender: sender,
     };
-    let (mut sub, ()) = index.subscribe_with(|_| ());
+    let mut sub = index.shared.feed.subscribe_holding_ids();
     let first = index
         .with_files(|t| t.id_of("pro/Studio/first.mp4"))
         .unwrap();
@@ -1354,4 +1354,121 @@ mod paging {
     }
 
     use std::collections::BTreeMap;
+}
+
+/// Remembers every call it gets, as (source, one line per update).
+#[derive(Default)]
+struct Recorder(parking_lot::Mutex<Vec<(Source, Vec<String>)>>);
+
+impl Follower for Recorder {
+    fn apply(&self, source: Source, updates: Vec<Update>) {
+        let lines = updates
+            .into_iter()
+            .map(|u| match u {
+                Update::Seen(_, r) => format!("seen {}", r.rel),
+                Update::Touched(_, r) => format!("touched {}", r.rel),
+                Update::Gone(_, rel) => format!("gone {rel}"),
+            })
+            .collect();
+        self.0.lock().push((source, lines));
+    }
+}
+
+impl Recorder {
+    /// Waits for call number `n` (from 0) and returns it.
+    fn call(&self, n: usize) -> (Source, Vec<String>) {
+        for _ in 0..500 {
+            if let Some(c) = self.0.lock().get(n) {
+                return c.clone();
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("call {n} never came: {:?}", self.0.lock());
+    }
+}
+
+fn index_of(shared: Shared) -> LibraryIndex {
+    let (sender, _rx) = mpsc::channel();
+    let clock: Arc<dyn crate::clock::Clock> = Arc::new(crate::clock::SystemClock);
+    LibraryIndex {
+        shared: Arc::new(shared),
+        tasks: IndexTasks::new(&clock, || false),
+        _sender: sender,
+    }
+}
+
+#[test]
+fn followers_get_the_table_then_changes_removals_first() {
+    let index = index_of(shared(SAMPLE));
+    let rec = Arc::new(Recorder::default());
+    let replay = index.follow("test-follower", &rec).unwrap();
+    let (source, mut first) = rec.call(0);
+    first.sort();
+    assert_eq!(source, Source::Startup);
+    assert_eq!(
+        first,
+        [
+            "seen amateur/Ada/pic.JPG",
+            "seen pro/Studio/Set/third.mkv",
+            "seen pro/Studio/first.mp4",
+            "seen pro/Studio/second.png",
+            "seen pro/Zed/last.webm",
+        ]
+    );
+    // A move, then metadata arriving for a file: one is new on disk, the
+    // other only touched.
+    index.shared.apply(vec![(
+        "pro/Zed".into(),
+        tree(&[("pro/Zed", &[("pro/Zed/moved.webm", 50)], &[])]),
+    )]);
+    assert_eq!(
+        rec.call(1),
+        (
+            Source::Changes,
+            vec![
+                "gone pro/Zed/last.webm".into(),
+                "seen pro/Zed/moved.webm".into()
+            ]
+        )
+    );
+    let id = index
+        .with_files(|t| t.id_of("pro/Studio/first.mp4"))
+        .unwrap();
+    index.update_records(vec![RecordUpdate {
+        id,
+        meta: None,
+        added: Some(1),
+    }]);
+    assert_eq!(
+        rec.call(2),
+        (Source::Changes, vec!["touched pro/Studio/first.mp4".into()])
+    );
+    assert!(replay.replay());
+    let (source, all) = rec.call(3);
+    assert_eq!((source, all.len()), (Source::Replay, 5));
+}
+
+#[test]
+fn an_empty_catalogue_hands_over_nothing_until_files_appear() {
+    let index = index_of(shared(&[("", &[], &["pro"]), ("pro", &[], &[])]));
+    let rec = Arc::new(Recorder::default());
+    let replay = index.follow("test-follower", &rec).unwrap();
+    index.shared.apply(vec![(
+        "pro".into(),
+        tree(&[("pro", &[("pro/a.mp4", 1)], &[])]),
+    )]);
+    assert_eq!(
+        rec.call(0),
+        (Source::Changes, vec!["seen pro/a.mp4".into()])
+    );
+    // A replay is always answered, even by an empty table.
+    index
+        .shared
+        .apply(vec![("pro".into(), tree(&[("pro", &[], &[])]))]);
+    assert_eq!(rec.call(1).0, Source::Changes);
+    assert!(replay.replay());
+    assert_eq!(rec.call(2), (Source::Replay, vec![]));
+    drop(index);
+    thread::sleep(Duration::from_millis(50));
+    assert!(!replay.replay(), "the thread stops with the catalogue");
 }

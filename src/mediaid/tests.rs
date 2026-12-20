@@ -26,7 +26,7 @@ use crate::{
             sample_png, text_chunk,
         },
         stage::Stager,
-        worker::{FileList, MetaChange},
+        worker::MetaChange,
     },
     testutil::{ffmpeg, have_ffmpeg, scratch},
 };
@@ -615,19 +615,16 @@ impl Fake {
     }
 
     /// The library listing: rel = path.
-    fn list(self: &Arc<Self>) -> FileList {
-        let me = Arc::clone(self);
-        Arc::new(move || {
-            let mut v: Vec<_> = me
-                .files
-                .lock()
-                .unwrap()
-                .keys()
-                .map(|p| (p.to_str().unwrap().to_owned(), p.clone()))
-                .collect();
-            v.sort();
-            v
-        })
+    fn list(&self) -> Vec<(String, PathBuf)> {
+        let mut v: Vec<_> = self
+            .files
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|p| (p.to_str().unwrap().to_owned(), p.clone()))
+            .collect();
+        v.sort();
+        v
     }
 }
 
@@ -643,13 +640,15 @@ impl Hasher for Arc<Fake> {
 }
 
 fn start(dir: &Path, fake: &Arc<Fake>) -> MediaIds {
-    MediaIds::start(
+    let ids = MediaIds::start(
         Arc::new(IdStore::open(dir).unwrap()),
         Arc::new(Arc::clone(fake)),
-        fake.list(),
+        PathBuf::new(),
         Arc::new(SystemClock),
     )
-    .unwrap()
+    .unwrap();
+    ids.scan(fake.list());
+    ids
 }
 
 fn seen(p: &str) -> MetaChange {
@@ -768,29 +767,6 @@ fn ensure_hashes_now_and_then_reuses() {
     assert!(ids.ensure("missing.mp4", Path::new("missing.mp4")).is_err());
 }
 
-#[test]
-fn an_empty_library_drops_nothing() {
-    let dir = scratch();
-    let fake = Arc::new(Fake::default());
-    fake.set("a.mp4", 1, 1);
-    drop({
-        let ids = start(dir.path(), &fake);
-        ids.wait_idle();
-        ids
-    });
-    let empty = Arc::new(Fake::default()); // drive not mounted
-    let ids = start(dir.path(), &empty);
-    ids.wait_idle();
-    assert_eq!(ids.store().len(), 1);
-    assert!(matches!(
-        crate::tasks::BackgroundTask::status(&ids),
-        crate::tasks::TaskStatus::Finished {
-            outcome: crate::tasks::Outcome::Failed(_),
-            ..
-        }
-    ));
-}
-
 #[derive(Default)]
 struct Sink(Mutex<Vec<(String, MediaId)>>);
 
@@ -815,14 +791,16 @@ fn new_ids_are_handed_off_but_known_ones_are_not() {
     fake.set("a.mp4", 1, 1);
     let sink = Arc::new(Sink::default());
     let start = |sink: &Arc<Sink>| {
-        MediaIds::start_with_sink(
+        let ids = MediaIds::start_with_sink(
             Arc::new(IdStore::open(dir.path()).unwrap()),
             Arc::new(Arc::clone(&fake)),
-            fake.list(),
+            PathBuf::new(),
             Arc::new(SystemClock),
             Some(Arc::<Sink>::clone(sink)),
         )
-        .unwrap()
+        .unwrap();
+        ids.scan(fake.list());
+        ids
     };
     let ids = start(&sink);
     ids.wait_idle();

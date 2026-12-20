@@ -1,7 +1,8 @@
 //! The metadata pass: the only place media files are read for metadata.
 //!
-//! [`MetadataWorker`] owns a dedicated thread with a queue. Change events
-//! ([`MetaChange`]) go to the front of the queue; a full scan (at startup, or
+//! [`MetadataWorker`] follows the catalogue and owns a dedicated thread with
+//! a queue. Change events ([`MetaChange`]) go to the front of the queue; a
+//! full scan (the catalogue's first batch at startup, or a replay of it
 //! triggered from the status panel) goes behind them. For every file it
 //!
 //! 1. stats it, and stops there if the store already describes that version
@@ -28,7 +29,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -36,7 +37,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use crate::tasks::{AlreadyRunning, BackgroundTask, Outcome, TaskId, TaskStatus, Triggerable};
+use crate::{
+    index::{Follower, LibraryIndex, Replay, Source, Update},
+    tasks::{AlreadyRunning, BackgroundTask, Outcome, TaskId, TaskStatus, Triggerable},
+};
 
 use super::{
     MetaError,
@@ -109,16 +113,13 @@ pub enum MetaChange {
     Gone { rel: String },
 }
 
-/// Every file the library holds, as `(rel, path on disk)`; what a full scan
-/// walks. An empty list is taken to mean "media drive not mounted", and then
-/// no record is dropped.
-pub type FileList = Arc<dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync>;
-
 enum Msg {
     Change(MetaChange),
-    Scan {
-        /// Hand-triggered: also retry files that were unreadable.
-        manual: bool,
+    /// Every file in the library, as `(rel, path on disk)`.
+    All {
+        files: Vec<(String, PathBuf)>,
+        /// The catalogue's first batch: records of other files go.
+        startup: bool,
     },
     /// Answered once everything sent before it has been processed.
     #[cfg(test)]
@@ -141,6 +142,10 @@ pub struct MetadataWorker {
     tx: mpsc::Sender<Msg>,
     shared: Arc<Shared>,
     cache: Arc<MetaCache>,
+    /// Where catalogue paths are on disk.
+    root: PathBuf,
+    /// Asks the catalogue for every file again; set once it is followed.
+    replay: OnceLock<Replay>,
 }
 
 impl std::fmt::Debug for MetadataWorker {
@@ -152,12 +157,13 @@ impl std::fmt::Debug for MetadataWorker {
 }
 
 impl MetadataWorker {
-    /// Starts the worker thread and queues the startup scan. The thread
+    /// Starts the worker thread for the library at `root`; the startup scan
+    /// comes with the catalogue's first batch ([`Self::follow`]). The thread
     /// writes the store out and stops once the worker is dropped.
     pub fn start(
         cache: Arc<MetaCache>,
         reader: Arc<dyn MetadataReader>,
-        files: FileList,
+        root: PathBuf,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared {
@@ -167,7 +173,6 @@ impl MetadataWorker {
         let mut run = Run {
             cache: Arc::clone(&cache),
             reader,
-            files,
             shared: Arc::clone(&shared),
             urgent: VecDeque::new(),
             queued: HashSet::new(),
@@ -175,7 +180,6 @@ impl MetadataWorker {
             done: 0,
             busy: false,
             unreadable: 0,
-            failure: None,
             last_flush: Instant::now(),
             flush_every: FLUSH_EVERY,
             #[cfg(test)]
@@ -184,9 +188,20 @@ impl MetadataWorker {
         thread::Builder::new()
             .name("metadata".into())
             .spawn(move || run.run(&rx))?;
-        let worker = Self { tx, shared, cache };
-        let _ = worker.start_scan(false);
-        Ok(worker)
+        Ok(Self {
+            tx,
+            shared,
+            cache,
+            root,
+            replay: OnceLock::new(),
+        })
+    }
+
+    /// Follows `index` from now on: its first batch is the startup scan.
+    pub fn follow(self: &Arc<Self>, index: &LibraryIndex) -> io::Result<()> {
+        let replay = index.follow("index-to-metadata", self)?;
+        let _ = self.replay.set(replay);
+        Ok(())
     }
 
     pub fn cache(&self) -> &Arc<MetaCache> {
@@ -196,19 +211,6 @@ impl MetadataWorker {
     /// Queues one change, ahead of any scan in progress.
     pub fn notify(&self, change: MetaChange) {
         let _ = self.tx.send(Msg::Change(change));
-    }
-
-    fn start_scan(&self, manual: bool) -> Result<(), AlreadyRunning> {
-        if self.shared.scanning.swap(true, Ordering::AcqRel) {
-            return Err(AlreadyRunning);
-        }
-        self.shared.set(TaskStatus::Running { done: 0, total: 0 });
-        if self.tx.send(Msg::Scan { manual }).is_err() {
-            // Only after the thread died (a panic); nothing will run it.
-            tracing::error!("metadata worker is not running");
-            self.shared.scanning.store(false, Ordering::Release);
-        }
-        Ok(())
     }
 
     /// Blocks until everything queued so far has been processed.
@@ -237,7 +239,58 @@ impl BackgroundTask for MetadataWorker {
 impl Triggerable for MetadataWorker {
     /// Rescans the whole library, retrying files that were unreadable.
     fn trigger(&self) -> Result<(), AlreadyRunning> {
-        self.start_scan(true)
+        self.rescan(|| self.replay.get().is_some_and(Replay::replay))
+    }
+}
+
+impl MetadataWorker {
+    /// Starts a rescan by hand, unless one is running: `replay` asks for
+    /// every file again and says whether it will come.
+    fn rescan(&self, replay: impl FnOnce() -> bool) -> Result<(), AlreadyRunning> {
+        if self.shared.scanning.swap(true, Ordering::AcqRel) {
+            return Err(AlreadyRunning);
+        }
+        self.shared.set(TaskStatus::Running { done: 0, total: 0 });
+        if !replay() {
+            // Not following the catalogue (any more); nothing will come.
+            tracing::error!("the metadata pass is not following the catalogue");
+            self.shared.scanning.store(false, Ordering::Release);
+            self.shared.set(TaskStatus::Idle);
+        }
+        Ok(())
+    }
+}
+
+impl Follower for MetadataWorker {
+    fn apply(&self, source: Source, updates: Vec<Update>) {
+        let path = |rel: &str| self.root.join(rel);
+        if source == Source::Changes {
+            for u in updates {
+                match u {
+                    Update::Seen(_, r) => self.notify(MetaChange::Seen {
+                        rel: r.rel.to_string(),
+                        path: path(&r.rel),
+                    }),
+                    Update::Gone(_, rel) => self.notify(MetaChange::Gone {
+                        rel: rel.to_string(),
+                    }),
+                    Update::Touched(..) => {}
+                }
+            }
+            return;
+        }
+        let files = updates
+            .into_iter()
+            .filter_map(|u| match u {
+                Update::Seen(_, r) => Some((r.rel.to_string(), path(&r.rel))),
+                Update::Touched(..) | Update::Gone(..) => None,
+            })
+            .collect();
+        let startup = source == Source::Startup;
+        if startup {
+            self.shared.scanning.store(true, Ordering::Release);
+        }
+        let _ = self.tx.send(Msg::All { files, startup });
     }
 }
 
@@ -255,7 +308,6 @@ enum Job {
 struct Run {
     cache: Arc<MetaCache>,
     reader: Arc<dyn MetadataReader>,
-    files: FileList,
     shared: Arc<Shared>,
     /// Change events, served first.
     urgent: VecDeque<MetaChange>,
@@ -266,8 +318,6 @@ struct Run {
     done: u64,
     busy: bool,
     unreadable: u64,
-    /// Why the current scan could not run, if it couldn't.
-    failure: Option<String>,
     last_flush: Instant,
     /// Gap between writes while busy; see [`FLUSH_COST_FACTOR`].
     flush_every: Duration,
@@ -315,28 +365,27 @@ impl Run {
                 }
                 self.urgent.push_back(c);
             }
-            Msg::Scan { manual } => self.plan_scan(manual),
+            Msg::All { files, startup } => self.plan(files, startup),
             #[cfg(test)]
             Msg::Idle(tx) => self.idle_waiters.push(tx),
         }
     }
 
-    fn plan_scan(&mut self, manual: bool) {
+    /// Queues every file of the library. At startup, records of files that
+    /// are not in it go; a scan by hand retries unreadable files instead.
+    fn plan(&mut self, files: Vec<(String, PathBuf)>, startup: bool) {
+        let manual = !startup;
         self.shared.scanning.store(true, Ordering::Release);
         self.busy = true;
-        let files = (self.files)();
-        if files.is_empty() {
-            tracing::info!("library is empty (media drive not mounted?); metadata scan skipped");
-            self.failure = Some("the library is empty; is the media drive mounted?".into());
-            return;
-        }
-        let listed: HashSet<&str> = files.iter().map(|(rel, _)| rel.as_str()).collect();
-        let dropped = self.cache.retain(|rel| listed.contains(rel));
-        if dropped > 0 {
-            tracing::info!(
-                records = dropped,
-                "dropped metadata of files no longer in the library"
-            );
+        if startup {
+            let listed: HashSet<&str> = files.iter().map(|(rel, _)| rel.as_str()).collect();
+            let dropped = self.cache.retain(|rel| listed.contains(rel));
+            if dropped > 0 {
+                tracing::info!(
+                    records = dropped,
+                    "dropped metadata of files no longer in the library"
+                );
+            }
         }
         // Unknown files first, stat only, so every file has a date added
         // before the slow part starts.
@@ -406,7 +455,7 @@ impl Run {
             }
             self.shared.set(TaskStatus::Finished {
                 at: self.cache.clock().now(),
-                outcome: self.failure.take().map_or(Outcome::Ok, Outcome::Failed),
+                outcome: Outcome::Ok,
             });
             self.done = 0;
             self.unreadable = 0;
@@ -655,32 +704,43 @@ mod tests {
                 })
                 .unwrap(),
             );
-            let listing = Arc::clone(&reader);
-            let files: FileList = Arc::new(move || {
-                let mut v: Vec<(String, PathBuf)> = listing
-                    .files
-                    .lock()
-                    .keys()
-                    .map(|p| (p.to_string_lossy().into_owned(), p.clone()))
-                    .collect();
-                v.sort();
-                v
-            });
             let worker = MetadataWorker::start(
                 cache,
                 {
                     let r: Arc<dyn MetadataReader> = Arc::<FakeReader>::clone(&reader);
                     r
                 },
-                files,
+                PathBuf::new(),
             )
             .unwrap();
-            Rig {
+            let rig = Rig {
                 _dir: dir,
                 clock,
                 reader,
                 worker,
-            }
+            };
+            // What the catalogue's first batch would hold.
+            rig.all(true);
+            rig
+        }
+
+        /// Every file the fake disk holds, as the catalogue hands them over.
+        fn all(&self, startup: bool) -> bool {
+            let mut files: Vec<(String, PathBuf)> = self
+                .reader
+                .files
+                .lock()
+                .keys()
+                .map(|p| (p.to_string_lossy().into_owned(), p.clone()))
+                .collect();
+            files.sort();
+            self.worker.tx.send(Msg::All { files, startup }).is_ok()
+        }
+
+        /// What triggering from the status panel does, with the catalogue's
+        /// replay played by [`Self::all`].
+        fn rescan(&self) -> Result<(), AlreadyRunning> {
+            self.worker.rescan(|| self.all(false))
         }
 
         fn record(&self, rel: &str) -> Option<Record> {
@@ -734,7 +794,7 @@ mod tests {
         ));
 
         // Nothing changed: a rescan reads nothing.
-        rig.worker.trigger().unwrap();
+        rig.rescan().unwrap();
         rig.worker.wait_idle();
         assert!(rig.reader.reads().is_empty());
     }
@@ -815,7 +875,7 @@ mod tests {
         // A triggered scan does.
         rig.reader
             .put("pro/bad.mp4", 1, Some(1), Ok("fixed reader"));
-        rig.worker.trigger().unwrap();
+        rig.rescan().unwrap();
         rig.worker.wait_idle();
         assert_eq!(rig.title("pro/bad.mp4").as_deref(), Some("fixed reader"));
     }
@@ -850,45 +910,56 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_drops_records_of_files_that_are_gone_unless_the_library_is_empty() {
-        let rig = Rig::new(|r| {
+    fn the_startup_batch_drops_records_of_files_that_are_gone() {
+        let dir = crate::testutil::scratch();
+        let path = dir.path().to_owned();
+        let rig = Rig::in_dir(dir, |r| {
             r.put("pro/a.mp4", 1, Some(1), Ok("A"));
             r.put("pro/b.mp4", 1, Some(1), Ok("B"));
         });
         rig.worker.wait_idle();
+        // A rescan by hand prunes nothing.
         rig.reader.delete("pro/a.mp4");
-        rig.worker.trigger().unwrap();
+        rig.rescan().unwrap();
+        rig.worker.wait_idle();
+        assert!(rig.record("pro/a.mp4").is_some());
+        let Rig {
+            _dir: dir, worker, ..
+        } = rig;
+        drop(worker);
+        let file = path.join(crate::meta::cache::FILE_NAME);
+        for _ in 0..100 {
+            let stored =
+                MetaCache::open(file.clone(), Arc::new(crate::clock::SystemClock)).unwrap();
+            if stored.get("pro/b.mp4").is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rig = Rig::in_dir(dir, |r| r.put("pro/b.mp4", 1, Some(1), Ok("B")));
         rig.worker.wait_idle();
         assert!(rig.record("pro/a.mp4").is_none());
         assert!(rig.record("pro/b.mp4").is_some());
-
-        rig.reader.delete("pro/b.mp4");
-        rig.worker.trigger().unwrap();
-        rig.worker.wait_idle();
-        assert!(
-            rig.record("pro/b.mp4").is_some(),
-            "unmounted drive: keep everything"
-        );
     }
 
     #[test]
     fn trigger_while_scanning_is_already_running() {
         let rig = Rig::new(|r| r.put("pro/a.mp4", 1, Some(1), Ok("A")));
         // The startup scan is still queued or running.
-        let second = rig.worker.trigger();
+        let second = rig.rescan();
         rig.worker.wait_idle();
         // Either it was refused, or the first scan had already finished.
         if second.is_err() {
             assert_eq!(second, Err(AlreadyRunning));
         }
-        assert!(rig.worker.trigger().is_ok());
+        assert!(rig.rescan().is_ok());
         rig.worker.wait_idle();
         let TaskStatus::Finished { at: when, .. } = rig.worker.status() else {
             panic!("not finished: {:?}", rig.worker.status());
         };
         assert_eq!(when, at(1_000));
         rig.clock.advance(Duration::from_secs(1_000));
-        rig.worker.trigger().unwrap();
+        rig.rescan().unwrap();
         rig.worker.wait_idle();
         assert!(
             matches!(rig.worker.status(), TaskStatus::Finished { at: t, .. } if t == at(2_000))
