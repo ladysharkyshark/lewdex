@@ -17,58 +17,6 @@ fn interval_aims_for_one_frame_per_20_seconds_within_bounds() {
 }
 
 #[test]
-fn probe_skips_covers_and_notes_audio() {
-    let out = r#"streams_stream_0_index=0
-streams_stream_0_codec_type="video"
-streams_stream_0_width=600
-streams_stream_0_height=600
-streams_stream_0_avg_frame_rate="0/0"
-streams_stream_0_disposition_attached_pic=1
-streams_stream_1_index=1
-streams_stream_1_codec_type="audio"
-streams_stream_1_avg_frame_rate="0/0"
-streams_stream_1_disposition_attached_pic=0
-streams_stream_2_index=2
-streams_stream_2_codec_type="video"
-streams_stream_2_width=1920
-streams_stream_2_height=1080
-streams_stream_2_avg_frame_rate="30000/1001"
-streams_stream_2_disposition_attached_pic=0
-format_duration="12.5"
-"#;
-    let p = parse_probe(out);
-    assert_eq!(p.duration, Some(12.5));
-    assert!(p.audio);
-    let v = p.video.unwrap();
-    assert_eq!((v.index, v.width, v.height), (2, 1920, 1080));
-    assert!((v.fps - 29.97).abs() < 0.01);
-}
-
-#[test]
-fn probe_without_video_or_duration() {
-    let p = parse_probe(
-        "streams_stream_0_index=0\nstreams_stream_0_codec_type=\"audio\"\nformat_duration=\"N/A\"\n",
-    );
-    assert_eq!(
-        p,
-        Probe {
-            duration: None,
-            video: None,
-            audio: true
-        }
-    );
-}
-
-#[test]
-fn rates() {
-    assert_eq!(parse_rate("30/1"), 30.0);
-    assert_eq!(parse_rate("0/0"), 0.0);
-    assert_eq!(parse_rate("25"), 25.0);
-    assert_eq!(parse_rate("x"), 0.0);
-    assert_eq!(parse_rate("-1/1"), 0.0);
-}
-
-#[test]
 fn packets_carry_the_last_time_over_missing_ones() {
     let got: Vec<_> =
         parse_packets("0.000000,100,K__\nN/A,50,___\n0.5,70,_D_\nbad\n1.0,x,K__\n").collect();

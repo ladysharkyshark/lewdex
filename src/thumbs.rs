@@ -30,21 +30,21 @@
 
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    ffi::OsString,
+    collections::{HashMap, HashSet},
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     pin::Pin,
-    process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use image::ImageDecoder;
-use tokio::{process::Command, sync::watch};
+use tokio::sync::watch;
 
 use crate::{
     cachekey::Key,
     clock::SystemClock,
+    ffmpeg::{self, FFMPEG, Probe, RunError},
     janitor::{self, Swept},
     library::{FileEntry, Kind},
     meta::{
@@ -1074,95 +1074,23 @@ fn cover_thumb(bytes: &[u8], dst: &Path, px: u32) -> image::ImageResult<()> {
         .save_with_format(dst, image::ImageFormat::Jpeg)
 }
 
-/// What `ffprobe` told us about a video.
-#[derive(Debug, Default, PartialEq)]
-struct Probe {
-    /// Container duration in seconds, if known and positive.
-    duration: Option<f64>,
-    /// ffmpeg stream index of an embedded cover image (`attached_pic`).
-    cover_stream: Option<u32>,
-    /// ffmpeg stream index of the first real (non-cover) video stream.
-    video_stream: Option<u32>,
-}
-
-/// Parses `ffprobe -of flat=s=_` output, e.g.
-/// `streams_stream_1_disposition_attached_pic=1` / `format_duration="20.0"`.
-fn parse_probe(out: &str) -> Probe {
-    #[derive(Default)]
-    struct Stream {
-        index: Option<u32>,
-        video: bool,
-        attached_pic: bool,
-    }
-
-    let mut probe = Probe::default();
-    let mut streams: BTreeMap<u32, Stream> = BTreeMap::new();
-    for line in out.lines() {
-        let Some((key, val)) = line.split_once('=') else {
-            continue;
-        };
-        let val = val.trim().trim_matches('"');
-        if key == "format_duration" {
-            probe.duration = val
-                .parse::<f64>()
-                .ok()
-                .filter(|d| d.is_finite() && *d > 0.0);
-        } else if let Some(rest) = key.strip_prefix("streams_stream_")
-            && let Some((n, field)) = rest.split_once('_')
-            && let Ok(n) = n.parse::<u32>()
-        {
-            let st = streams.entry(n).or_default();
-            match field {
-                "index" => st.index = val.parse().ok(),
-                "codec_type" => st.video = val == "video",
-                "disposition_attached_pic" => st.attached_pic = val == "1",
-                _ => {}
-            }
-        }
-    }
-    let first = |cover: bool| {
-        streams
-            .iter()
-            .find(|(_, st)| st.video && st.attached_pic == cover)
-            .map(|(n, st)| st.index.unwrap_or(*n))
-    };
-    probe.cover_stream = first(true);
-    probe.video_stream = first(false);
-    probe
-}
-
-/// One `ffprobe` call for duration and embedded-cover detection. A failure
+/// [`ffmpeg::probe`] for duration and embedded-cover detection. A failure
 /// (missing binary, timeout, unreadable file) just yields an empty `Probe`,
 /// and the caller falls back to fixed seek offsets.
 async fn probe(src: &Path) -> Probe {
-    let run = Command::new(&*FFPROBE)
-        .args(["-v", "error"])
-        .args([
-            "-show_entries",
-            "format=duration:stream=index,codec_type:stream_disposition=attached_pic",
-        ])
-        .args(["-of", "flat=s=_", "-i"])
-        .arg(src)
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(FFPROBE_TIMEOUT, run).await {
-        Ok(Ok(out)) if out.status.success() => parse_probe(&String::from_utf8_lossy(&out.stdout)),
-        Ok(Ok(out)) => {
-            let error = last_line(&out.stderr);
-            tracing::debug!(path = %src.display(), status = %out.status, %error, "ffprobe failed; using fallback seeks");
+    ffmpeg::probe(src, FFPROBE_TIMEOUT)
+        .await
+        .unwrap_or_else(|e| {
+            match e {
+                RunError::Start(_) | RunError::TimedOut => {
+                    tracing::warn!(path = %src.display(), "ffprobe: {e}; using fallback seeks");
+                }
+                RunError::Exit { .. } | RunError::Wait(_) => {
+                    tracing::debug!(path = %src.display(), "ffprobe: {e}; using fallback seeks");
+                }
+            }
             Probe::default()
-        }
-        Ok(Err(e)) => {
-            tracing::warn!("could not run ffprobe ({e}); falling back to fixed seek offsets");
-            Probe::default()
-        }
-        Err(_) => {
-            tracing::warn!(path = %src.display(), "ffprobe timed out");
-            Probe::default()
-        }
-    }
+        })
 }
 
 enum Run {
@@ -1185,67 +1113,38 @@ async fn ffmpeg(src: &Path, dst: &Path, input_args: &[&str], output_args: &[&str
 /// Runs `ffmpeg -nostdin -v error -y <args> dst`. `src` is only for logs.
 async fn run_ffmpeg(args: &[OsString], src: &Path, dst: &Path, timeout: Duration) -> Run {
     let started = Instant::now();
-    let run = Command::new(&*FFMPEG)
-        .args(["-nostdin", "-v", "error", "-y"])
-        .args(args)
-        .arg(dst)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(timeout, run).await {
-        Ok(Ok(out)) => {
-            let produced = tokio::fs::metadata(dst).await.is_ok_and(|m| m.len() > 0);
-            let elapsed_ms = started.elapsed().as_millis();
-            if out.status.success() && produced {
-                tracing::trace!(path = %src.display(), elapsed_ms, "ffmpeg finished");
-                Run::Done
-            } else {
-                let error = last_line(&out.stderr);
-                tracing::debug!(path = %src.display(), status = %out.status, produced, elapsed_ms, %error, "ffmpeg did not produce a thumbnail");
-                Run::Failed
-            }
+    let args = ["-nostdin", "-v", "error", "-y"]
+        .map(OsStr::new)
+        .into_iter()
+        .chain(args.iter().map(OsString::as_os_str))
+        .chain([dst.as_os_str()]);
+    let result = ffmpeg::run(&FFMPEG, args, timeout, |_| {}).await;
+    let elapsed_ms = started.elapsed().as_millis();
+    match result {
+        Ok(()) if tokio::fs::metadata(dst).await.is_ok_and(|m| m.len() > 0) => {
+            tracing::trace!(path = %src.display(), elapsed_ms, "ffmpeg finished");
+            Run::Done
         }
-        Ok(Err(e)) => {
+        Ok(()) => {
+            tracing::debug!(path = %src.display(), elapsed_ms, "ffmpeg wrote no thumbnail");
+            Run::Failed
+        }
+        Err(RunError::Start(e)) => {
             tracing::warn!(
                 program = %Path::new(&*FFMPEG).display(),
                 "could not run ffmpeg ({e}); video and AVIF thumbnails need ffmpeg on PATH or in FFMPEG"
             );
             Run::NoFfmpeg
         }
-        Err(_) => {
+        Err(RunError::TimedOut) => {
             tracing::warn!(path = %src.display(), timeout_s = timeout.as_secs(), "ffmpeg timed out");
             Run::Failed
         }
+        Err(e) => {
+            tracing::debug!(path = %src.display(), elapsed_ms, "ffmpeg did not produce a thumbnail: {e}");
+            Run::Failed
+        }
     }
-}
-
-/// The last non-empty line a tool wrote to stderr: with `-v error`, the
-/// reason it gave up.
-pub(crate) fn last_line(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr)
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or_default()
-        .chars()
-        .take(300)
-        .collect()
-}
-
-/// The ffmpeg and ffprobe binaries: `FFMPEG` / `FFPROBE` if set, else looked
-/// up on `PATH`.
-pub(crate) use crate::settings::{FFMPEG, FFPROBE};
-
-/// Logs which ffmpeg and ffprobe will be used, once at startup.
-pub fn log_tools() {
-    tracing::info!(
-        ffmpeg = %Path::new(&*FFMPEG).display(),
-        ffprobe = %Path::new(&*FFPROBE).display(),
-        "thumbnail tools"
-    );
 }
 
 /// Video thumbnail: embedded cover if allowed and present, else a frame from
@@ -1440,7 +1339,7 @@ async fn animated(src: &Path, dst: &Path, cover: Option<&[u8]>, p: Preview) -> O
     ];
     let mut outcome = Outcome::Failed;
     for plan in &plans {
-        let args = preview_args(src, probe.video_stream, plan, p);
+        let args = preview_args(src, probe.video.as_ref().map(|v| v.index), plan, p);
         match run_ffmpeg(&args, src, dst, ANIM_TIMEOUT).await {
             Run::Done => {
                 outcome = Outcome::Done;
@@ -1463,53 +1362,6 @@ async fn animated(src: &Path, dst: &Path, cover: Option<&[u8]>, p: Preview) -> O
 mod tests {
     use super::*;
     use crate::testutil::{have_ffmpeg, scratch};
-
-    const MULTI: &str = "streams_stream_0_index=0\n\
-        streams_stream_0_codec_type=\"video\"\n\
-        streams_stream_0_disposition_attached_pic=0\n\
-        streams_stream_1_index=1\n\
-        streams_stream_1_codec_type=\"audio\"\n\
-        streams_stream_1_disposition_attached_pic=0\n\
-        streams_stream_2_index=2\n\
-        streams_stream_2_codec_type=\"video\"\n\
-        streams_stream_2_disposition_attached_pic=1\n\
-        format_duration=\"20.000000\"\n";
-
-    #[test]
-    fn parses_duration_and_cover() {
-        assert_eq!(
-            parse_probe(MULTI),
-            Probe {
-                duration: Some(20.0),
-                cover_stream: Some(2),
-                video_stream: Some(0),
-            }
-        );
-    }
-
-    #[test]
-    fn no_cover_and_unknown_duration() {
-        let out = "streams_stream_0_index=0\n\
-            streams_stream_0_codec_type=\"video\"\n\
-            streams_stream_0_disposition_attached_pic=0\n\
-            format_duration=\"N/A\"\n";
-        assert_eq!(
-            parse_probe(out),
-            Probe {
-                video_stream: Some(0),
-                ..Probe::default()
-            }
-        );
-        assert_eq!(parse_probe(""), Probe::default());
-    }
-
-    #[test]
-    fn attached_pic_must_be_video_and_duration_positive() {
-        let out = "streams_stream_0_codec_type=\"attachment\"\n\
-            streams_stream_0_disposition_attached_pic=1\n\
-            format_duration=\"0.000000\"\n";
-        assert_eq!(parse_probe(out), Probe::default());
-    }
 
     #[test]
     fn clip_spacing() {

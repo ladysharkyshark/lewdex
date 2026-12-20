@@ -5,7 +5,7 @@ use std::{
     process::{Command, Output},
 };
 
-use crate::thumbs::{FFMPEG, FFPROBE};
+use crate::ffmpeg::{FFMPEG, FFPROBE};
 
 /// Set (to anything) to make tests that need ffmpeg fail instead of skipping
 /// when it is missing. CI sets it, so a broken install can't pass silently.
