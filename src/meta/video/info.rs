@@ -7,6 +7,8 @@
 //! sample entry with its codec configuration (`avcC`, `hvcC`, `av1C`, `esds`).
 use std::{fs::File, path::Path};
 
+use bytes::Buf;
+
 use tagpatch::mp4::read::{child, children, header_boxes};
 
 use super::super::{
@@ -129,27 +131,23 @@ fn walk_trak(trak: &[u8]) -> Walked<'_> {
     };
     if let Some(mdhd) = child(mdia, b"mdhd") {
         let v1 = mdhd.first() == Some(&1);
-        let (scale_at, dur_len) = if v1 { (20, 8) } else { (12, 4) };
-        if let Some(b) = mdhd.get(scale_at..scale_at + 4) {
-            w.timescale = u64::from(u32::from_be_bytes(b.try_into().unwrap()));
-        }
-        let dur_at = scale_at + 4;
-        if let Some(b) = mdhd.get(dur_at..dur_at + dur_len) {
-            w.duration = if v1 {
-                u64::from_be_bytes(b.try_into().unwrap())
+        // Past version/flags and the creation and modification dates.
+        let mut b = mdhd.get(if v1 { 20 } else { 12 }..).unwrap_or_default();
+        if let Ok(scale) = b.try_get_u32() {
+            w.timescale = scale.into();
+            let dur = if v1 {
+                b.try_get_u64()
             } else {
-                u64::from(u32::from_be_bytes(b.try_into().unwrap()))
+                b.try_get_u32().map(u64::from)
             };
-        }
-        let lang_at = dur_at + dur_len;
-        if let Some(b) = mdhd.get(lang_at..lang_at + 2) {
-            w.language = language(u16::from_be_bytes(b.try_into().unwrap()));
+            if let Ok(dur) = dur {
+                w.duration = dur;
+                w.language = b.try_get_u16().ok().and_then(language);
+            }
         }
     }
-    if let Some(hdlr) = child(mdia, b"hdlr")
-        && let Some(b) = hdlr.get(8..12)
-    {
-        w.handler = b.try_into().unwrap();
+    if let Some(&h) = child(mdia, b"hdlr").and_then(|b| b.get(8..)?.first_chunk()) {
+        w.handler = h;
     }
     let Some(stbl) = child(mdia, b"minf").and_then(|minf| child(minf, b"stbl")) else {
         return w;
@@ -157,39 +155,35 @@ fn walk_trak(trak: &[u8]) -> Walked<'_> {
     w.entry = child(stbl, b"stsd")
         .and_then(|stsd| stsd.get(8..)) // version/flags + entry count
         .and_then(|entries| children(entries).next());
-    // Both full boxes: version/flags, then a count.
-    let be32 = |b: &[u8]| u64::from(u32::from_be_bytes(b.try_into().unwrap()));
+    // Both full boxes: version/flags, then a count. Table entries are
+    // exactly their width, so the plain `get_*` can't run short.
     if let Some(stts) = child(stbl, b"stts").and_then(|b| b.get(4..)) {
         let (count, ticks) = table(stts, 8)
-            .map(|e| (be32(&e[..4]), be32(&e[4..])))
+            .map(|mut e| (u64::from(e.get_u32()), u64::from(e.get_u32())))
             .fold((0u64, 0u64), |(c, t), (n, d)| {
                 (c.saturating_add(n), t.saturating_add(n * d))
             });
         w.timing = Some((count, ticks));
     }
-    if let Some(stsz) = child(stbl, b"stsz")
-        && let Some(head) = stsz.get(4..12)
+    if let Some(mut stsz) = child(stbl, b"stsz").and_then(|b| b.get(4..))
+        && let Ok(size) = stsz.try_get_u32()
+        && stsz.remaining() >= 4
     {
-        let (size, count) = (be32(&head[..4]), be32(&head[4..]));
         w.bytes = Some(if size != 0 {
-            size.saturating_mul(count)
+            u64::from(size).saturating_mul(stsz.get_u32().into())
         } else {
-            let sizes = stsz.get(8..).unwrap_or_default();
-            table(sizes, 4).map(be32).fold(0, u64::saturating_add)
+            table(stsz, 4)
+                .map(|mut e| u64::from(e.get_u32()))
+                .fold(0, u64::saturating_add)
         });
     }
     w
 }
 
 /// The entries of a table that starts with a 32-bit entry count, `width` bytes each.
-fn table(b: &[u8], width: usize) -> impl Iterator<Item = &[u8]> {
-    let count = b
-        .get(..4)
-        .map_or(0, |c| u32::from_be_bytes(c.try_into().unwrap()));
-    b.get(4..)
-        .unwrap_or_default()
-        .chunks_exact(width)
-        .take(count as usize)
+fn table(mut b: &[u8], width: usize) -> impl Iterator<Item = &[u8]> {
+    let count = b.try_get_u32().unwrap_or(0);
+    b.chunks_exact(width).take(count as usize)
 }
 
 /// Packed ISO-639-2/T code; QuickTime's legacy numeric codes and `und` are None.
@@ -232,8 +226,9 @@ fn stream_info(w: &Walked<'_>) -> Stream {
     if let Some((name, payload)) = w.entry {
         let be16 = |at: usize| {
             payload
-                .get(at..at + 2)
-                .map(|b| u32::from(u16::from_be_bytes(b.try_into().unwrap())))
+                .get(at..)
+                .and_then(|mut b| b.try_get_u16().ok())
+                .map(u32::from)
                 .filter(|v| *v > 0)
         };
         match kind {
@@ -263,15 +258,13 @@ fn stream_info(w: &Walked<'_>) -> Stream {
                 let cfg_at = match be16(8) {
                     Some(1) => 44,
                     Some(2) => {
-                        let rate = payload
-                            .get(32..40)
-                            .map(|b| f64::from_be_bytes(b.try_into().unwrap()));
+                        let rate = payload.get(32..).and_then(|mut b| b.try_get_f64().ok());
                         s.sample_rate = rate
                             .filter(|r| *r >= 1.0 && *r < 1e7)
                             .map(|r| r.round() as u32);
                         s.channels = payload
-                            .get(40..44)
-                            .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+                            .get(40..)
+                            .and_then(|mut b| b.try_get_u32().ok())
                             .filter(|c| *c > 0);
                         64
                     }
