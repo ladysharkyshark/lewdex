@@ -9,7 +9,7 @@ use crate::ffmpeg::{FFMPEG, FFPROBE};
 
 /// Set (to anything) to make tests that need ffmpeg fail instead of skipping
 /// when it is missing. CI sets it, so a broken install can't pass silently.
-pub const REQUIRE_FFMPEG: &str = "PORNVAULT_REQUIRE_FFMPEG";
+pub const REQUIRE_FFMPEG: &str = "LEWDEX_REQUIRE_FFMPEG";
 
 /// Whether ffmpeg and ffprobe (`FFMPEG` / `FFPROBE`, else from `PATH`) can be
 /// run. Without them the end-to-end tests skip themselves, unless
@@ -121,7 +121,7 @@ pub fn clip(out: &Path, extra: &[&str]) {
 /// A fresh scratch directory, removed when the guard drops (also on panic).
 pub fn scratch() -> tempfile::TempDir {
     tempfile::Builder::new()
-        .prefix("pornvault-test-")
+        .prefix("lewdex-test-")
         .tempdir()
         .expect("cannot create a scratch directory")
 }

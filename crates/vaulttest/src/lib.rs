@@ -1,4 +1,4 @@
-//! Test-only: the one way PornVault's tests send a request through a
+//! Test-only: the one way Lewdex's tests send a request through a
 //! router and read the answer.
 //!
 //! ```ignore

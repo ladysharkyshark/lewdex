@@ -1,6 +1,6 @@
 # vaultfile
 
-Pornvault's on-disk format: checksummed **snapshot** files and append-only
+Lewdex's on-disk format: checksummed **snapshot** files and append-only
 **log** files of [serde] values, encoded with [postcard].
 
 ```text

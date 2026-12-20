@@ -1,5 +1,5 @@
 //! The command line. The server is configured through environment variables
-//! (`pornvault settings` lists them); the arguments only pick what to do.
+//! (`lewdex settings` lists them); the arguments only pick what to do.
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use crate::settings::{self, Settings};
 
 /// Serves a media library you manage yourself. Configured with environment
-/// variables: `pornvault settings` lists them.
+/// variables: `lewdex settings` lists them.
 #[derive(Debug, Parser)]
 #[command(version, about)]
 pub struct Cli {
@@ -35,11 +35,11 @@ pub enum Command {
     Settings,
 }
 
-/// `pornvault settings`: the README's settings tables, as plain text.
+/// `lewdex settings`: the README's settings tables, as plain text.
 pub fn print_settings(out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
-        "PornVault reads these environment variables. Unset means the default.\n\
+        "Lewdex reads these environment variables. Unset means the default.\n\
          Switches take on/off, 1/0, true/false or yes/no; durations take a unit\n\
          (500ms, 90s, 15m, 48h, 30d, 1h 30m). A value that is set but unusable\n\
          stops the server at startup with an error naming the variable.\n"
@@ -91,7 +91,7 @@ fn plain(markdown: &str) -> String {
     out
 }
 
-/// `pornvault create-admin`.
+/// `lewdex create-admin`.
 pub fn create_admin(username: &str, password_stdin: bool) -> io::Result<()> {
     let settings = Settings::from_vars(&settings::Vars::env())?;
     // The same checks as the server: a STATE_DIR that overlaps the cache or
@@ -212,16 +212,11 @@ mod tests {
         use clap::CommandFactory;
         Cli::command().debug_assert();
         let cli =
-            Cli::try_parse_from(["pornvault", "create-admin", "aya", "--password-stdin"]).unwrap();
+            Cli::try_parse_from(["lewdex", "create-admin", "aya", "--password-stdin"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::CreateAdmin { ref username, password_stdin: true }) if username == "aya"
         ));
-        assert!(
-            Cli::try_parse_from(["pornvault"])
-                .unwrap()
-                .command
-                .is_none()
-        );
+        assert!(Cli::try_parse_from(["lewdex"]).unwrap().command.is_none());
     }
 }

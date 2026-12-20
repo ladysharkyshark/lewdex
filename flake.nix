@@ -1,5 +1,5 @@
 {
-  description = "pornvault server and development shells";
+  description = "lewdex server and development shells";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -66,7 +66,7 @@
 
           # ffmpeg is on PATH here, so tests that need it fail instead of
           # skipping (same as CI; see src/testutil.rs).
-          PORNVAULT_REQUIRE_FFMPEG = "1";
+          LEWDEX_REQUIRE_FFMPEG = "1";
         };
     in
     {
@@ -84,14 +84,14 @@
       # rustc writes std's source paths into panic messages and the binary
       # would keep the whole 2 GiB toolchain alive.
       packages.${system} = rec {
-        pornvault = pkgs.callPackage ./build.nix { toolchain = pkgs.rust-bin.stable.latest.minimal; };
-        default = pornvault;
+        lewdex = pkgs.callPackage ./build.nix { toolchain = pkgs.rust-bin.stable.latest.minimal; };
+        default = lewdex;
 
         # `nix build .#image`: a container image tarball (`docker load < result`).
         # The release workflow pushes it to ghcr.io; see README "Docker".
         image = pkgs.dockerTools.buildLayeredImage {
-          name = "ghcr.io/ladysharkyshark/pornvault";
-          tag = pornvault.version;
+          name = "ghcr.io/ladysharkyshark/lewdex";
+          tag = lewdex.version;
           # Mount points, owned by the default user, and a /tmp for tempfile.
           fakeRootCommands = ''
             mkdir -p media cache state tmp
@@ -100,7 +100,7 @@
           '';
           config = {
             # `docker run IMAGE create-admin aya` replaces only the command.
-            Entrypoint = [ (pkgs.lib.getExe pornvault) ];
+            Entrypoint = [ (pkgs.lib.getExe lewdex) ];
             Cmd = [ "serve" ];
             User = "1000:1000";
             Env = [
@@ -112,7 +112,7 @@
             ExposedPorts."3000/tcp" = { };
             Labels = {
               "org.opencontainers.image.source" = "https://github.com/ladysharkyshark/pornvault";
-              "org.opencontainers.image.version" = pornvault.version;
+              "org.opencontainers.image.version" = lewdex.version;
               "org.opencontainers.image.revision" = self.rev or "dirty";
               "org.opencontainers.image.licenses" = "Unlicense";
             };

@@ -1,7 +1,7 @@
 [package]
 name = "vaultauth"
 version = "0.1.0"
-description = "Accounts, password login and sessions for PornVault; the app only sees an Identity per request"
+description = "Accounts, password login and sessions for Lewdex; the app only sees an Identity per request"
 edition.workspace = true
 license.workspace = true
 publish = false

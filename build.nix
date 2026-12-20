@@ -1,5 +1,5 @@
-# The pornvault server binary, built with the same Rust release as the
-# default dev shell. `nix build` (or `nix build .#pornvault`).
+# The lewdex server binary, built with the same Rust release as the
+# default dev shell. `nix build` (or `nix build .#lewdex`).
 # The binary is wrapped so FFMPEG and FFPROBE default to a pinned
 # ffmpeg-headless (it has the libwebp encoders thumbnails need); setting either
 # variable still overrides it.
@@ -41,13 +41,13 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ./Cargo.lock;
   cargoBuildFlags = [
     "--package"
-    "pornvault"
+    "lewdex"
   ];
   doCheck = false;
 
   nativeBuildInputs = [ makeWrapper ];
   postInstall = ''
-    wrapProgram $out/bin/pornvault \
+    wrapProgram $out/bin/lewdex \
       --set-default FFMPEG ${lib.getExe' ffmpeg-headless "ffmpeg"} \
       --set-default FFPROBE ${lib.getExe' ffmpeg-headless "ffprobe"}
   '';
@@ -55,6 +55,6 @@ rustPlatform.buildRustPackage {
   meta = {
     description = "Self-hosted media library server";
     license = lib.licenses.unlicense;
-    mainProgram = "pornvault";
+    mainProgram = "lewdex";
   };
 }

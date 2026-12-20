@@ -1,5 +1,5 @@
 //! Accounts, password login and sessions, kept apart from the rest of
-//! PornVault so the whole thing can be swapped for single sign-on later.
+//! Lewdex so the whole thing can be swapped for single sign-on later.
 //!
 //! The app sees three things:
 //!
@@ -91,11 +91,11 @@ pub fn create_first_admin(
 }
 
 /// Name of the session cookie.
-pub const COOKIE: &str = "pornvault_session";
+pub const COOKIE: &str = "lewdex_session";
 
 /// Name of the guest pass cookie: `<pass id>.<secret>`, set by the pass
 /// link and lasting until the pass expires.
-pub const GUEST_COOKIE: &str = "pornvault_guest";
+pub const GUEST_COOKIE: &str = "lewdex_guest";
 
 /// Renders a page: a title and the body. The app passes its own, so these
 /// pages share its header and stylesheet.

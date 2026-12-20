@@ -1,4 +1,4 @@
-//! Pornvault's on-disk format.
+//! Lewdex's on-disk format.
 //!
 //! Every binary file the server keeps is one of two containers, both defined
 //! here, byte for byte:

@@ -2,7 +2,7 @@ name: Release image
 
 # Publishing a GitHub release tagged vX.Y.Z (X.Y.Z = Cargo.toml's version)
 # builds the flake's container image (`nix build .#image`) and pushes it to
-# ghcr.io/ladysharkyshark/pornvault as :X.Y.Z, and as :latest unless the
+# ghcr.io/ladysharkyshark/lewdex as :X.Y.Z, and as :latest unless the
 # release is a pre-release. Nothing else publishes images. The tagged commit
 # is expected to have passed CI on main; this doesn't run the tests again.
 on:
@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  IMAGE: ghcr.io/ladysharkyshark/pornvault
+  IMAGE: ghcr.io/ladysharkyshark/lewdex
 
 jobs:
   image:
@@ -36,7 +36,7 @@ jobs:
       - name: Check the tag matches Cargo.toml
         id: version
         run: |
-          version=$(nix eval --raw .#pornvault.version)
+          version=$(nix eval --raw .#lewdex.version)
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::release tag $GITHUB_REF_NAME doesn't match Cargo.toml's version $version (expected v$version)"
             exit 1

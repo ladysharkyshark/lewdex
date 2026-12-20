@@ -1,4 +1,4 @@
-# PornVault
+# Lewdex
 
 A small Rust (axum + maud) site for serving a porn library you manage yourself.
 No uploads, no database: **the folder layout is the catalogue**.
@@ -31,8 +31,8 @@ cargo run --release
 ```
 
 or `nix run` (the flake pins the toolchain and an ffmpeg).
-`pornvault settings` lists the variables below, with their defaults;
-`pornvault --help` lists the commands.
+`lewdex settings` lists the variables below, with their defaults;
+`lewdex --help` lists the commands.
 
 | Variable     | Default          | Meaning                                  |
 |--------------|------------------|------------------------------------------|
@@ -72,10 +72,10 @@ Changing `THUMB_SIZE` or `PREVIEW_SIZE` makes new thumbnails as they are next
 viewed (or all at once with "Generate all thumbnails" in the status panel); the
 old ones are shown until then, and the hourly cache cleanup removes them.
 
-Logging uses `RUST_LOG` (default: `pornvault=info,vaultauth=info,statedir=info`). For detailed diagnostics,
-run `RUST_LOG=pornvault=debug cargo run`; use `pornvault=trace` for cache hits,
-or `pornvault=warn` for warnings and errors only. You can add crate-specific
-directives, e.g. `RUST_LOG=pornvault=debug,tower_http=warn`.
+Logging uses `RUST_LOG` (default: `lewdex=info,vaultauth=info,statedir=info`). For detailed diagnostics,
+run `RUST_LOG=lewdex=debug cargo run`; use `lewdex=trace` for cache hits,
+or `lewdex=warn` for warnings and errors only. You can add crate-specific
+directives, e.g. `RUST_LOG=lewdex=debug,tower_http=warn`.
 Debug logs may include local media paths and filenames; keep logs private.
 
 It binds to localhost by default.
@@ -94,13 +94,13 @@ everything.
 
 Each GitHub release `vX.Y.Z` publishes an image built by the flake
 (`nix build .#image`, see `.github/workflows/release.yml`) to
-`ghcr.io/ladysharkyshark/pornvault`, tagged `X.Y.Z` and `latest`
+`ghcr.io/ladysharkyshark/lewdex`, tagged `X.Y.Z` and `latest`
 (pre-releases only get `X.Y.Z`). The package is private like the repository,
 so log in once on the server with a token that has `read:packages`:
 `docker login ghcr.io`. To try a local build instead:
 `docker load < $(nix build .#image --print-out-paths)`.
 
-The image runs `pornvault serve` as uid/gid `1000:1000`, listening on port
+The image runs `lewdex serve` as uid/gid `1000:1000`, listening on port
 3000, with `MEDIA_ROOT=/media`, `CACHE_DIR=/cache` and `STATE_DIR=/state`.
 The process needs to read and write all three (metadata edits write into
 the media files), so mount host folders owned by the user it runs as, and
@@ -109,8 +109,8 @@ set `user:` if that isn't 1000.
 ```yaml
 # compose.yaml
 services:
-  pornvault:
-    image: ghcr.io/ladysharkyshark/pornvault:latest
+  lewdex:
+    image: ghcr.io/ladysharkyshark/lewdex:latest
     restart: unless-stopped
     user: "1000:1000"
     environment:
@@ -131,11 +131,11 @@ Behind a reverse proxy the first-admin `/setup` link can't be used (it only
 works from loopback), so make the first admin before the first start:
 
 ```sh
-docker compose run --rm -it pornvault create-admin <username>
+docker compose run --rm -it lewdex create-admin <username>
 docker compose up -d
 ```
 
-Any other setting goes in `environment:`; `docker compose run --rm pornvault
+Any other setting goes in `environment:`; `docker compose run --rm lewdex
 settings` lists them.
 
 ## Sections
@@ -193,7 +193,7 @@ and manage accounts; **users** browse and watch.
   reverse proxy) and choose a username and password. The link is new on every
   start and stops working once an account exists.
   Where that isn't possible (a container, a remote server), stop the server
-  and run `pornvault create-admin <username>` instead: it asks for the
+  and run `lewdex create-admin <username>` instead: it asks for the
   password twice and exits (`--password-stdin` reads one line from standard
   input). It is refused once an account exists.
 * **More accounts** (`/admin/users`): an admin picks a username and a role and
@@ -422,7 +422,7 @@ removes the whole chain. Tables live in `src/meta/video/*.rs` and `src/meta/phot
 | date        | `©day`                      | `DATE_RELEASED`, `DATE_RECORDED`               | `dc:date`                        |
 | tags        | `keyw`, `©gen`              | `KEYWORDS` (comma list), `GENRE`               | `dc:subject`                     |
 | description | `desc`, `ldes`, `©cmt`      | `DESCRIPTION`, `SUMMARY`, `SYNOPSIS`, `COMMENT`| `dc:description`                 |
-| source      | `----:com.pornvault:source`, `purl`, `©url` | `URL`                          | `dc:source`                      |
+| source      | `----:com.lewdex:source`, `purl`, `©url`    | `URL`                          | `dc:source`                      |
 
 EXIF / PNG text values are read as fallbacks for photos but never written; a photo field that
 only has a value there cannot be cleared (the editor reports this).
@@ -431,8 +431,8 @@ A video holds two pictures, each optional and edited on its own: the **cover**, 
 still (PNG/JPEG uploads are converted to WebP), and the **animated preview**, an
 animated WebP kept untouched (no size cap). MKV: attachments `cover.webp` and
 `preview.webp`. MP4: the standard `covr` atom only allows JPEG/PNG/BMP, so they are
-stored in private freeform atoms (`----:com.pornvault:cover` and
-`----:com.pornvault:preview`); other players do not display them, existing `covr` art
+stored in private freeform atoms (`----:com.lewdex:cover` and
+`----:com.lewdex:preview`); other players do not display them, existing `covr` art
 is kept and shown if there is no WebP cover. Older versions stored an animated preview
 as the cover; it is read as the preview, and moved to its own slot on the next edit.
 

@@ -2,7 +2,7 @@
 //!
 //! Clips are generated with ffmpeg's lavfi sources, encoded, then decoded
 //! the way the app does it. The test skips without ffmpeg unless
-//! `PORNVAULT_REQUIRE_FFMPEG` is set (CI sets it).
+//! `LEWDEX_REQUIRE_FFMPEG` is set (CI sets it).
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -19,8 +19,8 @@ fn have_ffmpeg() -> bool {
             .is_ok_and(|o| o.status.success())
     });
     assert!(
-        found || std::env::var_os("PORNVAULT_REQUIRE_FFMPEG").is_none(),
-        "ffmpeg and ffprobe are required (PORNVAULT_REQUIRE_FFMPEG is set) but cannot be run"
+        found || std::env::var_os("LEWDEX_REQUIRE_FFMPEG").is_none(),
+        "ffmpeg and ffprobe are required (LEWDEX_REQUIRE_FFMPEG is set) but cannot be run"
     );
     if !found {
         eprintln!("skipping: ffmpeg/ffprobe not found");

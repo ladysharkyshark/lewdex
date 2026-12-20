@@ -91,7 +91,7 @@ use tasks::{
 use thumbs::Thumbs;
 
 /// `RUST_LOG` when unset: this app and its own crates.
-const DEFAULT_LOG: &str = "pornvault=info,vaultauth=info,statedir=info";
+const DEFAULT_LOG: &str = "lewdex=info,vaultauth=info,statedir=info";
 
 /// How often the status panel's event stream looks for changes.
 const STATUS_POLL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -147,7 +147,7 @@ impl App {
             state_dir: state_path,
             ..
         } = settings;
-        tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), state_dir = %state_path.display(), embedded_thumbs = settings.embedded_thumbs, sidecar_stills = settings.sidecar_stills, "starting PornVault");
+        tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), state_dir = %state_path.display(), embedded_thumbs = settings.embedded_thumbs, sidecar_stills = settings.sidecar_stills, "starting Lewdex");
         ffmpeg::log_tools();
         // Before anything writes there.
         remove_crash_leftovers(cache_dir)?;
@@ -313,7 +313,7 @@ fn main() -> std::process::ExitCode {
             password_stdin,
         }) => cli::create_admin(&username, password_stdin),
         Some(cli::Command::Settings) => cli::print_settings(&mut std::io::stdout().lock())
-            // `pornvault settings | head`
+            // `lewdex settings | head`
             .or_else(|e| match e.kind() {
                 std::io::ErrorKind::BrokenPipe => Ok(()),
                 _ => Err(e),
@@ -352,7 +352,7 @@ async fn serve() -> std::io::Result<()> {
     if let Some(token) = app.state.auth.bootstrap_token() {
         // Logged at `error` so no RUST_LOG setting short of `off` hides it.
         tracing::error!(
-            "no accounts yet: to create the first admin, open http://{}/setup/{token} on this machine (not through a proxy), or stop the server and run `pornvault create-admin <username>`",
+            "no accounts yet: to create the first admin, open http://{}/setup/{token} on this machine (not through a proxy), or stop the server and run `lewdex create-admin <username>`",
             local_address(bind)
         );
     }
