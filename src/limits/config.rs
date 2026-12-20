@@ -7,7 +7,8 @@ use crate::settings::{BadSetting, Vars};
 use ipnet::IpNet;
 
 /// Whether local, unforwarded requests are limited (`RATE_LIMIT_LOCAL`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::EnumString)]
+#[strum(serialize_all = "lowercase", ascii_case_insensitive)]
 pub enum LocalMode {
     Exempt,
     Limit,
@@ -67,11 +68,7 @@ impl Config {
         Ok(Config {
             trusted_proxies: vars.get("TRUSTED_PROXIES", d.trusted_proxies, parse_cidrs)?,
             local: vars.get("RATE_LIMIT_LOCAL", d.local, |v| {
-                match v.to_ascii_lowercase().as_str() {
-                    "exempt" => Ok(LocalMode::Exempt),
-                    "limit" => Ok(LocalMode::Limit),
-                    _ => Err("expected `exempt` or `limit`".into()),
-                }
+                v.parse().map_err(|_| "expected `exempt` or `limit`".into())
             })?,
             guest_rps: vars.get("GUEST_RPS", d.guest_rps, positive)?,
             guest_burst: vars.count("GUEST_BURST", d.guest_burst)?,
