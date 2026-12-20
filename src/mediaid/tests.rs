@@ -7,6 +7,7 @@ use std::{
 };
 
 use proptest::prelude::*;
+use testmedia::{bx, bx64, el_open};
 use xxhash_rust::xxh3::xxh3_128;
 
 use super::{
@@ -63,33 +64,15 @@ fn ids_print_and_parse_as_32_hex_digits() {
 
 // ------------------------------------------------------------------ MP4
 
-fn mp4_box(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
-    let mut v = u32::try_from(body.len() + 8)
-        .unwrap()
-        .to_be_bytes()
-        .to_vec();
-    v.extend_from_slice(typ);
-    v.extend_from_slice(body);
-    v
-}
-
-fn mp4_large_box(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
-    let mut v = 1u32.to_be_bytes().to_vec();
-    v.extend_from_slice(typ);
-    v.extend_from_slice(&(body.len() as u64 + 16).to_be_bytes());
-    v.extend_from_slice(body);
-    v
-}
-
 #[test]
 fn mp4_id_is_pinned() {
     // Checked against python-xxhash: xxh3_128_hexdigest(b"first mdat|second mdat").
     // A change here would detach every like and log entry from its video.
     let file = [
-        mp4_box(b"ftyp", b"isom\0\0\0\0"),
-        mp4_box(b"mdat", b"first mdat|"),
-        mp4_box(b"moov", b"tags"),
-        mp4_box(b"mdat", b"second mdat"),
+        bx(b"ftyp", b"isom\0\0\0\0"),
+        bx(b"mdat", b"first mdat|"),
+        bx(b"moov", b"tags"),
+        bx(b"mdat", b"second mdat"),
     ]
     .concat();
     assert_eq!(
@@ -100,9 +83,9 @@ fn mp4_id_is_pinned() {
 
 #[test]
 fn mp4_hashes_only_mdat_bodies() {
-    let ftyp = mp4_box(b"ftyp", b"isom\0\0\0\0");
-    let mdat = mp4_box(b"mdat", b"frames");
-    let base = [ftyp.clone(), mp4_box(b"moov", b"old tags"), mdat.clone()].concat();
+    let ftyp = bx(b"ftyp", b"isom\0\0\0\0");
+    let mdat = bx(b"mdat", b"frames");
+    let base = [ftyp.clone(), bx(b"moov", b"old tags"), mdat.clone()].concat();
     let want = xx(b"frames");
     assert_eq!(id_of(&base, Some(MediaType::Mp4)), want);
 
@@ -110,24 +93,19 @@ fn mp4_hashes_only_mdat_bodies() {
         // moov rewritten and grown, padding added, mdat moved behind it
         [
             ftyp.clone(),
-            mp4_box(b"moov", b"new, much longer tags"),
-            mp4_box(b"free", &[0; 100]),
+            bx(b"moov", b"new, much longer tags"),
+            bx(b"free", &[0; 100]),
             mdat.clone(),
         ]
         .concat(),
         // moov at the end instead
-        [ftyp.clone(), mdat.clone(), mp4_box(b"moov", b"x")].concat(),
+        [ftyp.clone(), mdat.clone(), bx(b"moov", b"x")].concat(),
         // a 64-bit mdat header
-        [
-            ftyp.clone(),
-            mp4_box(b"moov", b"x"),
-            mp4_large_box(b"mdat", b"frames"),
-        ]
-        .concat(),
+        [ftyp.clone(), bx(b"moov", b"x"), bx64(b"mdat", b"frames")].concat(),
         // size 0: runs to the end of the file
         [
             ftyp.clone(),
-            mp4_box(b"moov", b"x"),
+            bx(b"moov", b"x"),
             0u32.to_be_bytes().to_vec(),
             b"mdat".to_vec(),
             b"frames".to_vec(),
@@ -137,21 +115,15 @@ fn mp4_hashes_only_mdat_bodies() {
     for (i, f) in same.iter().enumerate() {
         assert_eq!(id_of(f, Some(MediaType::Mp4)), want, "variant {i}");
     }
-    let other = [
-        ftyp,
-        mp4_box(b"moov", b"old tags"),
-        mp4_box(b"mdat", b"framez"),
-    ]
-    .concat();
+    let other = [ftyp, bx(b"moov", b"old tags"), bx(b"mdat", b"framez")].concat();
     assert_ne!(id_of(&other, Some(MediaType::Mp4)), want);
 }
 
 #[test]
 fn unparsable_or_payloadless_files_are_hashed_whole() {
-    let cases: [(&[u8], Option<MediaType>); 6] = [
+    let cases: [(&[u8], Option<MediaType>); 5] = [
         (b"not an mp4 at all, just text", Some(MediaType::Mp4)),
         (&[0, 0, 0, 8, b'm', b'o', b'o', b'v'], Some(MediaType::Mp4)), // no mdat
-        (b"\x00\x00\x00\x40mdat short", Some(MediaType::Mp4)),         // runs past the end
         (b"plain text", Some(MediaType::Matroska)),
         (b"\xFF\xD8 but no scan", Some(MediaType::Jpeg)),
         (b"\x89PNG\r\n\x1a\n", Some(MediaType::Png)), // no IDAT
@@ -162,32 +134,26 @@ fn unparsable_or_payloadless_files_are_hashed_whole() {
     assert_eq!(id_of(b"anything", None), xx(b"anything"));
 }
 
+#[test]
+fn a_truncated_last_mdat_hashes_what_is_there() {
+    // An interrupted download: the mdat claims 64 bytes, the file has 6.
+    let file = [bx(b"moov", b"x"), b"\x00\x00\x00\x40mdat short".to_vec()].concat();
+    assert_eq!(id_of(&file, Some(MediaType::Mp4)), xx(b" short"));
+}
+
 // ------------------------------------------------------------------ Matroska
 
 /// An element with a 1-byte size, or an 8-byte one if `wide`.
-fn el(id: &[u8], body: &[u8], wide: bool) -> Vec<u8> {
-    let mut v = id.to_vec();
-    if wide {
-        v.push(0x01);
-        v.extend_from_slice(&(body.len() as u64).to_be_bytes()[1..]);
-    } else {
-        assert!(body.len() < 127);
-        v.push(0x80 | u8::try_from(body.len()).unwrap());
-    }
-    v.extend_from_slice(body);
-    v
+fn el(id: u32, body: &[u8], wide: bool) -> Vec<u8> {
+    testmedia::el_sized(id, body, if wide { 8 } else { 1 })
 }
 
-fn el_open(id: &[u8], body: &[u8]) -> Vec<u8> {
-    [id, &[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], body].concat()
-}
-
-const EBML: &[u8] = &[0x1A, 0x45, 0xDF, 0xA3];
-const SEGMENT: &[u8] = &[0x18, 0x53, 0x80, 0x67];
-const INFO: &[u8] = &[0x15, 0x49, 0xA9, 0x66];
-const TAGS: &[u8] = &[0x12, 0x54, 0xC3, 0x67];
-const CLUSTER: &[u8] = &[0x1F, 0x43, 0xB6, 0x75];
-const CUES: &[u8] = &[0x1C, 0x53, 0xBB, 0x6B];
+const EBML: u32 = 0x1A45_DFA3;
+const SEGMENT: u32 = 0x1853_8067;
+const INFO: u32 = 0x1549_A966;
+const TAGS: u32 = 0x1254_C367;
+const CLUSTER: u32 = 0x1F43_B675;
+const CUES: u32 = 0x1C53_BB6B;
 
 struct Mkv {
     tags: &'static [u8],
@@ -216,14 +182,14 @@ impl Default for Mkv {
 impl Mkv {
     fn bytes(&self) -> Vec<u8> {
         let cluster = |frame: &[u8], pos: u8| {
-            let mut body = el(&[0xE7], &[pos], false);
+            let mut body = el(0xE7, &[pos], false);
             if self.extras_in_cluster {
-                body.extend(el(&[0xBF], &[1, 2, 3, 4], false)); // CRC-32
-                body.extend(el(&[0xEC], &[0; 9], false)); // Void
+                body.extend(el(0xBF, &[1, 2, 3, 4], false)); // CRC-32
+                body.extend(el(0xEC, &[0; 9], false)); // Void
             }
-            body.extend(el(&[0xA7], &[self.position], false)); // Position
-            body.extend(el(&[0xAB], &[pos.wrapping_mul(7)], self.wide)); // PrevSize
-            body.extend(el(&[0xA3], frame, self.wide));
+            body.extend(el(0xA7, &[self.position], false)); // Position
+            body.extend(el(0xAB, &[pos.wrapping_mul(7)], self.wide)); // PrevSize
+            body.extend(el(0xA3, frame, self.wide));
             if self.open_clusters {
                 el_open(CLUSTER, &body)
             } else {
@@ -233,7 +199,7 @@ impl Mkv {
         let segment = [
             el(INFO, b"muxer", false),
             el(TAGS, self.tags, self.wide),
-            el(&[0xEC], &[0; 3], false),
+            el(0xEC, &[0; 3], false),
             cluster(b"frame-one", 0),
             cluster(self.frame, 1),
             el(CUES, b"cues", false),

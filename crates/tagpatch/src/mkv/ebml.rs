@@ -96,6 +96,14 @@ pub mod id {
     pub const SIMPLE_TAG: u32 = 0x67C8;
     /// `TagName`: the name of a `SimpleTag`.
     pub const TAG_NAME: u32 = 0x45A3;
+    /// `TagLanguage`: the language of a `SimpleTag`.
+    pub const TAG_LANGUAGE: u32 = 0x447A;
+    /// `TagDefault`: whether a `SimpleTag` is the default for its language.
+    pub const TAG_DEFAULT: u32 = 0x4484;
+    /// `TargetType`: the name of a `Targets` level, such as `MOVIE`.
+    pub const TARGET_TYPE: u32 = 0x63CA;
+    /// `FileDescription`: an attachment's description.
+    pub const FILE_DESCRIPTION: u32 = 0x467E;
     /// `TagString`: the text value of a `SimpleTag`.
     pub const TAG_STRING: u32 = 0x4487;
     /// `TagBinary`: the binary value of a `SimpleTag`.

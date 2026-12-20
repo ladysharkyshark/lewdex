@@ -166,7 +166,7 @@ async fn a_client_over_its_own_limit_spends_none_of_the_global_one() {
 #[tokio::test]
 async fn identify_hands_vaultauth_the_real_client() {
     let h = harness(Config {
-        trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
+        trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
         ..small()
     });
     let app = Router::new()
@@ -257,7 +257,7 @@ async fn local_requests_can_be_limited() {
 #[tokio::test]
 async fn requests_through_a_local_proxy_are_limited_per_client() {
     let h = harness(Config {
-        trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
+        trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
         ..small()
     });
     let via = |ip: &'static str| [("x-forwarded-for", ip)];

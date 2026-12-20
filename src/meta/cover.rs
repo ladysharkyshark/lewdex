@@ -3,7 +3,12 @@
 //! mature safe Rust bindings. JPEG XL has neither broad browser nor library
 //! support yet. Anything else uploaded is transcoded to (lossy) WebP.
 
-use image::{DynamicImage, ImageFormat};
+use std::io::Cursor;
+
+use image::{
+    DynamicImage, ImageFormat,
+    codecs::{png::PngDecoder, webp::WebPDecoder},
+};
 
 use super::{
     MetaError,
@@ -25,9 +30,9 @@ pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Animation flag of the `VP8X` chunk (bit 1 of the flags byte).
+/// A WebP whose headers say it is animated (false for anything else).
 pub fn webp_is_animated(bytes: &[u8]) -> bool {
-    bytes.len() > 20 && &bytes[12..16] == b"VP8X" && bytes[20] & 0x02 != 0
+    WebPDecoder::new(Cursor::new(bytes)).is_ok_and(|d| d.has_animation())
 }
 
 pub fn info_of(bytes: &[u8]) -> Option<CoverInfo> {
@@ -68,7 +73,9 @@ pub fn ingest(bytes: Vec<u8>) -> Result<Cover, MetaError> {
                     "animated GIF is not accepted; convert it to an animated WebP".into(),
                 ));
             }
-            if fmt == ImageFormat::Png && png_is_animated(&bytes) {
+            if fmt == ImageFormat::Png
+                && PngDecoder::new(Cursor::new(&bytes)).is_ok_and(|d| d.is_apng().unwrap_or(false))
+            {
                 return Err(MetaError::Invalid(
                     "animated PNG is not accepted; convert it to an animated WebP".into(),
                 ));
@@ -98,21 +105,6 @@ fn gif_is_animated(bytes: &[u8]) -> bool {
     image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
         .map(|d| d.into_frames().take(2).count() > 1)
         .unwrap_or(false)
-}
-
-fn png_is_animated(bytes: &[u8]) -> bool {
-    // An `acTL` chunk before the first IDAT marks an APNG.
-    let mut i = 8;
-    while i + 8 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
-        match &bytes[i + 4..i + 8] {
-            b"acTL" => return true,
-            b"IDAT" | b"IEND" => return false,
-            _ => {}
-        }
-        i += 12 + len;
-    }
-    false
 }
 
 #[cfg(test)]
@@ -178,24 +170,11 @@ mod tests {
     }
 
     #[test]
-    fn apng_detection_reads_chunks_safely() {
-        let mut apng = png()[..33].to_vec(); // signature + IHDR
-        apng.extend([0, 0, 0, 8]);
-        apng.extend(b"acTL");
-        apng.extend([0; 12]);
-        assert!(png_is_animated(&apng));
-        assert!(!png_is_animated(&png()));
-        // Truncated or absurd lengths end the walk instead of panicking.
-        for bytes in [
-            &png()[..20],
-            &[
-                0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xff, 0xff, 0xff, b'a', b'b',
-                b'c', b'd',
-            ][..],
-            &[0; 7][..],
-        ] {
-            assert!(!png_is_animated(bytes));
-        }
+    fn animated_png_is_refused() {
+        use crate::meta::photo::testutil::{insert_after_ihdr, png_chunk};
+        // acTL: one frame, played forever.
+        let apng = insert_after_ihdr(&png(), &[png_chunk(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0])]);
         assert!(matches!(ingest(apng), Err(MetaError::Invalid(m)) if m.contains("animated PNG")));
+        assert!(ingest(png()).is_ok());
     }
 }

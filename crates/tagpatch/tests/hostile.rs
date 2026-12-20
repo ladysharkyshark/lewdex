@@ -328,7 +328,7 @@ fn public_mp4_helpers_do_not_overflow() {
 
 #[test]
 fn random_bytes_never_panic_the_readers() {
-    let mut rng = Rng(0xDEAD_BEEF_0BAD_F00D);
+    let mut rng = Rng::new(0xDEAD_BEEF_0BAD_F00D);
     let mkv_src = build_mkv(&MkvSpec {
         attachments: Some(vec![attached_file("a", "x/y", 1, &[3; 30])]),
         ..MkvSpec::default()

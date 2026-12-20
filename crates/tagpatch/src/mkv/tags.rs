@@ -6,14 +6,11 @@
 //! nested `SimpleTag`s, languages, binaries, unknown elements. Only the
 //! `SimpleTag`s of the keys being written are replaced, and a replaced
 //! `SimpleTag` keeps its language / default flag / nested tags (just its
-//! `TagString` changes). New `SimpleTag`s are encoded with `mkv-element`.
+//! `TagString` changes).
 
 use std::collections::{BTreeMap, HashMap};
 
-use mkv_element::io::blocking_impl::WriteTo;
-use mkv_element::prelude::*;
-
-use super::ebml::{self, bad, body_of, id, scan_slice, whole_of};
+use super::ebml::{self, body_of, element_bytes, id, scan_slice, whole_of};
 use crate::Result as Res;
 
 /// The `TargetTypeValue` we write to (ALBUM / MOVIE / EPISODE level).
@@ -192,21 +189,16 @@ fn simple_name(p: &Part) -> Option<String> {
     Some(ebml::read_text(ebml::find_child(part_body(p), id::TAG_NAME)?).to_uppercase())
 }
 
-fn encode<T: WriteTo>(t: &T) -> Res<Vec<u8>> {
-    let mut v = Vec::new();
-    t.write_to(&mut v)
-        .map_err(|e| bad(format!("encoding Matroska element: {e}")))?;
-    Ok(v)
-}
-
+/// A new `SimpleTag`: `key` = `value`, language `und`, default.
 fn new_simple_tag(key: &str, value: &str) -> Res<Vec<u8>> {
-    encode(&SimpleTag {
-        tag_name: TagName(key.to_owned()),
-        tag_language: TagLanguage("und".to_owned()),
-        tag_default: TagDefault(1),
-        tag_string: Some(TagString(value.to_owned())),
-        ..SimpleTag::default()
-    })
+    let body = [
+        element_bytes(id::TAG_NAME, key.as_bytes())?,
+        element_bytes(id::TAG_LANGUAGE, b"und")?,
+        element_bytes(id::TAG_DEFAULT, &[1])?,
+        element_bytes(id::TAG_STRING, value.as_bytes())?,
+    ]
+    .concat();
+    element_bytes(id::SIMPLE_TAG, &body)
 }
 
 /// `old` with its string replaced by `value`; everything else in it is kept.
@@ -224,7 +216,7 @@ fn with_string(old: &Part, value: &str) -> Res<Part> {
             bytes: old.bytes.clone(),
         });
     }
-    let new_string = encode(&TagString(value.to_owned()))?;
+    let new_string = element_bytes(id::TAG_STRING, value.as_bytes())?;
     let mut out: Vec<u8> = Vec::new();
     let mut placed = false;
     for k in &kids {
@@ -383,27 +375,19 @@ impl TagEdit {
 
     /// A brand new level-50 `Tag` holding the writes that set values.
     pub(crate) fn new_target_tag(&self) -> Res<Vec<u8>> {
-        let mut simple = Vec::new();
+        // TargetTypeValue 50 (WRITE_LEVEL), TargetType MOVIE.
+        let targets = [
+            element_bytes(id::TARGET_TYPE_VALUE, &[50])?,
+            element_bytes(id::TARGET_TYPE, b"MOVIE")?,
+        ]
+        .concat();
+        let mut body = element_bytes(id::TARGETS, &targets)?;
         for (key, values) in &self.sets {
             for v in values {
-                simple.push(SimpleTag {
-                    tag_name: TagName(key.clone()),
-                    tag_language: TagLanguage("und".to_owned()),
-                    tag_default: TagDefault(1),
-                    tag_string: Some(TagString(v.clone())),
-                    ..SimpleTag::default()
-                });
+                body.extend(new_simple_tag(key, v)?);
             }
         }
-        encode(&Tag {
-            targets: Targets {
-                target_type_value: TargetTypeValue(WRITE_LEVEL),
-                target_type: Some(TargetType("MOVIE".to_owned())),
-                ..Targets::default()
-            },
-            simple_tag: simple,
-            ..Tag::default()
-        })
+        element_bytes(id::TAG, &body)
     }
 }
 
@@ -466,55 +450,43 @@ mod tests {
         e
     }
 
-    fn tag(level: u64, simple: &[(&str, &str)]) -> Vec<u8> {
-        encode(&Tag {
-            targets: Targets {
-                target_type_value: TargetTypeValue(level),
-                ..Targets::default()
-            },
-            simple_tag: simple
-                .iter()
-                .map(|(k, v)| SimpleTag {
-                    tag_name: TagName((*k).into()),
-                    tag_string: Some(TagString((*v).into())),
-                    ..SimpleTag::default()
-                })
-                .collect(),
-            ..Tag::default()
-        })
-        .unwrap()
+    use testmedia::el;
+
+    /// A `SimpleTag` with a name, a string value and nested `SimpleTag`s.
+    fn simple(name: &str, value: &str, nested: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = el(id::TAG_NAME, name.as_bytes());
+        body.extend(el(id::TAG_STRING, value.as_bytes()));
+        body.extend(nested.concat());
+        el(id::SIMPLE_TAG, &body)
+    }
+
+    /// A `Tag` from an encoded `Targets` body and `SimpleTag`s.
+    fn tag_of(targets: &[u8], simples: &[Vec<u8>]) -> Vec<u8> {
+        el(
+            id::TAG,
+            &[el(id::TARGETS, targets), simples.concat()].concat(),
+        )
+    }
+
+    fn tag(level: u8, simples: &[(&str, &str)]) -> Vec<u8> {
+        let simples: Vec<_> = simples.iter().map(|(k, v)| simple(k, v, &[])).collect();
+        tag_of(&el(id::TARGET_TYPE_VALUE, &[level]), &simples)
     }
 
     #[test]
     fn replaces_in_place_and_keeps_siblings_and_nesting() {
-        let nested = SimpleTag {
-            tag_name: TagName("TITLE".into()),
-            tag_string: Some(TagString("old".into())),
-            simple_tag: vec![SimpleTag {
-                tag_name: TagName("SORT_WITH".into()),
-                tag_string: Some(TagString("sorty".into())),
-                ..SimpleTag::default()
-            }],
-            ..SimpleTag::default()
-        };
-        let t = encode(&Tag {
-            targets: Targets::default(),
-            simple_tag: vec![
-                SimpleTag {
-                    tag_name: TagName("A".into()),
-                    tag_string: Some(TagString("1".into())),
-                    ..SimpleTag::default()
-                },
-                nested,
-                SimpleTag {
-                    tag_name: TagName("B".into()),
-                    tag_binary: Some(TagBinary(vec![1u8, 2, 3].into())),
-                    ..SimpleTag::default()
-                },
+        let binary = el(
+            id::SIMPLE_TAG,
+            &[el(id::TAG_NAME, b"B"), el(id::TAG_BINARY, &[1, 2, 3])].concat(),
+        );
+        let t = tag_of(
+            &[],
+            &[
+                simple("A", "1", &[]),
+                simple("TITLE", "old", &[simple("SORT_WITH", "sorty", &[])]),
+                binary,
             ],
-            ..Tag::default()
-        })
-        .unwrap();
+        );
         let body = ebml::body_of(&t, &scan_slice(&t).unwrap()[0])
             .unwrap()
             .to_vec();
@@ -585,26 +557,10 @@ mod tests {
     fn level_50_wins_and_track_tags_only_feed_bps() {
         let g30 = tag(30, &[("TITLE", "thirty"), ("ARTIST", "only-here")]);
         let g50 = tag(50, &[("TITLE", "fifty")]);
-        let track = encode(&Tag {
-            targets: Targets {
-                tag_track_uid: vec![TagTrackUid(7)],
-                ..Targets::default()
-            },
-            simple_tag: vec![
-                SimpleTag {
-                    tag_name: TagName("BPS".into()),
-                    tag_string: Some(TagString("123456".into())),
-                    ..SimpleTag::default()
-                },
-                SimpleTag {
-                    tag_name: TagName("TITLE".into()),
-                    tag_string: Some(TagString("track".into())),
-                    ..SimpleTag::default()
-                },
-            ],
-            ..Tag::default()
-        })
-        .unwrap();
+        let track = tag_of(
+            &el(id::TAG_TRACK_UID, &[7]),
+            &[simple("BPS", "123456", &[]), simple("TITLE", "track", &[])],
+        );
         let mut read = TagsRead::default();
         read.add_tags_body(&[g30, g50, track].concat());
         assert_eq!(read.track_bps[&7], 123456);

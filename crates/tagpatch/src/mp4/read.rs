@@ -34,38 +34,18 @@ pub fn header_boxes<R: Read + Seek + ?Sized>(
     let mut pos = 0u64;
     // `pos < len` after the first box: it only advances to an end inside the file.
     while len.saturating_sub(pos) >= 8 {
-        file.seek(SeekFrom::Start(pos))?;
-        let mut head = [0u8; 8];
-        file.read_exact(&mut head)?;
-        let [s0, s1, s2, s3, n0, n1, n2, n3] = head;
-        let mut size = u64::from(u32::from_be_bytes([s0, s1, s2, s3]));
-        let name = [n0, n1, n2, n3];
-        let mut header_len = 8u64;
-        if size == 1 {
-            if len.saturating_sub(pos) < 16 {
-                return Err(malformed(format!("truncated box header at offset {pos}")));
-            }
-            let mut large = [0u8; 8];
-            file.read_exact(&mut large)?;
-            size = u64::from_be_bytes(large);
-            header_len = 16;
-        } else if size == 0 {
-            size = len.saturating_sub(pos); // extends to the end of the file
-        }
-        if size < header_len {
-            return Err(malformed(format!("corrupt box size at offset {pos}")));
-        }
-        let end = pos.saturating_add(size);
-        match &name {
-            b"ftyp" if size <= max_ftyp && ftyp.is_empty() && end <= len => {
-                ftyp = read_range(file, pos, size)?;
+        let h = read_header(file, pos, len.saturating_sub(pos))?;
+        let end = pos.saturating_add(h.size);
+        match &h.typ {
+            b"ftyp" if h.size <= max_ftyp && ftyp.is_empty() && end <= len => {
+                ftyp = read_range(file, pos, h.size)?;
             }
             b"moov" => {
                 // A truncated moov is unusable; do not pretend otherwise.
-                if size > max_moov || end > len {
+                if h.size > max_moov || end > len {
                     return Err(malformed("moov box is truncated or too large"));
                 }
-                let moov = read_range(file, pos, size)?;
+                let moov = read_range(file, pos, h.size)?;
                 return Ok(HeaderBoxes { ftyp, moov });
             }
             _ => {}
@@ -86,6 +66,60 @@ fn read_range<R: Read + Seek + ?Sized>(file: &mut R, pos: u64, size: u64) -> Res
     Ok(v)
 }
 
+/// A decoded box header.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Header {
+    pub typ: [u8; 4],
+    /// 8, or 16 with a 64-bit size.
+    pub len: u64,
+    /// Total size, header included. May exceed the room the box has.
+    pub size: u64,
+}
+
+/// The one box header decoder: the header at the start of `b`, for a box that
+/// has `room` bytes up to the end of its parent (or of the file). A size field
+/// of 0 means "to the end", that is `room`.
+///
+/// # Errors
+///
+/// [`Error::Malformed`](crate::Error::Malformed) if `b` is too short for the
+/// header or the size is smaller than the header.
+pub(crate) fn box_header(b: &[u8], room: u64) -> Result<Header> {
+    let truncated = || malformed("truncated box header");
+    let (&[s0, s1, s2, s3, t0, t1, t2, t3], rest) =
+        b.split_first_chunk::<8>().ok_or_else(truncated)?;
+    let (len, size) = match u32::from_be_bytes([s0, s1, s2, s3]) {
+        0 => (8, room),
+        1 => (
+            16,
+            u64::from_be_bytes(*rest.first_chunk::<8>().ok_or_else(truncated)?),
+        ),
+        n => (8, u64::from(n)),
+    };
+    if size < len {
+        return Err(malformed("box smaller than its own header"));
+    }
+    Ok(Header {
+        typ: [t0, t1, t2, t3],
+        len,
+        size,
+    })
+}
+
+/// [`box_header`] of the box at `pos` in a file, which has `left` bytes from there.
+pub(crate) fn read_header<R: Read + Seek + ?Sized>(
+    f: &mut R,
+    pos: u64,
+    left: u64,
+) -> Result<Header> {
+    let mut h = [0u8; 16];
+    let n = usize::try_from(left.min(16)).unwrap_or(16);
+    let h = h.get_mut(..n).unwrap_or_default();
+    f.seek(SeekFrom::Start(pos))?;
+    f.read_exact(h)?;
+    box_header(h, left)
+}
+
 /// Children of a box payload as `(fourcc, payload)`, stopping at the first
 /// malformed header. Handles 32- and 64-bit sizes and size 0 ("to the end").
 ///
@@ -94,26 +128,11 @@ fn read_range<R: Read + Seek + ?Sized>(file: &mut R, pos: u64, size: u64) -> Res
 pub fn children(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let mut rest = data;
     std::iter::from_fn(move || {
-        if rest.len() < 8 {
-            return None;
-        }
-        let (head, after) = rest.split_first_chunk::<8>()?;
-        let [s0, s1, s2, s3, n0, n1, n2, n3] = *head;
-        let name = [n0, n1, n2, n3];
-        let (hl, size) = match u32::from_be_bytes([s0, s1, s2, s3]) {
-            0 => (8, rest.len()),
-            1 => {
-                let big = after.first_chunk::<8>()?;
-                (16, usize::try_from(u64::from_be_bytes(*big)).ok()?)
-            }
-            n => (8, usize::try_from(n).ok()?),
-        };
-        if size < hl {
-            return None;
-        }
-        let payload = rest.get(hl..size)?;
+        let h = box_header(rest, u64::try_from(rest.len()).ok()?).ok()?;
+        let (len, size) = (usize::try_from(h.len).ok()?, usize::try_from(h.size).ok()?);
+        let payload = rest.get(len..size)?;
         rest = rest.get(size..)?;
-        Some((name, payload))
+        Some((h.typ, payload))
     })
 }
 

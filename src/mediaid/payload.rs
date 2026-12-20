@@ -29,8 +29,11 @@ use std::{
 
 use xxhash_rust::xxh3::Xxh3Default;
 
+use tagpatch::mkv::ebml;
+
 use super::MediaId;
 use crate::library::MediaType;
+use crate::meta::photo::pngscan::{PNG_SIGNATURE, next_chunk};
 
 /// Bytes read per call while hashing.
 const CHUNK: usize = 1 << 20;
@@ -80,6 +83,15 @@ enum Bad {
     Io(io::Error),
     /// Not the format its name says (or cut short): hash the whole file.
     Malformed(&'static str),
+}
+
+impl From<tagpatch::Error> for Bad {
+    fn from(e: tagpatch::Error) -> Bad {
+        match e {
+            tagpatch::Error::Io(e) => e.into(),
+            _ => Bad::Malformed("not the format its name says"),
+        }
+    }
 }
 
 impl From<io::Error> for Bad {
@@ -156,12 +168,6 @@ impl<R: Read + Seek> Src<R> {
         Ok(())
     }
 
-    fn byte(&mut self) -> Result<u8, Bad> {
-        let mut b = [0u8; 1];
-        self.read_exact(&mut b)?;
-        Ok(b[0])
-    }
-
     /// Skips `n` bytes, which must be there.
     fn skip(&mut self, n: u64) -> Parsed {
         if n > self.left() {
@@ -200,179 +206,51 @@ impl<R: Read + Seek> Src<R> {
 // ------------------------------------------------------------------ MP4
 
 fn mp4<R: Read + Seek>(src: &mut Src<R>, sink: &mut Sink) -> Parsed {
-    while src.left() >= 8 {
-        let start = src.pos;
-        let mut head = [0u8; 8];
-        src.read_exact(&mut head)?;
-        let [a, b, c, d, t0, t1, t2, t3] = head;
-        let size = match u32::from_be_bytes([a, b, c, d]) {
-            // Runs to the end of the file.
-            0 => src.len - start,
-            1 => {
-                let mut large = [0u8; 8];
-                src.read_exact(&mut large)?;
-                u64::from_be_bytes(large)
-            }
-            n => u64::from(n),
-        };
-        let header = src.pos - start;
-        if size < header || size > src.len - start {
-            return Err(Bad::Malformed("bad box size"));
-        }
-        let body = size - header;
-        if [t0, t1, t2, t3] == *b"mdat" {
-            src.copy(body, sink)?;
-        } else {
-            src.skip(body)?;
-        }
+    let boxes = tagpatch::mp4::top_level_boxes(&mut src.r)?;
+    for b in boxes.iter().filter(|b| b.typ == *b"mdat") {
+        src.seek(b.start + b.header_len)?;
+        src.copy(b.size - b.header_len, sink)?;
     }
     Ok(())
 }
 
 // ------------------------------------------------------------------ Matroska
 
-mod ebml_id {
-    pub const EBML: u32 = 0x1A45_DFA3;
-    pub const SEGMENT: u32 = 0x1853_8067;
-    pub const CLUSTER: u32 = 0x1F43_B675;
+fn matroska<R: Read + Seek>(src: &mut Src<R>, sink: &mut Sink) -> Parsed {
+    let layout = ebml::scan_file(&mut src.r, src.len)?;
+    if let Some(why) = layout.damaged {
+        tracing::debug!(%why, "damaged Matroska file is hashed whole");
+        return Err(Bad::Malformed("damaged"));
+    }
+    for c in layout.children.iter().filter(|c| c.id == id::CLUSTER) {
+        src.seek(c.body())?;
+        // Cluster children, read and hashed in one sequential pass.
+        while src.pos < c.end() {
+            let head = ebml::read_header(&mut src.r)?.ok_or(Bad::Malformed("truncated"))?;
+            src.pos += head.hdr_len;
+            let size = head
+                .size
+                .ok_or(Bad::Malformed("unknown size inside a Cluster"))?;
+            if src.pos.saturating_add(size) > c.end() {
+                return Err(Bad::Malformed("element runs past its Cluster"));
+            }
+            match head.id {
+                id::POSITION | id::PREV_SIZE | id::VOID | id::CRC32 => src.skip(size)?,
+                id => {
+                    sink.update(&ebml::id_bytes(id));
+                    src.copy(size, sink)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cluster children that aren't media (tagpatch names only what it edits).
+mod id {
+    pub use tagpatch::mkv::ebml::id::{CLUSTER, CRC32, VOID};
     pub const POSITION: u32 = 0xA7;
     pub const PREV_SIZE: u32 = 0xAB;
-    pub const VOID: u32 = 0xEC;
-    pub const CRC32: u32 = 0xBF;
-    /// Everything a Cluster may hold. An unknown-size Cluster ends at the
-    /// first element that isn't one of these.
-    pub const CLUSTER_CHILDREN: [u32; 9] = [
-        0xE7,   // Timestamp
-        0x5854, // SilentTracks
-        POSITION, PREV_SIZE, 0xA3, // SimpleBlock
-        0xA0, // BlockGroup
-        0xAF, // EncryptedBlock
-        VOID, CRC32,
-    ];
-}
-
-/// An element header: its ID (with the length marker, as written), the ID's
-/// width, and the body size (`None`: unknown).
-struct Head {
-    id: u32,
-    id_len: usize,
-    size: Option<u64>,
-}
-
-fn ebml_head<R: Read + Seek>(src: &mut Src<R>) -> Result<Head, Bad> {
-    let first = src.byte()?;
-    let id_len = first.leading_zeros() as usize + 1;
-    if id_len > 4 {
-        return Err(Bad::Malformed("bad EBML ID"));
-    }
-    let mut id = u32::from(first);
-    for _ in 1..id_len {
-        id = (id << 8) | u32::from(src.byte()?);
-    }
-    let first = src.byte()?;
-    let size_len = first.leading_zeros() as usize + 1;
-    if size_len > 8 {
-        return Err(Bad::Malformed("bad EBML size"));
-    }
-    // The marker bit cleared.
-    let mut size = u64::from(first) & (0xFF >> size_len);
-    let mut all_ones = size == 0xFF >> size_len;
-    for _ in 1..size_len {
-        let b = src.byte()?;
-        all_ones &= b == 0xFF;
-        size = (size << 8) | u64::from(b);
-    }
-    Ok(Head {
-        id,
-        id_len,
-        size: (!all_ones).then_some(size),
-    })
-}
-
-fn matroska<R: Read + Seek>(src: &mut Src<R>, sink: &mut Sink) -> Parsed {
-    let mut segments = 0;
-    while src.left() > 0 {
-        let start = src.pos;
-        let head = match ebml_head(src) {
-            Ok(head) => head,
-            // Junk after the last Segment isn't part of the file's media.
-            Err(Bad::Malformed(_)) if segments > 0 => break,
-            Err(e) => return Err(e),
-        };
-        match (head.id, head.size) {
-            (ebml_id::EBML, Some(size)) => src.skip(size)?,
-            (ebml_id::SEGMENT, size) => {
-                let end = size.map_or(src.len, |s| src.pos.saturating_add(s));
-                if end > src.len {
-                    return Err(Bad::Malformed("Segment runs past the end"));
-                }
-                segment(src, end, sink)?;
-                segments += 1;
-            }
-            _ if segments > 0 => {
-                src.seek(start)?;
-                break;
-            }
-            _ => return Err(Bad::Malformed("not Matroska")),
-        }
-    }
-    if segments == 0 {
-        return Err(Bad::Malformed("no Segment"));
-    }
-    Ok(())
-}
-
-fn segment<R: Read + Seek>(src: &mut Src<R>, end: u64, sink: &mut Sink) -> Parsed {
-    while src.pos < end {
-        let head = ebml_head(src)?;
-        match (head.id, head.size) {
-            (ebml_id::CLUSTER, size) => {
-                let cluster_end = match size {
-                    Some(s) => src.pos.saturating_add(s),
-                    None => end,
-                };
-                if cluster_end > end {
-                    return Err(Bad::Malformed("Cluster runs past its Segment"));
-                }
-                cluster(src, cluster_end, size.is_none(), sink)?;
-            }
-            (_, Some(size)) => src.skip(size)?,
-            (_, None) => return Err(Bad::Malformed("unknown size outside a Cluster")),
-        }
-    }
-    if src.pos > end {
-        return Err(Bad::Malformed("element runs past its Segment"));
-    }
-    Ok(())
-}
-
-fn cluster<R: Read + Seek>(src: &mut Src<R>, end: u64, open: bool, sink: &mut Sink) -> Parsed {
-    while src.pos < end {
-        let start = src.pos;
-        let head = ebml_head(src)?;
-        if open && !ebml_id::CLUSTER_CHILDREN.contains(&head.id) {
-            // The next Cluster (or Cues, Tags...): this one is over.
-            src.seek(start)?;
-            return Ok(());
-        }
-        let size = head
-            .size
-            .ok_or(Bad::Malformed("unknown size inside a Cluster"))?;
-        if src.pos.saturating_add(size) > end {
-            return Err(Bad::Malformed("element runs past its Cluster"));
-        }
-        match head.id {
-            ebml_id::POSITION | ebml_id::PREV_SIZE | ebml_id::VOID | ebml_id::CRC32 => {
-                src.skip(size)?;
-            }
-            id => {
-                let bytes = id.to_be_bytes();
-                sink.update(bytes.get(4 - head.id_len..).unwrap_or(&bytes));
-                src.copy(size, sink)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 // ------------------------------------------------------------------ JPEG
@@ -465,17 +343,13 @@ fn entropy_coded(data: &[u8]) -> &[u8] {
 fn png<R: Read + Seek>(src: &mut Src<R>, sink: &mut Sink) -> Parsed {
     let mut sig = [0u8; 8];
     src.read_exact(&mut sig)?;
-    if sig != *b"\x89PNG\r\n\x1a\n" {
+    if sig != PNG_SIGNATURE {
         return Err(Bad::Malformed("not a PNG"));
     }
     // A missing IEND is tolerated; a chunk cut short is not.
-    while src.left() > 0 {
-        let mut head = [0u8; 8];
-        src.read_exact(&mut head)?;
-        let [a, b, c, d, t0, t1, t2, t3] = head;
-        let len = u64::from(u32::from_be_bytes([a, b, c, d]));
-        match &[t0, t1, t2, t3] {
-            b"IEND" => break,
+    while let Some((kind, len)) = next_chunk(&mut src.r)? {
+        src.pos += 8;
+        match &kind {
             b"IDAT" | b"fdAT" => src.copy(len, sink)?,
             _ => src.skip(len)?,
         }

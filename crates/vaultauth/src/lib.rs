@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+mod client;
 mod config;
 mod guest;
 mod identity;
@@ -51,8 +52,9 @@ use statedir::StateDir;
 use tower_http::csrf::{CsrfLayer, ProtectionError};
 use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer, cookie::SameSite};
 
+pub use client::{Client, ClientKey};
 pub use config::{Config, PassLifetimes, PasswordLogin};
-pub use identity::{Client, Identity, PassId, UserId};
+pub use identity::{Identity, PassId, UserId};
 pub use links::{MediaLinks, Minted};
 pub use passes::{Pass, Passes};
 pub use users::{Account, Role, Users};
@@ -282,8 +284,8 @@ async fn identify(State(auth): State<Auth>, mut req: Request, next: Next) -> Res
         let peer = req
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0.ip());
-        let client = Client::from_peer(peer, req.headers());
+            .map(|c| c.0);
+        let client = Client::resolve(peer, req.headers(), &[]);
         req.extensions_mut().insert(client);
     }
     #[cfg(feature = "test-support")]
