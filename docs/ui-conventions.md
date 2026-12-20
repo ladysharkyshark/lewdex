@@ -31,13 +31,13 @@ with more CSS adds it through `page_with`'s `head`.
   `--surface-container(-low|-high|-highest)`, `--on-surface`,
   `--on-surface-variant`, `--outline`, `--outline-variant`, `--error`, and so
   on. Never write a hex colour, except black or white over a picture or video
-  (thumbnail badges, the player background). Then both themes and the
-  planned palette (#93) apply everywhere. Colour helpers (`.primary`,
+  (thumbnail badges, the player background), and the token sets themselves.
+  Then both themes and the palette apply everywhere. Colour helpers (`.primary`,
   `.error-text`, `.secondary-container`, …) are `!important` in Beer, so
   don't give our own classes those names.
 - **Light and dark follow the device.** Beer switches only by `body.dark` or
-  its JavaScript, which we don't load, so `style.css` repeats Beer's dark
-  token set under `prefers-color-scheme: dark`. Don't add a theme toggle
+  its JavaScript, which we don't load, so `style.css` sets the dark tokens
+  under `prefers-color-scheme: dark`. Don't add a theme toggle
   without a decision (#84 left user-picked colours out).
 - **Motion:** Beer times its transitions with `--speed1..4`, which
   `style.css` sets to 0 under `prefers-reduced-motion: reduce`. Our own
@@ -47,6 +47,19 @@ with more CSS adds it through `page_with`'s `head`.
   menu, dialog or panel.
 - **Every page works without JavaScript** where it did before. JS only adds
   to the page (infinite scroll, the editor, live task status).
+
+## Palette and logo
+
+The palette is "Latex + forest" (#93): Material 3 tokens from seed
+`#1f5a3a`, generated with material-color-utilities, with pure-grey neutrals
+so surfaces and backgrounds carry no tint, and green for primary actions,
+selection and focus. Both sets sit at the top of `static/style.css`; change
+the palette by regenerating both, never by editing single tokens.
+
+The logo, `static/logo.svg`, is the favicon and sits beside the wordmark in
+the menu bar. It is black and white on purpose and doesn't follow the accent
+colour, so it carries its own light and dark colours (taken from the
+palette's neutrals) in a `prefers-color-scheme` rule inside the file.
 
 ## Icons
 

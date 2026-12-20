@@ -90,7 +90,7 @@ fn top_bar(who: &Principal, query: Option<&str>) -> Html {
         header.fixed.surface-container.searching[query.is_some()] #top {
             nav.topbar {
                 div.top-start {
-                    a.brand href="/" { "PornVault" }
+                    a.brand href="/" { img src="/static/logo.svg" alt="" width="32" height="32"; "PornVault" }
                     @if browses {
                         @for section in who.sections() {
                             @let label = section_label(section);
@@ -192,6 +192,7 @@ fn page_full(title: &str, head: Html, body: Html, query: Option<&str>) -> Html {
                 // Standard adult-content label so parental-control software can filter the site.
                 meta name="rating" content="RTA-5042-1996-1400-1577-RTA";
                 title { (title) " · PornVault" }
+                link rel="icon" type="image/svg+xml" href="/static/logo.svg";
                 link rel="stylesheet" href=(beer::CSS_URL);
                 link rel="stylesheet" href="/static/style.css";
                 script type="module" src="/static/preview.js" {}
