@@ -128,12 +128,14 @@ slowed down per account and per client address (no delay for the first
 three, then 1 s, doubling, up to 15 minutes; never a lockout), and an
 unknown username looks exactly like a wrong password. The session cookie is
 `HttpOnly`, `SameSite=Lax` and `Secure` (browsers still accept it on
-`http://localhost`), its ID changes at every login, and sessions live in
-memory: restarting the server logs everyone out.
+`http://localhost`), its ID changes at every login, and sessions survive a
+restart. A session ends after `SESSION_TTL` without a request.
 
 `STATE_DIR/auth/users.json` holds, per account, a random ID, the username,
-the role, the password hash and a session key (changing it ends all of the
-account's sessions). Setup links are stored only as SHA-256 hashes. No email
+the role and the password hash. `STATE_DIR/auth/sessions.bin` and
+`sessions.log` hold the live sessions: the SHA-256 of each session cookie,
+the account ID, a coarse device label ("Firefox on Linux"), and when it
+started and was last used. Setup links are stored only as SHA-256 hashes. No email
 or other personal data is kept, and per-user data elsewhere is keyed by the
 random ID only.
 

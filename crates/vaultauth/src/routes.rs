@@ -20,7 +20,7 @@ use crate::{
     Account, Auth, COOKIE, Client, Role, UserId,
     pages::{self, MAX_PASSWORD, MIN_PASSWORD},
     secret,
-    sessions::{Session, SessionUser, device_label},
+    sessions::{self, Session, SessionUser, device_label},
     throttle::Key,
     users::{Refused, valid_username},
 };
@@ -84,7 +84,9 @@ impl Auth {
         headers: &HeaderMap,
     ) -> (SessionUser, HeaderValue) {
         if let Some(old) = current {
-            self.inner.logins.end(&old.login, &old.account.id);
+            self.inner
+                .logins
+                .end(&sessions::key(&old.login), &old.account.id);
         }
         let device = device_label(
             headers
@@ -241,7 +243,9 @@ async fn login(
 
 async fn logout(State(auth): State<Auth>, session: Session) -> Response {
     if let Some(user) = session.user() {
-        auth.inner.logins.end(&user.login, &user.account.id);
+        auth.inner
+            .logins
+            .end(&sessions::key(&user.login), &user.account.id);
     }
     with_cookie(
         Redirect::to("/login").into_response(),
@@ -379,14 +383,15 @@ impl Auth {
         status: StatusCode,
     ) -> Response {
         let logins = self.inner.logins.of(&user.account.id);
-        let handles: Vec<String> = logins.iter().map(|(id, _)| handle(id)).collect();
+        let current = sessions::key(&user.login);
+        let handles: Vec<String> = logins.iter().map(|(key, _)| handle(key)).collect();
         let rows: Vec<_> = logins
             .iter()
             .zip(&handles)
-            .map(|((id, login), h)| pages::SessionRow {
+            .map(|((key, login), h)| pages::SessionRow {
                 handle: h,
                 login,
-                current: *id == user.login,
+                current: *key == current,
             })
             .collect();
         self.page(
@@ -397,10 +402,10 @@ impl Auth {
     }
 }
 
-/// What the account page calls a session: not its login ID, which is as
-/// good as the session itself.
-fn handle(login: &str) -> String {
-    secret::digest(login)[..16].to_owned()
+/// What the account page calls a session: the start of its key, not its
+/// login token, which is as good as the session itself.
+fn handle(key: &sessions::Key) -> String {
+    secret::hex(&key[..8])
 }
 
 fn to_login(path: &str) -> Response {
@@ -433,10 +438,10 @@ async fn end_session(
         .logins
         .of(&user.account.id)
         .into_iter()
-        .find(|(id, _)| handle(id) == form.session);
-    if let Some((login, _)) = target {
-        auth.inner.logins.end(&login, &user.account.id);
-        if login == user.login {
+        .find(|(key, _)| handle(key) == form.session);
+    if let Some((key, _)) = target {
+        auth.inner.logins.end(&key, &user.account.id);
+        if key == sessions::key(&user.login) {
             return with_cookie(
                 Redirect::to("/login").into_response(),
                 auth.cookie_removal(COOKIE),

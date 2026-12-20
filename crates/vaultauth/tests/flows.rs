@@ -574,7 +574,7 @@ async fn pages_are_never_stored() {
 }
 
 #[tokio::test]
-async fn accounts_survive_a_restart_but_sessions_do_not() {
+async fn accounts_and_sessions_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let make = || {
         let state = statedir::StateDir::open(dir.path()).unwrap();
@@ -593,15 +593,28 @@ async fn accounts_survive_a_restart_but_sessions_do_not() {
     };
     let cookie = first_admin(&t).await;
     drop((t, state));
-    let (_state, auth, app) = make();
+    let (state, auth, app) = make();
     let t = T {
         _dir: tempfile::tempdir().unwrap(),
         auth,
         app,
     };
     assert!(t.auth.bootstrap_token().is_none());
-    assert_eq!(whoami(&t, &cookie).await, "Stranger");
-    assert!(login(&t, "aya", PW).await.1.is_some());
+    assert!(whoami(&t, &cookie).await.contains("admin: true"));
+    req(&t, Method::POST, "/logout")
+        .cookie(&cookie)
+        .send()
+        .await;
+    let cookie2 = login(&t, "aya", PW).await.1.unwrap();
+    drop((t, state));
+    let (_state, auth, app) = make();
+    let t = T {
+        _dir: tempfile::tempdir().unwrap(),
+        auth,
+        app,
+    };
+    assert_eq!(whoami(&t, &cookie).await, "Stranger", "a logout lasts");
+    assert!(whoami(&t, &cookie2).await.contains("admin: true"));
 }
 
 #[tokio::test]
