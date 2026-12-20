@@ -31,7 +31,7 @@ impl FileId {
     }
 }
 
-pub use crate::meta::cache::MetaState;
+pub use crate::meta::records::MetaState;
 
 #[derive(Clone, Debug)]
 pub struct FileRecord {

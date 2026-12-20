@@ -5,8 +5,8 @@ use image::{AnimationDecoder as _, Delay, Frame, RgbaImage, codecs::gif::GifEnco
 
 use super::*;
 use crate::meta::{
-    cache::MetaState,
     photo::testutil::{insert_after_ihdr, plain_jpeg, plain_png, png_chunk},
+    records::MetaState,
 };
 
 fn animated_gif() -> Vec<u8> {
