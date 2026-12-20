@@ -112,10 +112,12 @@ and manage accounts; **users** browse and watch.
   button, plus "Log out everywhere" and a password change (which logs out the
   other sessions).
 
-**Sections.** Each top-level section (`pro`, `amateur`) is visible to
+**Sections.** Every top-level folder of `MEDIA_ROOT` is a section (`pro` and
+`amateur` to start with), visible to
 `guests` (guest passes and accounts), `users` (accounts) or `admins`, set at
 `/admin/sections` and kept in `STATE_DIR/sections.json`. A section the server
-sees for the first time gets `NEW_SECTION_VISIBILITY` (default `admins`), so on
+finds at startup for the first time gets `NEW_SECTION_VISIBILITY` (default
+`admins`; a folder made while it runs is admins-only until the next start), so on
 a fresh install, or after upgrading, only admins see anything until a section
 is opened up. Anything in a section someone may not see answers 404, never 403,
 and is left out of every listing: the home page, the header, search results,
@@ -241,6 +243,7 @@ startup, naming the variable.
 | `/for-you/videos`, `/for-you/photos` | One kind's whole For you list, infinite scroll (`?after=<list>.<offset>`, `partial=1` for the next cards) |
 | `/pro`, `/pro/<studio>/…`  | Studio / sub-studio browser + content grid, sorted by name, date added, release date or size (`?sort=…&dir=asc\|desc&folders=first\|last\|mixed`), 60 cards at a time with infinite scroll |
 | `/amateur`, `/amateur/<person>` | People grid, then a person's photos and videos (`?kind=video\|photo` filters) |
+| `/<section>/…`             | Any other top-level folder, browsed the same way          |
 | `/view/<path>`             | Player / image viewer, download button, prev/next         |
 | `/file/<path>`             | Inline file (HTTP Range, so video seeks)                  |
 | `/download/<path>`         | Same file with `Content-Disposition: attachment`          |
@@ -264,7 +267,7 @@ rendered and these routes answer 404:
 |-----------------------------|-------------------------------------------------------|
 | `GET /api/status`           | JSON snapshot of every task                           |
 | `GET /api/status/events`    | Server-sent events: the snapshot now and on every change |
-| `POST /api/tasks/<id>/run`  | Starts a triggerable task (needs `X-PornVault-Request: 1`); 202, or 409 if it is already running |
+| `POST /api/tasks/<id>/run`  | Starts a triggerable task; 202, or 409 if it is already running |
 
 Tasks implement `tasks::BackgroundTask` (and `tasks::Triggerable` if a user may
 start them) and are registered in `main.rs`; see `src/tasks/`.
@@ -323,11 +326,12 @@ stored in private freeform atoms (`----:com.pornvault:cover` and
 is kept and shown if there is no WebP cover. Older versions stored an animated preview
 as the cover; it is read as the preview, and moved to its own slot on the next edit.
 
-JSON API (all under the same-origin guard, mutating calls need `X-PornVault-Request: 1`):
-`GET|PUT /api/meta/<path>`, `POST /api/cover-stage`, `GET /api/cover-stage/<token>`,
-`GET /cover/<path>`, `GET /cover-preview/<path>`. See `src/meta/api.rs`. Authentication is not implemented, but all
-requests pass through `meta::auth::guard` and handlers ask the `Principal` for
-permission, so it can be added without touching them.
+JSON API: `GET|PUT /api/meta/<path>`, `POST /api/cover-stage`,
+`GET /api/cover-stage/<token>`, `GET /cover/<path>`, `GET /cover-preview/<path>`. See
+`src/meta/api.rs`. Every route sits in one access group (public, pages, media, API,
+admin; see `src/http/access.rs`), and library paths in URLs go through one extractor
+that answers 404 for a section the visitor may not see. Cross-site writes are refused
+for every route by tower-http's `CsrfLayer` (Sec-Fetch-Site, else Origin against Host).
 
 Metadata is read by a background pass and kept in one binary file, `<CACHE_DIR>/meta.bin`,
 with a record per file (its `(mtime, size)`, date added, and the metadata or the read
@@ -381,8 +385,8 @@ can see, not other users and not admins; entries can be deleted one by one or al
   embed. Embedding it leaves the image file where it is. When several
   fit, jpg, jpeg, png, webp, avif, gif, bmp is the order of preference.
 - Path handling: every segment is validated (no empty, dot-prefixed, `\` or NUL
-  segments) and only files under `pro/` or `amateur/` with a known extension are
-  served. Symlinks inside the library are followed deliberately.
+  segments) and only files inside a section (a top-level folder) the visitor may
+  see, with a known extension, are served. Symlinks inside the library are followed deliberately.
 - The library is indexed in memory and watched for changes; new files appear
   within seconds (and at the latest at the hourly reconciliation).
 

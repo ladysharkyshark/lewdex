@@ -1,9 +1,7 @@
 //! `/login`, `/logout`, `/setup/{token}`, `/account` and `/admin/users`.
 //!
-//! Every form here posts without the app's `X-PornVault-Request` header (a
-//! plain HTML form can't send one), so every POST is checked for a
-//! same-origin `Origin` instead ([`same_origin`]). Every page is
-//! `Cache-Control: no-store`: some show one-time links, and none should be
+//! Cross-site posts never reach these forms: [`Auth::wrap`]'s CSRF layer
+//! refuses them. Every page is `Cache-Control: no-store`: some show one-time links, and none should be
 //! kept by anything.
 
 use std::time::Instant;
@@ -47,29 +45,6 @@ pub(crate) fn router(auth: Auth) -> Router {
         .merge(crate::guest::router(auth))
 }
 
-/// May this form post be acted on? Browsers send `Origin` with every POST
-/// (and `Sec-Fetch-Site`); a cross-site one is refused. A request with
-/// neither comes from a script, not from a page another site controls.
-pub fn same_origin(h: &HeaderMap) -> bool {
-    if let Some(site) = h.get("sec-fetch-site")
-        && !matches!(site.as_bytes(), b"same-origin" | b"none")
-    {
-        return false;
-    }
-    let Some(origin) = h.get(header::ORIGIN) else {
-        return true;
-    };
-    let (Ok(origin), Some(Ok(host))) = (
-        origin.to_str(),
-        h.get(header::HOST).map(HeaderValue::to_str),
-    ) else {
-        return false;
-    };
-    origin.split_once("://").is_some_and(|(scheme, authority)| {
-        matches!(scheme, "http" | "https") && authority.eq_ignore_ascii_case(host)
-    })
-}
-
 /// A local path to go to after logging in; anything else is `/`.
 pub fn safe_next(next: Option<&str>) -> String {
     match next {
@@ -98,14 +73,6 @@ impl Auth {
             StatusCode::NOT_FOUND,
             "Not found",
             pages::message("Not found", "That page doesn't exist."),
-        )
-    }
-
-    pub(crate) fn cross_site(&self) -> Response {
-        self.page(
-            StatusCode::FORBIDDEN,
-            "Refused",
-            pages::message("Refused", "That form was sent from another site."),
         )
     }
 
@@ -229,9 +196,6 @@ async fn login(
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    if !same_origin(&headers) {
-        return auth.cross_site();
-    }
     let next = safe_next(form.next.as_deref());
     let name = valid_username(&form.username);
     // Unknown names are throttled too, so guessing names costs the same.
@@ -296,10 +260,7 @@ async fn login(
     Redirect::to(&next).into_response()
 }
 
-async fn logout(State(auth): State<Auth>, session: Session, headers: HeaderMap) -> Response {
-    if !same_origin(&headers) {
-        return auth.cross_site();
-    }
+async fn logout(State(auth): State<Auth>, session: Session) -> Response {
     if let Some(user) = Auth::current(&session).await {
         auth.inner.logins.end(&user.login, &user.account.id);
     }
@@ -380,9 +341,6 @@ async fn setup(
     headers: HeaderMap,
     Form(form): Form<SetupForm>,
 ) -> Response {
-    if !same_origin(&headers) {
-        return auth.cross_site();
-    }
     let Some(kind) = auth.setup_kind(&token, client) else {
         return auth.dead_link();
     };
@@ -490,12 +448,8 @@ struct EndForm {
 async fn end_session(
     State(auth): State<Auth>,
     session: Session,
-    headers: HeaderMap,
     Form(form): Form<EndForm>,
 ) -> Response {
-    if !same_origin(&headers) {
-        return auth.cross_site();
-    }
     let Some(user) = Auth::current(&session).await else {
         return to_login("/account");
     };
@@ -515,14 +469,7 @@ async fn end_session(
     Redirect::to("/account").into_response()
 }
 
-async fn end_all_sessions(
-    State(auth): State<Auth>,
-    session: Session,
-    headers: HeaderMap,
-) -> Response {
-    if !same_origin(&headers) {
-        return auth.cross_site();
-    }
+async fn end_all_sessions(State(auth): State<Auth>, session: Session) -> Response {
     let Some(user) = Auth::current(&session).await else {
         return to_login("/account");
     };
@@ -554,9 +501,6 @@ async fn change_password(
     headers: HeaderMap,
     Form(form): Form<PasswordForm>,
 ) -> Response {
-    if !same_origin(&headers) {
-        return auth.cross_site();
-    }
     let Some(user) = Auth::current(&session).await else {
         return to_login("/account");
     };
@@ -672,16 +616,12 @@ fn role(s: &str) -> Option<Role> {
 async fn admin_create(
     State(auth): State<Auth>,
     session: Session,
-    headers: HeaderMap,
     Form(form): Form<CreateForm>,
 ) -> Response {
     let me = match auth.admin(&session).await {
         Ok(me) => me,
         Err(resp) => return resp,
     };
-    if !same_origin(&headers) {
-        return auth.cross_site();
-    }
     let Some(role) = role(&form.role) else {
         return auth.admin_view(
             &me.account,
@@ -726,16 +666,12 @@ fn parse_id(id: &str) -> Option<UserId> {
 async fn admin_reset(
     State(auth): State<Auth>,
     session: Session,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     let me = match auth.admin(&session).await {
         Ok(me) => me,
         Err(resp) => return resp,
     };
-    if !same_origin(&headers) {
-        return auth.cross_site();
-    }
     let Some(id) = parse_id(&id) else {
         return auth.not_found();
     };
@@ -775,7 +711,6 @@ struct RoleForm {
 async fn admin_role(
     State(auth): State<Auth>,
     session: Session,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Form(form): Form<RoleForm>,
 ) -> Response {
@@ -783,9 +718,6 @@ async fn admin_role(
         Ok(me) => me,
         Err(resp) => return resp,
     };
-    if !same_origin(&headers) {
-        return auth.cross_site();
-    }
     let (Some(id), Some(role)) = (parse_id(&id), role(&form.role)) else {
         return auth.admin_view(
             &me.account,
@@ -813,16 +745,12 @@ async fn admin_role(
 async fn admin_remove(
     State(auth): State<Auth>,
     session: Session,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     let me = match auth.admin(&session).await {
         Ok(me) => me,
         Err(resp) => return resp,
     };
-    if !same_origin(&headers) {
-        return auth.cross_site();
-    }
     let Some(id) = parse_id(&id) else {
         return auth.not_found();
     };
@@ -850,49 +778,6 @@ async fn admin_remove(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn headers(items: &[(&str, &str)]) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        for (k, v) in items {
-            h.insert(
-                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                HeaderValue::from_str(v).unwrap(),
-            );
-        }
-        h
-    }
-
-    #[test]
-    fn forms_must_come_from_this_site() {
-        let host = ("host", "vault.example");
-        assert!(same_origin(&headers(&[host])), "no Origin: not a browser");
-        assert!(same_origin(&headers(&[
-            host,
-            ("origin", "https://vault.example")
-        ])));
-        assert!(same_origin(&headers(&[
-            host,
-            ("origin", "http://VAULT.example")
-        ])));
-        assert!(same_origin(&headers(&[
-            host,
-            ("sec-fetch-site", "same-origin")
-        ])));
-        for bad in [
-            vec![host, ("origin", "https://evil.example")],
-            vec![host, ("origin", "null")],
-            vec![host, ("origin", "ftp://vault.example")],
-            vec![("origin", "https://vault.example")],
-            vec![host, ("sec-fetch-site", "cross-site")],
-            vec![
-                host,
-                ("sec-fetch-site", "same-site"),
-                ("origin", "https://vault.example"),
-            ],
-        ] {
-            assert!(!same_origin(&headers(&bad)), "{bad:?}");
-        }
-    }
 
     #[test]
     fn next_stays_on_this_site() {

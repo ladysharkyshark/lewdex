@@ -51,19 +51,19 @@ async fn strangers_are_sent_to_log_in_from_everywhere() {
     for uri in EVERYTHING {
         let Resp {
             status, location, ..
-        } = app.api(Method::GET, uri).send().await;
+        } = app.req(Method::GET, uri).send().await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{uri}");
         assert!(
             location.as_deref().unwrap().starts_with("/login"),
             "{uri}: {location:?}"
         );
     }
-    let Resp { location, .. } = app.api(Method::GET, "/pro/S?sort=name").send().await;
+    let Resp { location, .. } = app.req(Method::GET, "/pro/S?sort=name").send().await;
     assert_eq!(
         location.as_deref(),
         Some("/login?next=%2Fpro%2FS%3Fsort%3Dname")
     );
-    let Resp { location, .. } = app.api(Method::GET, "/").send().await;
+    let Resp { location, .. } = app.req(Method::GET, "/").send().await;
     assert_eq!(location.as_deref(), Some("/login"));
     for (method, uri) in [
         (Method::GET, "/api/status"),
@@ -71,12 +71,17 @@ async fn strangers_are_sent_to_log_in_from_everywhere() {
         (Method::PUT, "/api/meta/pro/S/a.mp4"),
         (Method::POST, "/api/tasks/rescan/run"),
     ] {
-        let Resp { status, .. } = app.api(method.clone(), uri).send().await;
+        let Resp { status, .. } = app.req(method.clone(), uri).send().await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
     }
     // Hidden even from the admin pages' existence.
-    let Resp { status, .. } = app.api(Method::GET, "/admin/users").send().await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
+    for uri in ["/admin/users", "/admin/sections"] {
+        let Resp { status, .. } = app.req(Method::GET, uri).send().await;
+        assert!(
+            matches!(status, StatusCode::SEE_OTHER | StatusCode::NOT_FOUND),
+            "{uri}: {status}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -118,7 +123,7 @@ async fn users_browse_but_neither_edit_nor_manage() {
     app.state.policy = Policy { editing: true };
     // `/account` reads the real session, which an assumed identity lacks.
     for uri in EVERYTHING.iter().filter(|u| **u != "/account") {
-        let Resp { status, .. } = app.api(Method::GET, uri).send().await;
+        let Resp { status, .. } = app.req(Method::GET, uri).send().await;
         assert_ne!(status, StatusCode::SEE_OTHER, "{uri}");
         assert_ne!(status, StatusCode::UNAUTHORIZED, "{uri}");
     }
@@ -134,10 +139,10 @@ async fn users_browse_but_neither_edit_nor_manage() {
         app.get("/admin/users").send().await.status,
         StatusCode::NOT_FOUND
     );
-    let Resp { status, .. } = app.api(Method::POST, "/api/tasks/rescan/run").send().await;
+    let Resp { status, .. } = app.req(Method::POST, "/api/tasks/rescan/run").send().await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let put = app
-        .api(Method::PUT, "/api/meta/pro/S/a.mp4")
+        .req(Method::PUT, "/api/meta/pro/S/a.mp4")
         .json(&serde_json::json!({ "metadata": {} }));
     assert_eq!(put.send().await.status, StatusCode::FORBIDDEN);
 }
@@ -260,7 +265,7 @@ async fn a_hidden_section_is_not_found_on_any_route_for_users_and_guests() {
         app.state = base.state.clone();
         app.identity = Some(who.clone());
         for uri in PRO_ROUTES {
-            let Resp { status, .. } = app.api(Method::GET, uri).send().await;
+            let Resp { status, .. } = app.req(Method::GET, uri).send().await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{who:?} {uri}");
         }
         // The open section works, and nothing in the header or on the home
@@ -332,7 +337,7 @@ async fn admins_set_section_visibility_and_nobody_else_can() {
         form(&app, "pro", "admins").send().await.status,
         StatusCode::SEE_OTHER
     );
-    assert_eq!(app.state.sections.get("pro"), Visibility::Admins);
+    assert_eq!(app.state.sections.get("pro"), Some(Visibility::Admins));
     assert_eq!(
         form(&app, "nope", "admins").send().await.status,
         StatusCode::BAD_REQUEST
@@ -343,7 +348,7 @@ async fn admins_set_section_visibility_and_nobody_else_can() {
     );
     let cross = form(&app, "pro", "guests").header(header::ORIGIN, "https://evil.example");
     assert_eq!(cross.send().await.status, StatusCode::FORBIDDEN);
-    assert_eq!(app.state.sections.get("pro"), Visibility::Admins);
+    assert_eq!(app.state.sections.get("pro"), Some(Visibility::Admins));
 
     for who in [user(1), guest()] {
         let app = as_(library(), who);
@@ -355,6 +360,41 @@ async fn admins_set_section_visibility_and_nobody_else_can() {
             form(&app, "pro", "guests").send().await.status,
             StatusCode::NOT_FOUND
         );
-        assert_eq!(app.state.sections.get("pro"), Visibility::Users);
+        assert_eq!(app.state.sections.get("pro"), Some(Visibility::Users));
     }
+}
+
+#[tokio::test]
+async fn a_new_top_level_folder_is_a_section_of_its_own() {
+    let app = app(&[
+        ("pro/S/a.mp4".to_owned(), 3),
+        ("Holiday/Day 1/c.jpg".to_owned(), 3),
+    ]);
+    // Found at startup, with NEW_SECTION_VISIBILITY (admins by default).
+    assert_eq!(app.state.sections.get("Holiday"), Some(Visibility::Admins));
+    for uri in [
+        "/Holiday",
+        "/Holiday/Day%201",
+        "/view/Holiday/Day%201/c.jpg",
+        "/file/Holiday/Day%201/c.jpg",
+    ] {
+        assert_eq!(app.get(uri).send().await.status, StatusCode::OK, "{uri}");
+    }
+    let Resp { body: html, .. } = app.get("/").send().await;
+    assert!(html.contains(r#"href="/Holiday""#), "{html}");
+    let user = as_(app, user(1));
+    assert_eq!(
+        user.get("/Holiday/Day%201").send().await.status,
+        StatusCode::NOT_FOUND
+    );
+    user.state
+        .sections
+        .set("Holiday", Visibility::Users)
+        .unwrap();
+    assert_eq!(
+        user.get("/Holiday/Day%201").send().await.status,
+        StatusCode::OK
+    );
+    let Resp { body: html, .. } = user.get("/").send().await;
+    assert!(html.contains(r#"href="/Holiday""#), "{html}");
 }

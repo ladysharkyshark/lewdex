@@ -6,6 +6,7 @@ mod clock;
 mod ffmpeg;
 mod flushed;
 mod generation;
+mod http;
 mod index;
 mod janitor;
 mod library;
@@ -46,9 +47,9 @@ use std::{
 };
 
 use axum::{
-    Extension, Router,
+    Router,
     body::Body,
-    extract::{Path, RawQuery, Request, State},
+    extract::{RawQuery, Request, State},
     http::{HeaderValue, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
@@ -60,6 +61,7 @@ use tower_http::{catch_panic::CatchPanicLayer, services::ServeFile, trace::Trace
 use tracing_subscriber::EnvFilter;
 
 use clock::{Clock, SystemClock};
+use http::access::{Access, LibPath, Policy, Principal, Routes};
 use index::ScanRules;
 use library::{AMATEUR, Kind, Library, PRO};
 use mediaid::{
@@ -68,7 +70,6 @@ use mediaid::{
 };
 use meta::{
     api::ApiState,
-    auth::Policy,
     cache::MetaState,
     store::MetaStore,
     worker::{FsReader, MetaPass, MetadataWorker},
@@ -169,8 +170,12 @@ impl App {
         remove_crash_leftovers(state_dir.path())?;
         let auth = vaultauth::Auth::open(&state_dir, settings.auth.clone(), Arc::new(views::page))
             .inspect_err(|error| tracing::error!(%error, "cannot open the account store"))?;
+        // Every top-level folder is a section; one seen for the first time
+        // gets NEW_SECTION_VISIBILITY.
+        let found = lib.sections()?;
+        let known: Vec<&str> = found.iter().map(String::as_str).collect();
         let sections =
-            sections::Sections::open(state_dir.clone(), settings.new_sections, &[PRO, AMATEUR])
+            sections::Sections::open(state_dir.clone(), settings.new_sections, &known)
                 .inspect_err(|error| tracing::error!(%error, "cannot open the section settings"))?;
         let metadata = Arc::new(MetadataWorker::start(
             Arc::new(MetaPass::new(Arc::clone(meta.cache()), Arc::new(FsReader))),
@@ -383,64 +388,73 @@ fn router(
     registry: Arc<TaskRegistry>,
     search: Arc<search::live::SearchService>,
 ) -> Router {
-    let api = meta::api::router(ApiState {
+    let api = meta::api::routes(ApiState {
         lib: Arc::clone(&state.lib),
         store: Arc::clone(&state.meta),
         policy: state.policy.clone(),
         thumbs: Arc::clone(&state.thumbs),
     });
-    let status_api = tasks::api::router(tasks::api::TasksState { registry });
+    let status_api = tasks::api::routes(tasks::api::TasksState { registry });
     let hosts = state.hosts.clone();
     let auth = state.auth.clone();
-    let guard = meta::auth::Guard {
+    let access = Access {
         users: auth.users().clone(),
         links: auth.media_links().clone(),
         sections: Arc::clone(&state.sections),
     };
     let limiter = Arc::clone(&state.limiter);
-    let section_admin = sections::router(Arc::clone(&state.sections));
-    let user_routes = userdata::http::router(userdata::http::UserState {
+    let section_admin = sections::routes(Arc::clone(&state.sections));
+    let user_routes = userdata::http::routes(userdata::http::UserState {
         lib: Arc::clone(&state.lib),
         ids: Arc::clone(&state.media_ids),
         data: Arc::clone(&state.user_data),
         clock: Arc::clone(&state.clock),
     });
-    let app = Router::new()
-        .route("/", get(home))
-        .route("/for-you/videos", get(for_you_videos))
-        .route("/for-you/photos", get(for_you_photos))
-        .route("/static/foryou.js", get(foryou_js))
-        .route("/static/style.css", get(css))
-        .route("/robots.txt", get(robots_txt))
-        .route("/pro", get(pro_root))
-        .route("/pro/{*path}", get(pro_sub))
-        .route("/amateur", get(amateur_root))
-        .route("/amateur/{*path}", get(amateur_sub))
-        .route("/view/{*path}", get(view))
-        .route("/file/{*path}", get(file))
-        .route("/download/{*path}", get(download))
-        .route("/thumb/{*path}", get(thumb))
-        .route("/preview/{*path}", get(preview))
-        .route("/share/{*path}", get(share))
-        .route("/static/share.js", get(share_js))
-        .route("/static/editor.js", get(editor_js))
-        .route("/static/preview.js", get(preview_js))
-        .route("/static/status.js", get(status_js))
-        .route("/static/browse.js", get(browse_js))
-        .route("/static/header.js", get(header_js))
-        .fallback(|| async { not_found() })
-        .with_state(state)
+    let own = Routes {
+        public: Router::new()
+            .route("/static/foryou.js", get(foryou_js))
+            .route("/static/style.css", get(css))
+            .route("/robots.txt", get(robots_txt))
+            .route("/static/share.js", get(share_js))
+            .route("/static/editor.js", get(editor_js))
+            .route("/static/preview.js", get(preview_js))
+            .route("/static/status.js", get(status_js))
+            .route("/static/browse.js", get(browse_js))
+            .route("/static/header.js", get(header_js))
+            .merge(beer::router())
+            .merge(auth.routes()),
+        pages: Router::new()
+            .route("/", get(home))
+            .route("/for-you/videos", get(for_you_videos))
+            .route("/for-you/photos", get(for_you_photos))
+            .route("/{section}", get(browse))
+            .route("/{section}/{*path}", get(browse))
+            .route("/view/{*path}", get(view))
+            .route("/download/{*path}", get(download))
+            .route("/share/{*path}", get(share))
+            .with_state(state.clone()),
+        media: Router::new()
+            .route("/file/{*path}", get(file))
+            .route("/thumb/{*path}", get(thumb))
+            .route("/preview/{*path}", get(preview))
+            .with_state(state),
+        ..Routes::default()
+    };
+    let app = own
         .merge(api)
         .merge(status_api)
         .merge(user_routes)
-        .merge(search::http::router(search))
-        .merge(auth.routes())
+        .merge(search::http::routes(search))
         .merge(section_admin)
-        .merge(beer::router())
-        // Every route, the login pages included, is behind the guard; the
-        // guard reads the identity, so the auth layers wrap it.
-        .layer(middleware::from_fn_with_state(guard, meta::auth::guard))
-        // Counted before the guard answers anything (a stranger's redirect to
+        .build(access.clone())
+        .fallback(|| async { not_found() })
+        // Every request gets its principal, the login pages' included; it
+        // reads the identity, so the auth layers wrap it.
+        .layer(middleware::from_fn_with_state(
+            access,
+            http::access::principal,
+        ))
+        // Counted before anything is answered (a stranger's redirect to
         // the login page too), after the auth layers know who is asking.
         .layer(middleware::from_fn_with_state(
             Arc::clone(&limiter),
@@ -667,9 +681,10 @@ fn entries_of(lib: &Library, rels: &[Arc<str>]) -> Vec<library::FileEntry> {
     })
 }
 
-async fn home(State(app): State<AppState>, identity: vaultauth::Identity) -> Response {
-    let visible = app.sections.visible_to(&identity);
-    let open = visible.as_ref().is_none_or(|v| !v.is_empty());
+async fn home(State(app): State<AppState>, who: Principal) -> Response {
+    let visible = who.visible_sections();
+    let open = !who.sections().is_empty();
+    let identity = who.identity().clone();
     let lists = blocking(move || {
         let first_page = |_: &recommend::Ranked| 0..recommend::foryou::PAGE;
         let explain: Option<&PickRange<'_>> = debug_for(&app, &identity).then_some(&first_page);
@@ -704,18 +719,18 @@ async fn home(State(app): State<AppState>, identity: vaultauth::Identity) -> Res
 
 async fn for_you_videos(
     State(app): State<AppState>,
-    identity: vaultauth::Identity,
+    who: Principal,
     RawQuery(q): RawQuery,
 ) -> Response {
-    for_you_kind(app, identity, Kind::Video, q).await
+    for_you_kind(app, who, Kind::Video, q).await
 }
 
 async fn for_you_photos(
     State(app): State<AppState>,
-    identity: vaultauth::Identity,
+    who: Principal,
     RawQuery(q): RawQuery,
 ) -> Response {
-    for_you_kind(app, identity, Kind::Photo, q).await
+    for_you_kind(app, who, Kind::Photo, q).await
 }
 
 /// `after` is `<list token>.<offset>`: where the last page ended, in which
@@ -739,12 +754,13 @@ fn parse_for_you(query: Option<&str>) -> (Option<(u64, usize)>, bool) {
 
 async fn for_you_kind(
     app: AppState,
-    identity: vaultauth::Identity,
+    who: Principal,
     kind: Kind,
     query: Option<String>,
 ) -> Response {
     let (after, partial) = parse_for_you(query.as_deref());
-    let visible = app.sections.visible_to(&identity);
+    let visible = who.visible_sections();
+    let identity = who.identity().clone();
     let lib = Arc::clone(&app.lib);
     let (ranked, start, restarted, reasons) = blocking(move || {
         let page_start = |ranked: &recommend::Ranked| match after {
@@ -854,27 +870,6 @@ async fn preview_js() -> impl IntoResponse {
     )
 }
 
-async fn pro_root(State(app): State<AppState>, RawQuery(q): RawQuery) -> Response {
-    browse(app, PRO.to_string(), q).await
-}
-async fn pro_sub(
-    State(app): State<AppState>,
-    Path(sub): Path<String>,
-    RawQuery(q): RawQuery,
-) -> Response {
-    browse(app, format!("{PRO}/{sub}"), q).await
-}
-async fn amateur_root(State(app): State<AppState>, RawQuery(q): RawQuery) -> Response {
-    browse(app, AMATEUR.to_string(), q).await
-}
-async fn amateur_sub(
-    State(app): State<AppState>,
-    Path(sub): Path<String>,
-    RawQuery(q): RawQuery,
-) -> Response {
-    browse(app, format!("{AMATEUR}/{sub}"), q).await
-}
-
 /// Browse settings from a raw query string. Unknown or repeated values fall
 /// back to the defaults (the last occurrence wins); only a malformed or
 /// foreign cursor is an error.
@@ -916,7 +911,12 @@ fn parse_browse(
     Ok((views::BrowseQuery { order, kind }, after, partial))
 }
 
-async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
+/// A section (`/{section}`) or a folder in one (`/{section}/{*path}`).
+async fn browse(
+    State(app): State<AppState>,
+    LibPath(rel): LibPath,
+    RawQuery(query): RawQuery,
+) -> Response {
     let Ok((browse, after, partial)) = parse_browse(query.as_deref()) else {
         tracing::debug!(path = %rel, "rejected browse cursor");
         return (StatusCode::BAD_REQUEST, "Invalid or outdated page link.").into_response();
@@ -935,7 +935,7 @@ async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
     };
     tracing::debug!(path = %rel, ?browse, partial, shown = page.items.len(), more = page.next.is_some(), "directory listed");
     let view = views::Browse {
-        rel: rel.trim_matches('/'),
+        rel: &rel,
         page: &page,
         query: browse,
     };
@@ -946,17 +946,12 @@ async fn browse(app: AppState, rel: String, query: Option<String>) -> Response {
     }
 }
 
-async fn view(
-    State(app): State<AppState>,
-    Extension(who): Extension<meta::auth::Principal>,
-    identity: vaultauth::Identity,
-    Path(rel): Path<String>,
-) -> Response {
+async fn view(State(app): State<AppState>, who: Principal, LibPath(rel): LibPath) -> Response {
     let lib = Arc::clone(&app.lib);
     let rec = Arc::clone(&app.recommend);
-    let visible = app.sections.visible_to(&identity);
+    let visible = who.visible_sections();
     let r = rel.clone();
-    let debug = debug_for(&app, &identity);
+    let debug = debug_for(&app, who.identity());
     let found = blocking(move || {
         let (path, kind) = lib.media_file(&r)?;
         let stat = std::fs::metadata(&path).ok()?;
@@ -978,7 +973,7 @@ async fn view(
 
     // Metadata comes only from the background pass. A file it hasn't caught
     // up with is shown as pending, and moved to the front of its queue.
-    let key = rel.trim_matches('/');
+    let key = rel.as_str();
     let (state, etag) = app.meta.lookup(key, stamp);
     if state == MetaState::Pending {
         app.metadata.seen(pass::File {
@@ -1012,7 +1007,7 @@ async fn view(
             data: Arc::clone(&app.user_data),
             clock: Arc::clone(&app.clock),
         };
-        userdata::http::bar(&state, &identity, key, kind, id)
+        userdata::http::bar(&state, who.identity(), key, kind, id)
     };
 
     tracing::debug!(path = %rel, ?kind, size, "media view resolved");
@@ -1025,7 +1020,7 @@ async fn view(
         size,
         related: &related,
         reasons: reasons.as_ref(),
-        editable: who.can_edit(&app.policy, &rel) && matches!(state, MetaState::Ready(_)),
+        editable: who.can_edit(&app.policy) && matches!(state, MetaState::Ready(_)),
         sidecar: kind == Kind::Video && app.lib.index().still_of(&rel).is_some(),
         meta: item_meta,
         user_bar,
@@ -1033,7 +1028,7 @@ async fn view(
     .into_response()
 }
 
-/// "More like this" for the file at `rel`: recommendations from the
+/// "More like this" for the file at `key`: recommendations from the
 /// sections the viewer may see, topped up with the files of the same kind
 /// after it in its own folder (which the viewer can see, being on this
 /// page) until there are [`recommend::MORE_LIKE_THIS`]. With `explain`,
@@ -1041,12 +1036,11 @@ async fn view(
 fn related(
     lib: &Library,
     rec: &recommend::Recommender,
-    rel: &str,
+    key: &str,
     kind: Kind,
     visible: Option<&[String]>,
     explain: bool,
 ) -> (Vec<library::FileEntry>, Option<recommend::Reasons>) {
-    let key = rel.trim_matches('/');
     let picks = rec.more_like_this(key, visible);
     let reasons = explain.then(|| rec.explain_like(key, &picks));
     let mut out: Vec<library::FileEntry> = lib.index().with_files(|t| {
@@ -1071,23 +1065,17 @@ fn related(
 /// Mints a signed link to one file for the logged-in user (#44). Minting
 /// stores nothing, so a plain `GET` is safe: a page that tricks a user into
 /// opening this can't read the answer.
-async fn share(
-    State(app): State<AppState>,
-    Extension(who): Extension<meta::auth::Principal>,
-    identity: vaultauth::Identity,
-    Path(rel): Path<String>,
-) -> Response {
-    let Some(user) = identity.user_id() else {
+async fn share(State(app): State<AppState>, who: Principal, LibPath(rel): LibPath) -> Response {
+    let Some(user) = who.identity().user_id() else {
         // Guests can't share: the page doesn't exist for them.
         return not_found();
     };
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
-    let exists = blocking(move || lib.media_file(&r).is_some()).await;
-    let key = rel.trim_matches('/');
-    if !exists || !who.can_view(key) {
+    if !blocking(move || lib.media_file(&r).is_some()).await {
         return not_found();
     }
+    let key = rel.as_str();
     let links = app.auth.media_links();
     let minted = links.mint(key, user);
     let link = format!("{}?{}", views::url("/file", key), minted.query);
@@ -1121,7 +1109,7 @@ async fn serve_path(path: &FsPath, req: Request) -> Response {
     }
 }
 
-async fn file(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
+async fn file(State(app): State<AppState>, LibPath(rel): LibPath, req: Request) -> Response {
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
     let Some((path, kind)) = blocking(move || lib.media_file(&r)).await else {
@@ -1146,14 +1134,24 @@ fn pace(
     let Some(paced) = paced else {
         return resp;
     };
-    let bit_rate = match (kind, app.meta.lookup(rel.trim_matches('/'), None)) {
+    let bit_rate = match (kind, app.meta.lookup(rel, None)) {
         (Kind::Video, (MetaState::Ready(snapshot), _)) => snapshot.info.average_bit_rate(),
         _ => None,
     };
     paced.file(resp, bit_rate)
 }
 
-async fn download(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
+async fn download(
+    State(app): State<AppState>,
+    who: Principal,
+    LibPath(rel): LibPath,
+    req: Request,
+) -> Response {
+    // After the section check, so a hidden file is a 404 here too.
+    if matches!(who.identity(), vaultauth::Identity::Guest { .. }) {
+        // Guests browse and stream; downloading is for accounts.
+        return (StatusCode::FORBIDDEN, "downloads need an account").into_response();
+    }
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
     let Some((path, kind)) = blocking(move || lib.media_file(&r)).await else {
@@ -1192,12 +1190,12 @@ fn attachment(name: &str) -> Option<HeaderValue> {
     .ok()
 }
 
-async fn thumb(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
+async fn thumb(State(app): State<AppState>, LibPath(rel): LibPath, req: Request) -> Response {
     thumbnail(&app, rel, req, Variant::Still).await
 }
 
 /// Animated WebP grid thumbnail of a video; its first frame is the static image.
-async fn preview(State(app): State<AppState>, Path(rel): Path<String>, req: Request) -> Response {
+async fn preview(State(app): State<AppState>, LibPath(rel): LibPath, req: Request) -> Response {
     thumbnail(&app, rel, req, Variant::Animated).await
 }
 

@@ -73,11 +73,12 @@ async fn only_users_can_vote_and_totals_hide_below_the_minimum() {
 }
 
 #[tokio::test]
-async fn votes_need_the_same_origin_header() {
+async fn cross_site_votes_are_refused() {
     let app = videos();
     let r = app
         .req(Method::POST, "/api/rating")
         .as_(&user(1))
+        .header("sec-fetch-site", "cross-site")
         .json(&serde_json::json!({ "path": "pro/S/a.mp4", "vote": "like" }))
         .send()
         .await;
@@ -129,7 +130,7 @@ async fn the_log_is_private_to_its_owner() {
     let came = |who: Identity, path: &'static str| {
         let app = &app;
         async move {
-            app.api(Method::POST, "/api/came")
+            app.req(Method::POST, "/api/came")
                 .as_(&who)
                 .json(&serde_json::json!({ "path": path }))
                 .send()
@@ -193,7 +194,7 @@ async fn the_log_is_private_to_its_owner() {
         .unwrap();
     let del = serde_json::json!({ "id": id, "at": at });
     assert_eq!(
-        app.api(Method::POST, "/api/came/delete")
+        app.req(Method::POST, "/api/came/delete")
             .as_(&user(2))
             .json(&del.clone())
             .send()
@@ -203,7 +204,7 @@ async fn the_log_is_private_to_its_owner() {
         "not theirs to delete"
     );
     assert_eq!(
-        app.api(Method::POST, "/api/came/delete")
+        app.req(Method::POST, "/api/came/delete")
             .as_(&user(1))
             .json(&del.clone())
             .send()
@@ -212,7 +213,7 @@ async fn the_log_is_private_to_its_owner() {
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        app.api(Method::POST, "/api/came/delete")
+        app.req(Method::POST, "/api/came/delete")
             .as_(&user(1))
             .json(&del)
             .send()
@@ -223,7 +224,7 @@ async fn the_log_is_private_to_its_owner() {
     let Resp { body: mine, .. } = app.get("/me/log").as_(&user(1)).send().await;
     assert_eq!(mine.matches("data-delete-id").count(), 2);
     assert_eq!(
-        app.api(Method::POST, "/api/came/clear")
+        app.req(Method::POST, "/api/came/clear")
             .as_(&user(1))
             .send()
             .await
@@ -239,7 +240,7 @@ async fn removing_an_account_removes_its_votes_and_log() {
     let app = videos();
     rate(&app, &user(1), "pro/S/a.mp4", "like").await;
     rate(&app, &user(2), "pro/S/a.mp4", "like").await;
-    app.api(Method::POST, "/api/came")
+    app.req(Method::POST, "/api/came")
         .as_(&user(1))
         .json(&serde_json::json!({ "path": "pro/S/a.mp4" }))
         .send()
@@ -270,7 +271,7 @@ async fn hidden_sections_stay_hidden_through_the_body_and_the_lists() {
         StatusCode::NOT_FOUND
     );
     let Resp { status: s, .. } = app
-        .api(Method::POST, "/api/came")
+        .req(Method::POST, "/api/came")
         .as_(&user(1))
         .json(&serde_json::json!({ "path": hidden }))
         .send()
@@ -281,7 +282,7 @@ async fn hidden_sections_stay_hidden_through_the_body_and_the_lists() {
     // Liked while visible, then the section is hidden: the list keeps the
     // entry but says nothing about the file.
     rate(&app, &user(1), "pro/S/a.mp4", "like").await;
-    app.api(Method::POST, "/api/came")
+    app.req(Method::POST, "/api/came")
         .as_(&user(1))
         .json(&serde_json::json!({ "path": "pro/S/a.mp4" }))
         .send()
@@ -305,7 +306,7 @@ async fn came_at(app: &TestApp, who: &Identity, path: &str) -> (StatusCode, Stri
     let Resp {
         status: s, body, ..
     } = app
-        .api(Method::POST, "/api/came")
+        .req(Method::POST, "/api/came")
         .as_(who)
         .json(&serde_json::json!({ "path": path }))
         .send()

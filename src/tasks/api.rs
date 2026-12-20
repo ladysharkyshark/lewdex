@@ -1,4 +1,4 @@
-//! Status panel API, behind `auth::guard` like the metadata API.
+//! Status panel API, in the admin API group (see `http::access`).
 //!
 //! ```text
 //! GET  /api/status            -> Snapshot (JSON)
@@ -6,17 +6,15 @@
 //! POST /api/tasks/{id}/run    -> 202 Snapshot | 404 | 409 { "error": "already running" }
 //! ```
 //!
-//! Where the principal may not manage tasks (the `EDITING` rule for now),
-//! every route answers 404, before the CSRF check, so a denied client can't
-//! tell the routes exist. `POST` needs the `X-PornVault-Request` header.
+//! Anyone but an admin gets 404 from every route, so they can't tell the
+//! routes exist.
 
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use axum::{
-    Extension, Json, Router,
-    extract::{Path, Request, State},
+    Json, Router,
+    extract::{Path, State},
     http::{HeaderValue, StatusCode, header},
-    middleware::{self, Next},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -25,7 +23,7 @@ use axum::{
 };
 use serde_json::json;
 
-use crate::meta::auth::Principal;
+use crate::http::access::Routes;
 
 use super::{TaskRegistry, registry::TriggerError};
 
@@ -36,26 +34,14 @@ pub struct TasksState {
     pub registry: Arc<TaskRegistry>,
 }
 
-pub fn router(state: TasksState) -> Router {
-    Router::new()
-        .route("/api/status", get(status))
-        .route("/api/status/events", get(events))
-        .route("/api/tasks/{id}/run", post(run))
-        .layer(middleware::from_fn(hidden_unless_allowed))
-        .with_state(state)
-}
-
-/// 404 for everyone who may not manage tasks (a request that never passed
-/// the guard has no principal and may not).
-async fn hidden_unless_allowed(req: Request, next: Next) -> Response {
-    if req
-        .extensions()
-        .get::<Principal>()
-        .is_some_and(Principal::can_manage_tasks)
-    {
-        next.run(req).await
-    } else {
-        not_found()
+pub fn routes(state: TasksState) -> Routes {
+    Routes {
+        admin_api: Router::new()
+            .route("/api/status", get(status))
+            .route("/api/status/events", get(events))
+            .route("/api/tasks/{id}/run", post(run))
+            .with_state(state),
+        ..Routes::default()
     }
 }
 
@@ -69,17 +55,11 @@ fn no_store(mut resp: Response) -> Response {
     resp
 }
 
-async fn status(State(state): State<TasksState>, Extension(who): Extension<Principal>) -> Response {
-    if !who.can_manage_tasks() {
-        return not_found();
-    }
+async fn status(State(state): State<TasksState>) -> Response {
     no_store(Json(state.registry.snapshot()).into_response())
 }
 
-async fn events(State(state): State<TasksState>, Extension(who): Extension<Principal>) -> Response {
-    if !who.can_manage_tasks() {
-        return not_found();
-    }
+async fn events(State(state): State<TasksState>) -> Response {
     let rx = state.registry.subscribe();
     tracing::debug!(
         listeners = state.registry.listeners(),
@@ -110,14 +90,7 @@ impl Drop for Listener {
     }
 }
 
-async fn run(
-    State(state): State<TasksState>,
-    Extension(who): Extension<Principal>,
-    Path(id): Path<String>,
-) -> Response {
-    if !who.can_manage_tasks() {
-        return not_found();
-    }
+async fn run(State(state): State<TasksState>, Path(id): Path<String>) -> Response {
     match state.registry.trigger(&id) {
         Ok(()) => no_store((StatusCode::ACCEPTED, Json(state.registry.snapshot())).into_response()),
         Err(TriggerError::NotTriggerable) => not_found(),
@@ -140,20 +113,17 @@ mod tests {
     use vaulttest::{Req, Resp};
 
     use super::*;
-    use crate::{
-        meta::auth::CSRF_HEADER,
-        tasks::{TaskStatus, registry::tests::registry},
-    };
+    use crate::tasks::{TaskStatus, registry::tests::registry};
 
     /// The status API as an admin (`true`) or as a user who isn't one.
     fn app(admin: bool) -> (Router, Arc<TaskRegistry>, tempfile::TempDir) {
         let (reg, _, _) = registry();
         let reg = Arc::new(reg);
-        let router = super::router(TasksState {
+        let routes = super::routes(TasksState {
             registry: Arc::clone(&reg),
         });
         let (router, dir) = crate::testutil::guarded(
-            router,
+            routes,
             if admin {
                 vaultauth::fixtures::admin()
             } else {
@@ -163,33 +133,21 @@ mod tests {
         (router, reg, dir)
     }
 
-    /// A request to `app`, with the CSRF header if `csrf`.
-    fn req(app: &Router, method: Method, uri: &str, csrf: bool) -> Req {
-        let req = Req::new(app.clone(), method, uri);
-        if csrf {
-            req.header(CSRF_HEADER, "1")
-        } else {
-            req
-        }
+    fn req(app: &Router, method: Method, uri: &str) -> Req {
+        Req::new(app.clone(), method, uri)
     }
 
     #[tokio::test]
     async fn everything_is_hidden_when_denied() {
         let (app, reg, _dir) = app(false);
-        for (method, uri, csrf) in [
-            (Method::GET, "/api/status", false),
-            (Method::GET, "/api/status/events", false),
-            (Method::POST, "/api/tasks/trig/run", true),
+        for (method, uri) in [
+            (Method::GET, "/api/status"),
+            (Method::GET, "/api/status/events"),
+            (Method::POST, "/api/tasks/trig/run"),
         ] {
-            let Resp { status, .. } = req(&app, method.clone(), uri, csrf).send().await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri} csrf={csrf}");
+            let Resp { status, .. } = req(&app, method.clone(), uri).send().await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
         }
-        // The guard refuses a write without the header before any route is
-        // looked at, for every path alike, so that says nothing either.
-        let Resp { status, .. } = req(&app, Method::POST, "/api/tasks/trig/run", false)
-            .send()
-            .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(!reg.snapshot().busy, "nothing was triggered");
     }
 
@@ -201,7 +159,7 @@ mod tests {
             headers,
             json: body,
             ..
-        } = req(&app, Method::GET, "/api/status", false).send().await;
+        } = req(&app, Method::GET, "/api/status").send().await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(body["busy"], false);
@@ -210,43 +168,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_needs_the_csrf_header() {
-        let (app, reg, _dir) = app(true);
-        let Resp { status, .. } = req(&app, Method::POST, "/api/tasks/trig/run", false)
-            .send()
-            .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(!reg.snapshot().busy);
-    }
-
-    #[tokio::test]
     async fn run_starts_once_and_rejects_the_rest() {
         let (app, _, _dir) = app(true);
         let Resp {
             status, json: body, ..
-        } = req(&app, Method::POST, "/api/tasks/trig/run", true)
-            .send()
-            .await;
+        } = req(&app, Method::POST, "/api/tasks/trig/run").send().await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(body["busy"], true);
         assert_eq!(body["tasks"][1]["state"], "running");
 
         let Resp {
             status, json: body, ..
-        } = req(&app, Method::POST, "/api/tasks/trig/run", true)
-            .send()
-            .await;
+        } = req(&app, Method::POST, "/api/tasks/trig/run").send().await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"], "already running");
 
         for id in ["plain", "missing"] {
             let uri = format!("/api/tasks/{id}/run");
-            let Resp { status, .. } = req(&app, Method::POST, &uri, true).send().await;
+            let Resp { status, .. } = req(&app, Method::POST, &uri).send().await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
         }
-        let Resp { status, .. } = req(&app, Method::GET, "/api/tasks/trig/run", true)
-            .send()
-            .await;
+        let Resp { status, .. } = req(&app, Method::GET, "/api/tasks/trig/run").send().await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     }
 

@@ -13,7 +13,7 @@
 use std::{ops::Range, sync::Arc, time::Instant};
 
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     extract::{RawQuery, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -24,9 +24,9 @@ use serde_json::json;
 
 use crate::{
     beer,
+    http::access::{Principal, Routes},
     index::{Cursor, Direction, SortBy},
     library::Kind,
-    meta::auth::Principal,
     views,
 };
 
@@ -50,11 +50,8 @@ pub const FACET_SUGGESTIONS: usize = 20;
 /// Searches slower than this are logged as a warning.
 const SLOW_MS: u128 = 250;
 
-pub fn router(search: Arc<SearchService>) -> Router {
-    Router::new()
-        .route("/search", get(search_page))
-        .route("/search/facets", get(facets))
-        .route("/api/performers", get(performers))
+pub fn routes(search: Arc<SearchService>) -> Routes {
+    let assets = Router::new()
         .route(
             "/static/search.js",
             get(|| asset(JS, include_str!("../../static/search.js"))),
@@ -84,8 +81,18 @@ pub fn router(search: Arc<SearchService>) -> Router {
                     include_str!("../../static/vendor/air-datepicker/air-datepicker.css"),
                 )
             }),
-        )
-        .with_state(search)
+        );
+    Routes {
+        pages: Router::new()
+            .route("/search", get(search_page))
+            .with_state(Arc::clone(&search)),
+        api: Router::new()
+            .route("/search/facets", get(facets))
+            .route("/api/performers", get(performers))
+            .with_state(search),
+        public: assets,
+        ..Routes::default()
+    }
 }
 
 const JS: &str = "text/javascript; charset=utf-8";
@@ -215,7 +222,7 @@ struct Results {
 
 async fn search_page(
     State(search): State<Arc<SearchService>>,
-    Extension(who): Extension<Principal>,
+    who: Principal,
     RawQuery(raw): RawQuery,
 ) -> Response {
     let sections = who.visible_sections();
@@ -549,10 +556,7 @@ fn form(p: &Params) -> Html {
     }
 }
 
-async fn performers(
-    State(search): State<Arc<SearchService>>,
-    Extension(who): Extension<Principal>,
-) -> Response {
+async fn performers(State(search): State<Arc<SearchService>>, who: Principal) -> Response {
     let worker = Arc::clone(&search);
     let sections = who.visible_sections();
     let listed = tokio::task::spawn_blocking(move || {
@@ -588,7 +592,7 @@ async fn performers(
 
 async fn facets(
     State(search): State<Arc<SearchService>>,
-    Extension(who): Extension<Principal>,
+    who: Principal,
     RawQuery(raw): RawQuery,
 ) -> Response {
     let sections = who.visible_sections();

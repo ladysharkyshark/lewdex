@@ -158,7 +158,6 @@ async function trigger(id, r) {
   try {
     const resp = await fetch(`/api/tasks/${encodeURIComponent(id)}/run`, {
       method: "POST",
-      headers: { "X-PornVault-Request": "1" },
     });
     if (resp.ok) {
       render(await resp.json());

@@ -10,7 +10,7 @@
 use std::{path::Path, sync::Arc, time::SystemTime};
 
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     extract::State,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -20,11 +20,10 @@ use maud::{Html, html};
 use serde::{Deserialize, Serialize};
 use vaultauth::Identity;
 
-use crate::meta::auth::Principal;
-
 use crate::{
     beer,
     clock::Clock,
+    http::access::{Principal, Routes},
     library::{Kind, Library},
     mediaid::{MediaId, worker::MediaIds},
     recommend, views,
@@ -101,18 +100,21 @@ pub struct UserState {
     pub clock: Arc<dyn Clock>,
 }
 
-/// The global guard (`meta::auth::guard`) already checks the same-origin
-/// header on every mutating request.
-pub fn router(state: UserState) -> Router {
-    Router::new()
-        .route("/api/rating", post(rate))
-        .route("/api/came", post(came))
-        .route("/api/came/delete", post(delete_entry))
-        .route("/api/came/clear", post(clear_log))
-        .route("/liked", get(liked_page))
-        .route("/me/log", get(log_page))
-        .route("/static/userdata.js", get(script))
-        .with_state(state)
+pub fn routes(state: UserState) -> Routes {
+    Routes {
+        api: Router::new()
+            .route("/api/rating", post(rate))
+            .route("/api/came", post(came))
+            .route("/api/came/delete", post(delete_entry))
+            .route("/api/came/clear", post(clear_log))
+            .with_state(state.clone()),
+        pages: Router::new()
+            .route("/liked", get(liked_page))
+            .route("/me/log", get(log_page))
+            .with_state(state),
+        public: Router::new().route("/static/userdata.js", get(script)),
+        ..Routes::default()
+    }
 }
 
 fn user_of(identity: &Identity) -> Option<UserKey> {
@@ -181,11 +183,10 @@ fn vote_name(v: Option<Vote>) -> &'static str {
 
 async fn rate(
     State(state): State<UserState>,
-    Extension(who): Extension<Principal>,
-    identity: Identity,
+    who: Principal,
     Json(req): Json<RateRequest>,
 ) -> Response {
-    let Some(user) = user_of(&identity) else {
+    let Some(user) = user_of(who.identity()) else {
         return hidden();
     };
     let vote = match req.vote.as_str() {
@@ -205,7 +206,7 @@ async fn rate(
     };
     let now = state.clock.now();
     let data = Arc::clone(&state.data);
-    let admin = identity.is_admin();
+    let admin = who.identity().is_admin();
     let done = blocking(move || {
         data.ratings.vote(&user, id, vote, now)?;
         let t = data.ratings.totals(id, admin);
@@ -236,11 +237,10 @@ struct CameRequest {
 
 async fn came(
     State(state): State<UserState>,
-    Extension(who): Extension<Principal>,
-    identity: Identity,
+    who: Principal,
     Json(req): Json<CameRequest>,
 ) -> Response {
-    let Some(user) = user_of(&identity) else {
+    let Some(user) = user_of(who.identity()) else {
         return hidden();
     };
     let Some(id) = media_id(&state, &who, &req.path).await else {
@@ -279,10 +279,10 @@ struct DeleteRequest {
 
 async fn delete_entry(
     State(state): State<UserState>,
-    identity: Identity,
+    who: Principal,
     Json(req): Json<DeleteRequest>,
 ) -> Response {
-    let Some(user) = user_of(&identity) else {
+    let Some(user) = user_of(who.identity()) else {
         return hidden();
     };
     let (Ok(id), Ok(at)) = (req.id.parse::<MediaId>(), req.at.parse::<i64>()) else {
@@ -301,8 +301,8 @@ async fn delete_entry(
     }
 }
 
-async fn clear_log(State(state): State<UserState>, identity: Identity) -> Response {
-    let Some(user) = user_of(&identity) else {
+async fn clear_log(State(state): State<UserState>, who: Principal) -> Response {
+    let Some(user) = user_of(who.identity()) else {
         return hidden();
     };
     let data = Arc::clone(&state.data);
@@ -448,12 +448,8 @@ impl<T> ByKind<T> {
     }
 }
 
-async fn liked_page(
-    State(state): State<UserState>,
-    Extension(who): Extension<Principal>,
-    identity: Identity,
-) -> Response {
-    let Some(user) = user_of(&identity) else {
+async fn liked_page(State(state): State<UserState>, who: Principal) -> Response {
+    let Some(user) = user_of(who.identity()) else {
         return hidden();
     };
     let Some(items) = blocking(move || {
@@ -482,12 +478,8 @@ async fn liked_page(
     ))
 }
 
-async fn log_page(
-    State(state): State<UserState>,
-    Extension(who): Extension<Principal>,
-    identity: Identity,
-) -> Response {
-    let Some(user) = user_of(&identity) else {
+async fn log_page(State(state): State<UserState>, who: Principal) -> Response {
+    let Some(user) = user_of(who.identity()) else {
         return hidden();
     };
     let Some(Ok((playlist, entries))) = blocking(move || {

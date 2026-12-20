@@ -126,11 +126,11 @@ pub fn scratch() -> tempfile::TempDir {
         .expect("cannot create a scratch directory")
 }
 
-/// `router` behind the real access guard, with every request coming from
+/// `routes` behind their real gates, with every request coming from
 /// `identity` (for module tests that don't build the whole app). Keep the
 /// directory guard alive as long as the router.
 pub fn guarded(
-    router: axum::Router,
+    routes: crate::http::access::Routes,
     identity: vaultauth::Identity,
 ) -> (axum::Router, tempfile::TempDir) {
     let dir = scratch();
@@ -151,14 +151,16 @@ pub fn guarded(
         &[crate::library::PRO, crate::library::AMATEUR],
     )
     .unwrap();
-    let router = router
+    let access = crate::http::access::Access {
+        users,
+        sections,
+        links,
+    };
+    let router = routes
+        .build(access.clone())
         .layer(axum::middleware::from_fn_with_state(
-            crate::meta::auth::Guard {
-                users,
-                sections,
-                links,
-            },
-            crate::meta::auth::guard,
+            access,
+            crate::http::access::principal,
         ))
         .layer(axum::Extension(identity));
     (router, dir)

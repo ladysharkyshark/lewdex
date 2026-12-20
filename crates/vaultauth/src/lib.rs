@@ -41,20 +41,20 @@ use std::{net::SocketAddr, sync::Arc};
 use axum::{
     Router,
     extract::{ConnectInfo, Request, State},
-    http::header,
+    http::{StatusCode, header},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use axum_login::{AuthManagerLayerBuilder, AuthSession};
 use maud::Html;
 use statedir::StateDir;
+use tower_http::csrf::{CsrfLayer, ProtectionError};
 use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer, cookie::SameSite};
 
 pub use config::{Config, PassLifetimes, PasswordLogin};
 pub use identity::{Client, Identity, PassId, UserId};
 pub use links::{MediaLinks, Minted};
 pub use passes::{Pass, Passes};
-pub use routes::same_origin;
 pub use users::{Account, Role, Users};
 pub use vaultclock::{Clock, ManualClock, SystemClock};
 
@@ -196,9 +196,13 @@ impl Auth {
     }
 
     /// Wraps `app` in the layers that give every request a [`Client`] and
-    /// an [`Identity`] (as request extensions). The app's own access guard
-    /// goes inside (it reads the identity); anything that sets [`Client`]
-    /// from trusted proxies goes outside.
+    /// an [`Identity`] (as request extensions), outside of which
+    /// [`CsrfLayer`] refuses every cross-site write (any method but `GET`,
+    /// `HEAD` and `OPTIONS`) to every route: from `Sec-Fetch-Site`, or else
+    /// from `Origin` against `Host`; a request with neither is not from a
+    /// browser. The app's own access guard goes inside (it reads the
+    /// identity); anything that sets [`Client`] from trusted proxies goes
+    /// outside.
     pub fn wrap(&self, app: Router) -> Router {
         let session_layer = SessionManagerLayer::new(self.inner.store.clone())
             .with_name(COOKIE)
@@ -218,6 +222,7 @@ impl Auth {
         };
         app.layer(middleware::from_fn_with_state(self.clone(), identify))
             .layer(AuthManagerLayerBuilder::new(backend, session_layer).build())
+            .layer(CsrfLayer::new().with_rejection_response(cross_site))
     }
 
     fn now(&self) -> std::time::SystemTime {
@@ -261,6 +266,12 @@ pub mod fixtures {
             pass: PassId::new("p".to_owned()),
         }
     }
+}
+
+/// What [`CsrfLayer`] answers a cross-site write with.
+fn cross_site(error: ProtectionError) -> Response {
+    tracing::warn!(%error, "refused a cross-site request");
+    (StatusCode::FORBIDDEN, "cross-site request refused").into_response()
 }
 
 /// Fills in [`Client`] (unless an outer layer did) and [`Identity`]: a

@@ -15,7 +15,6 @@ use crate::testutil::{cards, have_ffmpeg, next_page};
 
 use super::{App, AppState, Library, Policy, router, views};
 use crate::{
-    meta::auth::CSRF_HEADER,
     security::AllowedHosts,
     settings::{Settings, Vars},
 };
@@ -111,11 +110,6 @@ impl TestApp {
     fn get(&self, uri: &str) -> Req {
         self.req(Method::GET, uri)
     }
-
-    /// A mutating API request as the editor sends it: with the CSRF header.
-    fn api(&self, method: Method, uri: &str) -> Req {
-        self.req(method, uri).header(CSRF_HEADER, "1")
-    }
 }
 
 /// Sends a request as someone else.
@@ -137,7 +131,7 @@ async fn rate(
     vote: &str,
 ) -> (StatusCode, serde_json::Value) {
     let r = app
-        .api(Method::POST, "/api/rating")
+        .req(Method::POST, "/api/rating")
         .as_(who)
         .json(&serde_json::json!({ "path": path, "vote": vote }))
         .send()
@@ -673,7 +667,7 @@ async fn save_video(
         status,
         json: current,
         ..
-    } = app.api(Method::GET, "/api/meta/pro/S/a.mkv").send().await;
+    } = app.req(Method::GET, "/api/meta/pro/S/a.mkv").send().await;
     assert_eq!(status, StatusCode::OK);
     let mut metadata = current["snapshot"]["metadata"].clone();
     edit(&mut metadata);
@@ -682,7 +676,7 @@ async fn save_video(
         json: saved,
         ..
     } = app
-        .api(Method::PUT, "/api/meta/pro/S/a.mkv")
+        .req(Method::PUT, "/api/meta/pro/S/a.mkv")
         .json(&serde_json::json!({
             "expected_etag": current["etag"],
             "metadata": metadata,
@@ -702,11 +696,11 @@ async fn generated_thumbnails_are_embedded_as_webp_covers() {
     let (mut app, _) = app_with_video().await;
 
     let generate = "/api/cover-generate/animated/pro/S/a.mkv";
-    let Resp { status, .. } = app.api(Method::POST, generate).send().await;
+    let Resp { status, .. } = app.req(Method::POST, generate).send().await;
     assert_eq!(status, StatusCode::FORBIDDEN, "editing is off");
     app.state.policy = Policy { editing: true };
     let Resp { status, .. } = app
-        .api(
+        .req(
             Method::POST,
             "/api/cover-generate/still/amateur/x/photo.jpg",
         )
@@ -718,7 +712,7 @@ async fn generated_thumbnails_are_embedded_as_webp_covers() {
         "photos have none"
     );
     let Resp { status, .. } = app
-        .api(Method::POST, "/api/cover-generate/other/pro/S/a.mkv")
+        .req(Method::POST, "/api/cover-generate/other/pro/S/a.mkv")
         .send()
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -729,7 +723,7 @@ async fn generated_thumbnails_are_embedded_as_webp_covers() {
             json: staged,
             ..
         } = app
-            .api(
+            .req(
                 Method::POST,
                 &format!("/api/cover-generate/{variant}/pro/S/a.mkv"),
             )
@@ -787,7 +781,7 @@ async fn embedded_previews_are_served_as_they_are_and_survive_edits() {
 
     // Embedding a preview: the grid serves those very bytes.
     let Resp { json: staged, .. } = app
-        .api(Method::POST, "/api/cover-generate/animated/pro/S/a.mkv")
+        .req(Method::POST, "/api/cover-generate/animated/pro/S/a.mkv")
         .send()
         .await;
     let Resp {
@@ -989,12 +983,12 @@ async fn the_status_panel_generates_every_thumbnail_up_front() {
         status,
         json: snapshot,
         ..
-    } = app.api(Method::POST, run).send().await;
+    } = app.req(Method::POST, run).send().await;
     assert_eq!(status, StatusCode::ACCEPTED, "{snapshot}");
     assert_eq!(task(&snapshot)["triggerable"], true);
     eventually("the backfill", finished).await;
     // The video's still and preview; the placeholder photo can't be decoded.
-    let Resp { json: snapshot, .. } = app.api(Method::GET, "/api/status").send().await;
+    let Resp { json: snapshot, .. } = app.req(Method::GET, "/api/status").send().await;
     let t = task(&snapshot);
     assert_eq!(t["detail"], "2 made, 0 already there, 1 failed", "{t}");
     assert_eq!(t["error"], "1 thumbnail could not be made", "{t}");
@@ -1017,7 +1011,7 @@ async fn the_status_panel_generates_every_thumbnail_up_front() {
     }
 
     // A second run finds them made, and doesn't retry the photo yet.
-    let Resp { status, .. } = app.api(Method::POST, run).send().await;
+    let Resp { status, .. } = app.req(Method::POST, run).send().await;
     assert_eq!(status, StatusCode::ACCEPTED);
     eventually("the second backfill", || {
         finished()

@@ -7,17 +7,15 @@ use axum::{Router, http::StatusCode};
 use vaulttest::{Req, Resp};
 
 use crate::{
+    http::access::Principal,
     index::{Direction, FileId, FileRecord, MetaState, SortBy},
     library::Kind,
-    meta::{
-        auth::Principal,
-        model::{Metadata, Snapshot},
-    },
+    meta::model::{Metadata, Snapshot},
     sections::{Sections, Visibility},
     text::SortKey,
 };
 
-use super::{MAX_FACET_VALUES, PAGE_SIZE, Params, marked, router};
+use super::{MAX_FACET_VALUES, PAGE_SIZE, Params, marked, routes};
 use crate::search::{live::SearchService, query::MAX_QUERY_CHARS};
 use crate::testutil::{cards, next_page};
 
@@ -119,11 +117,11 @@ fn app_as(who: vaultauth::Identity, pro: Visibility) -> (Router, Arc<SearchServi
     )
     .unwrap();
     sections.set("pro", pro).unwrap();
-    let principal = Principal::new(who, sections);
-    (
-        router(Arc::clone(&search)).layer(axum::Extension(principal)),
-        search,
-    )
+    let principal = Principal::new(who, None, &sections);
+    // Without the gates: these tests are about what each principal finds.
+    let routes = routes(Arc::clone(&search));
+    let router = routes.pages.merge(routes.api).merge(routes.public);
+    (router.layer(axum::Extension(principal)), search)
 }
 
 #[tokio::test]

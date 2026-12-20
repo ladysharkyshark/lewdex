@@ -11,11 +11,9 @@
 //! * `derived`    studios, collections and folder performer, from paths
 //! * `stage`      reflink-first staging of the working copy, block-level patching
 //! * `store`      temp-file + atomic rename writes, optimistic concurrency (etag)
-//! * `auth`       the seam where real authentication plugs in later
 //! * `api`        routes
 
 pub mod api;
-pub mod auth;
 pub mod cache;
 pub mod cover;
 pub mod derived;

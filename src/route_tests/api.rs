@@ -61,7 +61,7 @@ async fn cover_uploads_are_validated_transcoded_and_staged() {
         json: staged,
         ..
     } = app
-        .api(Method::POST, "/api/cover-stage")
+        .req(Method::POST, "/api/cover-stage")
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(plain_png(40, 30))
         .send()
@@ -95,7 +95,7 @@ async fn cover_uploads_are_validated_transcoded_and_staged() {
         json: staged,
         ..
     } = app
-        .api(Method::POST, "/api/cover-stage")
+        .req(Method::POST, "/api/cover-stage")
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(plain_jpeg(16, 16))
         .send()
@@ -123,7 +123,7 @@ async fn cover_uploads_are_validated_transcoded_and_staged() {
         let Resp {
             status, json: body, ..
         } = app
-            .api(Method::POST, "/api/cover-stage")
+            .req(Method::POST, "/api/cover-stage")
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .body(bytes)
             .send()
@@ -140,7 +140,7 @@ async fn staged_covers_are_only_reachable_by_a_well_formed_token() {
     let mut app = app(&[]);
     app.state.policy = Policy { editing: true };
     let Resp { json: staged, .. } = app
-        .api(Method::POST, "/api/cover-stage")
+        .req(Method::POST, "/api/cover-stage")
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(plain_png(8, 8))
         .send()
@@ -190,7 +190,7 @@ async fn meta_api_errors_have_their_statuses() {
     read_everything(&app, 3).await;
 
     let status_of = async |uri: &str| {
-        let r = app.api(Method::GET, uri).send().await;
+        let r = app.req(Method::GET, uri).send().await;
         (r.status, r.json)
     };
     let (status, body) = status_of("/api/meta/pro/S/junk.mp4").await;
@@ -219,7 +219,7 @@ async fn meta_api_errors_have_their_statuses() {
     app.state.policy = Policy { editing: true };
     let put = async |body: serde_json::Value| {
         let r = app
-            .api(Method::PUT, "/api/meta/amateur/P/real.jpg")
+            .req(Method::PUT, "/api/meta/amateur/P/real.jpg")
             .json(&body)
             .send()
             .await;
@@ -287,7 +287,7 @@ async fn stored_covers_are_served_with_an_etag() {
 
     app.state.policy = Policy { editing: true };
     let Resp { json: staged, .. } = app
-        .api(Method::POST, "/api/cover-stage")
+        .req(Method::POST, "/api/cover-stage")
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(plain_png(30, 20))
         .send()
