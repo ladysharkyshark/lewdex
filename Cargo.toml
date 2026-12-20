@@ -108,6 +108,7 @@ http-body = "1.1.0"
 humantime = "2.4.0"
 ipnet = "2.12.3"
 strum = { version = "0.28", features = ["derive"] }
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true
