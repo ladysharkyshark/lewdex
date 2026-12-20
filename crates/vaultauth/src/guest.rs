@@ -215,10 +215,7 @@ mod tests {
         assert_eq!(presented(&h), Some(("ID".into(), "SECRET".into())));
         let mut h = HeaderMap::new();
         h.append(header::COOKIE, HeaderValue::from_static("a=1"));
-        h.append(
-            header::COOKIE,
-            HeaderValue::from_static("lewdex_guest=X.Y"),
-        );
+        h.append(header::COOKIE, HeaderValue::from_static("lewdex_guest=X.Y"));
         assert_eq!(presented(&h), Some(("X".into(), "Y".into())));
         let mut h = HeaderMap::new();
         h.append(

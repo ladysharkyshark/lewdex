@@ -217,11 +217,6 @@ mod tests {
             cli.command,
             Some(Command::CreateAdmin { ref username, password_stdin: true }) if username == "aya"
         ));
-        assert!(
-            Cli::try_parse_from(["lewdex"])
-                .unwrap()
-                .command
-                .is_none()
-        );
+        assert!(Cli::try_parse_from(["lewdex"]).unwrap().command.is_none());
     }
 }
