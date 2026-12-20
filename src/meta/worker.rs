@@ -41,8 +41,8 @@ use crate::{
 
 use super::{
     MetaError,
-    cache::{MetaCache, MetaState, Record},
     model::{Snapshot, Stamp},
+    records::{MetaCache, MetaState, Record},
 };
 
 /// The metadata scan's id in the status panel.
@@ -443,7 +443,7 @@ mod tests {
             let reader = Arc::new(FakeReader::default());
             setup(&reader);
             let cache = Arc::new(
-                MetaCache::open(dir.path().join(crate::meta::cache::FILE_NAME), {
+                MetaCache::open(dir.path().join(crate::meta::records::FILE_NAME), {
                     let c: Arc<dyn Clock> = Arc::<crate::clock::ManualClock>::clone(&clock);
                     c
                 })
@@ -665,7 +665,7 @@ mod tests {
             _dir: dir, worker, ..
         } = rig;
         drop(worker);
-        let file = path.join(crate::meta::cache::FILE_NAME);
+        let file = path.join(crate::meta::records::FILE_NAME);
         for _ in 0..100 {
             let stored =
                 MetaCache::open(file.clone(), Arc::new(crate::clock::SystemClock)).unwrap();
@@ -719,7 +719,7 @@ mod tests {
             _dir: dir, worker, ..
         } = rig;
         drop(worker); // flushes on the way out
-        let file = path.join(crate::meta::cache::FILE_NAME);
+        let file = path.join(crate::meta::records::FILE_NAME);
         // Give the thread a moment to finish its final flush.
         for _ in 0..100 {
             let stored =

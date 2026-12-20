@@ -15,7 +15,7 @@ use crate::{
         ScanRules, ScannedFile, Sidecar,
     },
     mediaid::{MediaId, store::IdStore, worker::IdSink},
-    meta::{cache::MetaCache, model::Stamp},
+    meta::{model::Stamp, records::MetaCache},
     tasks::library::IndexTasks,
 };
 use std::{
@@ -534,7 +534,7 @@ mod tests {
         let clock: Arc<dyn Clock> = Arc::new(crate::clock::SystemClock);
         let cache = Arc::new(
             MetaCache::open(
-                dir.path().join(crate::meta::cache::FILE_NAME),
+                dir.path().join(crate::meta::records::FILE_NAME),
                 Arc::clone(&clock),
             )
             .unwrap(),

@@ -12,9 +12,9 @@ use crate::{
     http::reply::blocking,
     library::{Kind, Library},
     meta::{
-        cache::MetaState,
+        edit::MetaStore,
         model::{Picture, Stamp},
-        store::MetaStore,
+        records::MetaState,
     },
     pass::{Committed, Engine, File, Pass, Why},
     slots::Priority,

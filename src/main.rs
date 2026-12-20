@@ -77,8 +77,8 @@ use mediaid::{
 use meta::model::Picture;
 use meta::{
     api::ApiState,
-    cache::MetaState,
-    store::MetaStore,
+    edit::MetaStore,
+    records::MetaState,
     worker::{FsReader, MetaPass, MetadataWorker},
 };
 use settings::Settings;

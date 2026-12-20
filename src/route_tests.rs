@@ -583,7 +583,7 @@ async fn stored_metadata_drives_release_and_added_sorting() {
 
     // A remembered date added replaces the file's own times.
     let old = cache.get("pro/S/z.mp4").unwrap();
-    cache.update("pro/S/z.mp4", |_| crate::meta::cache::Record {
+    cache.update("pro/S/z.mp4", |_| crate::meta::records::Record {
         added: from_unix_ns(1),
         ..old.clone()
     });
@@ -599,7 +599,7 @@ async fn stored_metadata_drives_release_and_added_sorting() {
 fn the_initial_scan_uses_remembered_dates_added() {
     use crate::{
         clock::{from_unix_ns, unix_ns},
-        meta::cache::{MetaCache, MetaState, Record},
+        meta::records::{MetaCache, MetaState, Record},
     };
 
     let dir = crate::testutil::scratch();
@@ -609,7 +609,7 @@ fn the_initial_scan_uses_remembered_dates_added() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let cache = Arc::new(
         MetaCache::open(
-            dir.path().join(crate::meta::cache::FILE_NAME),
+            dir.path().join(crate::meta::records::FILE_NAME),
             Arc::clone(&clock),
         )
         .unwrap(),
@@ -649,7 +649,7 @@ async fn app_with_video() -> (TestApp, PathBuf) {
     eventually("the video to be read", || {
         cache
             .get("pro/S/a.mkv")
-            .is_some_and(|r| matches!(&r.state, crate::meta::cache::MetaState::Ready(_)))
+            .is_some_and(|r| matches!(&r.state, crate::meta::records::MetaState::Ready(_)))
     })
     .await;
     (app, video)

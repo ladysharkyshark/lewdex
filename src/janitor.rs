@@ -28,7 +28,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use crate::{library::Library, meta::store::MetaStore, thumbs::Thumbs};
+use crate::{library::Library, meta::edit::MetaStore, thumbs::Thumbs};
 
 /// How often [`run`] is scheduled.
 pub const EVERY: Duration = Duration::from_secs(60 * 60);

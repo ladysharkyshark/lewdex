@@ -6,22 +6,22 @@
 //! * `video`      MP4 and Matroska backends
 //! * `photo`      JPEG / PNG backends (WebP / AVIF are stubs)
 //! * `cover`      cover ingestion (transcode to WebP, animated detection)
-//! * `cache`      the metadata store: one JSON document, a record per file
+//! * `records`    the metadata store: a snapshot plus a log, a record per file
 //! * `worker`     the background pass that fills it (the only reader of files)
 //! * `derived`    studios, collections and folder performer, from paths
 //! * `stage`      reflink-first staging of the working copy, block-level patching
-//! * `store`      temp-file + atomic rename writes, optimistic concurrency (etag)
+//! * `edit`       edits: temp-file + atomic rename writes, optimistic concurrency (etag)
 //! * `api`        routes
 
 pub mod api;
-pub mod cache;
 pub mod cover;
 pub mod derived;
+pub mod edit;
 pub mod model;
 pub mod normalize;
 pub mod photo;
+pub mod records;
 pub mod stage;
-pub mod store;
 pub mod video;
 pub mod worker;
 

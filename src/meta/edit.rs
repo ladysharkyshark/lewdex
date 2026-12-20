@@ -39,10 +39,9 @@ use crate::{
 };
 
 use super::{
-    MetaError,
-    cache::{self, MetaCache, MetaState, stamp_of},
-    cover, edit_file,
+    MetaError, cover, edit_file,
     model::{Cover, CoverEdit, CoverEdits, CoverInfo, Metadata, Picture, Snapshot, Stamp},
+    records::{self, MetaCache, MetaState, stamp_of},
     stage::Stager,
 };
 
@@ -67,7 +66,7 @@ impl MetaStore {
         let staged_dir = cache_dir.join("staged");
         fs::create_dir_all(&staged_dir)?;
         Self {
-            cache: Arc::new(MetaCache::open(cache_dir.join(cache::FILE_NAME), clock)?),
+            cache: Arc::new(MetaCache::open(cache_dir.join(records::FILE_NAME), clock)?),
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             stager: Stager::new(),
             staged_dir,
@@ -834,7 +833,7 @@ mod tests {
             "never read on demand"
         );
         let added = crate::clock::from_unix_secs(42);
-        store.cache().update("clip.mp4", |_| cache::Record {
+        store.cache().update("clip.mp4", |_| records::Record {
             stamp: None,
             added,
             state: MetaState::Pending,

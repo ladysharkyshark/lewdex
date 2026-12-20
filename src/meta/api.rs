@@ -52,9 +52,9 @@ use crate::{
 
 use super::{
     MetaError,
-    cache::MetaState,
+    edit::MetaStore,
     model::{CoverEdit, CoverEdits, CoverInfo, Metadata, Picture, Snapshot, Stamp},
-    store::MetaStore,
+    records::MetaState,
 };
 
 /// Largest accepted cover upload.
