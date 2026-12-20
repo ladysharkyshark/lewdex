@@ -46,6 +46,7 @@ pub fn safe_segment(part: &str) -> bool {
     strum::EnumString,
     strum::IntoStaticStr,
     strum::EnumMessage,
+    serde::Serialize,
     serde::Deserialize,
 )]
 #[strum(serialize_all = "lowercase")]

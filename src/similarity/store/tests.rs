@@ -166,8 +166,8 @@ fn a_store_from_another_version_is_ignored() {
     let old = Store::new(STORE.magic, STORE.version + 1);
     let entries = vec![Entry::Signature {
         id: [1; 16],
-        kind: StoredKind::Video,
-        sig: SigBytes(*sig(1).as_bytes()),
+        kind: Kind::Video,
+        sig: *sig(1).as_bytes(),
     }];
     snapshot::write(tmp.path().join(SNAPSHOT_FILE), &old, &entries, 0o600).unwrap();
     drop(log::rewrite(tmp.path().join(LOG_FILE), &old, 0o600, entries.iter()).unwrap());
@@ -249,8 +249,8 @@ fn entry_encoding_is_compact() {
     log::encode_frame(
         &Entry::Signature {
             id: [1; 16],
-            kind: StoredKind::Video,
-            sig: SigBytes([9; SIGNATURE_LEN]),
+            kind: Kind::Video,
+            sig: [9; SIGNATURE_LEN],
         },
         &mut buf,
     )
