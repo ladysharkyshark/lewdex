@@ -326,37 +326,6 @@ async fn lists_every_performer() {
     assert_eq!(body, r#"{"values":[{"count":2,"value":"Ana"}]}"#);
 }
 
-#[tokio::test]
-async fn static_assets_are_served() {
-    let (app, _) = app();
-    for (path, ctype) in [
-        ("/static/search.js", "text/javascript"),
-        ("/static/scroll.js", "text/javascript"),
-        ("/static/search.css", "text/css"),
-        (
-            "/static/vendor/air-datepicker/air-datepicker.js",
-            "text/javascript",
-        ),
-        (
-            "/static/vendor/air-datepicker/air-datepicker.css",
-            "text/css",
-        ),
-    ] {
-        let Resp {
-            status,
-            content_type: got,
-            body,
-            ..
-        } = Req::get(app.clone(), path).send().await;
-        assert_eq!(status, StatusCode::OK, "{path}");
-        assert!(
-            got.as_deref().is_some_and(|g| g.starts_with(ctype)),
-            "{path}: {got:?}"
-        );
-        assert!(!body.is_empty());
-    }
-}
-
 #[test]
 fn params_are_lenient_and_bounded() {
     let p = Params::parse(Some("q=a&q=b&sort=bogus&dir=sideways&kind=x"));

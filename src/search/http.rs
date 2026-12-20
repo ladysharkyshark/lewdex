@@ -7,7 +7,7 @@
 //!
 //! Everything is a GET so result pages can be bookmarked and the back
 //! button works. Without JavaScript the form submits normally and the
-//! "More results" link pages; `static/search.js` adds the date picker,
+//! "Load more" link pages; `static/search.js` adds the date picker,
 //! facet autocomplete and infinite scroll on top.
 
 use std::{ops::Range, sync::Arc, time::Instant};
@@ -30,7 +30,7 @@ use crate::{
     },
     index::{Cursor, Direction, SortBy},
     library::Kind,
-    views,
+    views::{self, controls},
 };
 
 use super::{
@@ -54,37 +54,6 @@ pub const FACET_SUGGESTIONS: usize = 20;
 const SLOW_MS: u128 = 250;
 
 pub fn routes(search: Arc<SearchService>) -> Routes {
-    let assets = Router::new()
-        .route(
-            "/static/search.js",
-            get(|| asset(JS, include_str!("../../static/search.js"))),
-        )
-        .route(
-            "/static/scroll.js",
-            get(|| asset(JS, include_str!("../../static/scroll.js"))),
-        )
-        .route(
-            "/static/search.css",
-            get(|| asset(CSS, include_str!("../../static/search.css"))),
-        )
-        .route(
-            "/static/vendor/air-datepicker/air-datepicker.js",
-            get(|| {
-                asset(
-                    JS,
-                    include_str!("../../static/vendor/air-datepicker/air-datepicker.js"),
-                )
-            }),
-        )
-        .route(
-            "/static/vendor/air-datepicker/air-datepicker.css",
-            get(|| {
-                asset(
-                    CSS,
-                    include_str!("../../static/vendor/air-datepicker/air-datepicker.css"),
-                )
-            }),
-        );
     Routes {
         pages: Router::new()
             .route("/search", get(search_page))
@@ -93,16 +62,8 @@ pub fn routes(search: Arc<SearchService>) -> Routes {
             .route("/search/facets", get(facets))
             .route("/api/performers", get(performers))
             .with_state(search),
-        public: assets,
         ..Routes::default()
     }
-}
-
-const JS: &str = "text/javascript; charset=utf-8";
-const CSS: &str = "text/css; charset=utf-8";
-
-async fn asset(mime: &'static str, body: &'static str) -> Response {
-    ([(header::CONTENT_TYPE, mime)], body).into_response()
 }
 
 /// The page's query string, parsed leniently: unknown keys and bad values
@@ -345,7 +306,7 @@ fn result_card(rel: &str, doc: &SearchDoc<'_>, hl: &Highlighter) -> Html {
             (if i == 0 { " · " } else { " › " })
             (marked(part, &hl.spans(*f, part)))
         }
-        " · " (views::human(doc.size))
+        " · " (views::fmt::bytes(doc.size))
     };
     views::card_marked(
         &views::url("/view", rel),
@@ -359,9 +320,7 @@ fn result_card(rel: &str, doc: &SearchDoc<'_>, hl: &Highlighter) -> Html {
 
 fn more_link(next: Option<&String>) -> Html {
     html! {
-        @if let Some(href) = next {
-            a.more.button.border data-next href=(href) { "More results" }
-        }
+        @if let Some(href) = next { (controls::load_more(href)) }
     }
 }
 
@@ -465,23 +424,8 @@ fn form(p: &Params) -> Html {
             input type="hidden" name="q" value=(p.q);
             nav.searchhead.wrap {
                 h1.max { "Search" }
-                div.field.label.border.small.suffix {
-                    select #sort name="sort" data-autosubmit {
-                        @for s in SortBy::ALL {
-                            option value=(<&str>::from(s)) selected[p.sort == s] { (s.label()) }
-                        }
-                    }
-                    label for="sort" { "Sort by" }
-                    (beer::icon("arrow_drop_down"))
-                }
-                div.field.label.border.small.suffix {
-                    select #dir name="dir" data-autosubmit {
-                        option value="desc" selected[p.dir == Direction::Desc] { "Descending" }
-                        option value="asc" selected[p.dir == Direction::Asc] { "Ascending" }
-                    }
-                    label for="dir" { "Direction" }
-                    (beer::icon("arrow_drop_down"))
-                }
+                (controls::sort_select("sort", &SortBy::ALL, p.sort))
+                (controls::direction_select("dir", p.dir))
                 noscript { button type="submit" { "Apply" } }
             }
             details.filters #filters open[p.has_filters()] {
