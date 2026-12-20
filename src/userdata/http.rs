@@ -12,7 +12,7 @@ use std::{path::Path, sync::Arc, time::SystemTime};
 use axum::{
     Json, Router,
     extract::State,
-    http::{StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -117,7 +117,6 @@ pub fn routes(state: UserState) -> Routes {
             .route("/me/log", get(log_page))
             .route_layer(no_store())
             .with_state(state),
-        public: Router::new().route("/static/userdata.js", get(script)),
         ..Routes::default()
     }
 }
@@ -284,30 +283,17 @@ fn title_of(lib: &Library, rel: &str) -> String {
         .unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(rel).to_owned())
 }
 
+/// `YYYY-MM-DDTHH:MM:SSZ`, in UTC; the script shows it in the viewer's
+/// local time.
 fn when(t: SystemTime) -> String {
-    // UTC; the script shows it in the viewer's local time.
-    rfc3339_utc(crate::clock::unix_secs(t))
-}
-
-/// `YYYY-MM-DDTHH:MM:SSZ` for seconds since the Unix epoch.
-fn rfc3339_utc(secs: u64) -> String {
-    let (days, rem) = (secs / 86_400, secs % 86_400);
-    // Howard Hinnant's civil_from_days, for days since 1970-01-01.
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
+    let secs = i64::try_from(crate::clock::unix_secs(t)).unwrap_or(i64::MAX);
+    time::OffsetDateTime::from_unix_timestamp(secs)
+        .ok()
+        .and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_default()
 }
 
 /// A file on one of the lists, as `who` may see it: where it is and its
@@ -477,13 +463,6 @@ async fn log_page(State(state): State<UserState>, who: Principal) -> Result<Html
     ))
 }
 
-async fn script() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../../static/userdata.js"),
-    )
-}
-
 // ------------------------------------------------------------------ view page
 
 /// The rating and log controls under a video or photo. Totals are shown to
@@ -537,5 +516,17 @@ pub fn bar(state: &UserState, who: &Principal, rel: &str, kind: Kind, id: Option
             }
         }
         @if user.is_some() { script type="module" src="/static/userdata.js" {} }
+    }
+}
+
+#[cfg(test)]
+mod when_tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn log_times_are_rfc3339_utc_to_the_second() {
+        let t = UNIX_EPOCH + Duration::from_millis(1_766_210_400_250);
+        assert_eq!(super::when(t), "2025-12-20T06:00:00Z");
+        assert_eq!(super::when(UNIX_EPOCH), "1970-01-01T00:00:00Z");
     }
 }
