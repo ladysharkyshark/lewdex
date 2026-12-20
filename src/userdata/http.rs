@@ -1,5 +1,6 @@
 //! Routes for likes and dislikes (#48) and the orgasm log (#49), for videos
-//! and photos (#64), and the bar on the view page.
+//! and photos (#64), watch history and preferences (#52), and the bar on
+//! the view page.
 //!
 //! Only signed-in users can vote, log or see their lists; anyone else gets
 //! 404 from these routes, like any hidden section. The file always travels
@@ -7,13 +8,17 @@
 //! method and path) can't say who rated or logged what. Nothing here traces
 //! a file, a vote or an entry.
 
-use std::{path::Path, sync::Arc, time::SystemTime};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use axum::{
-    Json, Router,
+    Form, Json, Router,
     extract::State,
     http::StatusCode,
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use maud::{Html, html};
@@ -33,7 +38,9 @@ use crate::{
 
 use super::{
     UserKey,
+    history::{History, Watch},
     orgasms::OrgasmLog,
+    prefs::{PrefStore, Prefs},
     ratings::{Ratings, Tally, Vote},
 };
 
@@ -42,19 +49,23 @@ use super::{
 pub struct UserData {
     pub ratings: Ratings,
     pub log: OrgasmLog,
+    pub history: History,
+    pub prefs: PrefStore,
 }
 
 impl UserData {
-    /// Changes whenever `user`'s votes or log change.
+    /// Changes whenever `user`'s votes, log or watched videos change.
     pub fn revision(&self, user: &UserKey) -> u64 {
-        // Each part only grows, so the sum changes whenever either does.
+        // Each part only grows, so the sum changes whenever any does.
         self.ratings
             .revision(user)
             .wrapping_add(self.log.revision(user))
+            .wrapping_add(self.history.revision(user))
     }
 
-    /// Everything `user` did, as For you signals. A log that can't be read
-    /// is reported (never its contents) and left out. Blocking.
+    /// Everything `user` did, as For you signals. A log or history that
+    /// can't be read is reported (never its contents) and left out.
+    /// Blocking.
     pub fn signals(&self, user: &UserKey) -> Vec<recommend::Event> {
         use recommend::{Event, Signal};
         let mut out: Vec<Event> = self
@@ -80,6 +91,16 @@ impl UserData {
                 tracing::error!(%error, "cannot read a user's orgasm log for For you");
             }
         }
+        match self.history.entries(user) {
+            Ok(entries) => out.extend(entries.into_iter().filter(|w| w.watched).map(|w| Event {
+                id: w.id,
+                signal: Signal::Watched,
+                at: w.at,
+            })),
+            Err(error) => {
+                tracing::error!(%error, "cannot read a user's watch history for For you");
+            }
+        }
         out
     }
 
@@ -88,8 +109,8 @@ impl UserData {
         let Some(key) = UserKey::new(user.as_str()) else {
             return;
         };
-        if let Err(error) = super::forget_user(&self.ratings, &self.log, &key) {
-            tracing::error!(%error, "cannot delete a removed account's ratings and log");
+        if let Err(error) = super::forget_user(self, &key) {
+            tracing::error!(%error, "cannot delete what a removed account kept");
         }
     }
 }
@@ -110,11 +131,16 @@ pub fn routes(state: UserState) -> Routes {
             .route("/api/came", post(came))
             .route("/api/came/delete", post(delete_entry))
             .route("/api/came/clear", post(clear_log))
+            .route("/api/watch", post(watch))
+            .route("/api/history/delete", post(delete_watch))
+            .route("/api/history/clear", post(clear_history))
             .route_layer(no_store())
             .with_state(state.clone()),
         pages: Router::new()
             .route("/liked", get(liked_page))
             .route("/me/log", get(log_page))
+            .route("/me/history", get(history_page))
+            .route("/account/preferences", post(set_prefs))
             .route_layer(no_store())
             .with_state(state),
         ..Routes::default()
@@ -262,6 +288,172 @@ async fn clear_log(State(state): State<UserState>, who: Principal) -> Result<Sta
     let data = Arc::clone(&state.data);
     blocking(move || data.log.clear(&user)).await??;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ------------------------------------------------------------------ history
+
+#[derive(Deserialize)]
+struct WatchRequest {
+    path: String,
+    /// Where the player is, and how long the video is, in seconds.
+    position: f64,
+    duration: f64,
+}
+
+/// The player's position report. Recorded only while the user keeps a
+/// history; answered 204 either way, so the player needn't know.
+async fn watch(
+    State(state): State<UserState>,
+    who: Principal,
+    Json(req): Json<WatchRequest>,
+) -> Result<StatusCode, AppError> {
+    let user = user_of(&who)?;
+    let secs = |s: f64| Duration::try_from_secs_f64(s).ok();
+    let (Some(position), Some(duration)) = (secs(req.position), secs(req.duration)) else {
+        return Err(AppError::bad_request(
+            "position and duration must be seconds",
+        ));
+    };
+    if !Kind::from_path(Path::new(&req.path)).is_some_and(|k| k == Kind::Video) {
+        return Err(AppError::not_found());
+    }
+    if !state.data.prefs.get(&user).history {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let id = media_id(&state, &who, &req.path).await?;
+    let now = state.clock.now();
+    let data = Arc::clone(&state.data);
+    blocking(move || data.history.report(&user, id, position, duration, now)).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct WatchDeleteRequest {
+    id: String,
+}
+
+async fn delete_watch(
+    State(state): State<UserState>,
+    who: Principal,
+    Json(req): Json<WatchDeleteRequest>,
+) -> Result<StatusCode, AppError> {
+    let user = user_of(&who)?;
+    let id = req
+        .id
+        .parse::<MediaId>()
+        .map_err(|_| AppError::bad_request("bad entry"))?;
+    let data = Arc::clone(&state.data);
+    if blocking(move || data.history.delete(&user, id)).await?? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::not_found())
+    }
+}
+
+async fn clear_history(
+    State(state): State<UserState>,
+    who: Principal,
+) -> Result<StatusCode, AppError> {
+    let user = user_of(&who)?;
+    let data = Arc::clone(&state.data);
+    blocking(move || data.history.clear(&user)).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What the player on the view page does for `who`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Playback {
+    /// Report the position (the user keeps a history).
+    pub record: bool,
+    /// Start here (the user resumes, and left off here).
+    pub resume: Option<Duration>,
+}
+
+/// [`Playback`] for `who` on the video with `id`. Blocking (it may read the
+/// user's history the first time).
+pub fn playback(data: &UserData, who: &Principal, id: Option<MediaId>) -> Playback {
+    let Ok(user) = user_of(who) else {
+        return Playback::default();
+    };
+    let prefs = data.prefs.get(&user);
+    let resume = id.filter(|_| prefs.resumes()).and_then(|id| {
+        data.history
+            .resume_at(&user, id)
+            .inspect_err(|error| tracing::error!(%error, "cannot read a user's watch history"))
+            .ok()
+            .flatten()
+    });
+    Playback {
+        record: prefs.history,
+        resume,
+    }
+}
+
+// ------------------------------------------------------------------ preferences
+
+/// The preferences form: a checkbox is in the body only when ticked.
+#[derive(Deserialize)]
+struct PrefsForm {
+    history: Option<String>,
+    resume: Option<String>,
+}
+
+async fn set_prefs(
+    State(state): State<UserState>,
+    who: Principal,
+    Form(form): Form<PrefsForm>,
+) -> Result<Redirect, AppError> {
+    let user = user_of(&who)?;
+    let prefs = Prefs {
+        history: form.history.is_some(),
+        resume: form.resume.is_some(),
+    };
+    let data = Arc::clone(&state.data);
+    blocking(move || data.prefs.set(&user, prefs)).await??;
+    Ok(Redirect::to("/account#preferences"))
+}
+
+/// The Preferences section of the account page, for `user`. Reads only
+/// memory.
+pub fn prefs_section(data: &UserData, user: &vaultauth::UserId) -> Html {
+    let Some(key) = UserKey::new(user.as_str()) else {
+        return html! {};
+    };
+    let p = data.prefs.get(&key);
+    let b = data.history.bounds();
+    html! {
+        h2 #preferences { "Preferences" }
+        form.prefs method="post" action="/account/preferences" {
+            label.checkbox {
+                input type="checkbox" name="history" checked[p.history];
+                span { "Keep my watch history" }
+            }
+            p.small-text {
+                "Only you can see it, on " a href="/me/history" { "History" } ". "
+                "Turning it off stops recording; what's there stays until you clear it."
+            }
+            label.checkbox {
+                input type="checkbox" name="resume" checked[p.resume];
+                span { "Resume videos where I left off" }
+            }
+            p.small-text {
+                "Needs the watch history. Videos shorter than " (minutes(b.min_secs))
+                " start from the beginning, and so do ones you stopped in the first "
+                (b.min_pct) "% or played past " (b.max_pct) "% of."
+            }
+            div.row.right-align { button type="submit" { "Save preferences" } }
+        }
+    }
+}
+
+/// `5 minutes`, `90 seconds`.
+fn minutes(secs: f64) -> String {
+    if secs >= 60.0 && secs % 60.0 == 0.0 {
+        let m = secs / 60.0;
+        format!("{m} minute{}", if m == 1.0 { "" } else { "s" })
+    } else {
+        format!("{secs} second{}", if secs == 1.0 { "" } else { "s" })
+    }
 }
 
 // ------------------------------------------------------------------ pages
@@ -463,12 +655,95 @@ async fn log_page(State(state): State<UserState>, who: Principal) -> Result<Html
     ))
 }
 
+async fn history_page(State(state): State<UserState>, who: Principal) -> Result<Html, AppError> {
+    let user = user_of(&who)?;
+    let (on, entries) = blocking(move || {
+        let s = &state;
+        let on = s.data.prefs.get(&user).history;
+        let entries: Vec<(Watch, Named)> = s
+            .data
+            .history
+            .entries(&user)?
+            .into_iter()
+            .map(|w| (w, named(s, &who, w.id)))
+            .collect();
+        Ok::<_, std::io::Error>((on, entries))
+    })
+    .await??;
+    Ok(views::page_with(
+        "History",
+        html! { script type="module" src="/static/userdata.js" {} },
+        html! {
+            h1 { "History" }
+            p.row.private-note { (beer::icon("lock")) "Only you can see this page." }
+            @if !on {
+                p.row.history-off {
+                    (beer::icon("pause_circle"))
+                    span { "Your watch history is off. Turn it on in " a href="/account#preferences" { "your account" } "." }
+                }
+            }
+            @if entries.is_empty() {
+                p.empty { "Nothing watched yet." }
+            } @else {
+                ul.list.border.watchlog {
+                    @for (w, named) in &entries {
+                        li {
+                            (beer::icon(if w.watched { "check_circle" } else { "play_circle" }))
+                            div.max {
+                                @if let Some((rel, title)) = named {
+                                    a.truncate href=(views::url("/view", rel)) title=(title) { (title) }
+                                } @else {
+                                    span.gone { "Not available" }
+                                }
+                                div.small-text {
+                                    time datetime=(when(w.at)) { (when(w.at)) }
+                                    @if w.watched { " · watched" }
+                                    @if let Some(at) = w.resume { " · stopped at " (clock_time(at)) }
+                                }
+                            }
+                            button.circle.transparent type="button" title="Delete this entry" aria-label="Delete this entry" data-unwatch-id=(w.id) {
+                                (beer::icon("delete"))
+                            }
+                        }
+                    }
+                }
+                nav.clear-log {
+                    button.border.error-border.error-text type="button" data-clear-history {
+                        (beer::icon("delete_sweep")) span { "Clear the whole history" }
+                    }
+                }
+            }
+        },
+    ))
+}
+
+/// `1:02:03`, `4:05`.
+fn clock_time(d: Duration) -> String {
+    let s = d.as_secs();
+    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
 // ------------------------------------------------------------------ view page
 
 /// The rating and log controls under a video or photo. Totals are shown to
 /// everyone (hidden below the minimum, except to admins); the buttons only
 /// to users.
-pub fn bar(state: &UserState, who: &Principal, rel: &str, kind: Kind, id: Option<MediaId>) -> Html {
+///
+/// `playback` comes from [`playback`]: the bar tells the player (through
+/// `static/userdata.js`) whether to report its position and where to start.
+pub fn bar(
+    state: &UserState,
+    who: &Principal,
+    rel: &str,
+    kind: Kind,
+    id: Option<MediaId>,
+    playback: Playback,
+) -> Html {
     let data = &state.data;
     let totals: Option<Tally> =
         id.and_then(|id| data.ratings.totals(id, who.identity().is_admin()));
@@ -493,7 +768,9 @@ pub fn bar(state: &UserState, who: &Principal, rel: &str, kind: Kind, id: Option
         None => format!("{what} · {hidden_note}"),
     };
     html! {
-        div.userbar data-path=(rel) data-kind=(noun) data-min-votes=(min) {
+        div.userbar data-path=(rel) data-kind=(noun) data-min-votes=(min)
+            data-record[kind == Kind::Video && playback.record]
+            data-resume=[playback.resume.map(|d| d.as_secs_f64())] {
             // A Beer connected button group. The pressed vote is styled
             // from `aria-pressed` (`static/userdata.js` flips it).
             nav.group.connected.rating role="group" aria-label="Rating" data-totals title=[totals.is_none().then_some(&hidden_note)] {
@@ -522,6 +799,16 @@ pub fn bar(state: &UserState, who: &Principal, rel: &str, kind: Kind, id: Option
 #[cfg(test)]
 mod when_tests {
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn clock_times_and_minutes() {
+        use super::{Duration, clock_time, minutes};
+        assert_eq!(clock_time(Duration::from_secs(245)), "4:05");
+        assert_eq!(clock_time(Duration::from_secs(3723)), "1:02:03");
+        assert_eq!(minutes(300.0), "5 minutes");
+        assert_eq!(minutes(60.0), "1 minute");
+        assert_eq!(minutes(90.0), "90 seconds");
+    }
 
     #[test]
     fn log_times_are_rfc3339_utc_to_the_second() {

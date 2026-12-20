@@ -24,6 +24,7 @@ mod api;
 mod files;
 mod for_you;
 mod guards;
+mod history;
 mod limits;
 mod media;
 mod media_ids;

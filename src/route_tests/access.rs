@@ -157,7 +157,13 @@ async fn admins_get_the_task_panel_and_the_accounts_page() {
 }
 
 /// A request as a browser sends it, from `peer`, with no assumed identity.
-fn browser(app: &TestApp, method: Method, uri: &str, cookie: Option<&str>, peer: &str) -> Req {
+pub(super) fn browser(
+    app: &TestApp,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    peer: &str,
+) -> Req {
     let req = app
         .req(method, uri)
         .header(header::HOST, "localhost:3000")

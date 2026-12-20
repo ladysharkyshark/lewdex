@@ -1,5 +1,5 @@
-//! What each user keeps for themselves: likes and dislikes (#48) and the
-//! orgasm log (#49). Both are keyed by content ([`MediaId`]), never by path,
+//! What each user keeps for themselves: likes and dislikes (#48), the
+//! orgasm log (#49), watch history and preferences (#52). Both are keyed by content ([`MediaId`]), never by path,
 //! so they stay with a video or photo through renames, moves and tag edits.
 //!
 //! Everything lives under `STATE_DIR/users/<user>/`, one directory per
@@ -9,8 +9,10 @@
 //! Nothing here logs what a user rated or logged, or for which file: the
 //! log is private to its owner, and a rating is only ever shown as a total.
 
+pub mod history;
 pub mod http;
 pub mod orgasms;
+pub mod prefs;
 pub mod ratings;
 
 use parking_lot::Mutex;
@@ -89,21 +91,32 @@ fn users_on_disk(users: &StateDir) -> io::Result<Vec<UserKey>> {
 }
 
 /// Deletes everything `user` kept: their ratings (and their share of the
-/// totals) and their orgasm log. For account deletion. Blocking.
-pub fn forget_user(
-    ratings: &ratings::Ratings,
-    log: &orgasms::OrgasmLog,
-    user: &UserKey,
-) -> io::Result<()> {
-    ratings.forget(user)?;
-    log.forget(user)?;
-    let dir = ratings.users().path().join(user.as_str());
+/// totals), their orgasm log, their watch history and their preferences.
+/// For account deletion. Blocking.
+pub fn forget_user(data: &http::UserData, user: &UserKey) -> io::Result<()> {
+    data.ratings.forget(user)?;
+    data.log.forget(user)?;
+    data.history.forget(user)?;
+    data.prefs.forget(user)?;
+    let dir = data.ratings.users().path().join(user.as_str());
     match fs::remove_dir(&dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         // Something else is in there; leave it rather than guess.
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+/// Every store over `STATE_DIR/users`, with the default bounds, for tests.
+#[cfg(test)]
+pub fn open_for_test(state: &StateDir, min_votes: u32) -> http::UserData {
+    let users = state.subdir(USERS).unwrap();
+    http::UserData {
+        ratings: ratings::Ratings::open(users.clone(), min_votes).unwrap(),
+        log: orgasms::OrgasmLog::new(users.clone()),
+        history: history::History::new(users.clone(), history::Bounds::default()),
+        prefs: prefs::PrefStore::open(users).unwrap(),
     }
 }
 
@@ -135,19 +148,34 @@ mod tests {
         let dir = scratch();
         let state = StateDir::open(dir.path().join("state")).unwrap();
         let users = state.subdir(USERS).unwrap();
-        let r = ratings::Ratings::open(users.clone(), 1).unwrap();
-        let log = orgasms::OrgasmLog::new(users.clone());
+        let data = open_for_test(&state, 1);
         let (a, b) = (UserKey::new("a").unwrap(), UserKey::new("b").unwrap());
+        let r = &data.ratings;
         r.vote(&a, id(1), Some(ratings::Vote::Like), at(1)).unwrap();
         r.vote(&b, id(1), Some(ratings::Vote::Like), at(2)).unwrap();
-        log.append(&a, id(1), at(3)).unwrap();
-        forget_user(&r, &log, &a).unwrap();
+        data.log.append(&a, id(1), at(3)).unwrap();
+        let min = std::time::Duration::from_secs(60);
+        data.history
+            .report(&a, id(1), 10 * min, 20 * min, at(4))
+            .unwrap();
+        data.prefs
+            .set(
+                &a,
+                prefs::Prefs {
+                    history: false,
+                    resume: false,
+                },
+            )
+            .unwrap();
+        forget_user(&data, &a).unwrap();
         assert!(!users.path().join("a").exists());
         assert!(users.path().join("b").exists());
         assert_eq!(r.totals(id(1), true).map(|t| t.likes), Some(1));
-        assert_eq!(log.entries(&a).unwrap(), []);
+        assert_eq!(data.log.entries(&a).unwrap(), []);
+        assert_eq!(data.history.entries(&a).unwrap(), []);
+        assert_eq!(data.prefs.get(&a), prefs::Prefs::default());
         // Nothing to forget is fine too.
-        forget_user(&r, &log, &a).unwrap();
+        forget_user(&data, &a).unwrap();
     }
 
     #[test]
@@ -155,11 +183,7 @@ mod tests {
         use crate::recommend::{Event, Signal};
         let dir = scratch();
         let state = StateDir::open(dir.path().join("state")).unwrap();
-        let users = state.subdir(USERS).unwrap();
-        let data = http::UserData {
-            ratings: ratings::Ratings::open(users.clone(), 1).unwrap(),
-            log: orgasms::OrgasmLog::new(users),
-        };
+        let data = open_for_test(&state, 1);
         let (a, b) = (UserKey::new("a").unwrap(), UserKey::new("b").unwrap());
         let mut seen = vec![data.revision(&a)];
         let mut moved = |what: &str| {
@@ -211,7 +235,7 @@ mod tests {
             .vote(&a, id(5), Some(ratings::Vote::Like), at(5))
             .unwrap();
         moved("another like");
-        forget_user(&data.ratings, &data.log, &a).unwrap();
+        forget_user(&data, &a).unwrap();
         moved("deleting the account");
         assert_eq!(data.revision(&b), b_before, "other users keep theirs");
     }

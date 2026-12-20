@@ -92,10 +92,15 @@ struct Inner {
     dummy_hash: String,
     /// Called with each removed account, after the removal is saved.
     on_removed: Mutex<Vec<RemovedHook>>,
+    /// Sections the app adds to the account page.
+    account_sections: Mutex<Vec<AccountSection>>,
 }
 
 /// See [`Auth::on_account_removed`].
 pub type RemovedHook = Arc<dyn Fn(&UserId) + Send + Sync>;
+
+/// See [`Auth::account_section`].
+pub type AccountSection = Arc<dyn Fn(&UserId) -> Html + Send + Sync>;
 
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -141,6 +146,7 @@ impl Auth {
                 page,
                 dummy_hash: password_auth::generate_hash(secret::token()),
                 on_removed: Mutex::default(),
+                account_sections: Mutex::default(),
                 config,
             }),
         })
@@ -166,6 +172,22 @@ impl Auth {
     /// a blocking thread: it may touch the disk.
     pub fn on_account_removed(&self, hook: impl Fn(&UserId) + Send + Sync + 'static) {
         self.inner.on_removed.lock().push(Arc::new(hook));
+    }
+
+    /// Adds a section to the account page, rendered by `section` for the
+    /// signed-in user, after the account details and before the sessions,
+    /// in the order added. It runs on the request's task, so it must not
+    /// block. Its forms post to the app's own routes.
+    pub fn account_section(&self, section: impl Fn(&UserId) -> Html + Send + Sync + 'static) {
+        self.inner.account_sections.lock().push(Arc::new(section));
+    }
+
+    /// The app's account-page sections for `id`.
+    fn account_sections(&self, id: &UserId) -> Html {
+        let sections = self.inner.account_sections.lock().clone();
+        maud::html! {
+            @for section in &sections { (section(id)) }
+        }
     }
 
     /// Runs the removal hooks for `id`. Blocking.

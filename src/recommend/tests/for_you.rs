@@ -241,6 +241,24 @@ fn liked_and_recently_logged_files_are_pushed_down() {
         ["pro/A/a2.mp4", "pro/A/a1.mp4", "pro/A/a3.mp4"],
         "liked: half its score"
     );
+
+    let watched = w.videos(&[
+        w.ev("pro/A/a1.mp4", Signal::Log, 30),
+        w.ev("pro/A/a1.mp4", Signal::Watched, 30),
+    ]);
+    assert_eq!(
+        &watched[..3],
+        ["pro/A/a2.mp4", "pro/A/a1.mp4", "pro/A/a3.mp4"],
+        "watched: half its score"
+    );
+}
+
+#[test]
+fn watching_alone_is_a_signal() {
+    let w = World::with(plain(), library()).with_ids();
+    let got = w.videos(&[w.ev("pro/A/red1.mp4", Signal::Watched, 0)]);
+    let pos = |r: &str| got.iter().position(|g| g == r).unwrap();
+    assert!(pos("pro/A/red2.mp4") < pos("pro/B/blue2.mp4"), "{got:?}");
 }
 
 #[test]
@@ -464,10 +482,12 @@ fn tuning_reads_every_setting() {
         ("REC_W_LOG", "4"),
         ("REC_W_LIKE", "2"),
         ("REC_W_DISLIKE", "-3"),
+        ("REC_W_WATCHED", "0.75"),
         ("REC_HALF_LIFE_DAYS", "30"),
         ("REC_RECENT_DAYS", "7"),
         ("REC_RECENT_FACTOR", "0.25"),
         ("REC_LIKED_FACTOR", "1"),
+        ("REC_WATCHED_FACTOR", "0.75"),
         ("REC_EXPLORE", "0"),
         ("REC_MAX_PER_SOURCE", "5"),
     ];
@@ -483,10 +503,12 @@ fn tuning_reads_every_setting() {
             log: 4.0,
             like: 2.0,
             dislike: -3.0,
+            watched: 0.75,
             half_life_days: 30.0,
             recent_days: 7.0,
             recent_factor: 0.25,
             liked_factor: 1.0,
+            watched_factor: 0.75,
             explore: 0.0,
             max_per_source: 5,
         }
@@ -498,6 +520,8 @@ fn tuning_reads_every_setting() {
         ("REC_RECENT_DAYS", "-1"),
         ("REC_RECENT_FACTOR", "1.5"),
         ("REC_LIKED_FACTOR", "-0.1"),
+        ("REC_W_WATCHED", "nan"),
+        ("REC_WATCHED_FACTOR", "2"),
         ("REC_EXPLORE", "2"),
         ("REC_MAX_PER_SOURCE", "0"),
         ("REC_MAX_PER_SOURCE", "1.5"),
