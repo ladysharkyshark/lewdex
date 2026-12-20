@@ -27,6 +27,13 @@ use std::{
 pub const PRO: &str = "pro";
 pub const AMATEUR: &str = "amateur";
 
+/// May a URL path segment name something in the library? Not if it is
+/// empty or starts with `.` (covers `.` and `..`, and hides dotfiles), or
+/// holds a backslash or a NUL.
+pub fn safe_segment(part: &str) -> bool {
+    !part.is_empty() && !part.starts_with('.') && !part.contains(['\\', '\0'])
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Photo,
@@ -322,9 +329,8 @@ impl Library {
         &self.root
     }
 
-    /// Maps a URL-derived relative path onto disk. Rejects empty segments,
-    /// anything starting with `.` (covers `.` and `..`, and hides dotfiles),
-    /// and backslashes/NULs. Symlinks *inside* the library are followed on
+    /// Maps a URL-derived relative path onto disk. Every segment must be
+    /// [`safe_segment`]. Symlinks *inside* the library are followed on
     /// purpose: only the owner can create them.
     pub fn safe_join(&self, rel: &str) -> Option<PathBuf> {
         let mut path = self.root.clone();
@@ -333,7 +339,7 @@ impl Library {
             return Some(path);
         }
         for part in rel.split('/') {
-            if part.is_empty() || part.starts_with('.') || part.contains(['\\', '\0']) {
+            if !safe_segment(part) {
                 tracing::debug!(path = %rel, "rejected unsafe path segment");
                 return None;
             }
@@ -342,16 +348,32 @@ impl Library {
         Some(path)
     }
 
-    /// Resolves a servable media file: must sit under a known section, have a
-    /// recognised extension, and exist.
+    /// The top-level folders, which are the library's sections, by name.
+    /// Blocking.
+    pub fn sections(&self) -> std::io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if let Ok(name) = entry.file_name().into_string()
+                && safe_segment(&name)
+                && entry.path().is_dir()
+            {
+                out.push(name);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolves a servable media file: must sit inside a section (a
+    /// top-level folder), have a recognised extension, and exist.
     pub fn media_file(&self, rel: &str) -> Option<(PathBuf, Kind)> {
-        let first = rel.trim_matches('/').split('/').next()?;
-        if first != PRO && first != AMATEUR {
+        let rel = rel.trim_matches('/');
+        if !rel.contains('/') {
             return None;
         }
         let path = self.safe_join(rel)?;
         let kind = Kind::from_path(&path)?;
-        if self.index.is_sidecar(rel.trim_matches('/')) {
+        if self.index.is_sidecar(rel) {
             return None;
         }
         path.is_file().then_some((path, kind))
@@ -362,8 +384,7 @@ impl Library {
     /// it, and a lagging stamp names thumbnails that were carried over.
     pub fn media_entry(&self, rel: &str) -> Option<(PathBuf, Kind, Stamp)> {
         let key = rel.trim_matches('/');
-        let first = key.split('/').next()?;
-        if first != PRO && first != AMATEUR {
+        if !key.contains('/') {
             return None;
         }
         let path = self.safe_join(key)?;

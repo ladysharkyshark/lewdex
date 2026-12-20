@@ -147,13 +147,13 @@ async fn a_video_without_a_cover_uses_its_sidecar_still() {
         json: staged,
         ..
     } = app
-        .api(Method::POST, "/api/cover-generate/sidecar/pro/S/a.mkv")
+        .req(Method::POST, "/api/cover-generate/sidecar/pro/S/a.mkv")
         .send()
         .await;
     assert_eq!(status, StatusCode::OK, "{staged}");
     assert_eq!(staged["cover"]["animated"], false);
     let Resp { status, .. } = app
-        .api(
+        .req(
             Method::POST,
             "/api/cover-generate/sidecar/amateur/x/photo.jpg",
         )
@@ -190,7 +190,7 @@ async fn a_video_without_a_cover_uses_its_sidecar_still() {
     })
     .await;
     let Resp { status, .. } = app
-        .api(Method::POST, "/api/cover-generate/sidecar/pro/S/a.mkv")
+        .req(Method::POST, "/api/cover-generate/sidecar/pro/S/a.mkv")
         .send()
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);

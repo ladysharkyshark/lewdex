@@ -1,4 +1,5 @@
-//! JSON API. All of it sits behind `auth::guard`.
+//! JSON API, in the API group (see `http::access`); edits also need
+//! [`Principal::can_edit`].
 //!
 //! ```text
 //! GET    /api/meta/{path}          -> { snapshot, etag, editable }
@@ -26,29 +27,28 @@
 //! image beside the video (`clip.jpg` for `clip.mp4`, see `SIDECAR_STILLS`),
 //! 404 if it has none.
 //! Videos only; photos get 415.
-//!
-//! Mutating requests need the `X-PornVault-Request: 1` header (see `auth`).
 
 use std::sync::Arc;
 
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    http::access::{LibPath, Policy, Principal, Routes},
     library::{Kind, Library},
     thumbs::{Thumbs, Variant},
 };
 
 use super::{
     MetaError,
-    auth::{Policy, Principal},
     cache::{MetaState, stamp_of},
     model::{CoverEdit, CoverEdits, CoverInfo, CoverSlot, Field, Metadata, Snapshot},
     store::MetaStore,
@@ -65,9 +65,10 @@ pub struct ApiState {
     pub thumbs: Arc<Thumbs>,
 }
 
-pub fn router(state: ApiState) -> Router {
-    let guarded = Router::new()
-        .route("/api/meta/{*path}", get(get_meta).put(put_meta))
+pub fn routes(state: ApiState) -> Routes {
+    // Everything that changes metadata or stages a picture for it.
+    let edits = Router::new()
+        .route("/api/meta/{*path}", put(put_meta))
         .route(
             "/api/cover-stage",
             // Animated WebP covers outgrow axum's 2 MiB default; the cap keeps
@@ -79,9 +80,34 @@ pub fn router(state: ApiState) -> Router {
             "/api/cover-generate/{variant}/{*path}",
             post(stage_generated),
         )
-        .route("/cover/{*path}", get(get_cover))
-        .route("/cover-preview/{*path}", get(get_preview_cover));
-    guarded.with_state(state)
+        .route_layer(middleware::from_fn_with_state(
+            state.policy.clone(),
+            editors_only,
+        ));
+    Routes {
+        api: Router::new()
+            .route("/api/meta/{*path}", get(get_meta))
+            .merge(edits)
+            .with_state(state.clone()),
+        pages: Router::new()
+            .route("/cover/{*path}", get(get_cover))
+            .route("/cover-preview/{*path}", get(get_preview_cover))
+            .with_state(state),
+        ..Routes::default()
+    }
+}
+
+/// 403 unless the principal may edit ([`Principal::can_edit`]).
+async fn editors_only(
+    State(policy): State<Policy>,
+    who: Principal,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !who.can_edit(&policy) {
+        return ApiError::from(MetaError::Forbidden).into_response();
+    }
+    next.run(req).await
 }
 
 // ------------------------------------------------------------------ errors
@@ -127,10 +153,6 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn forbidden() -> ApiError {
-    MetaError::Forbidden.into()
-}
-
 // ------------------------------------------------------------------ handlers
 
 #[derive(Serialize)]
@@ -158,17 +180,14 @@ async fn resolve_kind(
 
 async fn get_meta(
     State(state): State<ApiState>,
-    Extension(who): Extension<Principal>,
-    Path(rel): Path<String>,
+    who: Principal,
+    LibPath(rel): LibPath,
 ) -> Result<Json<MetaResponse>, ApiError> {
-    if !who.can_view(&rel) {
-        return Err(MetaError::NotFound.into());
-    }
     let path = resolve(&state, &rel).await?;
     let current = tokio::task::spawn_blocking(move || stamp_of(&path))
         .await
         .expect("blocking task panicked")?;
-    let (snapshot, etag) = match state.store.lookup(rel.trim_matches('/'), Some(current)) {
+    let (snapshot, etag) = match state.store.lookup(&rel, Some(current)) {
         (MetaState::Ready(s), e) => (s, e),
         (MetaState::Pending, _) => return Err(MetaError::Pending.into()),
         (MetaState::Unreadable(e), _) => return Err(MetaError::Parse(e.to_string()).into()),
@@ -181,7 +200,7 @@ async fn get_meta(
     Ok(Json(MetaResponse {
         snapshot,
         etag,
-        editable: who.can_edit(&state.policy, &rel),
+        editable: who.can_edit(&state.policy),
     }))
 }
 
@@ -209,13 +228,9 @@ fn keep() -> CoverAction {
 
 async fn put_meta(
     State(state): State<ApiState>,
-    Extension(who): Extension<Principal>,
-    Path(rel): Path<String>,
+    LibPath(rel): LibPath,
     Json(req): Json<EditRequest>,
 ) -> Result<Json<MetaResponse>, ApiError> {
-    if !who.can_edit(&state.policy, &rel) {
-        return Err(forbidden());
-    }
     let (path, kind) = resolve_kind(&state, &rel).await?;
     let metadata = req
         .metadata
@@ -239,13 +254,7 @@ async fn put_meta(
     let same_cover = cover.is_keep();
     let edited = state
         .store
-        .edit(
-            rel.trim_matches('/'),
-            &path,
-            req.expected_etag.as_deref(),
-            metadata,
-            cover,
-        )
+        .edit(&rel, &path, req.expected_etag.as_deref(), metadata, cover)
         .await?;
     if kind == Kind::Video {
         // Only metadata changed, not the pictures: the thumbnails made before
@@ -273,14 +282,7 @@ struct Staged {
     preview_url: String,
 }
 
-async fn stage_cover(
-    State(state): State<ApiState>,
-    Extension(who): Extension<Principal>,
-    body: Bytes,
-) -> Result<Json<Staged>, ApiError> {
-    if !who.can_edit(&state.policy, "") {
-        return Err(forbidden());
-    }
+async fn stage_cover(State(state): State<ApiState>, body: Bytes) -> Result<Json<Staged>, ApiError> {
     let (token, cover) = state.store.stage(body.into()).await?;
     Ok(Json(Staged {
         preview_url: format!("/api/cover-stage/{token}"),
@@ -301,15 +303,9 @@ enum Generated {
 
 async fn stage_generated(
     State(state): State<ApiState>,
-    Extension(who): Extension<Principal>,
-    Path((which, rel)): Path<(Generated, String)>,
+    Path((which, _)): Path<(Generated, String)>,
+    LibPath(rel): LibPath,
 ) -> Result<Json<Staged>, ApiError> {
-    if !who.can_view(&rel) {
-        return Err(MetaError::NotFound.into());
-    }
-    if !who.can_edit(&state.policy, &rel) {
-        return Err(forbidden());
-    }
     let (path, kind) = resolve_kind(&state, &rel).await?;
     if kind != Kind::Video {
         return Err(MetaError::Unsupported(
@@ -352,12 +348,8 @@ async fn staged(state: &ApiState, bytes: Vec<u8>) -> Result<Json<Staged>, ApiErr
 
 async fn get_staged(
     State(state): State<ApiState>,
-    Extension(who): Extension<Principal>,
     Path(token): Path<String>,
 ) -> Result<Response, ApiError> {
-    if !who.can_edit(&state.policy, "") {
-        return Err(forbidden());
-    }
     let c = state
         .store
         .staged(&token)
@@ -368,36 +360,30 @@ async fn get_staged(
 
 async fn get_cover(
     state: State<ApiState>,
-    who: Extension<Principal>,
-    rel: Path<String>,
+    rel: LibPath,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    stored_picture(state, who, rel, headers, CoverSlot::Still).await
+    stored_picture(state, rel, headers, CoverSlot::Still).await
 }
 
 async fn get_preview_cover(
     state: State<ApiState>,
-    who: Extension<Principal>,
-    rel: Path<String>,
+    rel: LibPath,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    stored_picture(state, who, rel, headers, CoverSlot::Preview).await
+    stored_picture(state, rel, headers, CoverSlot::Preview).await
 }
 
 async fn stored_picture(
     State(state): State<ApiState>,
-    Extension(who): Extension<Principal>,
-    Path(rel): Path<String>,
+    LibPath(rel): LibPath,
     headers: HeaderMap,
     slot: CoverSlot,
 ) -> Result<Response, ApiError> {
-    if !who.can_view(&rel) {
-        return Err(MetaError::NotFound.into());
-    }
     let path = resolve(&state, &rel).await?;
     let (cover, etag) = state
         .store
-        .cover(rel.trim_matches('/'), &path, slot)
+        .cover(&rel, &path, slot)
         .await?
         .ok_or(MetaError::NotFound)?;
     Ok(image_response(

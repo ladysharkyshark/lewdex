@@ -79,7 +79,7 @@ async fn guests_browse_stream_and_search_but_never_download_or_share() {
         (Method::GET, "/api/status", StatusCode::NOT_FOUND),
     ] {
         let status = app
-            .api(method.clone(), uri)
+            .req(method.clone(), uri)
             .cookie(&guest)
             .send()
             .await
@@ -87,7 +87,7 @@ async fn guests_browse_stream_and_search_but_never_download_or_share() {
         assert_eq!(status, want, "{method} {uri}");
     }
     let r = app
-        .api(Method::PUT, "/api/meta/pro/S/a.mp4")
+        .req(Method::PUT, "/api/meta/pro/S/a.mp4")
         .cookie(&guest)
         .json(&serde_json::json!({ "metadata": {} }))
         .send()
@@ -253,7 +253,7 @@ async fn a_signed_link_opens_one_file_for_anyone() {
     }
     // Writes never pass on a signed link.
     let r = app
-        .api(Method::PUT, &format!("/api/meta/pro/S/a.mp4?{query}"))
+        .req(Method::PUT, &format!("/api/meta/pro/S/a.mp4?{query}"))
         .send()
         .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);

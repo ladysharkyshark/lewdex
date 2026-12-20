@@ -3,7 +3,7 @@
 //! [`host_guard`] defends against DNS rebinding. A hostile web page can point
 //! its own domain at `127.0.0.1` (or any LAN address) after loading, and from
 //! then on its scripts talk to this server *same-origin*: no CORS, and the
-//! `Origin == Host` check in `meta::auth` passes because the attacker owns
+//! `Origin == Host` check of the CSRF layer passes because the attacker owns
 //! both names. The one thing such a request cannot fake is the `Host` header:
 //! it is the attacker's domain. So only these hosts are accepted:
 //!

@@ -20,7 +20,7 @@ use tower_sessions::cookie::{Cookie, SameSite};
 
 use crate::{
     Auth, GUEST_COOKIE, Pass, pages,
-    routes::{Session, blocking, same_origin},
+    routes::{Session, blocking},
 };
 
 pub(crate) fn router(auth: Auth) -> Router {
@@ -170,14 +170,10 @@ fn lifetime(amount: &str, unit: &str) -> Option<Duration> {
 async fn admin_create(
     State(auth): State<Auth>,
     session: Session,
-    headers: HeaderMap,
     Form(form): Form<CreateForm>,
 ) -> Response {
     if let Err(resp) = auth.admin(&session).await {
         return resp;
-    }
-    if !same_origin(&headers) {
-        return auth.cross_site();
     }
     let Some(wanted) = lifetime(&form.amount, &form.unit) else {
         return auth.passes_view(
@@ -205,14 +201,10 @@ async fn admin_create(
 async fn admin_revoke(
     State(auth): State<Auth>,
     session: Session,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     if let Err(resp) = auth.admin(&session).await {
         return resp;
-    }
-    if !same_origin(&headers) {
-        return auth.cross_site();
     }
     let passes = auth.passes().clone();
     let target = id.clone();

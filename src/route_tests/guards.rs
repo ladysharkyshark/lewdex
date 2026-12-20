@@ -1,22 +1,21 @@
 //! The security layers and path checks, through the real router: path
-//! traversal, the `Host` allowlist (DNS rebinding), the API's CSRF gate and
-//! the headers every response carries.
+//! traversal, the `Host` allowlist (DNS rebinding), the CSRF layer and the
+//! headers every response carries.
 
 use axum::http::HeaderValue;
 
 use super::*;
-use crate::meta::auth;
 
 /// A library with one servable file of each kind, plus files that exist on
 /// disk but must never be served: a dotfile, a file of an unknown type, a
-/// file outside the two sections and one outside the media root.
+/// file in no section (at the media root) and one outside the media root.
 fn hostile_app() -> TestApp {
     let app = app(&[
         ("pro/S/a.mp4".to_owned(), 3),
         ("amateur/P/b.jpg".to_owned(), 3),
         ("pro/S/.hidden.mp4".to_owned(), 3),
         ("pro/S/notes.txt".to_owned(), 3),
-        ("other/x.mp4".to_owned(), 3),
+        ("loose.mp4".to_owned(), 3),
     ]);
     // Next to the media root, inside the test's temporary directory.
     std::fs::write(app.media.parent().unwrap().join("secret.mp4"), b"secret").unwrap();
@@ -51,8 +50,8 @@ async fn paths_cannot_escape_the_library_or_reach_hidden_files() {
         "pro/S/notes.txt",
         "pro/S",
         "pro",
-        "other/x.mp4",
-        "/other/x.mp4",
+        "loose.mp4",
+        "/loose.mp4",
         "../secret.mp4",
         "%2e%2e/secret.mp4",
         "/etc/passwd",
@@ -128,7 +127,7 @@ async fn the_host_guard_also_reads_the_uri_authority_and_covers_the_api() {
 
     // The guard runs before the API's own checks.
     let r = app
-        .api(Method::PUT, "/api/meta/pro/S/a.mp4")
+        .req(Method::PUT, "/api/meta/pro/S/a.mp4")
         .header(header::HOST, "evil.example")
         .send()
         .await;
@@ -184,7 +183,7 @@ async fn mutate(app: &TestApp, method: Method, uri: &str, headers: &[(&str, &str
 }
 
 #[tokio::test]
-async fn mutating_api_requests_need_the_csrf_header_and_a_matching_origin() {
+async fn cross_site_writes_are_refused_everywhere() {
     let mut app = hostile_app();
     app.state.policy = Policy { editing: true };
     let meta = "/api/meta/pro/S/a.mp4";
@@ -193,16 +192,24 @@ async fn mutating_api_requests_need_the_csrf_header_and_a_matching_origin() {
         (Method::POST, "/api/cover-stage"),
         (Method::POST, "/api/cover-generate/still/pro/S/a.mp4"),
         (Method::DELETE, meta),
+        (Method::POST, "/api/rating"),
+        (Method::POST, "/api/tasks/rescan/run"),
+        (Method::POST, "/admin/sections"),
+        (Method::POST, "/logout"),
+        // No such route: refused before routing all the same.
+        (Method::POST, "/no/such/route"),
     ] {
         for headers in [
-            &[][..],
-            &[("origin", "http://localhost:3000")][..],
-            &[(auth::CSRF_HEADER, "1"), ("origin", "http://evil.example")][..],
+            &[("sec-fetch-site", "cross-site")][..],
+            &[("sec-fetch-site", "same-site")][..],
             &[
-                (auth::CSRF_HEADER, "1"),
-                ("origin", "http://localhost:3001"),
+                ("sec-fetch-site", "cross-site"),
+                ("origin", "http://localhost:3000"),
             ][..],
-            &[(auth::CSRF_HEADER, "1"), ("origin", "null")][..],
+            // Browsers too old for Sec-Fetch-Site: Origin must match Host.
+            &[("origin", "http://evil.example")][..],
+            &[("origin", "http://localhost:3001")][..],
+            &[("origin", "null")][..],
         ] {
             assert_eq!(
                 mutate(&app, method.clone(), uri, headers).await,
@@ -211,23 +218,28 @@ async fn mutating_api_requests_need_the_csrf_header_and_a_matching_origin() {
             );
         }
     }
-    // Past the gate (the placeholder file then can't be edited).
+    // Past the layer (the placeholder file then can't be edited).
     for headers in [
-        &[(auth::CSRF_HEADER, "1")][..],
+        // Not a browser.
+        &[][..],
+        &[("sec-fetch-site", "same-origin")][..],
+        // Typed into the address bar or a bookmark.
+        &[("sec-fetch-site", "none")][..],
+        &[("origin", "http://localhost:3000")][..],
         &[
-            (auth::CSRF_HEADER, "1"),
+            ("sec-fetch-site", "same-origin"),
             ("origin", "http://localhost:3000"),
-        ][..],
-        &[
-            (auth::CSRF_HEADER, "1"),
-            ("origin", "http://LOCALHOST:3000"),
         ][..],
     ] {
         let status = mutate(&app, Method::PUT, meta, headers).await;
         assert_ne!(status, StatusCode::FORBIDDEN, "{headers:?}");
     }
-    // Reads need neither.
-    let Resp { status, .. } = app.get(meta).send().await;
+    // Reads are never refused, whoever links to them.
+    let Resp { status, .. } = app
+        .get(meta)
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await;
     assert_ne!(status, StatusCode::FORBIDDEN);
 }
 
@@ -235,13 +247,12 @@ async fn mutating_api_requests_need_the_csrf_header_and_a_matching_origin() {
 async fn edits_are_refused_while_editing_is_off() {
     let app = hostile_app();
     assert!(!app.state.policy.editing);
-    let csrf = [(auth::CSRF_HEADER, "1")];
     assert_eq!(
-        mutate(&app, Method::PUT, "/api/meta/pro/S/a.mp4", &csrf).await,
+        mutate(&app, Method::PUT, "/api/meta/pro/S/a.mp4", &[]).await,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        mutate(&app, Method::POST, "/api/cover-stage", &csrf).await,
+        mutate(&app, Method::POST, "/api/cover-stage", &[]).await,
         StatusCode::FORBIDDEN
     );
     let Resp { status, .. } = app

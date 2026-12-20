@@ -635,7 +635,6 @@ function init(form) {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", "/api/cover-stage");
       xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
-      xhr.setRequestHeader("X-PornVault-Request", "1");
       xhr.upload.onprogress = (e) => {
         if (!e.lengthComputable) return;
         if (e.loaded >= e.total) setProgress(slot, -1, "Processing image\u2026");
@@ -678,7 +677,6 @@ function init(form) {
     await staging(slot, -1, label, async () => {
       const resp = await fetch(`/api/cover-generate/${variant}${coverBase.replace(/^\/cover/, "")}`, {
         method: "POST",
-        headers: { "X-PornVault-Request": "1" },
       });
       let body = null;
       try {
@@ -872,7 +870,7 @@ function init(form) {
       const r = await fetch(api, {
         method: "PUT",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json", "X-PornVault-Request": "1" },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
       status = r.status;

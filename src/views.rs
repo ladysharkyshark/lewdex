@@ -5,6 +5,7 @@ use maud::{DOCTYPE, Html, html};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::beer;
+use crate::http::access::Principal;
 use crate::index::{self, Direction, FolderPlacement, Order, Page, SortBy};
 use crate::library::{AMATEUR, CardThumb, FileEntry, Kind, PRO};
 use crate::meta::{
@@ -45,43 +46,33 @@ pub fn human(bytes: u64) -> String {
     }
 }
 
-fn section_label(s: &str) -> &str {
-    match s {
-        PRO => "Pro",
-        AMATEUR => "Amateur",
-        other => other,
-    }
-}
-
-/// Who a page is rendered for: what the header shows. The access guard
-/// sets it for the whole request ([`VIEWER`]); a page rendered outside one
-/// (tests) is rendered for a stranger.
-#[derive(Clone, Debug, Default)]
-pub struct Viewer {
-    /// Logged in.
-    pub user: bool,
-    /// The account's username, when logged in.
-    pub name: Option<String>,
-    pub admin: bool,
-    pub guest: bool,
-    /// The sections the viewer may see; `None` for all of them.
-    pub sections: Option<Vec<String>>,
-}
-
-impl Viewer {
-    fn sees(&self, section: &str) -> bool {
-        self.sections
-            .as_ref()
-            .is_none_or(|s| s.iter().any(|v| v == section))
-    }
+/// A section's name with its first letter capitalised: `pro` is "Pro".
+fn section_label(s: &str) -> String {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 tokio::task_local! {
-    pub static VIEWER: Viewer;
+    /// Who a page is rendered for: what the header shows. Set for the whole
+    /// request by [`crate::http::access::principal`]; a page rendered
+    /// outside one (tests) is rendered for a stranger.
+    pub static VIEWER: Principal;
 }
 
-fn viewer() -> Viewer {
+fn viewer() -> Principal {
     VIEWER.try_with(Clone::clone).unwrap_or_default()
+}
+
+/// The menu bar's icon for a section.
+fn section_icon(s: &str) -> &'static str {
+    match s {
+        PRO => "movie",
+        AMATEUR => "photo_camera",
+        _ => "folder",
+    }
 }
 
 /// The header icon and its popover (Beer CSS: an icon button, a `dialog`
@@ -108,8 +99,8 @@ fn status_panel() -> Html {
 /// section icons on the left, the search field in the middle, the task icon
 /// and the account menu on the right. On narrow screens the search field
 /// folds into an icon (`static/header.js` opens it over the bar).
-fn top_bar(who: &Viewer, query: Option<&str>) -> Html {
-    let browses = who.user || who.guest;
+fn top_bar(who: &Principal, query: Option<&str>) -> Html {
+    let browses = !who.identity().is_stranger();
     // On the search page the field holds the query (and is the page's own
     // search box), so phones show it open.
     html! {
@@ -118,11 +109,9 @@ fn top_bar(who: &Viewer, query: Option<&str>) -> Html {
                 div.top-start {
                     a.brand href="/" { "PornVault" }
                     @if browses {
-                        @if who.sees(PRO) {
-                            a.button.circle.transparent href="/pro" title="Pro" aria-label="Pro" { (beer::icon("movie")) }
-                        }
-                        @if who.sees(AMATEUR) {
-                            a.button.circle.transparent href="/amateur" title="Amateur" aria-label="Amateur" { (beer::icon("photo_camera")) }
+                        @for section in who.sections() {
+                            @let label = section_label(section);
+                            a.button.circle.transparent href=(url("", section)) title=(label) aria-label=(label) { (beer::icon(section_icon(section))) }
                         }
                     }
                 }
@@ -146,8 +135,8 @@ fn top_bar(who: &Viewer, query: Option<&str>) -> Html {
                             (beer::icon("search"))
                         }
                     }
-                    @if who.admin { (status_panel()) }
-                    @if who.user { (account_menu(who)) }
+                    @if who.identity().is_admin() { (status_panel()) }
+                    @if who.identity().is_user() { (account_menu(who)) }
                 }
             }
         }
@@ -159,8 +148,8 @@ fn top_bar(who: &Viewer, query: Option<&str>) -> Html {
 /// it works on a tap in every browser (Safari doesn't focus a tapped
 /// button, which Beer's `:focus-within` menus rely on) and closes on Escape
 /// or a click outside.
-fn account_menu(who: &Viewer) -> Html {
-    let name = who.name.as_deref().unwrap_or("Account");
+fn account_menu(who: &Principal) -> Html {
+    let name = who.name().unwrap_or("Account");
     html! {
         button.circle.transparent.account-button type="button" popovertarget="account-menu"
             aria-label="Account menu" title=(name) {
@@ -171,14 +160,14 @@ fn account_menu(who: &Viewer) -> Html {
                 i.extra aria-hidden="true" { "account_circle" }
                 div {
                     div.bold { (name) }
-                    div.small-text { @if who.admin { "Admin" } @else { "User" } }
+                    div.small-text { @if who.identity().is_admin() { "Admin" } @else { "User" } }
                 }
             }
             li.divider-item { hr; }
             li { a href="/liked" { (beer::icon("thumb_up")) span { "Liked videos" } } }
             li { a href="/me/log" { (beer::icon("history")) span { "My log" } } }
             li { a href="/account" { (beer::icon("manage_accounts")) span { "Account" } } }
-            @if who.admin {
+            @if who.identity().is_admin() {
                 li.divider-item { hr; }
                 li { a href="/admin/sections" { (beer::icon("view_list")) span { "Sections" } } }
                 li { a href="/admin/users" { (beer::icon("group")) span { "Accounts" } } }
@@ -222,7 +211,7 @@ fn page_full(title: &str, head: Html, body: Html, query: Option<&str>) -> Html {
                 link rel="stylesheet" href=(beer::CSS_URL);
                 link rel="stylesheet" href="/static/style.css";
                 script type="module" src="/static/preview.js" {}
-                @if who.user || who.guest { script type="module" src="/static/header.js" {} }
+                @if !who.identity().is_stranger() { script type="module" src="/static/header.js" {} }
                 (head)
             }
             body {
@@ -441,7 +430,7 @@ fn crumbs(rel: &str, tail: Option<&str>) -> Html {
             a href="/" { "Home" }
             @for (i, part) in parts.iter().enumerate() {
                 span.sep { "/" }
-                @let label: &str = if i == 0 { section_label(part) } else { part };
+                @let label = if i == 0 { section_label(part) } else { (*part).to_owned() };
                 @if i + 1 == parts.len() && tail.is_none() {
                     span.here { (label) }
                 } @else {
@@ -607,17 +596,18 @@ fn more_link(b: &Browse<'_>) -> Html {
 
 pub fn browse(b: &Browse<'_>) -> Html {
     let depth = b.rel.split('/').count();
-    let is_pro = b.rel.split('/').next() == Some(PRO);
+    let section = b.rel.split('/').next().unwrap_or_default();
     let title = if depth == 1 {
         section_label(b.rel)
     } else {
-        b.rel.rsplit('/').next().unwrap_or(b.rel)
+        b.rel.rsplit('/').next().unwrap_or(b.rel).to_owned()
     };
-    let dirs_heading = match (is_pro, depth == 1) {
-        (true, true) => "Studios",
-        (true, false) => "Sub-studios",
-        (false, true) => "People",
-        (false, false) => "Collections",
+    let dirs_heading = match (section, depth == 1) {
+        (PRO, true) => "Studios",
+        (PRO, false) => "Sub-studios",
+        (AMATEUR, true) => "People",
+        (AMATEUR, false) => "Collections",
+        _ => "Folders",
     };
     let p = b.page;
     let q = b.query;
@@ -625,7 +615,7 @@ pub fn browse(b: &Browse<'_>) -> Html {
     let order = q.order;
 
     page_with(
-        title,
+        &title,
         html! { script type="module" src="/static/browse.js" {} },
         html! {
             (crumbs(b.rel, None))
@@ -763,7 +753,7 @@ impl<'a> Item<'a> {
 pub fn item(i: &Item<'_>) -> Html {
     let parent = i.rel.rsplit_once('/').map_or("", |(p, _)| p);
     let file_url = url("/file", i.rel);
-    let user = viewer().user;
+    let user = viewer().identity().is_user();
     let shown = i
         .snapshot()
         .and_then(|s| s.metadata.display_title())
@@ -1533,10 +1523,7 @@ mod tests {
 
     #[test]
     fn the_search_page_query_lives_in_the_header() {
-        let user = Viewer {
-            user: true,
-            ..Viewer::default()
-        };
+        let user = Principal::bare(vaultauth::fixtures::user(1));
         let out = VIEWER.sync_scope(user.clone(), || {
             search_page("t", html! {}, html! {}, "a \"b\"").into_string()
         });
@@ -1737,10 +1724,7 @@ mod tests {
         assert!(out.contains("class=\"viewer\""));
         assert!(!out.contains("Download"), "not for guests or strangers");
         assert!(!out.contains("Share link"));
-        let user = Viewer {
-            user: true,
-            ..Viewer::default()
-        };
+        let user = Principal::bare(vaultauth::fixtures::user(1));
         let out = VIEWER.sync_scope(user, || render(Kind::Video, None, true));
         assert!(out.contains(r#"href="/download/pro/S/n%20"#), "{out}");
         assert!(out.contains(r#"href="/share/pro/S/n%20"#));

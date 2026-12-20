@@ -6,10 +6,12 @@
 //! * `users`: accounts only;
 //! * `admins`: admins only.
 //!
-//! A section seen for the first time gets `NEW_SECTION_VISIBILITY`
-//! (default `admins`) and is written down at once, so a new folder stays
-//! private until an admin opens it up, and changing the variable later
-//! doesn't flip sections that already have a setting.
+//! Every top-level folder of the media root is a section. One found at
+//! startup for the first time gets `NEW_SECTION_VISIBILITY` (default
+//! `admins`) and is written down at once, so a new folder stays private
+//! until an admin opens it up, and changing the variable later doesn't flip
+//! sections that already have a setting. A folder made while the server
+//! runs is seen by admins only until the next start.
 //!
 //! Anything in a section someone may not see answers 404, never 403: only
 //! people with access learn that it exists.
@@ -17,9 +19,9 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
-    Extension, Form, Router,
+    Form, Router,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -28,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use statedir::{JsonDoc, StateDir};
 use vaultauth::Identity;
 
-use crate::{beer, meta::auth::Principal, views};
+use crate::{beer, http::access::Routes, views};
 
 /// File name in `STATE_DIR`.
 pub const FILE: &str = "sections.json";
@@ -78,7 +80,6 @@ impl Visibility {
 #[derive(Debug)]
 pub struct Sections {
     map: JsonDoc<BTreeMap<String, Visibility>>,
-    default: Visibility,
 }
 
 impl Sections {
@@ -108,16 +109,13 @@ impl Sections {
             })?;
             tracing::info!(sections = ?added, visibility = default.as_str(), "new sections, visible to");
         }
-        Ok(Arc::new(Sections { map, default }))
+        Ok(Arc::new(Sections { map }))
     }
 
-    /// The visibility of `section`; one never seen gets the default.
-    pub fn get(&self, section: &str) -> Visibility {
-        self.map
-            .read()
-            .get(section)
-            .copied()
-            .unwrap_or(self.default)
+    /// The visibility of `section`, if it has one.
+    #[cfg(test)]
+    pub fn get(&self, section: &str) -> Option<Visibility> {
+        self.map.read().get(section).copied()
     }
 
     /// Every section with a setting, by name.
@@ -139,20 +137,6 @@ impl Sections {
             Ok(true)
         })
     }
-
-    /// The sections `who` may see, or `None` for all of them (admins).
-    pub fn visible_to(&self, who: &Identity) -> Option<Vec<String>> {
-        if who.is_admin() {
-            return None;
-        }
-        Some(
-            self.all()
-                .into_iter()
-                .filter(|(_, v)| v.admits(who))
-                .map(|(k, _)| k)
-                .collect(),
-        )
-    }
 }
 
 /// The section of a library path: its first segment. `None` for a path
@@ -164,10 +148,13 @@ pub fn section_of(rel: &str) -> Option<&str> {
 
 // ---------------------------------------------------------------- admin page
 
-pub fn router(sections: Arc<Sections>) -> Router {
-    Router::new()
-        .route("/admin/sections", get(page).post(change))
-        .with_state(sections)
+pub fn routes(sections: Arc<Sections>) -> Routes {
+    Routes {
+        admin_pages: Router::new()
+            .route("/admin/sections", get(page).post(change))
+            .with_state(sections),
+        ..Routes::default()
+    }
 }
 
 fn view(sections: &Sections, error: Option<&str>) -> Html {
@@ -214,17 +201,7 @@ fn no_store(mut resp: Response) -> Response {
     resp
 }
 
-fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, views::not_found()).into_response()
-}
-
-async fn page(
-    State(sections): State<Arc<Sections>>,
-    Extension(who): Extension<Principal>,
-) -> Response {
-    if !who.identity().is_admin() {
-        return not_found();
-    }
+async fn page(State(sections): State<Arc<Sections>>) -> Response {
     no_store(view(&sections, None).into_response())
 }
 
@@ -234,18 +211,7 @@ struct ChangeForm {
     visibility: String,
 }
 
-async fn change(
-    State(sections): State<Arc<Sections>>,
-    Extension(who): Extension<Principal>,
-    headers: HeaderMap,
-    Form(form): Form<ChangeForm>,
-) -> Response {
-    if !who.identity().is_admin() {
-        return not_found();
-    }
-    if !vaultauth::same_origin(&headers) {
-        return (StatusCode::FORBIDDEN, "cross-site request").into_response();
-    }
+async fn change(State(sections): State<Arc<Sections>>, Form(form): Form<ChangeForm>) -> Response {
     let Some(visibility) = Visibility::parse(&form.visibility) else {
         return no_store(
             (
@@ -330,7 +296,7 @@ mod tests {
         let tmp = crate::testutil::scratch();
         let dir = StateDir::open(tmp.path()).unwrap();
         let s = Sections::open(dir.clone(), Visibility::Admins, &["pro", "amateur"]).unwrap();
-        assert_eq!(s.get("pro"), Visibility::Admins);
+        assert_eq!(s.get("pro"), Some(Visibility::Admins));
         assert!(s.set("pro", Visibility::Guests).unwrap());
         assert!(
             !s.set("nope", Visibility::Guests).unwrap(),
@@ -339,12 +305,17 @@ mod tests {
         drop(s);
         // A later, more open default doesn't change what is already set.
         let s = Sections::open(dir.clone(), Visibility::Users, &["pro", "amateur", "new"]).unwrap();
-        assert_eq!(s.get("pro"), Visibility::Guests);
-        assert_eq!(s.get("amateur"), Visibility::Admins);
-        assert_eq!(s.get("new"), Visibility::Users);
-        assert_eq!(s.visible_to(&user(1)).unwrap(), vec!["new", "pro"]);
-        assert_eq!(s.visible_to(&guest()).unwrap(), vec!["pro"]);
-        assert_eq!(s.visible_to(&admin()), None);
+        assert_eq!(s.get("pro"), Some(Visibility::Guests));
+        assert_eq!(s.get("amateur"), Some(Visibility::Admins));
+        assert_eq!(s.get("new"), Some(Visibility::Users));
+        let sees = |who| {
+            crate::http::access::Principal::new(who, None, &s)
+                .sections()
+                .to_vec()
+        };
+        assert_eq!(sees(user(1)), ["new", "pro"]);
+        assert_eq!(sees(guest()), ["pro"]);
+        assert_eq!(sees(admin()), ["amateur", "new", "pro"]);
     }
 
     #[test]

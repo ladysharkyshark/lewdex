@@ -5,7 +5,7 @@
 const post = (url, body) =>
   fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-PornVault-Request": "1" },
+    headers: { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 
