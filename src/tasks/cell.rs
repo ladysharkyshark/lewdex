@@ -35,6 +35,12 @@ impl StatusCell {
         }
     }
 
+    /// Shows the task running, `done` of `total` (0: unknown). For tasks
+    /// whose runs aren't one stretch of code, such as a queue.
+    pub fn progress(&self, done: u64, total: u64) {
+        *self.lock() = TaskStatus::Running { done, total };
+    }
+
     /// Records a run that ended at the clock's current time.
     pub fn finish(&self, outcome: Outcome) {
         let at = self.clock.now();
@@ -56,7 +62,7 @@ pub struct Run<'a> {
 
 impl Run<'_> {
     pub fn progress(&self, done: u64, total: u64) {
-        *self.cell.lock() = TaskStatus::Running { done, total };
+        self.cell.progress(done, total);
     }
 
     pub fn finish(mut self, outcome: Outcome) {

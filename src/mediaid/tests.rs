@@ -13,7 +13,7 @@ use super::{
     MediaId,
     payload::{hash, hash_file},
     store::IdStore,
-    worker::{Hasher, MediaIds},
+    worker::{Hasher, IdPass, IdSink, MediaIds},
 };
 use crate::{
     clock::SystemClock,
@@ -26,8 +26,8 @@ use crate::{
             sample_png, text_chunk,
         },
         stage::Stager,
-        worker::MetaChange,
     },
+    pass::{File, Why},
     testutil::{ffmpeg, have_ffmpeg, scratch},
 };
 
@@ -615,15 +615,16 @@ impl Fake {
     }
 
     /// The library listing: rel = path.
-    fn list(&self) -> Vec<(String, PathBuf)> {
+    /// Every file, as the catalogue's first batch would hold them.
+    fn list(&self) -> Vec<File> {
         let mut v: Vec<_> = self
             .files
             .lock()
             .unwrap()
             .keys()
-            .map(|p| (p.to_str().unwrap().to_owned(), p.clone()))
+            .map(|p| seen(p.to_str().unwrap()))
             .collect();
-        v.sort();
+        v.sort_by(|a, b| a.rel.cmp(&b.rel));
         v
     }
 }
@@ -639,20 +640,23 @@ impl Hasher for Arc<Fake> {
     }
 }
 
-fn start(dir: &Path, fake: &Arc<Fake>) -> MediaIds {
-    let ids = MediaIds::start(
+fn start_with_sink(dir: &Path, fake: &Arc<Fake>, sink: Option<Arc<dyn IdSink>>) -> MediaIds {
+    let pass = IdPass::new(
         Arc::new(IdStore::open(dir).unwrap()),
         Arc::new(Arc::clone(fake)),
-        PathBuf::new(),
-        Arc::new(SystemClock),
-    )
-    .unwrap();
-    ids.scan(fake.list());
+        sink,
+    );
+    let ids = MediaIds::start(Arc::new(pass), 1, PathBuf::new(), Arc::new(SystemClock)).unwrap();
+    ids.all(fake.list(), Why::Startup);
     ids
 }
 
-fn seen(p: &str) -> MetaChange {
-    MetaChange::Seen {
+fn start(dir: &Path, fake: &Arc<Fake>) -> MediaIds {
+    start_with_sink(dir, fake, None)
+}
+
+fn seen(p: &str) -> File {
+    File {
         rel: p.into(),
         path: p.into(),
     }
@@ -669,7 +673,7 @@ fn the_pass_hashes_once_and_resumes_after_a_restart() {
         let ids = start(dir.path(), &fake);
         ids.wait_idle();
         assert_eq!(fake.hashed().len(), 3);
-        let s = ids.store();
+        let s = ids.pass().store();
         assert_eq!(s.get("b.mkv").map(|r| r.1), Some(MediaId([2; 16])));
         assert_eq!(s.rels_of(MediaId([1; 16])), ["a.mp4", "dup.mp4"]);
         assert!(matches!(
@@ -690,7 +694,7 @@ fn the_pass_hashes_once_and_resumes_after_a_restart() {
         [PathBuf::from("b.mkv")],
         "only the changed file"
     );
-    assert_eq!(ids.store().len(), 3);
+    assert_eq!(ids.pass().store().len(), 3);
 }
 
 #[test]
@@ -704,14 +708,12 @@ fn a_moved_file_keeps_its_id_without_a_read() {
 
     fake.rename("old/a.mp4", "new/b.mp4");
     // The catalogue sends removals first in a batch.
-    ids.notify(MetaChange::Gone {
-        rel: "old/a.mp4".into(),
-    });
-    ids.notify(seen("new/b.mp4"));
+    ids.gone("old/a.mp4".into());
+    ids.seen(seen("new/b.mp4"));
     ids.wait_idle();
     assert!(fake.hashed().is_empty());
-    assert_eq!(ids.store().rels_of(MediaId([7; 16])), ["new/b.mp4"]);
-    assert_eq!(ids.store().get("old/a.mp4"), None);
+    assert_eq!(ids.pass().store().rels_of(MediaId([7; 16])), ["new/b.mp4"]);
+    assert_eq!(ids.pass().store().get("old/a.mp4"), None);
 
     // Also when the move happened while the server was down.
     drop(ids);
@@ -719,7 +721,10 @@ fn a_moved_file_keeps_its_id_without_a_read() {
     let ids = start(dir.path(), &fake);
     ids.wait_idle();
     assert!(fake.hashed().is_empty());
-    assert_eq!(ids.store().rels_of(MediaId([7; 16])), ["elsewhere/c.mp4"]);
+    assert_eq!(
+        ids.pass().store().rels_of(MediaId([7; 16])),
+        ["elsewhere/c.mp4"]
+    );
 }
 
 #[test]
@@ -733,15 +738,13 @@ fn changes_rehash_and_removals_drop() {
     fake.hashed();
 
     fake.set("a.mp4", 2, 3); // replaced by a different video
-    ids.notify(seen("a.mp4"));
-    ids.notify(seen("a.mp4")); // a burst of events hashes once
-    ids.notify(MetaChange::Gone {
-        rel: "b.mp4".into(),
-    });
+    ids.seen(seen("a.mp4"));
+    ids.seen(seen("a.mp4")); // a burst of events hashes once
+    ids.gone("b.mp4".into());
     ids.wait_idle();
     assert_eq!(fake.hashed(), [PathBuf::from("a.mp4")]);
     assert_eq!(
-        ids.store().id_of(
+        ids.pass().store().id_of(
             "a.mp4",
             Some(Stamp {
                 mtime_ns: 2,
@@ -750,7 +753,7 @@ fn changes_rehash_and_removals_drop() {
         ),
         Some(MediaId([3; 16]))
     );
-    assert_eq!(ids.store().get("b.mp4"), None);
+    assert_eq!(ids.pass().store().get("b.mp4"), None);
 }
 
 #[test]
@@ -761,16 +764,26 @@ fn ensure_hashes_now_and_then_reuses() {
     ids.wait_idle();
     fake.set("late.mp4", 1, 9); // not seen by the pass yet
     let path = Path::new("late.mp4");
-    assert_eq!(ids.ensure("late.mp4", path).unwrap(), MediaId([9; 16]));
-    assert_eq!(ids.ensure("late.mp4", path).unwrap(), MediaId([9; 16]));
+    assert_eq!(
+        ids.pass().ensure("late.mp4", path).unwrap(),
+        MediaId([9; 16])
+    );
+    assert_eq!(
+        ids.pass().ensure("late.mp4", path).unwrap(),
+        MediaId([9; 16])
+    );
     assert_eq!(fake.hashed().len(), 1);
-    assert!(ids.ensure("missing.mp4", Path::new("missing.mp4")).is_err());
+    assert!(
+        ids.pass()
+            .ensure("missing.mp4", Path::new("missing.mp4"))
+            .is_err()
+    );
 }
 
 #[derive(Default)]
 struct Sink(Mutex<Vec<(String, MediaId)>>);
 
-impl super::worker::IdSink for Sink {
+impl IdSink for Sink {
     fn ready(&self, rel: &str, _path: &Path, _stamp: Stamp, id: MediaId) {
         self.0.lock().unwrap().push((rel.to_owned(), id));
     }
@@ -790,48 +803,36 @@ fn new_ids_are_handed_off_but_known_ones_are_not() {
     let fake = Arc::new(Fake::default());
     fake.set("a.mp4", 1, 1);
     let sink = Arc::new(Sink::default());
-    let start = |sink: &Arc<Sink>| {
-        let ids = MediaIds::start_with_sink(
-            Arc::new(IdStore::open(dir.path()).unwrap()),
-            Arc::new(Arc::clone(&fake)),
-            PathBuf::new(),
-            Arc::new(SystemClock),
-            Some(Arc::<Sink>::clone(sink)),
-        )
-        .unwrap();
-        ids.scan(fake.list());
-        ids
-    };
+    let start =
+        |sink: &Arc<Sink>| start_with_sink(dir.path(), &fake, Some(Arc::<Sink>::clone(sink)));
     let ids = start(&sink);
     ids.wait_idle();
     assert_eq!(sink.take(), [("a.mp4".to_owned(), MediaId([1; 16]))]);
 
     // A move: carried over, and handed off under its new name.
     fake.rename("a.mp4", "b.mp4");
-    ids.notify(MetaChange::Gone {
-        rel: "a.mp4".into(),
-    });
-    ids.notify(seen("b.mp4"));
+    ids.gone("a.mp4".into());
+    ids.seen(seen("b.mp4"));
     ids.wait_idle();
     assert_eq!(sink.take(), [("b.mp4".to_owned(), MediaId([1; 16]))]);
 
     // An edit: hashed again and handed off.
     fake.set("b.mp4", 2, 3);
-    ids.notify(seen("b.mp4"));
+    ids.seen(seen("b.mp4"));
     ids.wait_idle();
     assert_eq!(sink.take(), [("b.mp4".to_owned(), MediaId([3; 16]))]);
 
     // ensure() hands off what it returns.
     fake.set("c.mp4", 9, 4);
     assert_eq!(
-        ids.ensure("c.mp4", Path::new("c.mp4")).unwrap(),
+        ids.pass().ensure("c.mp4", Path::new("c.mp4")).unwrap(),
         MediaId([4; 16])
     );
     assert_eq!(sink.take(), [("c.mp4".to_owned(), MediaId([4; 16]))]);
 
     // A restart's scan finds nothing new, so hands off nothing: the
     // features pass walks the ID store itself.
-    ids.flush().unwrap();
+    ids.pass().store().flush().unwrap();
     drop(ids);
     let ids = start(&sink);
     ids.wait_idle();

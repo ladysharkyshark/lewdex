@@ -15,7 +15,7 @@ async fn ids_follow_the_library_through_moves() {
         ("pro/S/a.mp4".to_owned(), 10),
         ("pro/S/b.mp4".to_owned(), 20),
     ]);
-    let ids = Arc::clone(app.state.media_ids.store());
+    let ids = Arc::clone(app.state.media_ids.pass().store());
     eventually("both files to be hashed", || ids.len() == 2).await;
     assert_eq!(ids.get("pro/S/a.mp4").map(|r| r.1), Some(zeros(10)));
     assert_eq!(ids.get("pro/S/b.mp4").map(|r| r.1), Some(zeros(20)));

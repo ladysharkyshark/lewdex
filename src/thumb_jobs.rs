@@ -1,10 +1,11 @@
 //! From a library file to its thumbnail: which cache entry it maps to (with
 //! or without its stored cover) and making it. Shared by the `/thumb` and
-//! `/preview` routes and the full-library backfill.
+//! `/preview` routes and the full-library backfill ([`BackfillPass`]).
 
-use std::{path::PathBuf, sync::Arc};
+use parking_lot::Mutex;
+use std::{borrow::Cow, path::PathBuf, sync::Arc, time::Duration};
 
-use futures_util::{StreamExt, stream};
+use futures_util::future::BoxFuture;
 
 use crate::{
     blocking,
@@ -15,8 +16,12 @@ use crate::{
         model::{CoverSlot, Stamp},
         store::MetaStore,
     },
+    pass::{Committed, Engine, File, Pass, Why},
     slots::Priority,
-    tasks::thumbs::{BackfillRun, BackfillTask, Done},
+    tasks::{
+        TaskId,
+        thumbs::{BACKFILL, THUMBNAIL_FAILED},
+    },
     thumbs::{self, Lookup, Thumbs, Variant},
 };
 
@@ -139,93 +144,86 @@ pub async fn make(
         .await
 }
 
-/// What the backfill works with.
-#[derive(Clone)]
-struct Backfill {
-    lib: Arc<Library>,
-    meta: Arc<MetaStore>,
-    thumbs: Arc<Thumbs>,
+/// The "Generate all thumbnails" task, running.
+pub type Backfill = Engine<BackfillPass>;
+
+/// What one thumbnail of a backfill came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Done {
+    Made,
+    /// Already cached.
+    Cached,
+    /// Could not be made now, or failed recently and is not retried yet.
+    Failed,
+    /// The file went away since the run listed it.
+    Gone,
 }
 
-/// The "Generate all thumbnails" task: when triggered, makes every thumbnail
-/// the site shows that isn't cached yet (stills of photos and videos, the
-/// grid's animated previews of videos).
+/// Tallies of the current run, or of the last one once it has ended.
+#[derive(Debug, Default, Clone, Copy)]
+struct Tally {
+    made: u64,
+    cached: u64,
+    failed: u64,
+}
+
+/// When triggered, makes every thumbnail the site shows that isn't cached
+/// yet (stills of photos, videos and folder covers, the grid's animated
+/// previews of videos).
 ///
 /// It keeps as many jobs going as [`Thumbs`] has slots, stills and previews
 /// side by side, at [`Priority::Background`]: whatever is being viewed
 /// meanwhile takes the next free slot, ahead of the backfill.
+pub struct BackfillPass {
+    lib: Arc<Library>,
+    meta: Arc<MetaStore>,
+    thumbs: Arc<Thumbs>,
+    tally: Mutex<Option<Tally>>,
+}
+
+/// Starts the backfill; it runs only when triggered.
 pub fn backfill(
     clock: Arc<dyn Clock>,
     lib: &Arc<Library>,
     meta: &Arc<MetaStore>,
     thumbs: &Arc<Thumbs>,
-) -> Arc<BackfillTask> {
-    let deps = Backfill {
+) -> std::io::Result<Arc<Backfill>> {
+    let pass = BackfillPass {
         lib: Arc::clone(lib),
         meta: Arc::clone(meta),
         thumbs: Arc::clone(thumbs),
+        tally: Mutex::new(None),
     };
-    Arc::new_cyclic(|task: &std::sync::Weak<BackfillTask>| {
-        let task = std::sync::Weak::clone(task);
-        BackfillTask::new(clock, move || {
-            let (Some(task), Ok(rt)) = (task.upgrade(), tokio::runtime::Handle::try_current())
-            else {
-                return false;
-            };
-            let deps = deps.clone();
-            rt.spawn(async move {
-                let run = task.begin();
-                deps.run(&run).await;
-                run.finish();
-            });
-            true
-        })
-    })
+    let (stills, previews) = thumbs.slots();
+    let task = Arc::new(Engine::start(
+        Arc::new(pass),
+        stills + previews,
+        lib.root().to_owned(),
+        clock,
+    )?);
+    let (me, lib) = (Arc::downgrade(&task), Arc::clone(lib));
+    task.rescan_by(move || {
+        let (Some(task), Ok(rt)) = (me.upgrade(), tokio::runtime::Handle::try_current()) else {
+            return false;
+        };
+        let lib = Arc::clone(&lib);
+        rt.spawn_blocking(move || {
+            let files = lib
+                .files()
+                .into_iter()
+                .chain(lib.folder_covers())
+                .map(|(path, f)| File { rel: f.rel, path })
+                .collect();
+            task.all(files, Why::Rescan);
+        });
+        true
+    });
+    Ok(task)
 }
 
-impl Backfill {
-    async fn run(&self, run: &BackfillRun<'_>) {
-        let lib = Arc::clone(&self.lib);
-        let (stills, previews): (Vec<_>, Vec<_>) = blocking(move || {
-            let covers = lib.folder_covers().into_iter();
-            lib.files()
-                .into_iter()
-                .chain(covers)
-                .flat_map(|(_, f)| {
-                    let animated =
-                        (f.kind == Kind::Video).then(|| (f.rel.clone(), Variant::Animated));
-                    std::iter::once((f.rel, Variant::Still)).chain(animated)
-                })
-                .partition(|(_, variant)| *variant == Variant::Still)
-        })
-        .await;
-        run.total((stills.len() + previews.len()) as u64);
-        tracing::info!(
-            stills = stills.len(),
-            previews = previews.len(),
-            "generating every thumbnail"
-        );
-        let (still_slots, preview_slots) = self.thumbs.slots();
-        futures_util::future::join(
-            self.drain(run, still_slots, stills),
-            self.drain(run, preview_slots, previews),
-        )
-        .await;
-        tracing::info!("every thumbnail generated");
-    }
-
-    /// Makes `jobs`, `slots` at a time.
-    async fn drain(&self, run: &BackfillRun<'_>, slots: usize, jobs: Vec<(String, Variant)>) {
-        let mut done = stream::iter(jobs)
-            .map(|(rel, variant)| self.one(rel, variant))
-            .buffer_unordered(slots);
-        while let Some(d) = done.next().await {
-            run.record(d);
-        }
-    }
-
-    async fn one(&self, rel: String, variant: Variant) -> Done {
-        let me = self.clone();
+impl BackfillPass {
+    async fn one(self: Arc<Self>, rel: String, variant: Variant) -> Done {
+        let me = Arc::clone(&self);
         let found = blocking(move || locate(&me.lib, &me.meta, &me.thumbs, &rel, variant)).await;
         let Some((source, cached)) = found else {
             return Done::Gone;
@@ -246,5 +244,70 @@ impl Backfill {
             Some(_) => Done::Made,
             None => Done::Failed,
         }
+    }
+}
+
+impl Pass for BackfillPass {
+    type Job = (String, Variant);
+    type Key = (String, Variant);
+    type Done = Done;
+
+    const ID: TaskId = BACKFILL;
+    const TRIGGERABLE: bool = true;
+    const FAILED: (&'static str, &'static str, &'static str) = THUMBNAIL_FAILED;
+
+    fn label(&self) -> Cow<'static, str> {
+        "Generate all thumbnails".into()
+    }
+
+    fn detail(&self) -> Option<String> {
+        let t = (*self.tally.lock())?;
+        Some(format!(
+            "{} made, {} already there, {} failed",
+            t.made, t.cached, t.failed
+        ))
+    }
+
+    fn key(job: &Self::Job) -> Self::Key {
+        job.clone()
+    }
+
+    /// Only a rescan by hand: thumbnails are otherwise made when viewed.
+    fn wanted(&self, file: File, why: Why) -> impl IntoIterator<Item = Self::Job> {
+        let wanted = why == Why::Rescan;
+        let animated = (wanted && Kind::from_path(&file.path) == Some(Kind::Video))
+            .then(|| (file.rel.clone(), Variant::Animated));
+        wanted
+            .then_some((file.rel, Variant::Still))
+            .into_iter()
+            .chain(animated)
+    }
+
+    fn run(self: Arc<Self>, (rel, variant): Self::Job) -> BoxFuture<'static, Done> {
+        Box::pin(self.one(rel, variant))
+    }
+
+    fn commit(&self, done: Done) -> Committed {
+        let mut tally = self.tally.lock();
+        let t = tally.get_or_insert_default();
+        match done {
+            Done::Made => t.made += 1,
+            Done::Cached => t.cached += 1,
+            Done::Failed => {
+                t.failed += 1;
+                return Committed::Failed;
+            }
+            Done::Gone => {}
+        }
+        Committed::Ok
+    }
+
+    /// Nothing to write: thumbnails are files of their own.
+    fn flush(&self) -> Duration {
+        Duration::from_secs(60 * 60)
+    }
+
+    fn rescanning(&self) {
+        *self.tally.lock() = Some(Tally::default());
     }
 }

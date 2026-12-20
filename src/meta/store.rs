@@ -33,12 +33,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use std::collections::HashSet;
-
 use crate::{
     clock::Clock,
     janitor::{self, Swept},
-    library::FileEntry,
 };
 
 use super::{
@@ -289,20 +286,11 @@ impl MetaStore {
         .await
     }
 
-    /// Drops the records of files the library no longer holds, writes the
-    /// store out, and drops expired staged covers; see [`crate::janitor`].
-    /// Blocking.
-    pub fn prune(&self, files: &[(PathBuf, FileEntry)]) -> Swept {
-        let current: HashSet<&str> = files.iter().map(|(_, f)| f.rel.as_str()).collect();
-        let records = self.cache.retain(|rel| current.contains(rel));
-        if let Err(error) = self.cache.flush() {
-            tracing::warn!(%error, "cannot write the metadata store");
-        }
+    /// Drops expired staged covers; see [`crate::janitor`]. Blocking.
+    pub fn prune(&self) -> Swept {
         // Working copies of edits that never finished are left to the
         // startup sweep (`vaultfile::remove_temps`).
-        let mut swept = sweep(&self.staged_dir);
-        swept.files += records;
-        swept
+        sweep(&self.staged_dir)
     }
 
     pub async fn staged(&self, token: &str) -> Option<Cover> {

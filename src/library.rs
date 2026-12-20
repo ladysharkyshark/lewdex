@@ -265,7 +265,7 @@ impl Library {
     ///   updates the file's metadata and date added in the catalogue, so
     ///   sorting by release date and date added follows the pass.
     pub fn follow_metadata(self: &Arc<Self>, worker: &Arc<MetadataWorker>) -> std::io::Result<()> {
-        let cache = Arc::clone(worker.cache());
+        let cache = Arc::clone(worker.pass().cache());
 
         // Store → catalogue. Subscribe before the sweep, so nothing that
         // changes in between is missed (a repeat is harmless).

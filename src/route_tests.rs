@@ -34,7 +34,7 @@ mod user_data;
 use crate::{
     clock::{Clock, SystemClock},
     search::live::SearchService,
-    tasks::{TaskRegistry, Triggerable},
+    tasks::{BackgroundTask, TaskRegistry},
 };
 
 struct TestApp {

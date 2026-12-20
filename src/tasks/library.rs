@@ -9,14 +9,11 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::SystemTime,
 };
 
 use crate::clock::Clock;
 
-use super::{
-    AlreadyRunning, BackgroundTask, Outcome, StatusCell, TaskId, TaskStatus, Triggerable, cell::Run,
-};
+use super::{AlreadyRunning, BackgroundTask, Outcome, StatusCell, TaskId, TaskStatus, cell::Run};
 
 pub const SCAN: TaskId = TaskId("library-scan");
 pub const WATCHER: TaskId = TaskId("watcher");
@@ -43,8 +40,8 @@ impl IndexTasks {
                 last: Mutex::new(None),
             }),
             watcher: Arc::new(WatcherTask {
-                clock: Arc::clone(clock),
-                state: Mutex::new(WatcherState::default()),
+                cell: StatusCell::new(Arc::clone(clock)),
+                unavailable: Mutex::new(false),
             }),
             rescan: Arc::new(RescanTask {
                 cell: StatusCell::new(Arc::clone(clock)),
@@ -92,44 +89,35 @@ impl BackgroundTask for ScanTask {
 /// Health of the filesystem watcher. Never "running": it is either quietly
 /// watching (finished at its last event) or broken.
 pub struct WatcherTask {
-    clock: Arc<dyn Clock>,
-    state: Mutex<WatcherState>,
-}
-
-#[derive(Default)]
-struct WatcherState {
-    last_event: Option<SystemTime>,
-    /// Set when the watcher reported an error; cleared by the next event
-    /// unless the watcher could not be set up at all.
-    error: Option<(SystemTime, String)>,
-    unavailable: bool,
+    /// Finished at the last event, or failed at the last error; an error
+    /// is cleared by the next event unless the watcher could not be set up
+    /// at all.
+    cell: StatusCell,
+    /// Under this lock, so an event never clears it.
+    unavailable: Mutex<bool>,
 }
 
 impl WatcherTask {
     /// The watcher could not be created or attached; nothing will clear this.
     pub fn unavailable(&self, error: &str) {
-        let mut s = self.lock();
-        s.unavailable = true;
-        s.error = Some((self.clock.now(), format!("unavailable: {error}")));
+        let mut unavailable = self.unavailable.lock();
+        *unavailable = true;
+        self.cell
+            .finish(Outcome::Failed(format!("unavailable: {error}")));
     }
 
     pub fn error(&self, error: &str) {
-        let mut s = self.lock();
-        if !s.unavailable {
-            s.error = Some((self.clock.now(), error.to_owned()));
+        let unavailable = self.unavailable.lock();
+        if !*unavailable {
+            self.cell.finish(Outcome::Failed(error.to_owned()));
         }
     }
 
     pub fn event(&self) {
-        let mut s = self.lock();
-        s.last_event = Some(self.clock.now());
-        if !s.unavailable {
-            s.error = None;
+        let unavailable = self.unavailable.lock();
+        if !*unavailable {
+            self.cell.finish(Outcome::Ok);
         }
-    }
-
-    fn lock(&self) -> parking_lot::MutexGuard<'_, WatcherState> {
-        self.state.lock()
     }
 }
 
@@ -137,29 +125,26 @@ impl BackgroundTask for WatcherTask {
     fn id(&self) -> TaskId {
         WATCHER
     }
+
     fn status(&self) -> TaskStatus {
-        let s = self.lock();
-        match (&s.error, s.last_event) {
-            (Some((at, e)), _) => TaskStatus::Finished {
-                at: *at,
-                outcome: Outcome::Failed(e.clone()),
-            },
-            (None, Some(at)) => TaskStatus::Finished {
-                at,
-                outcome: Outcome::Ok,
-            },
-            (None, None) => TaskStatus::Idle,
-        }
+        self.cell.get()
     }
+
     fn label(&self) -> Cow<'static, str> {
         "File watcher".into()
     }
     fn detail(&self) -> Option<String> {
-        let s = self.lock();
+        let failed = matches!(
+            self.cell.get(),
+            TaskStatus::Finished {
+                outcome: Outcome::Failed(_),
+                ..
+            }
+        );
         Some(
-            if s.unavailable {
+            if *self.unavailable.lock() {
                 "Not watching; changes show up at the hourly reconciliation"
-            } else if s.error.is_some() {
+            } else if failed {
                 "Error; a full reconciliation was scheduled"
             } else {
                 "Watching for changes"
@@ -222,9 +207,11 @@ impl BackgroundTask for RescanTask {
     fn label(&self) -> Cow<'static, str> {
         "Full library rescan".into()
     }
-}
 
-impl Triggerable for RescanTask {
+    fn triggerable(&self) -> bool {
+        true
+    }
+
     fn trigger(&self) -> Result<(), AlreadyRunning> {
         if self.requested.swap(true, Ordering::AcqRel) {
             return Err(AlreadyRunning);

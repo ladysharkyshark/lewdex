@@ -12,6 +12,7 @@ mod library;
 mod limits;
 mod mediaid;
 mod meta;
+mod pass;
 mod recommend;
 mod search;
 mod sections;
@@ -63,14 +64,14 @@ use index::ScanRules;
 use library::{AMATEUR, Kind, Library, PRO};
 use mediaid::{
     store::IdStore,
-    worker::{FsHasher, MediaIds},
+    worker::{FsHasher, IdPass, MediaIds},
 };
 use meta::{
     api::ApiState,
     auth::Policy,
     cache::MetaState,
     store::MetaStore,
-    worker::{FsReader, MetaChange, MetadataWorker},
+    worker::{FsReader, MetaPass, MetadataWorker},
 };
 use settings::Settings;
 use similarity::{store::FeatureStore, worker::Features};
@@ -104,7 +105,7 @@ struct AppState {
     /// Host names accepted besides IP literals and `localhost`.
     hosts: security::AllowedHosts,
     /// "Generate all thumbnails" in the status panel.
-    backfill: Arc<tasks::thumbs::BackfillTask>,
+    backfill: Arc<thumb_jobs::Backfill>,
     /// Accounts, login and sessions.
     auth: vaultauth::Auth,
     /// Request and bandwidth limits for guests.
@@ -172,9 +173,10 @@ impl App {
             sections::Sections::open(state_dir.clone(), settings.new_sections, &[PRO, AMATEUR])
                 .inspect_err(|error| tracing::error!(%error, "cannot open the section settings"))?;
         let metadata = Arc::new(MetadataWorker::start(
-            Arc::clone(meta.cache()),
-            Arc::new(FsReader),
+            Arc::new(MetaPass::new(Arc::clone(meta.cache()), Arc::new(FsReader))),
+            1,
             lib.root().to_owned(),
+            Arc::clone(&clock),
         )?);
         lib.follow_metadata(&metadata)?;
         let thumbs = Arc::new(Thumbs::with_jobs(
@@ -193,12 +195,15 @@ impl App {
             settings.simfeat_jobs,
             Arc::clone(&clock),
         )?);
-        let media_ids = Arc::new(MediaIds::start_with_sink(
-            id_store,
-            Arc::new(FsHasher),
+        let media_ids = Arc::new(MediaIds::start(
+            Arc::new(IdPass::new(
+                id_store,
+                Arc::new(FsHasher),
+                Some(Arc::<Features>::clone(&features)),
+            )),
+            1,
             lib.root().to_owned(),
             Arc::clone(&clock),
-            Some(Arc::<Features>::clone(&features)),
         )?);
         media_ids.follow(lib.index())?;
         features.follow(lib.index())?;
@@ -210,8 +215,8 @@ impl App {
         });
         let recommender = Arc::new(recommend::Recommender::new(
             settings.recommend,
-            Arc::<similarity::store::FeatureStore>::clone(features.store()),
-            Arc::<IdStore>::clone(media_ids.store()),
+            Arc::<similarity::store::FeatureStore>::clone(features.pass().store()),
+            Arc::<IdStore>::clone(media_ids.pass().store()),
         ));
         lib.index().follow("recommender", &recommender)?;
         let policy = Policy {
@@ -221,7 +226,7 @@ impl App {
         tracing::info!(hosts = ?settings.allowed_hosts, "host names allowed besides IP addresses and localhost");
         let state = AppState {
             recommend: recommender,
-            backfill: thumb_jobs::backfill(Arc::clone(&clock), &lib, &meta, &thumbs),
+            backfill: thumb_jobs::backfill(Arc::clone(&clock), &lib, &meta, &thumbs)?,
             lib,
             thumbs,
             meta,
@@ -312,7 +317,7 @@ async fn main() -> std::io::Result<()> {
         Err(error) => tracing::error!(%error, "cannot write the metadata store on shutdown"),
     }
     let ids = Arc::clone(&app.state.media_ids);
-    match blocking(move || ids.flush()).await {
+    match blocking(move || ids.pass().store().flush()).await {
         Ok(Some(bytes)) => tracing::info!(bytes, "media ID store written"),
         Ok(None) => {}
         Err(error) => tracing::error!(%error, "cannot write the media ID store on shutdown"),
@@ -478,11 +483,11 @@ fn task_registry(app: &AppState, search: &Arc<search::live::SearchService>) -> T
     registry.register(Arc::<ScanTask>::clone(&index.scan));
     registry.register(Arc::<WatcherTask>::clone(&index.watcher));
     registry.register(app.thumbs.queue());
-    registry.register_triggerable(Arc::<tasks::thumbs::BackfillTask>::clone(&app.backfill));
-    registry.register_triggerable(Arc::<RescanTask>::clone(&index.rescan));
-    registry.register_triggerable(Arc::<MetadataWorker>::clone(&app.metadata));
+    registry.register(Arc::<thumb_jobs::Backfill>::clone(&app.backfill));
+    registry.register(Arc::<RescanTask>::clone(&index.rescan));
+    registry.register(Arc::<MetadataWorker>::clone(&app.metadata));
     registry.register(Arc::<MediaIds>::clone(&app.media_ids));
-    registry.register_triggerable(Arc::<Features>::clone(&app.features));
+    registry.register(Arc::<Features>::clone(&app.features));
     registry.register(Arc::<search::live::SearchService>::clone(search));
     registry
 }
@@ -579,18 +584,17 @@ fn start_features(
         ids.len() > 0,
         clock.now(),
     )?;
-    Ok(Features::start(similarity::worker::Setup {
-        store: Arc::new(store),
-        ids: Arc::clone(ids),
-        root: root.to_owned(),
-        extractor: Arc::new(similarity::extract::Ffmpeg::new(
+    let pass = similarity::worker::FeaturePass::new(
+        Arc::new(store),
+        Arc::clone(ids),
+        Arc::new(similarity::extract::Ffmpeg::new(
             cache_dir.join("features-scratch"),
         )?),
-        slots: thumbs.still_slots(),
-        jobs,
-        clock,
-        stat: similarity::worker::stat_file(),
-    }))
+        thumbs.still_slots(),
+        Arc::clone(&clock),
+        similarity::worker::stat_file(),
+    );
+    Features::start(Arc::new(pass), jobs, root.to_owned(), clock)
 }
 
 /// Directory walks are synchronous; keep them off the async workers.
@@ -974,7 +978,7 @@ async fn view(
     let key = rel.trim_matches('/');
     let (state, etag) = app.meta.lookup(key, stamp);
     if state == MetaState::Pending {
-        app.metadata.notify(MetaChange::Seen {
+        app.metadata.seen(pass::File {
             rel: key.to_owned(),
             path,
         });
@@ -992,9 +996,9 @@ async fn view(
     // Totals and the rating and log buttons (#48, #49, #64). A file the
     // hashing pass hasn't reached yet goes to the front of its queue.
     let user_bar = {
-        let id = app.media_ids.store().id_of(key, stamp);
+        let id = app.media_ids.pass().store().id_of(key, stamp);
         if id.is_none() {
-            app.media_ids.notify(MetaChange::Seen {
+            app.media_ids.seen(pass::File {
                 rel: key.to_owned(),
                 path: app.lib.safe_join(key).unwrap_or_default(),
             });

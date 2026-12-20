@@ -147,7 +147,7 @@ async fn media_id(state: &UserState, who: &Principal, rel: &str) -> Option<Media
     let (lib, ids) = (Arc::clone(&state.lib), Arc::clone(&state.ids));
     blocking(move || {
         let (path, _) = lib.media_file(&rel)?;
-        ids.ensure(&rel, &path).ok()
+        ids.pass().ensure(&rel, &path).ok()
     })
     .await
     .flatten()
@@ -321,7 +321,8 @@ async fn clear_log(State(state): State<UserState>, identity: Identity) -> Respon
 /// Where the file with `id` is now: the first of its paths that `who` may
 /// see, if any.
 fn where_is(ids: &MediaIds, who: &Principal, id: MediaId) -> Option<String> {
-    ids.store()
+    ids.pass()
+        .store()
         .rels_of(id)
         .into_iter()
         .find(|rel| who.can_view(rel))

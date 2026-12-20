@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use serde::Serialize;
 use tokio::sync::watch;
 
-use super::{AlreadyRunning, BackgroundTask, Outcome, TaskStatus, Triggerable};
+use super::{AlreadyRunning, BackgroundTask, Outcome, TaskStatus};
 
 /// Every background task, in the order the panel lists them.
 ///
@@ -12,22 +12,8 @@ use super::{AlreadyRunning, BackgroundTask, Outcome, TaskStatus, Triggerable};
 /// anyone listens on [`TaskRegistry::subscribe`], [`TaskRegistry::publish_while_watched`]
 /// polls and sends a new [`Snapshot`] whenever something changed.
 pub struct TaskRegistry {
-    entries: Vec<Entry>,
+    tasks: Vec<Arc<dyn BackgroundTask>>,
     updates: watch::Sender<Arc<Snapshot>>,
-}
-
-enum Entry {
-    Plain(Arc<dyn BackgroundTask>),
-    Triggerable(Arc<dyn Triggerable>),
-}
-
-impl Entry {
-    fn task(&self) -> &dyn BackgroundTask {
-        match self {
-            Entry::Plain(t) => t.as_ref(),
-            Entry::Triggerable(t) => t.as_ref(),
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -106,51 +92,38 @@ impl TaskRegistry {
             tasks: Vec::new(),
         };
         Self {
-            entries: Vec::new(),
+            tasks: Vec::new(),
             updates: watch::Sender::new(Arc::new(empty)),
         }
     }
 
-    /// Adds a task the panel shows but nobody can start.
+    /// Adds a task to the panel.
     ///
     /// # Panics
     /// If a task with the same id is already registered.
     pub fn register(&mut self, task: Arc<dyn BackgroundTask>) {
-        self.push(Entry::Plain(task));
-    }
-
-    /// Adds a task that `POST /api/tasks/{id}/run` can start.
-    ///
-    /// # Panics
-    /// If a task with the same id is already registered.
-    pub fn register_triggerable(&mut self, task: Arc<dyn Triggerable>) {
-        self.push(Entry::Triggerable(task));
-    }
-
-    fn push(&mut self, entry: Entry) {
-        let id = entry.task().id();
+        let id = task.id();
         assert!(
-            self.entries.iter().all(|e| e.task().id() != id),
+            self.tasks.iter().all(|t| t.id() != id),
             "background task {id} registered twice"
         );
-        self.entries.push(entry);
+        self.tasks.push(task);
         self.updates.send_replace(Arc::new(self.snapshot()));
     }
 
     pub fn snapshot(&self) -> Snapshot {
         let mut busy = false;
         let tasks: Vec<TaskView> = self
-            .entries
+            .tasks
             .iter()
-            .map(|entry| {
-                let task = entry.task();
+            .map(|task| {
                 let status = task.status();
                 busy |= status.is_running();
                 TaskView {
                     id: task.id().0,
                     label: task.label().into_owned(),
                     detail: task.detail(),
-                    triggerable: matches!(entry, Entry::Triggerable(_)),
+                    triggerable: task.triggerable(),
                     state: status.into(),
                 }
             })
@@ -160,12 +133,9 @@ impl TaskRegistry {
 
     pub fn trigger(&self, id: &str) -> Result<(), TriggerError> {
         let task = self
-            .entries
+            .tasks
             .iter()
-            .find_map(|e| match e {
-                Entry::Triggerable(t) if t.id().0 == id => Some(t),
-                _ => None,
-            })
+            .find(|t| t.id().0 == id && t.triggerable())
             .ok_or(TriggerError::NotTriggerable)?;
         task.trigger()?;
         tracing::info!(task = id, "background task triggered");
@@ -257,9 +227,9 @@ pub mod tests {
         fn label(&self) -> Cow<'static, str> {
             Cow::Owned(format!("Fake {}", self.id))
         }
-    }
-
-    impl Triggerable for Fake {
+        fn triggerable(&self) -> bool {
+            self.id == "trig"
+        }
         fn trigger(&self) -> Result<(), AlreadyRunning> {
             if self.busy.swap(true, Ordering::SeqCst) {
                 return Err(AlreadyRunning);
@@ -273,7 +243,7 @@ pub mod tests {
         let (plain, trig) = (Fake::new("plain"), Fake::new("trig"));
         let mut reg = TaskRegistry::new();
         reg.register(Arc::<Fake>::clone(&plain));
-        reg.register_triggerable(Arc::<Fake>::clone(&trig));
+        reg.register(Arc::<Fake>::clone(&trig));
         (reg, plain, trig)
     }
 
