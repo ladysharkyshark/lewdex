@@ -10,7 +10,6 @@
 use parking_lot::RwLock;
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -22,8 +21,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::{
     clock::{Clock, SystemClock},
-    index::{Batch, Change, FileId, FileRecord, FileTable, Subscription},
-    library::Library,
+    index::{FileId, FileRecord, Follower, Source, Update},
     meta::derived::PathAttrs,
     tasks::{BackgroundTask, Outcome, StatusCell, TaskId, TaskStatus},
 };
@@ -250,73 +248,12 @@ impl SearchService {
             .store(s.index.delta_len(), Ordering::Relaxed);
         self.merges.store(s.index.merges(), Ordering::Relaxed);
     }
-
-    /// Keeps the index in step with the catalogue: loads every file it has
-    /// now, then applies its change feed on a thread of its own.
-    pub fn follow(self: &Arc<Self>, lib: &Arc<Library>) -> std::io::Result<()> {
-        let (feed, records) = lib.index().subscribe_with(|t| {
-            t.iter()
-                .map(|(id, r)| (id, Some(r.clone())))
-                .collect::<Vec<_>>()
-        });
-        let (search, lib) = (Arc::clone(self), Arc::downgrade(lib));
-        std::thread::Builder::new()
-            .name("search-index".into())
-            .spawn(move || {
-                search.apply(records);
-                follow_feed(
-                    feed,
-                    |batches| {
-                        let lib = lib.upgrade()?;
-                        Some(lib.index().with_files(|t| updates(t, batches)))
-                    },
-                    |updates| {
-                        search.apply(updates);
-                    },
-                );
-            })?;
-        Ok(())
-    }
 }
 
-/// Applies batches until the feed closes or `read` gives up (the catalogue
-/// is gone), acknowledging each run of batches once `apply` has taken it.
-/// Shared by every follower of the catalogue that keeps per-file state.
-pub fn follow_feed(
-    mut feed: Subscription,
-    read: impl Fn(&[Batch]) -> Option<Vec<(FileId, Option<FileRecord>)>>,
-    apply: impl Fn(Vec<(FileId, Option<FileRecord>)>),
-) {
-    while let Some(first) = feed.blocking_recv() {
-        let mut batches = vec![first];
-        while let Some(more) = feed.try_recv() {
-            batches.push(more);
-        }
-        let Some(updates) = read(&batches) else { break };
-        apply(updates);
-        if let Some(last) = batches.last() {
-            feed.ack(last.generation);
-        }
+impl Follower for SearchService {
+    fn apply(&self, _: Source, updates: Vec<Update>) {
+        SearchService::apply(self, updates.into_iter().map(Update::into_record).collect());
     }
-}
-
-/// The current record (or `None`: removed) of every file the batches
-/// touch. Reading the table now rather than replaying each change is safe:
-/// an id the batches name still belongs to the same file, because the
-/// catalogue only reuses an id after this follower has acknowledged its
-/// removal.
-pub fn updates(table: &FileTable, batches: &[Batch]) -> Vec<(FileId, Option<FileRecord>)> {
-    let touched: BTreeSet<FileId> = batches
-        .iter()
-        .flat_map(|b| b.changes.iter())
-        .map(|c| match *c {
-            Change::Added(id) | Change::Changed(id) | Change::Removed(id) => id,
-        })
-        .collect();
-    touched
-        .into_iter()
-        .map(|id| (id, table.get(id).cloned()))
-        .collect()
 }
 
 impl BackgroundTask for SearchService {

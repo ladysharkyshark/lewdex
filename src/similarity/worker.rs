@@ -2,9 +2,10 @@
 //! library.
 //!
 //! It takes its files from the content-ID pass, which hands over every file
-//! it has just found an ID for ([`IdSink`]), and at startup (and when it's
-//! triggered from the status panel) it walks the ID store for files whose ID
-//! has no signature yet. Hand-offs go ahead of the walk.
+//! it has just found an ID for ([`IdSink`]). It also follows the catalogue:
+//! with its first batch (and a replay of it when the pass is triggered from
+//! the status panel) it walks every file whose ID has no signature yet.
+//! Hand-offs go ahead of the walk.
 //!
 //! Each file is extracted under one of the still-thumbnail slots, at
 //! [`Priority::Background`], so a thumbnail someone is waiting for always
@@ -23,7 +24,7 @@ use std::{
     borrow::Cow,
     collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -35,12 +36,10 @@ use super::{
 };
 use crate::{
     clock::Clock,
+    index::{Follower, LibraryIndex, Replay, Source, Update},
     library::Kind,
     mediaid::{MediaId, store::IdStore, worker::IdSink},
-    meta::{
-        model::Stamp,
-        worker::{FileList, FileStat},
-    },
+    meta::{model::Stamp, worker::FileStat},
     slots::{Priority, Slots},
     tasks::{AlreadyRunning, BackgroundTask, Outcome, TaskId, TaskStatus, Triggerable},
 };
@@ -62,7 +61,8 @@ struct Job {
 
 enum Msg {
     File(Job),
-    Walk,
+    /// Every file in the library, as `(rel, path on disk)`.
+    Walk(Vec<(String, PathBuf)>),
     #[cfg(test)]
     Idle(tokio::sync::oneshot::Sender<()>),
 }
@@ -79,6 +79,10 @@ pub struct Features {
     status: Arc<Mutex<TaskStatus>>,
     store: Arc<FeatureStore>,
     clock: Arc<dyn Clock>,
+    /// Where catalogue paths are on disk.
+    root: PathBuf,
+    /// Asks the catalogue for every file again; set once it is followed.
+    replay: OnceLock<Replay>,
 }
 
 impl std::fmt::Debug for Features {
@@ -93,7 +97,8 @@ impl std::fmt::Debug for Features {
 pub struct Setup {
     pub store: Arc<FeatureStore>,
     pub ids: Arc<IdStore>,
-    pub files: FileList,
+    /// The media root: where catalogue paths are on disk.
+    pub root: PathBuf,
     pub extractor: Arc<dyn Extractor>,
     pub slots: Arc<Slots>,
     /// How many slots it may hold at once (at least 1).
@@ -103,13 +108,15 @@ pub struct Setup {
 }
 
 impl Features {
-    /// Starts the pass on the current tokio runtime and queues the startup
-    /// walk. It stops (abandoning work in progress) once this is dropped.
+    /// Starts the pass on the current tokio runtime; the startup walk comes
+    /// with the catalogue's first batch ([`Self::follow`]). It stops
+    /// (abandoning work in progress) once this is dropped.
     pub fn start(setup: Setup) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let status = Arc::new(Mutex::new(TaskStatus::Idle));
         let store = Arc::clone(&setup.store);
         let clock = Arc::clone(&setup.clock);
+        let root = setup.root.clone();
         let run = Run {
             jobs: setup.jobs.max(1),
             setup,
@@ -126,13 +133,21 @@ impl Features {
             idle_waiters: Vec::new(),
         };
         tokio::spawn(run.run(rx));
-        let _ = tx.send(Msg::Walk);
         Features {
             tx,
             status,
             store,
             clock,
+            root,
+            replay: OnceLock::new(),
         }
+    }
+
+    /// Follows `index` from now on: its first batch is the startup walk.
+    pub fn follow(self: &Arc<Self>, index: &LibraryIndex) -> std::io::Result<()> {
+        let replay = index.follow("index-to-similarity", self)?;
+        let _ = self.replay.set(replay);
+        Ok(())
     }
 
     pub fn store(&self) -> &Arc<FeatureStore> {
@@ -189,12 +204,56 @@ impl BackgroundTask for Features {
 impl Triggerable for Features {
     /// Tries every file without a signature again, failed ones included.
     fn trigger(&self) -> Result<(), AlreadyRunning> {
+        self.rescan(|| self.replay.get().is_some_and(Replay::replay))
+    }
+}
+
+impl Features {
+    /// Starts a walk by hand, unless the pass is busy: `replay` asks for
+    /// every file again and says whether it will come.
+    fn rescan(&self, replay: impl FnOnce() -> bool) -> Result<(), AlreadyRunning> {
         if self.status().is_running() {
             return Err(AlreadyRunning);
         }
         self.store.forget_failures();
-        let _ = self.tx.send(Msg::Walk);
+        if !replay() {
+            tracing::error!("the similarity pass is not following the catalogue");
+        }
         Ok(())
+    }
+
+    /// Queues a walk over `files` (`(rel, path)`), as the catalogue's first
+    /// batch does.
+    #[cfg(test)]
+    pub fn walk(&self, files: Vec<(String, PathBuf)>) {
+        let _ = self.tx.send(Msg::Walk(files));
+    }
+
+    /// What triggering from the status panel does, with the catalogue's
+    /// replay played by `files`.
+    #[cfg(test)]
+    pub fn rescan_with(&self, files: Vec<(String, PathBuf)>) -> Result<(), AlreadyRunning> {
+        self.rescan(|| {
+            self.walk(files);
+            true
+        })
+    }
+}
+
+impl Follower for Features {
+    fn apply(&self, source: Source, updates: Vec<Update>) {
+        // New and changed files come through the content-ID hand-off.
+        if source == Source::Changes {
+            return;
+        }
+        let files = updates
+            .into_iter()
+            .filter_map(|u| match u {
+                Update::Seen(_, r) => Some((r.rel.to_string(), self.root.join(&*r.rel))),
+                Update::Touched(..) | Update::Gone(..) => None,
+            })
+            .collect();
+        let _ = self.tx.send(Msg::Walk(files));
     }
 }
 
@@ -260,20 +319,20 @@ impl Run {
                     self.urgent.push_back(job);
                 }
             }
-            Msg::Walk => self.plan_walk(),
+            Msg::Walk(files) => self.plan_walk(files),
             #[cfg(test)]
             Msg::Idle(tx) => self.idle_waiters.push(tx),
         }
     }
 
     /// Queues every library file whose ID has no signature yet.
-    fn plan_walk(&mut self) {
+    fn plan_walk(&mut self, files: Vec<(String, PathBuf)>) {
         self.busy = true;
         self.failure = None;
         let now = self.setup.clock.now();
         let store = &self.setup.store;
         let mut planned = 0_usize;
-        for (rel, path) in (self.setup.files)() {
+        for (rel, path) in files {
             let Some(kind) = Kind::from_path(&path) else {
                 continue;
             };
