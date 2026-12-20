@@ -13,7 +13,7 @@
 //! ```
 //!
 //! The index stores ids, folded terms and facet labels only. Text for
-//! phrases, nucleo, sorting and highlighting comes from a [`RecordSource`],
+//! phrases, nucleo, sorting and highlighting comes from a [`RecordSource`](doc::RecordSource),
 //! so tests feed plain structs and the app feeds its file table.
 
 pub mod analyze;

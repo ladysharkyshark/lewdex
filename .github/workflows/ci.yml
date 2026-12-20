@@ -40,6 +40,29 @@ jobs:
       # their build.
       - run: nix develop --command cargo test --workspace --locked --benches --no-run
 
+  docs:
+    name: Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Nix store
+        uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          # The test job saves the same store under this key.
+          save: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('flake.lock') }}
+      # Any rustdoc warning (a broken intra-doc link, say) fails the job.
+      - run: nix develop --command cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
   coverage:
     name: Coverage report
     runs-on: ubuntu-latest

@@ -233,7 +233,7 @@ pub struct FileEdit {
     pub snapshot: Snapshot,
 }
 
-/// [`write_edited`], also returning what the file said before, for the
+/// `write_edited`, also returning what the file said before, for the
 /// edit log.
 pub fn edit_file(
     src: &Path,
