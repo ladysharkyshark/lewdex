@@ -76,21 +76,17 @@ pub type MediaIds = Engine<IdPass>;
 pub struct IdPass {
     store: Arc<IdStore>,
     hasher: Arc<dyn Hasher>,
-    sink: Option<Arc<dyn IdSink>>,
+    sinks: Vec<Arc<dyn IdSink>>,
     /// Bytes hashed since the pass last went idle, for the panel.
     bytes: AtomicU64,
 }
 
 impl IdPass {
-    pub fn new(
-        store: Arc<IdStore>,
-        hasher: Arc<dyn Hasher>,
-        sink: Option<Arc<dyn IdSink>>,
-    ) -> Self {
+    pub fn new(store: Arc<IdStore>, hasher: Arc<dyn Hasher>, sinks: Vec<Arc<dyn IdSink>>) -> Self {
         Self {
             store,
             hasher,
-            sink,
+            sinks,
             bytes: AtomicU64::new(0),
         }
     }
@@ -121,7 +117,7 @@ impl IdPass {
     }
 
     fn hand_off(&self, rel: &str, path: &Path, stamp: Stamp, id: MediaId) {
-        if let Some(sink) = &self.sink {
+        for sink in &self.sinks {
             sink.ready(rel, path, stamp, id);
         }
     }

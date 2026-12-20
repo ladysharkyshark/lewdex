@@ -34,7 +34,7 @@ impl World {
     /// Gives every file its own content ID (its position + 1).
     fn with_ids(self) -> Self {
         for (i, f) in self.files.iter().enumerate() {
-            self.ids.set(f.rel, i as u128 + 1);
+            self.set_id(f.rel, i as u128 + 1);
         }
         self
     }
@@ -247,8 +247,7 @@ fn liked_and_recently_logged_files_are_pushed_down() {
 fn copies_of_a_signalled_file_count_once() {
     let w = World::with(plain(), library()).with_ids();
     // A second path with red1's content.
-    w.ids
-        .set("pro/A/red2.mp4", w.id("pro/A/red1.mp4").0 as u128 + 1);
+    w.set_id("pro/A/red2.mp4", w.id("pro/A/red1.mp4").0 as u128 + 1);
     let got = w.videos(&[w.ev("pro/A/red1.mp4", Signal::Dislike, 0)]);
     assert!(
         !got.iter().any(|r| r.starts_with("pro/A/red")),

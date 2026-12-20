@@ -14,6 +14,7 @@ use std::{
 
 use crate::{
     library::{FileEntry, Kind},
+    mediaid::MediaId,
     meta::model::Stamp,
     text::SortKey,
 };
@@ -51,6 +52,9 @@ pub struct FileRecord {
     /// A video's still image beside it, if the scanner found one.
     pub still: Option<super::Sidecar>,
     pub meta: MetaState,
+    /// The content ID the hashing pass found, with the version of the file
+    /// it is for; see [`Self::content_id`].
+    pub content: Option<(Stamp, MediaId)>,
 }
 
 impl FileRecord {
@@ -62,6 +66,13 @@ impl FileRecord {
     /// The title key `meta` calls for.
     pub fn title_key_of(meta: &MetaState) -> Option<SortKey> {
         meta.snapshot()?.metadata.display_title().map(SortKey::new)
+    }
+
+    /// The content ID of the file as the catalogue knows it now: `None`
+    /// until the hashing pass has caught up with its current version.
+    pub fn content_id(&self) -> Option<MediaId> {
+        let (stamp, id) = self.content?;
+        (Some(stamp) == self.stamp).then_some(id)
     }
 
     pub fn name(&self) -> &str {
@@ -191,6 +202,7 @@ mod tests {
             title_key: None,
             still: None,
             meta: MetaState::Pending,
+            content: None,
         }
     }
 

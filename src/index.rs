@@ -20,6 +20,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use crate::{
     clock::Clock,
     library::{CardThumb, DirEntry, FileEntry, Kind},
+    mediaid::MediaId,
     meta::model::Stamp,
     tasks::{Outcome, library::IndexTasks},
     text::SortKey,
@@ -300,6 +301,7 @@ impl Catalogue {
                             stamp: file.stamp,
                             still: file.still,
                             meta: MetaState::Pending,
+                            content: None,
                         };
                         let id = self.files.insert(record);
                         changes.push(Change::Added(id));
@@ -429,6 +431,12 @@ impl Catalogue {
                 record.meta = meta;
                 changed = true;
             }
+            if let Some(content) = update.content
+                && record.content != Some(content)
+            {
+                record.content = Some(content);
+                changed = true;
+            }
             if let Some(added) = update.added
                 && record.added != added
             {
@@ -452,13 +460,16 @@ impl Catalogue {
     }
 }
 
-/// New metadata and/or date added for one file (see [`LibraryIndex::update_records`]).
+/// What the stores know about one file (see [`LibraryIndex::update_records`]);
+/// `None` leaves a column as it is.
 #[derive(Clone, Debug)]
 pub struct RecordUpdate {
     pub id: FileId,
     pub meta: Option<MetaState>,
     /// Nanoseconds since the Unix epoch.
     pub added: Option<i64>,
+    /// The content ID and the version of the file it is for.
+    pub content: Option<(Stamp, MediaId)>,
 }
 
 /// The catalogue and the feed announcing its changes, shared with the worker.

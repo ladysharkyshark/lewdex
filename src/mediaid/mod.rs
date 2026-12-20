@@ -13,6 +13,12 @@
 //! changes. A file someone needs an ID for right now can be hashed straight
 //! away with [`worker::IdPass::ensure`].
 //!
+//! Each catalogue record carries its file's ID with the version it is for
+//! ([`FileRecord::content_id`](crate::index::FileRecord::content_id)): seeded
+//! from the store at startup, then handed over by the pass as IDs are found.
+//! Readers of the catalogue (the recommender) take IDs from there; the store
+//! answers by ID (which files have it) and keeps IDs across restarts.
+//!
 //! Two files with the same payload (an exact copy, or the same streams under
 //! different tags) share an ID until #54 decides otherwise.
 

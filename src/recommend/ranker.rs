@@ -1,14 +1,10 @@
 //! Ranking candidates against a query file by their blended score.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     index::{FileId, FileRecord},
-    mediaid::{MediaId, store::IdStore},
-    meta::model::Stamp,
+    mediaid::MediaId,
     search::{doc::SearchDoc, live::doc_of},
     text::TextFold,
 };
@@ -20,34 +16,12 @@ use super::{
     source::SignatureSet,
 };
 
-/// Content IDs of files, from the media ID pass.
-pub trait ContentIds: Send + Sync {
-    /// The ID of the file at `rel`, if computed for this version of it.
-    fn id_of(&self, rel: &str, stamp: Option<Stamp>) -> Option<MediaId>;
-    /// Every file with this ID.
-    fn rels_of(&self, id: MediaId) -> Vec<String>;
-    /// Changes (at least) whenever an ID is added or removed, so cached
-    /// results that depend on IDs can be dropped.
-    fn generation(&self) -> u64;
-}
-
-impl ContentIds for IdStore {
-    fn id_of(&self, rel: &str, stamp: Option<Stamp>) -> Option<MediaId> {
-        IdStore::id_of(self, rel, stamp)
-    }
-    fn rels_of(&self, id: MediaId) -> Vec<String> {
-        IdStore::rels_of(self, id)
-    }
-    fn generation(&self) -> u64 {
-        IdStore::generation(self)
-    }
-}
-
 /// What the recommender keeps about one file besides its vector.
 #[derive(Debug)]
 struct Known {
     rel: Arc<str>,
-    stamp: Option<Stamp>,
+    /// Its content ID, once known for its current version.
+    content: Option<MediaId>,
     /// When the app first saw it (Unix ns), for "newest".
     added: i64,
     /// Its performers and top-level studio, folded, for the per-source cap
@@ -89,8 +63,8 @@ impl Corpus {
             if let Some(r) = record {
                 self.by_rel.insert(Arc::clone(&r.rel), id);
                 self.files[slot] = Some(Known {
+                    content: r.content_id(),
                     rel: r.rel,
-                    stamp: r.stamp,
                     added: r.added,
                     sources,
                 });
@@ -111,8 +85,8 @@ impl Corpus {
         Some(&self.known(id)?.rel)
     }
 
-    pub(super) fn stamp(&self, id: FileId) -> Option<Stamp> {
-        self.known(id)?.stamp
+    pub(super) fn content(&self, id: FileId) -> Option<MediaId> {
+        self.known(id)?.content
     }
 
     /// When the app first saw the file (Unix ns); 0 if unknown.
@@ -168,7 +142,6 @@ pub struct ContentRanker<'a> {
     pub corpus: &'a Corpus,
     /// The query's kind's signatures, if the store has any.
     pub signatures: Option<&'a SignatureSet>,
-    pub ids: &'a dyn ContentIds,
     pub weights: &'a Weights,
 }
 
@@ -184,10 +157,6 @@ struct Query<'r> {
 }
 
 impl<'a> ContentRanker<'a> {
-    fn content_id(&self, id: FileId) -> Option<MediaId> {
-        self.ids.id_of(self.corpus.rel(id)?, self.corpus.stamp(id))
-    }
-
     fn query(&self, file: FileId, id: Option<MediaId>) -> Query<'a> {
         let vectors = &self.corpus.vectors;
         let sigs = (|| {
@@ -214,7 +183,7 @@ impl<'a> ContentRanker<'a> {
             .sigs
             .as_ref()
             .and_then(|(set, scores)| {
-                let row = *set.row_of.get(&self.content_id(c)?)?;
+                let row = *set.row_of.get(&self.corpus.content(c)?)?;
                 scores.get(row as usize).copied()
             })
             .unwrap_or_default();
@@ -227,7 +196,7 @@ impl<'a> ContentRanker<'a> {
     /// Why each of `candidates` scores what it does against `file`
     /// (`REC_DEBUG`); `None` for a candidate with no family in common.
     pub fn explain(&self, file: FileId, candidates: &[FileId]) -> Vec<Option<Why>> {
-        let q = self.query(file, self.content_id(file));
+        let q = self.query(file, self.corpus.content(file));
         candidates
             .iter()
             .map(|&c| {
@@ -251,11 +220,7 @@ impl Ranker for ContentRanker<'_> {
         let Some(kind) = vectors.kind(file) else {
             return Vec::new();
         };
-        let query_id = self.content_id(file);
-        // Other copies of the same content are not recommendations.
-        let same: HashSet<String> = query_id
-            .map(|id| self.ids.rels_of(id).into_iter().collect())
-            .unwrap_or_default();
+        let query_id = self.corpus.content(file);
         let q = self.query(file, query_id);
 
         let mut out: Vec<(FileId, f32)> = vectors
@@ -263,7 +228,9 @@ impl Ranker for ContentRanker<'_> {
             .filter(|&c| c != file)
             .filter_map(|c| {
                 let rel = self.corpus.rel(c)?;
-                if same.contains(&**rel) || !allow(rel) {
+                // Other copies of the same content are not recommendations.
+                let copy = query_id.is_some() && self.corpus.content(c) == query_id;
+                if copy || !allow(rel) {
                     return None;
                 }
                 let score = self.scores(&q, c).blend(self.weights)?;

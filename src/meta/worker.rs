@@ -128,10 +128,6 @@ impl MetaPass {
         }
     }
 
-    pub fn cache(&self) -> &Arc<MetaCache> {
-        &self.cache
-    }
-
     fn added(&self, old: Option<&Record>, stat: &FileStat) -> SystemTime {
         old.map(|r| r.added)
             .or(stat.born)
@@ -485,7 +481,7 @@ mod tests {
         }
 
         fn record(&self, rel: &str) -> Option<Record> {
-            self.worker.pass().cache().get(rel)
+            self.worker.pass().cache.get(rel)
         }
 
         fn title(&self, rel: &str) -> Option<String> {
@@ -561,7 +557,7 @@ mod tests {
             size: 1,
         };
         rig.reader.put("pro/new.mp4", 2, Some(99), Ok("edited"));
-        rig.worker.pass().cache().put(
+        rig.worker.pass().cache.put(
             "pro/new.mp4",
             stamp,
             Arc::new(Snapshot {
@@ -626,7 +622,7 @@ mod tests {
         rig.reader.put("pro/a.mp4", 1, Some(1), Ok("old"));
         let (reader, cache) = (
             Arc::clone(&rig.reader),
-            Arc::clone(rig.worker.pass().cache()),
+            Arc::clone(&rig.worker.pass().cache),
         );
         *rig.reader.during_read.lock() = Some(Box::new(move || {
             // The editor renames the new file in and records it.

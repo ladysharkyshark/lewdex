@@ -37,7 +37,7 @@ use super::{
     blend::{Scores, Weights},
     explain::Why,
     metadata::MetaProfile,
-    ranker::{ContentIds, Corpus},
+    ranker::Corpus,
     source::SignatureSet,
 };
 
@@ -184,7 +184,6 @@ pub struct Inputs<'a> {
     pub allow: &'a dyn Fn(&str) -> bool,
     /// This kind's signatures, if the store has any.
     pub signatures: Option<&'a SignatureSet>,
-    pub ids: &'a dyn ContentIds,
     pub weights: &'a Weights,
     pub tuning: &'a Tuning,
 }
@@ -228,10 +227,6 @@ impl Inputs<'_> {
             .collect()
     }
 
-    fn content_id(&self, f: FileId) -> Option<MediaId> {
-        self.ids.id_of(self.corpus.rel(f)?, self.corpus.stamp(f))
-    }
-
     /// Newest first; ties by path so the order never flickers.
     fn sort_newest(&self, files: &mut [FileId]) {
         files.sort_by(|&a, &b| {
@@ -254,19 +249,26 @@ impl Inputs<'_> {
     /// is about a file of this kind.
     fn model(&self, events: &[Event], now: SystemTime) -> Option<Model> {
         let tastes = self.tastes(events, now);
-        // A signalled file of this kind, for each content ID that has one.
-        let mut signalled: Vec<(FileId, MediaId, Taste)> = Vec::new();
-        for (&id, &taste) in &tastes {
-            let file = self
-                .ids
-                .rels_of(id)
-                .iter()
-                .filter_map(|r| self.corpus.id_of(r))
-                .find(|&f| self.corpus.vectors.kind(f) == Some(self.kind));
-            if let Some(f) = file {
-                signalled.push((f, id, taste));
-            }
+        // A signalled file of this kind (the first by path), for each
+        // content ID that has one.
+        let mut by_content: HashMap<MediaId, FileId> = HashMap::new();
+        for f in self.corpus.vectors.files_of(self.kind) {
+            let Some(id) = self.corpus.content(f).filter(|id| tastes.contains_key(id)) else {
+                continue;
+            };
+            by_content
+                .entry(id)
+                .and_modify(|g| {
+                    if self.corpus.rel(f) < self.corpus.rel(*g) {
+                        *g = f;
+                    }
+                })
+                .or_insert(f);
         }
+        let signalled: Vec<(FileId, MediaId, Taste)> = tastes
+            .iter()
+            .filter_map(|(&id, &taste)| Some((*by_content.get(&id)?, id, taste)))
+            .collect();
         if signalled.iter().all(|(_, _, t)| t.weight == 0.0) {
             return None;
         }
@@ -301,7 +303,7 @@ impl Inputs<'_> {
     /// One candidate against the user's taste, or `None` if they disliked
     /// it.
     fn score(&self, m: &Model, c: FileId) -> Option<Scored> {
-        let id = self.content_id(c);
+        let id = self.corpus.content(c);
         let taste = id
             .and_then(|id| m.tastes.get(&id))
             .copied()

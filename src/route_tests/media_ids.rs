@@ -35,4 +35,19 @@ async fn ids_follow_the_library_through_moves() {
     assert_eq!(ids.get("pro/S/a.mp4"), None);
     assert_eq!(ids.rels_of(zeros(10)), ["pro/T/moved.mp4"]);
     assert_eq!(ids.get("pro/S/new.mp4").map(|r| r.1), Some(zeros(30)));
+
+    // The catalogue's records carry them too.
+    let content = |rel: &str| {
+        app.state
+            .lib
+            .index()
+            .with_files(|t| t.get(t.id_of(rel)?)?.content_id())
+    };
+    eventually("the catalogue to have every ID", || {
+        content("pro/T/moved.mp4").is_some() && content("pro/S/new.mp4").is_some()
+    })
+    .await;
+    assert_eq!(content("pro/T/moved.mp4"), Some(zeros(10)));
+    assert_eq!(content("pro/S/b.mp4"), Some(zeros(20)));
+    assert_eq!(content("pro/S/new.mp4"), Some(zeros(30)));
 }

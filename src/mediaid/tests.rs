@@ -640,11 +640,11 @@ impl Hasher for Arc<Fake> {
     }
 }
 
-fn start_with_sink(dir: &Path, fake: &Arc<Fake>, sink: Option<Arc<dyn IdSink>>) -> MediaIds {
+fn start_with_sink(dir: &Path, fake: &Arc<Fake>, sinks: Vec<Arc<dyn IdSink>>) -> MediaIds {
     let pass = IdPass::new(
         Arc::new(IdStore::open(dir).unwrap()),
         Arc::new(Arc::clone(fake)),
-        sink,
+        sinks,
     );
     let ids = MediaIds::start(Arc::new(pass), 1, PathBuf::new(), Arc::new(SystemClock)).unwrap();
     ids.all(fake.list(), Why::Startup);
@@ -652,7 +652,7 @@ fn start_with_sink(dir: &Path, fake: &Arc<Fake>, sink: Option<Arc<dyn IdSink>>) 
 }
 
 fn start(dir: &Path, fake: &Arc<Fake>) -> MediaIds {
-    start_with_sink(dir, fake, None)
+    start_with_sink(dir, fake, Vec::new())
 }
 
 fn seen(p: &str) -> File {
@@ -804,7 +804,7 @@ fn new_ids_are_handed_off_but_known_ones_are_not() {
     fake.set("a.mp4", 1, 1);
     let sink = Arc::new(Sink::default());
     let start =
-        |sink: &Arc<Sink>| start_with_sink(dir.path(), &fake, Some(Arc::<Sink>::clone(sink)));
+        |sink: &Arc<Sink>| start_with_sink(dir.path(), &fake, vec![Arc::<Sink>::clone(sink)]);
     let ids = start(&sink);
     ids.wait_idle();
     assert_eq!(sink.take(), [("a.mp4".to_owned(), MediaId([1; 16]))]);
