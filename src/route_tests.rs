@@ -63,6 +63,17 @@ fn app(files: &[(String, usize)]) -> TestApp {
 fn app_with(files: &[(String, usize)], rec_config: crate::recommend::Config) -> TestApp {
     let dir = crate::testutil::scratch();
     let media = dir.path().join("media");
+    for (section, kind, icon) in [
+        (crate::library::PRO, "pro", "movie"),
+        (crate::library::AMATEUR, "amateur", "photo_camera"),
+    ] {
+        std::fs::create_dir_all(media.join(section)).unwrap();
+        std::fs::write(
+            media.join(section).join(crate::sections::defs::FILE),
+            format!("type = \"{kind}\"\nname = \"{section}\"\nicon = \"{icon}\"\n"),
+        )
+        .unwrap();
+    }
     for (rel, len) in files {
         write(&media, rel, *len);
     }

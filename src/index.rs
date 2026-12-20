@@ -867,6 +867,10 @@ fn refresh(root: &Path, shared: &Shared, dirty: HashSet<String>) -> Outcome {
             if replacements.iter().any(|(path, _)| within(&rel, path)) {
                 continue;
             }
+            // Outside every section: not part of the library.
+            if !rel.is_empty() && crate::sections::defs::defs().of(&rel).is_none() {
+                continue;
+            }
             let path = root.join(&rel);
             let mut replacement = ScanTree::default();
             match scan(&path, &rel, depth(&rel), shared.rules, &mut replacement) {
@@ -966,6 +970,10 @@ fn walk(
             continue;
         };
         if name.starts_with('.') {
+            continue;
+        }
+        // At the top, only sections: folders with a usable section.toml.
+        if rel.is_empty() && crate::sections::defs::defs().get(&name).is_none() {
             continue;
         }
         let path = entry.path();
@@ -1173,6 +1181,27 @@ mod tests {
         std::fs::remove_file(base.join("pro/studio/new.mp4")).unwrap();
         refresh(base, &shared, HashSet::from(["pro/studio".to_owned()]));
         assert_eq!(shared.read().stats("pro").items, 0);
+    }
+
+    #[test]
+    fn only_sections_are_scanned() {
+        let tmp = crate::testutil::scratch();
+        let base = tmp.path();
+        std::fs::create_dir_all(base.join("pro/studio")).unwrap();
+        std::fs::create_dir_all(base.join("other/x")).unwrap();
+        std::fs::write(base.join("pro/studio/a.mp4"), b"a").unwrap();
+        std::fs::write(base.join("other/x/b.mp4"), b"b").unwrap();
+        std::fs::write(base.join("loose.mp4"), b"c").unwrap();
+        let shared = shared_from(base);
+        let files = || shared.read().files.len();
+        assert_eq!(files(), 1);
+        assert!(shared.read().dir_entry("other").is_none());
+        // A change the watcher reports outside every section is ignored too.
+        std::fs::write(base.join("other/x/c.mp4"), b"c").unwrap();
+        refresh(base, &shared, HashSet::from(["other/x".to_owned()]));
+        refresh(base, &shared, HashSet::from([String::new()]));
+        assert_eq!(files(), 1);
+        assert!(shared.read().files.id_of("pro/studio/a.mp4").is_some());
     }
 
     #[test]

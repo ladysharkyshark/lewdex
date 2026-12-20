@@ -76,10 +76,11 @@ impl Principal {
 
     /// May this principal see `rel` (a library path) and its metadata?
     /// Decided by the visibility of its section (first segment). Admins see
-    /// every section, one that appeared since startup too.
+    /// every defined section; nobody sees a folder that isn't one.
     pub fn can_view(&self, rel: &str) -> bool {
-        sections::section_of(rel)
-            .is_some_and(|s| self.identity.is_admin() || self.sections.iter().any(|v| v == s))
+        sections::defs::defs()
+            .of(rel)
+            .is_some_and(|s| self.identity.is_admin() || self.sections.contains(&s.dir))
     }
 
     /// The sections this principal may see, or `None` for all of them, to
@@ -347,11 +348,11 @@ mod tests {
         let stranger = Principal::new(Identity::Stranger, None, &s);
         assert!(admin.can_edit(&on) && !admin.can_edit(&off));
         assert!(!user.can_edit(&on));
-        assert!(admin.can_view("pro/x.mp4") && admin.can_view("new/x.mp4"));
+        assert!(admin.can_view("pro/x.mp4") && !admin.can_view("new/x.mp4"));
         assert_eq!(admin.visible_sections(), None);
         assert_eq!(admin.sections(), ["amateur", "pro"]);
         assert!(!user.can_view("pro/x.mp4") && user.can_view("amateur/x.jpg"));
-        assert!(!user.can_view("new/x.mp4"), "unknown until listed");
+        assert!(!user.can_view("new/x.mp4"), "not a defined section");
         assert_eq!(
             user.visible_sections().as_deref(),
             Some(&["amateur".to_owned()][..])

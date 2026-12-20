@@ -12,12 +12,13 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use crate::beer;
 use crate::http::access::Principal;
 use crate::index::{self, FolderPlacement, Order, Page, SortBy};
-use crate::library::{AMATEUR, CardThumb, FileEntry, Kind, PRO};
+use crate::library::{CardThumb, FileEntry, Kind};
 use crate::meta::{
     derived::PathAttrs,
     model::{CoverInfo, Field, FileInfo, Metadata, Picture, Snapshot, StreamInfo, StreamKind},
 };
 use crate::recommend::Reasons;
+use crate::sections::defs::{self, Type};
 
 /// Characters left unescaped inside a URL path segment.
 pub const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -36,13 +37,9 @@ pub fn url(prefix: &str, rel: &str) -> String {
     out
 }
 
-/// A section's name with its first letter capitalised: `pro` is "Pro".
-fn section_label(s: &str) -> String {
-    let mut chars = s.chars();
-    chars
-        .next()
-        .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
+/// A section's name from its `section.toml`, else its folder name.
+fn section_label(dir: &str) -> &str {
+    defs::defs().get(dir).map_or(dir, |s| &s.name)
 }
 
 tokio::task_local! {
@@ -56,13 +53,9 @@ fn viewer() -> Principal {
     VIEWER.try_with(Clone::clone).unwrap_or_default()
 }
 
-/// The menu bar's icon for a section.
-fn section_icon(s: &str) -> &'static str {
-    match s {
-        PRO => "movie",
-        AMATEUR => "photo_camera",
-        _ => "folder",
-    }
+/// The menu bar's icon for a section, from its `section.toml`.
+fn section_icon(dir: &str) -> &str {
+    defs::defs().get(dir).map_or("folder", |s| &s.icon)
 }
 
 /// The header icon and its popover (Beer CSS: an icon button, a `dialog`
@@ -432,7 +425,7 @@ fn crumbs(rel: &str, tail: Option<&str>) -> Html {
             a href="/" { "Home" }
             @for (i, part) in parts.iter().enumerate() {
                 span.sep { "/" }
-                @let label = if i == 0 { section_label(part) } else { (*part).to_owned() };
+                @let label = if i == 0 { section_label(part) } else { part };
                 @if i + 1 == parts.len() && tail.is_none() {
                     span.here { (label) }
                 } @else {
@@ -588,14 +581,14 @@ pub fn browse(b: &Browse<'_>) -> Html {
     let title = if depth == 1 {
         section_label(b.rel)
     } else {
-        b.rel.rsplit('/').next().unwrap_or(b.rel).to_owned()
+        b.rel.rsplit('/').next().unwrap_or(b.rel)
     };
-    let dirs_heading = match (section, depth == 1) {
-        (PRO, true) => "Studios",
-        (PRO, false) => "Sub-studios",
-        (AMATEUR, true) => "People",
-        (AMATEUR, false) => "Collections",
-        _ => "Folders",
+    let dirs_heading = match (defs::defs().get(section).map(|s| s.kind), depth == 1) {
+        (Some(Type::Pro), true) => "Studios",
+        (Some(Type::Pro), false) => "Sub-studios",
+        (Some(Type::Amateur), true) => "People",
+        (Some(Type::Amateur), false) => "Collections",
+        (None, _) => "Folders",
     };
     let p = b.page;
     let q = b.query;
@@ -603,7 +596,7 @@ pub fn browse(b: &Browse<'_>) -> Html {
     let order = q.order;
 
     page_with(
-        &title,
+        title,
         html! { script type="module" src="/static/browse.js" {} },
         html! {
             (crumbs(b.rel, None))
@@ -806,8 +799,8 @@ fn origin_name(rel: &str) -> &str {
         })
 }
 
-/// Where the file sits, like a channel name: its studios (`pro/`) or
-/// collections (`amateur/`), each linked to its folder.
+/// Where the file sits, like a channel name: its studios (pro sections) or
+/// collections (amateur sections), each linked to its folder.
 fn origin(rel: &str) -> Html {
     let attrs = PathAttrs::of(rel);
     let (label, chain): (&str, Vec<(&str, String)>) = if attrs.studios.is_empty() {

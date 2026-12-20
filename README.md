@@ -5,9 +5,15 @@ No uploads, no database: **the folder layout is the catalogue**.
 
 ```
 media/
-  pro/<Studio>/<Sub-studio>/.../<file>     studios nest to any depth
-  amateur/<Person>/<file>                  one folder per person
+  films/section.toml                         type = "pro"
+  films/<Studio>/<Sub-studio>/.../<file>     studios nest to any depth
+  people/section.toml                        type = "amateur"
+  people/<Person>/<Collection>/.../<file>    one folder per person
 ```
+
+Each top-level folder with a `section.toml` is a **section** (see
+[Sections](#sections)); any other top-level folder, and any file straight in
+`MEDIA_ROOT`, is ignored.
 
 Photos (`jpg jpeg png webp gif avif bmp`) and videos
 (`mp4 m4v webm mkv mov avi wmv mpg mpeg`) are picked up automatically; other
@@ -26,7 +32,7 @@ cargo run --release
 
 | Variable     | Default          | Meaning                                  |
 |--------------|------------------|------------------------------------------|
-| `MEDIA_ROOT` | `./media`        | Library root (`pro/` and `amateur/` are created if missing) |
+| `MEDIA_ROOT` | `./media`        | Library root, created if missing. Only its folders with a `section.toml` are served (see [Sections](#sections)) |
 | `CACHE_DIR`  | `./cache`        | Thumbnails live in `<CACHE_DIR>/thumbs`, metadata snapshots in `<CACHE_DIR>/meta`; both are pruned hourly to what the library still holds |
 | `STATE_DIR`  | `./state`        | What can't be rebuilt from the media (accounts, guest passes, section visibility, ratings). Created with mode `0700`, files `0600`, written atomically; locked while the server runs. Must not be inside `CACHE_DIR` or `MEDIA_ROOT` (or contain them): the server refuses to start. Back it up |
 | `RATING_MIN_VOTES` | `3` | Votes a video needs before its like and dislike totals are shown (admins always see them). Keeps one person's vote from showing when only a few people use the server. `0` shows totals always |
@@ -80,6 +86,49 @@ also carries `X-Content-Type-Options: nosniff`,
 and `X-Robots-Tag: noindex, nofollow, noarchive`; `/robots.txt` disallows
 everything.
 
+## Sections
+
+The library is split into sections, one per top-level folder of `MEDIA_ROOT`
+that holds a `section.toml`:
+
+```toml
+# MEDIA_ROOT/films/section.toml
+type = "pro"     # how the folders inside are read: "pro" or "amateur"
+name = "Films"   # shown in the menu bar, the crumbs and the section's title
+icon = "movie"   # the menu bar icon: a Material Symbols name
+```
+
+All three keys are required, and any other key is an error (so a typo isn't
+silently ignored).
+
+* `type = "pro"`: `<Studio>/<Sub-studio>/…/<file>`. Each folder is a studio
+  nested in the one above; a file's studios are shown under it and searchable.
+* `type = "amateur"`: `<Person>/<Collection>/…/<file>`. The first folder is a
+  person, counted as a performer of every file in it; the folders below are
+  collections.
+
+The folder's name is the section's URL (`/films/…`) and its key in
+`STATE_DIR/sections.json` (who may see it, see [Accounts](#accounts)); the
+`name` is only for display, so it can change freely. Renaming the folder makes
+it a new section.
+
+`icon` must be one of the names in `src/sections/material-symbols.txt`, a
+best-effort list of the Material Symbols icons. It is sorted bytewise, which
+the server relies on to look names up; regenerate it with:
+
+```sh
+curl -s https://fonts.google.com/metadata/icons \
+  | sed '1d' \
+  | jq -r '.icons[].name' \
+  | LC_ALL=C sort -u > src/sections/material-symbols.txt
+```
+
+A top-level folder with no `section.toml`, or one that can't be read, doesn't
+parse, has an empty `name` or an unknown `icon`, is logged as an error at
+startup and ignored: it isn't scanned, served, listed or searchable, not even
+for admins. Sections are read once at startup, so adding a section or changing
+a `section.toml` takes a restart.
+
 ## Accounts
 
 Everything but the login page needs a login. Accounts are made by an admin;
@@ -115,12 +164,11 @@ and manage accounts; **users** browse and watch.
   button, plus "Log out everywhere" and a password change (which logs out the
   other sessions).
 
-**Sections.** Every top-level folder of `MEDIA_ROOT` is a section (`pro` and
-`amateur` to start with), visible to
+**Sections.** Every section (see [Sections](#sections)) is visible to
 `guests` (guest passes and accounts), `users` (accounts) or `admins`, set at
 `/admin/sections` and kept in `STATE_DIR/sections.json`. A section the server
 finds at startup for the first time gets `NEW_SECTION_VISIBILITY` (default
-`admins`; a folder made while it runs is admins-only until the next start), so on
+`admins`), so on
 a fresh install, or after upgrading, only admins see anything until a section
 is opened up. Anything in a section someone may not see answers 404, never 403,
 and is left out of every listing: the home page, the header, search results,
@@ -248,9 +296,7 @@ startup, naming the variable.
 |----------------------------|-----------------------------------------------------------|
 | `/`                        | For you: 24 videos and 24 photos                          |
 | `/for-you/videos`, `/for-you/photos` | One kind's whole For you list, infinite scroll (`?after=<list>.<offset>`, `partial=1` for the next cards) |
-| `/pro`, `/pro/<studio>/…`  | Studio / sub-studio browser + content grid, sorted by name, date added, release date or size (`?sort=…&dir=asc\|desc&folders=first\|last\|mixed`), 60 cards at a time with infinite scroll |
-| `/amateur`, `/amateur/<person>` | People grid, then a person's photos and videos (`?kind=video\|photo` filters) |
-| `/<section>/…`             | Any other top-level folder, browsed the same way          |
+| `/<section>`, `/<section>/…` | A section's folders + content grid, sorted by name, date added, release date or size (`?sort=…&dir=asc\|desc&folders=first\|last\|mixed`, `?kind=video\|photo` filters), 60 cards at a time with infinite scroll. A `pro` section lists studios, then sub-studios; an `amateur` one lists people, then their collections |
 | `/view/<path>`             | Player / image viewer, download button, prev/next         |
 | `/file/<path>`             | Inline file (HTTP Range, so video seeks)                  |
 | `/download/<path>`         | Same file with `Content-Disposition: attachment`          |
@@ -394,7 +440,7 @@ can see, not other users and not admins; entries can be deleted one by one or al
   embed. Embedding it leaves the image file where it is. When several
   fit, jpg, jpeg, png, webp, avif, gif, bmp is the order of preference.
 - Path handling: every segment is validated (no empty, dot-prefixed, `\` or NUL
-  segments) and only files inside a section (a top-level folder) the visitor may
+  segments) and only files inside a section the visitor may
   see, with a known extension, are served. Symlinks inside the library are followed deliberately.
 - The library is indexed in memory and watched for changes; new files appear
   within seconds (and at the latest at the hourly reconciliation).
