@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- The logo ("Goo", #93): goo running down a tile. Black and white on
+       purpose, so it doesn't follow the accent colour: light is an
+       on-surface tile with surface goo, dark is a surface-container-highest
+       tile with on-surface goo (the palette in style.css). -->
+  <style>
+    .tile { fill: #1b1b1b; }
+    .goo { fill: #f9f9f9; }
+    @media (prefers-color-scheme: dark) {
+      .tile { fill: #353535; }
+      .goo { fill: #e2e2e2; }
+    }
+  </style>
+  <clipPath id="tile"><rect x="1" y="1" width="30" height="30" rx="7"/></clipPath>
+  <rect class="tile" x="1" y="1" width="30" height="30" rx="7"/>
+  <g class="goo" clip-path="url(#tile)">
+    <path d="M0 0 H32 V8.5 C30 8.5 29.5 9.5 29.5 11 V17 A1.6 1.6 0 0 1 26.3 17 V11 C26.3 9 24.5 9 23.5 9.5 V12.5 A2 2 0 0 1 19.5 12.5 V10.5 C19.5 9 17.5 9 17.5 10.5 V21.5 A2.3 2.3 0 0 1 12.9 21.5 V11 C12.9 9.5 11 9 10 10 V14.5 A2 2 0 0 1 6 14.5 V10 C6 8.5 3 8.5 0 8.5 Z"/>
+    <path transform="translate(15.2 27.5) scale(0.35)" d="M0 -8 C3 -3.5 5 -1 5 2 A5 5 0 0 1 -5 2 C-5 -1 -3 -3.5 0 -8 Z"/>
+  </g>
+</svg>

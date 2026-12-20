@@ -20,6 +20,7 @@ use crate::{beer, http::reply::not_modified};
 const JS: &str = "text/javascript; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const WOFF2: &str = "font/woff2";
+const SVG: &str = "image/svg+xml";
 
 /// Ask every time; answer 304 when nothing changed.
 const REVALIDATE: &str = "no-cache";
@@ -58,6 +59,7 @@ assets! {
     "/static/search.js", JS, REVALIDATE, "search.js";
     "/static/scroll.js", JS, REVALIDATE, "scroll.js";
     "/static/search.css", CSS, REVALIDATE, "search.css";
+    "/static/logo.svg", SVG, REVALIDATE, "logo.svg";
     "/static/vendor/air-datepicker/air-datepicker.js", JS, REVALIDATE,
         "vendor/air-datepicker/air-datepicker.js";
     "/static/vendor/air-datepicker/air-datepicker.css", CSS, REVALIDATE,
