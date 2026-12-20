@@ -42,8 +42,6 @@ use super::{
     sort,
 };
 
-/// Cards per page (plan: 60 per batch).
-pub const PAGE_SIZE: usize = 60;
 /// Values per facet the server accepts; more are ignored.
 pub const MAX_FACET_VALUES: usize = 16;
 /// Longest facet value or prefix looked at, in characters.
@@ -245,7 +243,7 @@ fn run(
             sort: params.sort,
             dir: params.dir,
             after: after.as_ref(),
-            limit: PAGE_SIZE,
+            limit: views::PAGE_SIZE,
         },
     );
     let cards = page
@@ -503,14 +501,10 @@ async fn performers(
             .facet_values(Facet::Performer, sections.as_deref())
     })
     .await?;
-    let values: Vec<_> = listed
-        .into_iter()
-        .map(|c| json!({ "value": c.value, "count": c.count }))
-        .collect();
     Ok((
         // Names change as files are edited; let the browser revalidate.
         [(header::CACHE_CONTROL, "no-cache")],
-        Json(json!({ "values": values })),
+        Json(json!({ "values": listed })),
     )
         .into_response())
 }
@@ -563,11 +557,7 @@ async fn facets(
             "facet counts"
         );
     }
-    let values: Vec<_> = counted
-        .into_iter()
-        .map(|c| json!({ "value": c.value, "count": c.count }))
-        .collect();
-    Ok(Json(json!({ "values": values })).into_response())
+    Ok(Json(json!({ "values": counted })).into_response())
 }
 
 #[cfg(test)]

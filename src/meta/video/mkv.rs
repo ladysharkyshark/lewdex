@@ -967,7 +967,7 @@ mod tests {
     }
 
     fn differing_blocks(a: &Path, b: &Path) -> usize {
-        const B: usize = crate::meta::stage::PATCH_BLOCK as usize;
+        const B: usize = tagpatch::PATCH_BLOCK as usize;
         let (x, y) = (std::fs::read(a).unwrap(), std::fs::read(b).unwrap());
         (0..x.len().max(y.len()).div_ceil(B))
             .filter(|i| {

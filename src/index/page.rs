@@ -15,6 +15,7 @@ use std::cmp::Ordering;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
+use serde::{Deserialize, Serialize};
 use strum::{EnumMessage, EnumString, IntoStaticStr};
 
 use super::{Catalogue, FileId, FileRecord, Node, last_segment};
@@ -120,7 +121,7 @@ pub struct Order {
 }
 
 /// What makes two items with equal keys distinct.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Tie {
     /// A folder, by its name (unique among its siblings).
     Dir(Box<str>),
@@ -128,7 +129,7 @@ pub enum Tie {
 }
 
 /// Where an item sits in a listing.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Position {
     /// Groups always come in ascending order, whatever the direction; the
     /// direction applies only within group 0. (Release-date sort puts undated
@@ -231,7 +232,8 @@ impl std::fmt::Display for BadCursor {
 impl std::error::Error for BadCursor {}
 
 /// 2: the name sort uses titles (file names moved to [`SortBy::Filename`]).
-const CURSOR_VERSION: u8 = 2;
+/// 3: postcard encoding.
+const CURSOR_VERSION: u8 = 3;
 /// Longest encoded cursor accepted; real ones are a few hundred bytes.
 pub const MAX_CURSOR_LEN: usize = 2048;
 
@@ -250,23 +252,10 @@ fn header(order: Order) -> [u8; 4] {
 }
 
 impl Cursor {
-    /// `version, sort, dir, folders, group, tie tag, tie, key`.
+    /// [`header`] then the position, as postcard.
     pub fn encode(&self) -> String {
-        let mut b = header(self.order).to_vec();
-        b.push(self.position.group);
-        match &self.position.tie {
-            Tie::Dir(name) => {
-                b.push(0);
-                let len = u16::try_from(name.len()).unwrap_or(u16::MAX);
-                b.extend_from_slice(&len.to_be_bytes());
-                b.extend_from_slice(&name.as_bytes()[..usize::from(len)]);
-            }
-            Tie::File(id) => {
-                b.push(1);
-                b.extend_from_slice(&id.0.to_be_bytes());
-            }
-        }
-        b.extend_from_slice(&self.position.key);
+        let b = postcard::to_allocvec(&(header(self.order), &self.position))
+            .expect("serializing to a Vec cannot fail");
         URL_SAFE_NO_PAD.encode(b)
     }
 
@@ -276,33 +265,12 @@ impl Cursor {
             return Err(BadCursor);
         }
         let b = URL_SAFE_NO_PAD.decode(s).map_err(|_| BadCursor)?;
-        let (head, rest) = b.split_first_chunk::<6>().ok_or(BadCursor)?;
-        let [version, sort, dir, folders, group, tag] = *head;
-        if [version, sort, dir, folders] != header(order) || group > 1 {
+        let ((head, position), rest) =
+            postcard::take_from_bytes::<([u8; 4], Position)>(&b).map_err(|_| BadCursor)?;
+        if head != header(order) || position.group > 1 || !rest.is_empty() {
             return Err(BadCursor);
         }
-        let (tie, key) = match tag {
-            0 => {
-                let (len, rest) = rest.split_first_chunk::<2>().ok_or(BadCursor)?;
-                let len = usize::from(u16::from_be_bytes(*len));
-                let name = rest.get(..len).ok_or(BadCursor)?;
-                let name = std::str::from_utf8(name).map_err(|_| BadCursor)?;
-                (Tie::Dir(name.into()), &rest[len..])
-            }
-            1 => {
-                let (id, rest) = rest.split_first_chunk::<4>().ok_or(BadCursor)?;
-                (Tie::File(FileId(u32::from_be_bytes(*id))), rest)
-            }
-            _ => return Err(BadCursor),
-        };
-        Ok(Cursor {
-            order,
-            position: Position {
-                group,
-                key: key.to_vec(),
-                tie,
-            },
-        })
+        Ok(Cursor { order, position })
     }
 }
 
