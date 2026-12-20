@@ -1,31 +1,26 @@
-//! Stream / bitrate / duration info for video files, from library parsers
-//! (`mp4parse`, `mkv-element`), never from external programs.
+//! Stream / bitrate / duration info for MP4-family files, read with `tagpatch`'s
+//! box reader, never with external programs.
 //!
-//! MP4: only the headers are read. A top-level box scan (seeking over `mdat`)
-//! pulls out `ftyp` and `moov`; those are handed to `mp4parse`, which is robust
-//! against AV1/HEVC/VP9 sample entries. `mp4parse` does not expose everything
-//! (sample-entry fourcc of codecs it does not know, track language, HEVC
-//! config), so a tiny box walker over the same in-memory `moov` fills the gaps
-//! and doubles as the fallback when `mp4parse` rejects the whole movie.
-use std::{fs::File, io::Cursor, path::Path};
+//! Only the headers are read: a top-level box scan (seeking over `mdat`) pulls
+//! out `ftyp` and `moov`, and a small walker over the in-memory `moov` reads
+//! each track's handler, language, timing tables (`stts`, `stsz`) and first
+//! sample entry with its codec configuration (`avcC`, `hvcC`, `av1C`, `esds`).
+use std::{fs::File, path::Path};
 
 use tagpatch::mp4::read::{child, children, header_boxes};
-
-use mp4parse::{AudioCodecSpecific, CodecType, SampleEntry, Track, TrackType, VideoCodecSpecific};
 
 use super::super::{
     MetaError,
     model::{FileInfo, StreamInfo, StreamKind},
 };
 
-/// A `moov` bigger than this is treated as corrupt rather than loaded.
-const MAX_MOOV: u64 = 512 << 20;
 const MAX_FTYP: u64 = 64 << 10;
 
 pub fn mp4(path: &Path, tag: &mp4ameta::Tag) -> Result<FileInfo, MetaError> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
-    let boxes = header_boxes(&mut file, MAX_FTYP, MAX_MOOV).map_err(|e| match e {
+    let max_moov = tagpatch::mp4::Options::default().mem_limit;
+    let boxes = header_boxes(&mut file, MAX_FTYP, max_moov).map_err(|e| match e {
         // A box that claims more bytes than the file has is a bad file, not an I/O fault.
         tagpatch::Error::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
             MetaError::Parse("file ends inside a box".into())
@@ -34,25 +29,9 @@ pub fn mp4(path: &Path, tag: &mp4ameta::Tag) -> Result<FileInfo, MetaError> {
     })?;
 
     let walked = walk_moov(&boxes.moov);
-    // mp4parse wants ftyp + moov as one stream; mdat is deliberately absent.
-    let mut stream = boxes.ftyp.clone();
-    stream.extend_from_slice(&boxes.moov);
-    let parsed = match mp4parse::read_mp4(&mut Cursor::new(stream)) {
-        Ok(ctx) => Some(ctx),
-        Err(e) => {
-            tracing::debug!(path = %path.display(), error = ?e, "mp4parse rejected the movie; using the box walker only");
-            None
-        }
-    };
-    if walked.is_empty() && parsed.as_ref().is_none_or(|c| c.tracks.is_empty()) {
+    if walked.is_empty() {
         return Err(MetaError::Parse("no tracks in moov box".into()));
     }
-    // Pair walker tracks with mp4parse tracks by position; if the counts
-    // disagree the pairing would be a guess, so drop mp4parse's view.
-    let parsed_tracks: Vec<&Track> = match &parsed {
-        Some(c) if c.tracks.len() == walked.len() => c.tracks.iter().collect(),
-        _ => Vec::new(),
-    };
 
     let brand = if boxes.ftyp.len() >= 12 {
         String::from_utf8_lossy(&boxes.ftyp[8..12]).into_owned()
@@ -62,8 +41,8 @@ pub fn mp4(path: &Path, tag: &mp4ameta::Tag) -> Result<FileInfo, MetaError> {
 
     let mut streams = Vec::with_capacity(walked.len());
     let mut max_dur: f64 = 0.0;
-    for (i, w) in walked.iter().enumerate() {
-        let s = stream_info(w, parsed_tracks.get(i).copied());
+    for w in &walked {
+        let s = stream_info(w);
         max_dur = max_dur.max(s.duration);
         streams.push(s);
     }
@@ -125,6 +104,10 @@ struct Walked<'a> {
     duration: u64,
     /// First sample-entry: fourcc and payload (after the 8-byte box header).
     entry: Option<([u8; 4], &'a [u8])>,
+    /// From `stts`, when the track has one: sample count and total ticks.
+    timing: Option<(u64, u64)>,
+    /// Total sample bytes, from `stsz`.
+    bytes: Option<u64>,
 }
 
 fn walk_moov(moov_box: &[u8]) -> Vec<Walked<'_>> {
@@ -168,12 +151,45 @@ fn walk_trak(trak: &[u8]) -> Walked<'_> {
     {
         w.handler = b.try_into().unwrap();
     }
-    w.entry = child(mdia, b"minf")
-        .and_then(|minf| child(minf, b"stbl"))
-        .and_then(|stbl| child(stbl, b"stsd"))
+    let Some(stbl) = child(mdia, b"minf").and_then(|minf| child(minf, b"stbl")) else {
+        return w;
+    };
+    w.entry = child(stbl, b"stsd")
         .and_then(|stsd| stsd.get(8..)) // version/flags + entry count
         .and_then(|entries| children(entries).next());
+    // Both full boxes: version/flags, then a count.
+    let be32 = |b: &[u8]| u64::from(u32::from_be_bytes(b.try_into().unwrap()));
+    if let Some(stts) = child(stbl, b"stts").and_then(|b| b.get(4..)) {
+        let (count, ticks) = table(stts, 8)
+            .map(|e| (be32(&e[..4]), be32(&e[4..])))
+            .fold((0u64, 0u64), |(c, t), (n, d)| {
+                (c.saturating_add(n), t.saturating_add(n * d))
+            });
+        w.timing = Some((count, ticks));
+    }
+    if let Some(stsz) = child(stbl, b"stsz")
+        && let Some(head) = stsz.get(4..12)
+    {
+        let (size, count) = (be32(&head[..4]), be32(&head[4..]));
+        w.bytes = Some(if size != 0 {
+            size.saturating_mul(count)
+        } else {
+            let sizes = stsz.get(8..).unwrap_or_default();
+            table(sizes, 4).map(be32).fold(0, u64::saturating_add)
+        });
+    }
     w
+}
+
+/// The entries of a table that starts with a 32-bit entry count, `width` bytes each.
+fn table(b: &[u8], width: usize) -> impl Iterator<Item = &[u8]> {
+    let count = b
+        .get(..4)
+        .map_or(0, |c| u32::from_be_bytes(c.try_into().unwrap()));
+    b.get(4..)
+        .unwrap_or_default()
+        .chunks_exact(width)
+        .take(count as usize)
 }
 
 /// Packed ISO-639-2/T code; QuickTime's legacy numeric codes and `und` are None.
@@ -197,147 +213,96 @@ struct Stream {
     still: bool,
 }
 
-fn stream_info(w: &Walked<'_>, p: Option<&Track>) -> Stream {
+fn stream_info(w: &Walked<'_>) -> Stream {
     let fourcc = w.entry.map(|(n, _)| n);
-    let fourcc_str = fourcc.map(fourcc_text).unwrap_or_default();
-
-    let kind = match p.map(|t| &t.track_type) {
-        Some(TrackType::Video | TrackType::AuxiliaryVideo | TrackType::Picture) => {
-            Some(StreamKind::Video)
-        }
-        Some(TrackType::Audio) => Some(StreamKind::Audio),
-        _ => match &w.handler {
-            b"vide" => Some(StreamKind::Video),
-            b"soun" => Some(StreamKind::Audio),
-            b"sbtl" | b"subt" | b"text" | b"clcp" => Some(StreamKind::Subtitle),
-            _ => Some(StreamKind::Other),
-        },
+    let kind = match &w.handler {
+        b"vide" | b"pict" | b"auxv" => StreamKind::Video,
+        b"soun" => StreamKind::Audio,
+        b"sbtl" | b"subt" | b"text" | b"clcp" => StreamKind::Subtitle,
+        _ => StreamKind::Other,
     };
-
     let mut s = StreamInfo {
-        kind,
-        codec: String::new(),
+        kind: Some(kind),
         language: w.language.clone(),
         ..StreamInfo::default()
     };
 
-    // ---- sample entry (mp4parse's view, then the walker's raw view)
-    let entry = p
-        .and_then(|t| t.stsd.as_ref())
-        .and_then(|d| d.descriptions.first());
-    let mut codec_override = None;
-    match entry {
-        Some(SampleEntry::Video(v)) => {
-            s.width = Some(u32::from(v.width)).filter(|w| *w > 0);
-            s.height = Some(u32::from(v.height)).filter(|h| *h > 0);
-            match &v.codec_specific {
-                VideoCodecSpecific::AVCConfig(c) => s.profile = avc_profile(c),
-                VideoCodecSpecific::AV1Config(c) => {
-                    s.profile = Some(format!(
-                        "{}@L{}.{}",
-                        match c.profile {
-                            0 => "Main",
-                            1 => "High",
-                            2 => "Professional",
-                            _ => "?",
-                        },
-                        2 + (c.level >> 2),
-                        c.level & 3
-                    ));
-                }
-                VideoCodecSpecific::VPxConfig(_)
-                | VideoCodecSpecific::ESDSConfig(_)
-                | VideoCodecSpecific::H263Config(_) => {}
-            }
-        }
-        Some(SampleEntry::Audio(a)) => {
-            s.channels = Some(a.channelcount).filter(|c| *c > 0);
-            s.sample_rate = Some(a.samplerate as u32).filter(|r| *r > 0);
-            match &a.codec_specific {
-                AudioCodecSpecific::ES_Descriptor(es) => {
-                    if let Some(c) = es.audio_channel_count.filter(|c| *c > 0) {
-                        s.channels = Some(u32::from(c));
-                    }
-                    if let Some(r) = es.audio_sample_rate.filter(|r| *r > 0) {
-                        s.sample_rate = Some(r);
-                    }
-                    if a.codec_type == CodecType::AAC {
-                        let ot = es
-                            .extended_audio_object_type
-                            .filter(|t| matches!(t, 5 | 29))
-                            .or(es.audio_object_type);
-                        s.profile = ot.and_then(aac_profile).map(str::to_owned);
-                    }
-                }
-                AudioCodecSpecific::OpusSpecificBox(_) => s.sample_rate = Some(48_000),
-                _ => {}
-            }
-            codec_override = codec_type_name(a.codec_type);
-        }
-        Some(SampleEntry::Unknown) | None => {}
-    }
-    if let Some(v) = entry.and_then(|e| match e {
-        SampleEntry::Video(v) => Some(v.codec_type),
-        _ => None,
-    }) {
-        codec_override = codec_type_name(v);
-    }
-
-    // Raw sample-entry fallbacks for codecs mp4parse does not describe.
+    // ---- sample entry
+    let mut codec = fourcc.as_ref().and_then(fourcc_name);
     if let Some((name, payload)) = w.entry {
+        let be16 = |at: usize| {
+            payload
+                .get(at..at + 2)
+                .map(|b| u32::from(u16::from_be_bytes(b.try_into().unwrap())))
+                .filter(|v| *v > 0)
+        };
         match kind {
-            Some(StreamKind::Video) => {
-                if s.width.is_none() || s.height.is_none() {
-                    let dim = |at: usize| {
-                        payload
-                            .get(at..at + 2)
-                            .map(|b| u32::from(u16::from_be_bytes(b.try_into().unwrap())))
-                            .filter(|v| *v > 0)
-                    };
-                    s.width = s.width.or_else(|| dim(24));
-                    s.height = s.height.or_else(|| dim(26));
-                }
-                if s.profile.is_none() {
-                    // Visual sample entry header is 78 bytes, then config boxes.
-                    let cfg = payload.get(78..).unwrap_or_default();
-                    s.profile = match &name {
-                        b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => {
-                            child(cfg, b"hvcC").and_then(hevc_profile)
-                        }
-                        b"avc1" | b"avc3" => child(cfg, b"avcC").and_then(avc_profile),
-                        _ => None,
-                    };
+            StreamKind::Video => {
+                s.width = be16(24);
+                s.height = be16(26);
+                // Visual sample entry header is 78 bytes, then config boxes.
+                let cfg = payload.get(78..).unwrap_or_default();
+                s.profile = match &name {
+                    b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => {
+                        child(cfg, b"hvcC").and_then(hevc_profile)
+                    }
+                    b"avc1" | b"avc3" => child(cfg, b"avcC").and_then(avc_profile),
+                    b"av01" => child(cfg, b"av1C").and_then(av1_profile),
+                    _ => None,
+                };
+                if &name == b"mp4v" {
+                    codec = esds(cfg)
+                        .and_then(|(oti, _)| video_object_type(oti))
+                        .or(codec);
                 }
             }
-            Some(StreamKind::Audio)
-                if (s.channels.is_none() || s.sample_rate.is_none()) && payload.len() >= 28 =>
-            {
-                let ch = u32::from(u16::from_be_bytes(payload[16..18].try_into().unwrap()));
-                let sr = u32::from(u16::from_be_bytes(payload[24..26].try_into().unwrap()));
-                s.channels = s.channels.or_else(|| Some(ch).filter(|c| *c > 0));
-                s.sample_rate = s.sample_rate.or_else(|| Some(sr).filter(|r| *r > 0));
+            StreamKind::Audio => {
+                s.channels = be16(16);
+                s.sample_rate = be16(24);
+                // QuickTime sound entries v1 and v2 are longer; v2 moves the rate and channels.
+                let cfg_at = match be16(8) {
+                    Some(1) => 44,
+                    Some(2) => {
+                        let rate = payload
+                            .get(32..40)
+                            .map(|b| f64::from_be_bytes(b.try_into().unwrap()));
+                        s.sample_rate = rate
+                            .filter(|r| *r >= 1.0 && *r < 1e7)
+                            .map(|r| r.round() as u32);
+                        s.channels = payload
+                            .get(40..44)
+                            .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+                            .filter(|c| *c > 0);
+                        64
+                    }
+                    _ => 28,
+                };
+                let cfg = payload.get(cfg_at..).unwrap_or_default();
+                match &name {
+                    b"mp4a" => {
+                        if let Some((oti, dsi)) = esds(cfg) {
+                            if matches!(oti, 0x69 | 0x6B) {
+                                codec = Some("MP3");
+                            } else if let Some(asc) = audio_specific_config(dsi) {
+                                s.channels = asc.channels.or(s.channels);
+                                s.sample_rate = asc.sample_rate.or(s.sample_rate);
+                                s.profile = aac_profile(asc.object_type).map(str::to_owned);
+                            }
+                        }
+                    }
+                    // Opus always decodes at 48 kHz, whatever the input rate was.
+                    b"Opus" => s.sample_rate = Some(48_000),
+                    _ => {}
+                }
             }
             _ => {}
         }
     }
-
-    let mut mp4v = None;
-    if let Some((name, payload)) = w.entry
-        && &name == b"mp4v"
-    {
-        mp4v = payload.get(78..).and_then(esds_video_codec);
-    }
-    s.codec = codec_override
-        .or(mp4v)
-        .map(str::to_owned)
-        .or_else(|| fourcc.and_then(|f| fourcc_name(&f)).map(str::to_owned))
-        .unwrap_or_else(|| {
-            if fourcc_str.is_empty() {
-                "unknown".to_owned()
-            } else {
-                fourcc_str
-            }
-        });
+    s.codec = match (codec, fourcc) {
+        (Some(c), _) => c.to_owned(),
+        (None, Some(f)) if !fourcc_text(f).is_empty() => fourcc_text(f),
+        _ => "unknown".to_owned(),
+    };
 
     // ---- timing tables: duration, fps, bit rate
     let mut duration = if w.timescale > 0 {
@@ -346,42 +311,18 @@ fn stream_info(w: &Walked<'_>, p: Option<&Track>) -> Stream {
         0.0
     };
     let mut still = false;
-    if let Some(t) = p
-        && let Some(stts) = &t.stts
-    {
-        let scale = t
-            .timescale
-            .map(|ts| ts.0)
-            .filter(|ts| *ts > 0)
-            .or_else(|| Some(w.timescale).filter(|ts| *ts > 0));
-        let count: u64 = stts.samples.iter().map(|x| u64::from(x.sample_count)).sum();
-        let ticks: u64 = stts
-            .samples
-            .iter()
-            .map(|x| u64::from(x.sample_count) * u64::from(x.sample_delta))
-            .sum();
-        if let Some(scale) = scale
-            && ticks > 0
-        {
-            let secs = ticks as f64 / scale as f64;
+    if let Some((count, ticks)) = w.timing {
+        if w.timescale > 0 && ticks > 0 {
+            let secs = ticks as f64 / w.timescale as f64;
             duration = secs;
-            if kind == Some(StreamKind::Video) && count >= 2 {
+            if kind == StreamKind::Video && count >= 2 {
                 s.fps = Some((count as f64 / secs * 1000.0).round() / 1000.0);
             }
         }
-        still = kind == Some(StreamKind::Video) && count <= 1;
-        if let Some(stsz) = &t.stsz {
-            let bytes: u64 = if stsz.sample_size != 0 {
-                u64::from(stsz.sample_size) * count
-            } else {
-                stsz.sample_sizes.iter().map(|x| u64::from(*x)).sum()
-            };
-            s.bit_rate = rate(bytes, duration);
-        }
+        still = kind == StreamKind::Video && count <= 1;
+        s.bit_rate = w.bytes.and_then(|b| rate(b, duration));
     }
-    if matches!(fourcc, Some(f) if matches!(&f, b"jpeg" | b"mjpa" | b"png "))
-        || matches!(mp4v, Some("MJPEG" | "PNG"))
-    {
+    if matches!(s.codec.as_str(), "MJPEG" | "PNG") {
         still = true;
     }
     Stream {
@@ -391,10 +332,11 @@ fn stream_info(w: &Walked<'_>, p: Option<&Track>) -> Stream {
     }
 }
 
-/// MPEG-4 Systems object type of an `mp4v` entry's `esds`, as a codec name.
-fn esds_video_codec(config_boxes: &[u8]) -> Option<&'static str> {
+/// The `esds` among `config_boxes`: the DecoderConfigDescriptor's
+/// objectTypeIndication and its DecoderSpecificInfo (empty when absent).
+fn esds(config_boxes: &[u8]) -> Option<(u8, &[u8])> {
     let esds = child(config_boxes, b"esds")?.get(4..)?; // skip version/flags
-    // ES_Descriptor (0x03) -> ... -> DecoderConfigDescriptor (0x04) -> objectTypeIndication.
+    // ES_Descriptor (0x03) -> DecoderConfigDescriptor (0x04) -> DecoderSpecificInfo (0x05).
     fn desc(d: &[u8]) -> Option<(u8, &[u8])> {
         let tag = *d.first()?;
         let (mut len, mut i) = (0usize, 1);
@@ -427,7 +369,18 @@ fn esds_video_codec(config_boxes: &[u8]) -> Option<&'static str> {
     if tag != 0x04 {
         return None;
     }
-    Some(match dc.first()? {
+    // objectTypeIndication, streamType, bufferSizeDB (3), maxBitrate, avgBitrate.
+    let dsi = dc
+        .get(13..)
+        .and_then(desc)
+        .filter(|(tag, _)| *tag == 0x05)
+        .map_or(&[][..], |(_, d)| d);
+    Some((*dc.first()?, dsi))
+}
+
+/// MPEG-4 Systems object types an `mp4v` entry can carry.
+fn video_object_type(oti: u8) -> Option<&'static str> {
+    Some(match oti {
         0x20 => "MPEG-4 Visual",
         0x21 => "H.264",
         0x60..=0x65 => "MPEG-2 Video",
@@ -438,22 +391,50 @@ fn esds_video_codec(config_boxes: &[u8]) -> Option<&'static str> {
     })
 }
 
-fn codec_type_name(c: CodecType) -> Option<&'static str> {
-    Some(match c {
-        CodecType::MP3 => "MP3",
-        CodecType::AAC => "AAC",
-        CodecType::FLAC => "FLAC",
-        CodecType::Opus => "Opus",
-        CodecType::H264 => "H.264",
-        // `mp4v` is a grab bag (MPEG-4 part 2, MJPEG, MPEG-2...): see `esds_video_codec`.
-        CodecType::AV1 => "AV1",
-        CodecType::VP9 => "VP9",
-        CodecType::VP8 => "VP8",
-        CodecType::LPCM => "PCM",
-        CodecType::ALAC => "ALAC",
-        CodecType::H263 => "H.263",
-        // Encrypted / unknown: the fourcc is more telling than a generic name.
-        _ => return None,
+/// What an AAC AudioSpecificConfig (ISO/IEC 14496-3, 1.6.2.1) says.
+struct Asc {
+    object_type: u16,
+    sample_rate: Option<u32>,
+    channels: Option<u32>,
+}
+
+fn audio_specific_config(b: &[u8]) -> Option<Asc> {
+    let mut at = 0usize;
+    let mut take = |n: usize| -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            let bit = (b.get(at / 8)? >> (7 - at % 8)) & 1;
+            v = (v << 1) | u32::from(bit);
+            at += 1;
+        }
+        Some(v)
+    };
+    const RATES: [u32; 13] = [
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+    ];
+    let object_type = |take: &mut dyn FnMut(usize) -> Option<u32>| match take(5)? {
+        31 => Some(32 + take(6)?),
+        t => Some(t),
+    };
+    let rate = |take: &mut dyn FnMut(usize) -> Option<u32>| match take(4)? {
+        15 => take(24),
+        i => RATES.get(i as usize).copied(),
+    };
+    let ot = object_type(&mut take)?;
+    let mut sample_rate = rate(&mut take);
+    let channels = match take(4)? {
+        c @ 1..=6 => Some(c),
+        7 => Some(8),
+        _ => None,
+    };
+    // Explicit HE-AAC (SBR, PS): the output rate follows.
+    if matches!(ot, 5 | 29) {
+        sample_rate = rate(&mut take);
+    }
+    Some(Asc {
+        object_type: u16::try_from(ot).ok()?,
+        sample_rate: sample_rate.filter(|r| *r > 0),
+        channels,
     })
 }
 
@@ -539,6 +520,20 @@ fn avc_profile(avcc: &[u8]) -> Option<String> {
         9 => format!("{name}@L1b"),
         l => format!("{name}@L{}.{}", l / 10, l % 10),
     })
+}
+
+/// `av1C` body: marker and version, then seq_profile (3 bits) and
+/// seq_level_idx_0 (5 bits).
+fn av1_profile(av1c: &[u8]) -> Option<String> {
+    let b = *av1c.get(1)?;
+    let (profile, level) = (b >> 5, b & 0x1f);
+    let name = match profile {
+        0 => "Main",
+        1 => "High",
+        2 => "Professional",
+        _ => return None,
+    };
+    Some(format!("{name}@L{}.{}", 2 + (level >> 2), level & 3))
 }
 
 /// `hvcC` body: version, space/tier/profile, 4 compat bytes, 6 constraint
@@ -761,6 +756,8 @@ mod tests {
             ("eac3", "E-AC-3"),
             ("libopus", "Opus"),
             ("flac", "FLAC"),
+            ("libmp3lame", "MP3"),
+            ("alac", "ALAC"),
         ] {
             if !have_encoder(enc) {
                 continue;
@@ -958,6 +955,23 @@ mod tests {
     }
 
     #[test]
+    fn aac_configs() {
+        // LC, 48 kHz, stereo.
+        let lc = audio_specific_config(&[0x11, 0x90]).unwrap();
+        assert_eq!(
+            (lc.object_type, lc.sample_rate, lc.channels),
+            (2, Some(48_000), Some(2))
+        );
+        // Explicit HE-AAC: 24 kHz core, 48 kHz output, stereo.
+        let he = audio_specific_config(&[0x2B, 0x11, 0x88]).unwrap();
+        assert_eq!(
+            (he.object_type, he.sample_rate, he.channels),
+            (5, Some(48_000), Some(2))
+        );
+        assert!(audio_specific_config(&[0x11]).is_none());
+    }
+
+    #[test]
     fn avc_and_hevc_profile_tables() {
         assert_eq!(avc_profile(&[1, 100, 0, 41]).as_deref(), Some("High@L4.1"));
         assert_eq!(
@@ -972,6 +986,7 @@ mod tests {
             hevc_profile(&h).as_deref(),
             Some("Main 10@L4.1 (Main tier)")
         );
+        assert_eq!(av1_profile(&[0x81, 0x08]).as_deref(), Some("Main@L4.0"));
         assert_eq!(language(0x15c7).as_deref(), Some("eng"));
         assert_eq!(language(0x55c4), None); // und
     }
