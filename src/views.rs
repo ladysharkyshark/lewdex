@@ -247,6 +247,17 @@ pub fn share(rel: &str, name: &str, link: &str, days: u64) -> Html {
     )
 }
 
+/// The page for a request that failed some other way than 404.
+pub fn error_page(message: &str) -> Html {
+    page(
+        "Something went wrong",
+        html! {
+            h1 { "Something went wrong" }
+            p.empty { (message) " " a href="/" { "Back to the start." } }
+        },
+    )
+}
+
 pub fn not_found() -> Html {
     page(
         "Not found",

@@ -8,8 +8,8 @@ use std::{borrow::Cow, path::PathBuf, sync::Arc, time::Duration};
 use futures_util::future::BoxFuture;
 
 use crate::{
-    blocking,
     clock::Clock,
+    http::reply::blocking,
     library::{Kind, Library},
     meta::{
         cache::MetaState,
@@ -225,7 +225,8 @@ impl BackfillPass {
     async fn one(self: Arc<Self>, rel: String, variant: Variant) -> Done {
         let me = Arc::clone(&self);
         let found = blocking(move || locate(&me.lib, &me.meta, &me.thumbs, &rel, variant)).await;
-        let Some((source, cached)) = found else {
+        // A panic (logged by the hook) is as good as gone.
+        let Ok(Some((source, cached))) = found else {
             return Done::Gone;
         };
         let source = match cached {

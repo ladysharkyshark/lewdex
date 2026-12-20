@@ -15,7 +15,7 @@ use std::{ops::Range, sync::Arc, time::Instant};
 use axum::{
     Json, Router,
     extract::{RawQuery, State},
-    http::{StatusCode, header},
+    http::header,
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -24,7 +24,10 @@ use serde_json::json;
 
 use crate::{
     beer,
-    http::access::{Principal, Routes},
+    http::{
+        access::{Principal, Routes},
+        reply::{AppError, blocking},
+    },
     index::{Cursor, Direction, SortBy},
     library::Kind,
     views,
@@ -224,7 +227,7 @@ async fn search_page(
     State(search): State<Arc<SearchService>>,
     who: Principal,
     RawQuery(raw): RawQuery,
-) -> Response {
+) -> Result<Response, AppError> {
     let sections = who.visible_sections();
     let params = Params::parse(raw.as_deref());
     let query = Query::parse(&params.q);
@@ -234,40 +237,33 @@ async fn search_page(
     } else {
         let p = params.clone();
         let Some(_slot) = search.slot().await else {
-            return (StatusCode::SERVICE_UNAVAILABLE, views::not_found()).into_response();
+            return Err(AppError::unavailable(
+                "too many searches at once; try again",
+            ));
         };
         let started = Instant::now();
         let (terms, chars) = (query.terms.len(), p.q.chars().count());
         let worker = Arc::clone(&search);
-        let rendered =
-            tokio::task::spawn_blocking(move || run(&worker, &p, &query, sections)).await;
+        let r = blocking(move || run(&worker, &p, &query, sections)).await?;
         let elapsed_ms = started.elapsed().as_millis();
-        match rendered {
-            Ok(r) => {
-                if elapsed_ms >= SLOW_MS {
-                    tracing::warn!(chars, terms, hits = r.total, elapsed_ms, sort = ?params.sort, "slow search");
-                } else {
-                    tracing::debug!(
-                        chars,
-                        terms,
-                        hits = r.total,
-                        elapsed_ms,
-                        partial = params.partial,
-                        "search"
-                    );
-                }
-                Some(r)
-            }
-            Err(error) => {
-                tracing::error!(%error, chars, terms, "search failed");
-                return (StatusCode::INTERNAL_SERVER_ERROR, views::not_found()).into_response();
-            }
+        if elapsed_ms >= SLOW_MS {
+            tracing::warn!(chars, terms, hits = r.total, elapsed_ms, sort = ?params.sort, "slow search");
+        } else {
+            tracing::debug!(
+                chars,
+                terms,
+                hits = r.total,
+                elapsed_ms,
+                partial = params.partial,
+                "search"
+            );
         }
+        Some(r)
     };
     if params.partial {
-        return fragment(results.as_ref()).into_response();
+        return Ok(fragment(results.as_ref()).into_response());
     }
-    page(&params, results.as_ref()).into_response()
+    Ok(page(&params, results.as_ref()).into_response())
 }
 
 /// One page of results; only files in `sections` (`None`: all) are found.
@@ -556,60 +552,49 @@ fn form(p: &Params) -> Html {
     }
 }
 
-async fn performers(State(search): State<Arc<SearchService>>, who: Principal) -> Response {
+async fn performers(
+    State(search): State<Arc<SearchService>>,
+    who: Principal,
+) -> Result<Response, AppError> {
     let worker = Arc::clone(&search);
     let sections = who.visible_sections();
-    let listed = tokio::task::spawn_blocking(move || {
+    let listed = blocking(move || {
         worker
             .read()
             .index
             .facet_values(Facet::Performer, sections.as_deref())
     })
-    .await;
-    match listed {
-        Ok(listed) => {
-            let values: Vec<_> = listed
-                .into_iter()
-                .map(|c| json!({ "value": c.value, "count": c.count }))
-                .collect();
-            (
-                // Names change as files are edited; let the browser revalidate.
-                [(header::CACHE_CONTROL, "no-cache")],
-                Json(json!({ "values": values })),
-            )
-                .into_response()
-        }
-        Err(error) => {
-            tracing::error!(%error, "listing performers failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "values": [] })),
-            )
-                .into_response()
-        }
-    }
+    .await?;
+    let values: Vec<_> = listed
+        .into_iter()
+        .map(|c| json!({ "value": c.value, "count": c.count }))
+        .collect();
+    Ok((
+        // Names change as files are edited; let the browser revalidate.
+        [(header::CACHE_CONTROL, "no-cache")],
+        Json(json!({ "values": values })),
+    )
+        .into_response())
 }
 
 async fn facets(
     State(search): State<Arc<SearchService>>,
     who: Principal,
     RawQuery(raw): RawQuery,
-) -> Response {
+) -> Result<Response, AppError> {
     let sections = who.visible_sections();
     let params = Params::parse(raw.as_deref());
     let Some(field) = params.field else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "values": [] }))).into_response();
+        return Err(AppError::bad_request("which field?"));
     };
     let Some(_slot) = search.slot().await else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "values": [] })),
-        )
-            .into_response();
+        return Err(AppError::unavailable(
+            "too many searches at once; try again",
+        ));
     };
     let started = Instant::now();
     let worker = Arc::clone(&search);
-    let counted = tokio::task::spawn_blocking(move || {
+    let counted = blocking(move || {
         let guard = worker.read();
         guard.index.facet_counts(
             &guard.source,
@@ -623,19 +608,8 @@ async fn facets(
             FACET_SUGGESTIONS,
         )
     })
-    .await;
+    .await?;
     let elapsed_ms = started.elapsed().as_millis();
-    let counted = match counted {
-        Ok(c) => c,
-        Err(error) => {
-            tracing::error!(%error, facet = field.param(), "facet counts failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "values": [] })),
-            )
-                .into_response();
-        }
-    };
     if elapsed_ms >= SLOW_MS {
         tracing::warn!(
             facet = field.param(),
@@ -655,7 +629,7 @@ async fn facets(
         .into_iter()
         .map(|c| json!({ "value": c.value, "count": c.count }))
         .collect();
-    Json(json!({ "values": values })).into_response()
+    Ok(Json(json!({ "values": values })).into_response())
 }
 
 #[cfg(test)]
