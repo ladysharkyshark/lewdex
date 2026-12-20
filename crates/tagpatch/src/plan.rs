@@ -1,8 +1,16 @@
 //! The output of an edit, described before a single byte is written.
 
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::{
+    fs::File,
+    io::{self, Read, Seek, SeekFrom, Write},
+};
 
 use crate::{Error, Result, add};
+
+/// Granularity of [`Plan::patch_in_place`]. Copy-on-write filesystems
+/// allocate in units of this size or larger, so skipping unchanged 4 KiB
+/// windows is what keeps a reflinked copy sharing its blocks.
+pub const PATCH_BLOCK: u64 = 4096;
 
 /// A run of output bytes: either literal, or copied verbatim from the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +207,68 @@ impl Plan {
             })
     }
 
+    /// Applies an in-place plan to `file`: the source it was made from, or a
+    /// copy of it, open for reading and writing. Returns the number of bytes
+    /// written.
+    ///
+    /// Each of the [`patches`](Self::patches) is compared with what `file`
+    /// holds, one [`PATCH_BLOCK`]-aligned window at a time, and only windows
+    /// that differ are written; then `file` is truncated or extended to
+    /// [`len`](Self::len). `file` is not synced. This is not atomic: see
+    /// [Executing a plan](crate#executing-a-plan).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotInPlace`](crate::Error::NotInPlace) unless
+    /// [`is_in_place`](Self::is_in_place) holds,
+    /// [`Error::SourceChanged`](crate::Error::SourceChanged) if the length of
+    /// `file` is not [`source_len`](Self::source_len) (nothing is written
+    /// then), and [`Error::Io`](crate::Error::Io) for an I/O error, after
+    /// which `file` holds part of the output.
+    pub fn patch_in_place(&self, file: &mut File) -> Result<u64> {
+        if !self.is_in_place() {
+            return Err(Error::NotInPlace);
+        }
+        let actual = file.metadata()?.len();
+        if actual != self.src_len {
+            return Err(Error::SourceChanged {
+                actual,
+                planned: self.src_len,
+            });
+        }
+        let mut old = [0u8; PATCH_BLOCK as usize];
+        let mut written = 0u64;
+        for (mut pos, mut rest) in self.patches() {
+            while !rest.is_empty() {
+                // Up to the next window boundary.
+                let room = usize::try_from(PATCH_BLOCK.saturating_sub(pos % PATCH_BLOCK))
+                    .unwrap_or(usize::MAX);
+                let (new, tail) = rest.split_at(room.min(rest.len()));
+                let Some(old) = old.get_mut(..new.len()) else {
+                    break; // never: `room` is at most one window
+                };
+                file.seek(SeekFrom::Start(pos))?;
+                let same = match file.read_exact(old) {
+                    Ok(()) => old == new,
+                    // Past the end of the file: new bytes.
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
+                    Err(e) => return Err(e.into()),
+                };
+                if !same {
+                    file.seek(SeekFrom::Start(pos))?;
+                    file.write_all(new)?;
+                    written = written.saturating_add(new.len() as u64);
+                }
+                pos = pos.saturating_add(new.len() as u64);
+                rest = tail;
+            }
+        }
+        if self.len() != self.src_len {
+            file.set_len(self.len())?;
+        }
+        Ok(written)
+    }
+
     /// Streams the whole output to `w`, reading source ranges from `src`.
     ///
     /// `src` must be the file the plan was made from; its length is checked so a
@@ -206,7 +276,8 @@ impl Plan {
     /// short or garbled output. `w` is not flushed or synced.
     ///
     /// `w` must not write to the source itself: the output can overwrite data
-    /// that later pieces still read. Use [`patches`](Self::patches) to edit in place.
+    /// that later pieces still read. Use [`patch_in_place`](Self::patch_in_place) to
+    /// edit in place.
     ///
     /// # Errors
     ///
@@ -275,6 +346,71 @@ mod tests {
         assert_eq!(p.len(), 100);
         let patches: Vec<_> = p.patches().collect();
         assert_eq!(patches, vec![(10, &[0xAA; 5][..])]);
+    }
+
+    #[test]
+    fn patch_in_place_writes_only_the_windows_that_differ() {
+        let b = PATCH_BLOCK as usize;
+        let orig: Vec<u8> = (0..5 * b).map(|i| (i % 251) as u8).collect();
+        let n = orig.len() as u64;
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&orig).unwrap();
+        let mut run = |pieces: Vec<Piece>, want: &[u8]| {
+            let w = Plan::new(pieces, n)
+                .unwrap()
+                .patch_in_place(&mut f)
+                .unwrap();
+            let mut got = Vec::new();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.read_to_end(&mut got).unwrap();
+            assert_eq!(got, want);
+            w
+        };
+
+        // Identical bytes: nothing written.
+        let same = vec![
+            Piece::Src { start: 0, len: 100 },
+            Piece::Bytes(orig[100..3 * b].to_vec()),
+            Piece::Src {
+                start: 3 * b as u64,
+                len: n - 3 * b as u64,
+            },
+        ];
+        assert_eq!(run(same, &orig), 0);
+        // One changed byte in the second window: one window written.
+        let mut changed = orig.clone();
+        changed[b + 5] ^= 0xff;
+        assert_eq!(
+            run(vec![Piece::Bytes(changed.clone())], &changed),
+            PATCH_BLOCK
+        );
+        // Growing writes only the new bytes.
+        let mut grown = changed.clone();
+        grown.extend_from_slice(b"tail");
+        let tail = vec![
+            Piece::Src { start: 0, len: n },
+            Piece::Bytes(b"tail".to_vec()),
+        ];
+        assert_eq!(run(tail, &grown), 4);
+    }
+
+    #[test]
+    fn patch_in_place_refuses_a_moving_plan_or_another_source() {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(&[0; 10]).unwrap();
+        let moving = Plan::new(vec![Piece::Src { start: 1, len: 9 }], 10).unwrap();
+        assert!(matches!(
+            moving.patch_in_place(&mut f),
+            Err(Error::NotInPlace)
+        ));
+        let other = Plan::new(vec![Piece::Bytes(vec![1; 11])], 11).unwrap();
+        assert!(matches!(
+            other.patch_in_place(&mut f),
+            Err(Error::SourceChanged {
+                actual: 10,
+                planned: 11
+            })
+        ));
     }
 
     #[test]

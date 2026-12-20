@@ -166,7 +166,7 @@
     )
 )]
 
-use std::{fmt, io};
+use std::io;
 
 // Compile and run the README's examples with the other doc tests.
 #[cfg(doctest)]
@@ -217,26 +217,31 @@ impl Store {
 }
 
 /// Why a file could not be read or written.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Reading or writing the file failed.
-    Io(io::Error),
+    #[error("{0}")]
+    Io(#[from] io::Error),
     /// The file is shorter than the fixed parts of its container.
+    #[error("file is too short ({len} bytes)")]
     TooShort {
         /// The file's length in bytes.
         len: u64,
     },
     /// The file belongs to another store, or isn't one of ours.
+    #[error("not a file of this store (magic {})", found.escape_ascii())]
     Magic {
         /// The magic found in the file.
         found: [u8; 8],
     },
     /// The file uses another revision of the container format.
+    #[error("container revision {found}, expected {REVISION}")]
     Revision {
         /// The revision found in the file.
         found: u16,
     },
     /// The file is the other kind of container, or not one at all.
+    #[error("container type {found}, expected {want}")]
     Kind {
         /// The type byte found in the file.
         found: u8,
@@ -244,11 +249,13 @@ pub enum Error {
         want: Kind,
     },
     /// The reserved header byte is not zero.
+    #[error("reserved header byte is {found}, not 0")]
     Reserved {
         /// The byte found in the file.
         found: u8,
     },
     /// The file holds another version of the store's type.
+    #[error("store version {found}, expected {want}")]
     Version {
         /// The version found in the file.
         found: u32,
@@ -256,17 +263,22 @@ pub enum Error {
         want: u32,
     },
     /// A snapshot's checksum doesn't match its contents.
+    #[error("checksum mismatch")]
     Check,
     /// A snapshot's body holds more bytes than its value.
+    #[error("{count} bytes after the value")]
     TrailingBytes {
         /// How many bytes were left over.
         count: usize,
     },
     /// A value could not be encoded.
-    Encode(postcard::Error),
+    #[error("cannot encode: {0}")]
+    Encode(#[source] postcard::Error),
     /// A snapshot's body passed its check but is not a value of the type.
-    Decode(postcard::Error),
+    #[error("cannot decode: {0}")]
+    Decode(#[source] postcard::Error),
     /// A log frame's body would be larger than [`MAX_FRAME`].
+    #[error("frame body of {len} bytes is over the {MAX_FRAME}-byte limit")]
     TooLarge {
         /// The body's length in bytes.
         len: usize,
@@ -274,56 +286,8 @@ pub enum Error {
     /// An earlier append failed and the file could not be cut back to its
     /// last good frame, so this appender refuses to write more. Reopen the
     /// log with [`log::open`].
+    #[error("an earlier append could not be undone; reopen the log")]
     Poisoned,
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Io(e) => write!(f, "{e}"),
-            Error::TooShort { len } => write!(f, "file is too short ({len} bytes)"),
-            Error::Magic { found } => {
-                write!(
-                    f,
-                    "not a file of this store (magic {})",
-                    found.escape_ascii()
-                )
-            }
-            Error::Revision { found } => {
-                write!(f, "container revision {found}, expected {REVISION}")
-            }
-            Error::Kind { found, want } => write!(f, "container type {found}, expected {want}"),
-            Error::Reserved { found } => write!(f, "reserved header byte is {found}, not 0"),
-            Error::Version { found, want } => write!(f, "store version {found}, expected {want}"),
-            Error::Check => f.write_str("checksum mismatch"),
-            Error::TrailingBytes { count } => write!(f, "{count} bytes after the value"),
-            Error::Encode(e) => write!(f, "cannot encode: {e}"),
-            Error::Decode(e) => write!(f, "cannot decode: {e}"),
-            Error::TooLarge { len } => {
-                write!(
-                    f,
-                    "frame body of {len} bytes is over the {MAX_FRAME}-byte limit"
-                )
-            }
-            Error::Poisoned => f.write_str("an earlier append could not be undone; reopen the log"),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Io(e) => Some(e),
-            Error::Encode(e) | Error::Decode(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(e: io::Error) -> Error {
-        Error::Io(e)
-    }
 }
 
 /// An I/O error stays itself; any other becomes [`io::ErrorKind::Other`].

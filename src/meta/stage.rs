@@ -17,7 +17,7 @@
 
 use std::{
     fs,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Write},
     path::Path,
 };
 
@@ -27,10 +27,6 @@ use super::MetaError;
 
 /// Headroom required on top of what is about to be written.
 const MARGIN: u64 = 16 << 20;
-
-/// Granularity of [`patch`]. Copy-on-write filesystems allocate in units of this
-/// size or larger, so skipping unchanged 4 KiB windows is what saves writes.
-pub const PATCH_BLOCK: u64 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Staged {
@@ -118,16 +114,8 @@ impl Stager {
         if plan.is_in_place() {
             self.stage_copy(src_path, dst)?;
             let mut w = fs::OpenOptions::new().read(true).write(true).open(dst)?;
-            // The copy must be the file the plan was made from.
-            if w.metadata()?.len() != plan.source_len() {
-                return Err(MetaError::Conflict);
-            }
-            for (offset, bytes) in plan.patches() {
-                patch(&mut w, offset, bytes)?;
-            }
-            if plan.len() != plan.source_len() {
-                w.set_len(plan.len())?;
-            }
+            // Refuses a copy of another length than the file the plan was made from.
+            plan.patch_in_place(&mut w)?;
             return Ok(());
         }
         self.ensure_space(dst, plan.len())?;
@@ -159,43 +147,10 @@ fn copy_new(src: &Path, dst: &Path) -> io::Result<()> {
     done
 }
 
-/// Writes `bytes` at `offset`, skipping every [`PATCH_BLOCK`]-aligned window that
-/// already holds exactly those bytes. Returns the number of bytes written.
-pub fn patch(f: &mut fs::File, offset: u64, bytes: &[u8]) -> io::Result<u64> {
-    let end = offset + bytes.len() as u64;
-    let mut written = 0u64;
-    let mut pos = offset;
-    let mut cur = vec![0u8; PATCH_BLOCK as usize];
-    while pos < end {
-        let stop = ((pos / PATCH_BLOCK + 1) * PATCH_BLOCK).min(end);
-        let new = &bytes[(pos - offset) as usize..(stop - offset) as usize];
-        f.seek(SeekFrom::Start(pos))?;
-        let got = read_full(f, &mut cur[..new.len()])?;
-        if got != new.len() || cur[..got] != *new {
-            f.seek(SeekFrom::Start(pos))?;
-            f.write_all(new)?;
-            written += new.len() as u64;
-        }
-        pos = stop;
-    }
-    Ok(written)
-}
-
-fn read_full(f: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match f.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(n)
-}
-
 #[cfg(test)]
 mod tests {
+    use tagpatch::PATCH_BLOCK;
+
     use super::*;
 
     #[test]
@@ -252,33 +207,6 @@ mod tests {
             Stager::new().ensure_space(&f, u64::MAX / 2),
             Err(MetaError::NoSpace(_))
         ));
-    }
-
-    #[test]
-    fn patch_writes_only_the_windows_that_differ() {
-        let tmp = crate::testutil::scratch();
-        let d = tmp.path();
-        let p = d.join("f");
-        let orig: Vec<u8> = (0..5 * PATCH_BLOCK as usize)
-            .map(|i| (i % 251) as u8)
-            .collect();
-        fs::write(&p, &orig).unwrap();
-        let mut f = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&p)
-            .unwrap();
-
-        // identical bytes: nothing written
-        assert_eq!(patch(&mut f, 100, &orig[100..3 * 4096]).unwrap(), 0);
-        // one changed byte in the middle window: one window written
-        let mut changed = orig.clone();
-        changed[4096 + 5] ^= 0xff;
-        assert_eq!(patch(&mut f, 0, &changed).unwrap(), PATCH_BLOCK);
-        assert_eq!(fs::read(&p).unwrap(), changed);
-        // appending past the end writes the new bytes
-        assert_eq!(patch(&mut f, changed.len() as u64, b"tail").unwrap(), 4);
-        assert_eq!(&fs::read(&p).unwrap()[changed.len()..], b"tail");
     }
 
     fn piece(start: u64, len: u64) -> tagpatch::Piece {

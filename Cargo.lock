@@ -2377,7 +2377,9 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "mp4ameta",
+ "tempfile",
  "testmedia",
+ "thiserror",
 ]
 
 [[package]]
@@ -2807,6 +2809,7 @@ dependencies = [
  "proptest",
  "serde",
  "tempfile",
+ "thiserror",
  "xxhash-rust",
 ]
 

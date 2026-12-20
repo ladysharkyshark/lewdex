@@ -258,9 +258,9 @@ fn covr(tag: &Tag) -> Option<Cover> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meta::stage::PATCH_BLOCK;
     use crate::testutil::{have_ffmpeg, scratch};
     use std::fs;
+    use tagpatch::PATCH_BLOCK;
 
     /// A box with a 32-bit size.
     fn put_box(typ: &[u8; 4], body: &[u8]) -> Option<Vec<u8>> {

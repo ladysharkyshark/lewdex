@@ -76,34 +76,25 @@
 //!   directly where it can).
 //! * **Patching**, when [`Plan::is_in_place`] holds: every source range keeps
 //!   its offset, so the output is the source with the ranges in
-//!   [`Plan::patches`] overwritten, truncated or extended to [`Plan::len`]. A
-//!   metadata edit on a file that already has padding usually touches a few
-//!   kilobytes this way, however large the file is.
+//!   [`Plan::patches`] overwritten, truncated or extended to [`Plan::len`].
+//!   [`Plan::patch_in_place`] does that to a file, writing only the
+//!   [`PATCH_BLOCK`]-sized windows that change. A metadata edit on a file that
+//!   already has padding usually touches a few kilobytes this way, however
+//!   large the file is.
 //!
 #![doc = include_str!("../doc/plan.svg")]
 //!
 //! ```no_run
-//! use std::fs::File;
-//! use std::io::{self, Seek, SeekFrom, Write};
+//! use std::fs::OpenOptions;
 //!
-//! use tagpatch::Plan;
-//!
-//! /// Applies `plan` to the file it was made from, which must be open for
-//! /// writing and must not have changed since.
-//! fn patch(plan: &Plan, file: &mut File) -> io::Result<()> {
-//!     if !plan.is_in_place() {
-//!         return Err(io::Error::other("the plan moves data; stream it instead"));
-//!     }
-//!     if file.metadata()?.len() != plan.source_len() {
-//!         return Err(io::Error::other("the file changed since planning"));
-//!     }
-//!     for (offset, bytes) in plan.patches() {
-//!         file.seek(SeekFrom::Start(offset))?;
-//!         file.write_all(bytes)?;
-//!     }
-//!     file.set_len(plan.len())?;
-//!     file.sync_all()
+//! # fn run(plan: &tagpatch::Plan) -> tagpatch::Result<()> {
+//! let mut file = OpenOptions::new().read(true).write(true).open("copy.mkv")?;
+//! if plan.is_in_place() {
+//!     plan.patch_in_place(&mut file)?;
+//!     file.sync_all()?;
 //! }
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Patching a file in place is not atomic: a crash part way through leaves a
@@ -175,7 +166,7 @@
     )
 )]
 
-use std::{fmt, io};
+use std::io;
 
 // Compile and run the README's examples with the other doc tests.
 #[cfg(doctest)]
@@ -186,17 +177,19 @@ pub mod mkv;
 pub mod mp4;
 mod plan;
 
-pub use plan::{Piece, Plan};
+pub use plan::{PATCH_BLOCK, Piece, Plan};
 
 /// Everything that can go wrong while reading, planning, or writing.
 ///
 /// The `String` in each variant is a human-readable explanation, meant for logs
 /// and error messages; its wording is not part of the API.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Reading the source failed.
-    Io(io::Error),
+    #[error("i/o error: {0}")]
+    Io(#[from] io::Error),
     /// The source length no longer matches the plan.
+    #[error("source changed since planning ({actual} bytes, planned for {planned})")]
     SourceChanged {
         /// The length observed while writing.
         actual: u64,
@@ -204,41 +197,17 @@ pub enum Error {
         planned: u64,
     },
     /// The source is not a well-formed file of the expected format.
+    #[error("malformed file: {0}")]
     Malformed(String),
     /// The source is well-formed but uses a layout this crate does not edit.
+    #[error("unsupported: {0}")]
     Unsupported(String),
     /// The edit itself cannot be applied (for example a key that cannot be encoded).
+    #[error("invalid edit: {0}")]
     InvalidEdit(String),
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Io(e) => write!(f, "i/o error: {e}"),
-            Error::SourceChanged { actual, planned } => write!(
-                f,
-                "source changed since planning ({actual} bytes, planned for {planned})"
-            ),
-            Error::Malformed(s) => write!(f, "malformed file: {s}"),
-            Error::Unsupported(s) => write!(f, "unsupported: {s}"),
-            Error::InvalidEdit(s) => write!(f, "invalid edit: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(e: io::Error) -> Self {
-        Error::Io(e)
-    }
+    /// [`Plan::patch_in_place`] was given a plan that moves source data.
+    #[error("the plan moves source data, so it cannot be patched in place")]
+    NotInPlace,
 }
 
 /// `std::result::Result` with this crate's [`Error`].
