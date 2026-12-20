@@ -12,11 +12,11 @@
 //! * [`Auth::users`], for asking whether an account still exists and what
 //!   it is called.
 //!
-//! What it is built on: `tower-sessions` (cookie and in-memory session
-//! store), `axum-login` (sessions tied to accounts, ID rotation at login,
-//! sessions ended when the account's session key changes) and
-//! `password-auth` (Argon2id). Accounts live in `STATE_DIR/auth/users.json`
-//! (see [`users`]); sessions are in memory and end with the server (#50).
+//! Sessions work like guest passes: the session cookie holds a login token
+//! minted at login and checked against an in-memory table on every request
+//! (see `sessions`). Passwords are hashed with `password-auth` (Argon2id).
+//! Accounts live in `STATE_DIR/auth/users.json` (see [`users`]); sessions
+//! are in memory and end with the server (#50).
 //!
 //! The crate does not decide what anybody may see: that is the app's job,
 //! from the [`Identity`]. It only refuses its own admin pages to non-admins.
@@ -42,15 +42,14 @@ use std::{net::SocketAddr, sync::Arc};
 use axum::{
     Router,
     extract::{ConnectInfo, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
-use axum_login::{AuthManagerLayerBuilder, AuthSession};
+use cookie::{Cookie, SameSite};
 use maud::Html;
 use statedir::StateDir;
 use tower_http::csrf::{CsrfLayer, ProtectionError};
-use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer, cookie::SameSite};
 
 pub use client::{Client, ClientKey};
 pub use config::{Config, PassLifetimes, PasswordLogin};
@@ -90,9 +89,6 @@ struct Inner {
     /// A hash to verify against when the username is unknown, so a wrong
     /// name takes as long as a wrong password.
     dummy_hash: String,
-    /// Session data. Owned here, not by the layer, so every router built
-    /// from this service shares the sessions.
-    store: MemoryStore,
     /// Called with each removed account, after the removal is saved.
     on_removed: Mutex<Vec<RemovedHook>>,
 }
@@ -143,7 +139,6 @@ impl Auth {
                 page,
                 dummy_hash: password_auth::generate_hash(secret::token()),
                 on_removed: Mutex::default(),
-                store: MemoryStore::default(),
                 config,
             }),
         })
@@ -206,29 +201,41 @@ impl Auth {
     /// identity); anything that sets [`Client`] from trusted proxies goes
     /// outside.
     pub fn wrap(&self, app: Router) -> Router {
-        let session_layer = SessionManagerLayer::new(self.inner.store.clone())
-            .with_name(COOKIE)
-            .with_http_only(true)
-            .with_same_site(SameSite::Lax)
-            .with_secure(self.inner.config.secure_cookie)
-            .with_path("/")
-            .with_always_save(true)
-            .with_expiry(Expiry::OnInactivity(
-                time::Duration::try_from(self.inner.config.session_ttl)
-                    .unwrap_or(time::Duration::days(30)),
-            ));
-        let backend = sessions::Backend {
-            users: self.inner.users.clone(),
-            logins: Arc::clone(&self.inner.logins),
-            clock: Arc::clone(&self.inner.config.clock),
-        };
         app.layer(middleware::from_fn_with_state(self.clone(), identify))
-            .layer(AuthManagerLayerBuilder::new(backend, session_layer).build())
             .layer(CsrfLayer::new().with_rejection_response(cross_site))
     }
 
     fn now(&self) -> std::time::SystemTime {
         self.inner.config.clock.now()
+    }
+
+    /// A cookie of this crate: `HttpOnly`, `SameSite=Lax`, the whole site,
+    /// and `Secure` unless the config says otherwise.
+    fn cookie(&self, name: &'static str, value: String) -> Cookie<'static> {
+        Cookie::build((name, value))
+            .http_only(true)
+            .same_site(SameSite::Lax)
+            .secure(self.inner.config.secure_cookie)
+            .path("/")
+            .build()
+    }
+
+    /// `Set-Cookie` for the session cookie holding `login`, lasting one
+    /// session lifetime from now.
+    pub(crate) fn session_cookie(&self, login: &str) -> HeaderValue {
+        let mut cookie = self.cookie(COOKIE, login.to_owned());
+        cookie.set_max_age(
+            time::Duration::try_from(self.inner.config.session_ttl)
+                .unwrap_or(time::Duration::days(30)),
+        );
+        header_value(&cookie)
+    }
+
+    /// `Set-Cookie` that deletes the cookie `name`.
+    pub(crate) fn cookie_removal(&self, name: &'static str) -> HeaderValue {
+        let mut cookie = self.cookie(name, String::new());
+        cookie.make_removal();
+        header_value(&cookie)
     }
 }
 
@@ -276,8 +283,25 @@ fn cross_site(error: ProtectionError) -> Response {
     (StatusCode::FORBIDDEN, "cross-site request refused").into_response()
 }
 
+fn header_value(cookie: &Cookie<'_>) -> HeaderValue {
+    HeaderValue::from_str(&cookie.to_string()).expect("a cookie is a valid header value")
+}
+
+/// The value of the request's cookie `name`, if it has one.
+pub(crate) fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(Cookie::split_parse)
+        .filter_map(Result::ok)
+        .find(|c| c.name() == name)
+        .map(|c| c.value().to_owned())
+}
+
 /// Fills in [`Client`] (unless an outer layer did) and [`Identity`]: a
-/// logged-in session wins, then a valid guest pass cookie. A guest cookie
+/// logged-in session wins, then a valid guest pass cookie. A session cookie
+/// that is in use has its lifetime renewed now and then; a guest cookie
 /// whose pass was revoked or has expired is cleared on the way out.
 async fn identify(State(auth): State<Auth>, mut req: Request, next: Next) -> Response {
     if req.extensions().get::<Client>().is_none() {
@@ -293,10 +317,17 @@ async fn identify(State(auth): State<Auth>, mut req: Request, next: Next) -> Res
         req.extensions_mut().insert(identity);
         return next.run(req).await;
     }
-    let user = match req.extensions().get::<AuthSession<sessions::Backend>>() {
-        Some(session) => session.user().await,
-        None => None,
-    };
+    let mut renew = None;
+    let user = read_cookie(req.headers(), COOKIE).and_then(|login| {
+        let ttl = auth.inner.config.session_ttl;
+        let (id, moved) = auth.inner.logins.touch(&login, auth.now(), ttl)?;
+        let account = auth.users().get(&id)?;
+        if moved {
+            renew = Some(login.clone());
+        }
+        Some(sessions::SessionUser { account, login })
+    });
+    req.extensions_mut().insert(sessions::Session(user.clone()));
     let mut stale_guest = false;
     let identity = match user {
         Some(user) => Identity::User {
@@ -316,9 +347,14 @@ async fn identify(State(auth): State<Auth>, mut req: Request, next: Next) -> Res
     };
     req.extensions_mut().insert(identity);
     let mut resp = next.run(req).await;
+    // Not if the request itself ended the session (a logout).
+    if let Some(login) = renew.filter(|l| auth.inner.logins.contains(l)) {
+        resp.headers_mut()
+            .append(header::SET_COOKIE, auth.session_cookie(&login));
+    }
     if stale_guest {
         resp.headers_mut()
-            .append(header::SET_COOKIE, auth.guest_cookie_removal());
+            .append(header::SET_COOKIE, auth.cookie_removal(GUEST_COOKIE));
     }
     resp
 }

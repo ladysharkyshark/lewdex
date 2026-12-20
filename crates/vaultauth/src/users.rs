@@ -36,17 +36,9 @@ pub struct Account {
     /// The single sign-on subject linked to this account (#46).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc_sub: Option<String>,
-    /// Random; every session carries it, so changing it ends them all
-    /// (password change, "log out everywhere", removal).
-    session_key: String,
 }
 
 impl Account {
-    /// What every session of this account carries.
-    pub(crate) fn session_key(&self) -> &str {
-        &self.session_key
-    }
-
     pub fn is_admin(&self) -> bool {
         self.role == Role::Admin
     }
@@ -210,7 +202,6 @@ impl Users {
                 role,
                 password_hash: None,
                 oidc_sub: None,
-                session_key: secret::token(),
             });
             let token = secret::token();
             d.setup_links.push(SetupLink {
@@ -241,7 +232,6 @@ impl Users {
                 role: Role::Admin,
                 password_hash: Some(password_hash),
                 oidc_sub: None,
-                session_key: secret::token(),
             });
             Ok(id)
         })
@@ -279,8 +269,8 @@ impl Users {
         d.users.iter().find(|a| a.id == link.user).cloned()
     }
 
-    /// Uses up a setup link: sets the password and ends every session of
-    /// the account.
+    /// Uses up a setup link and sets the password. The caller ends the
+    /// account's sessions.
     pub fn redeem(&self, token: &str, password_hash: String) -> Result<Account, Refused> {
         let digest = secret::digest(token);
         let now = unix_secs(self.clock.now());
@@ -297,13 +287,11 @@ impl Users {
                 .find(|a| a.id == link.user)
                 .ok_or(Refused::NoSuchUser)?;
             account.password_hash = Some(password_hash);
-            account.session_key = secret::token();
             Ok(account.clone())
         })
     }
 
-    /// Sets a new password and ends every other session (the caller logs
-    /// the current one in again).
+    /// Sets a new password. The caller ends the account's sessions.
     pub fn set_password(&self, id: &UserId, password_hash: String) -> Result<Account, Refused> {
         self.change(|d| {
             let a = d
@@ -312,21 +300,7 @@ impl Users {
                 .find(|a| a.id == *id)
                 .ok_or(Refused::NoSuchUser)?;
             a.password_hash = Some(password_hash);
-            a.session_key = secret::token();
             Ok(a.clone())
-        })
-    }
-
-    /// Ends every session of the account.
-    pub fn end_sessions(&self, id: &UserId) -> Result<(), Refused> {
-        self.change(|d| {
-            let a = d
-                .users
-                .iter_mut()
-                .find(|a| a.id == *id)
-                .ok_or(Refused::NoSuchUser)?;
-            a.session_key = secret::token();
-            Ok(())
         })
     }
 
@@ -441,11 +415,9 @@ pub(crate) mod tests {
     fn a_setup_link_works_once_and_expires() {
         let (_tmp, u, t) = users();
         let (id, token) = u.create("bea", Role::User, HOUR).unwrap();
-        let key = u.get(&id).unwrap().session_key;
         assert_eq!(u.setup_link(&token).unwrap().id, id);
         let a = u.redeem(&token, "hash".into()).unwrap();
         assert_eq!(a.password_hash.as_deref(), Some("hash"));
-        assert_ne!(a.session_key, key, "sessions end");
         assert!(u.setup_link(&token).is_none());
         assert!(u.redeem(&token, "again".into()).is_err());
 
