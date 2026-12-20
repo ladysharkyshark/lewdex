@@ -1,5 +1,6 @@
-// Likes, dislikes and the private orgasm log: the buttons under a video or
-// photo (views: userdata::http::bar) and the delete buttons on /me/log.
+// Likes, dislikes, the private orgasm log and watch history: the buttons
+// under a video or photo (views: userdata::http::bar), what the player
+// reports, and the delete buttons on /me/log and /me/history.
 // The file travels in the request body, never the URL.
 
 const post = (url, body) =>
@@ -84,5 +85,78 @@ document.querySelector("[data-clear-log]")?.addEventListener("click", async (e) 
     return;
   }
   const r = await post("/api/came/clear");
+  if (r.ok) location.reload();
+});
+
+// Watch history (#52): the player reports where it is while it plays, and
+// when it pauses, ends or the page goes away; the server decides what that
+// means. With a resume spot, the video starts there, and "Start over" goes
+// back to the beginning.
+const video = bar?.hasAttribute("data-record") ? document.querySelector(".viewer video") : null;
+if (video) {
+  const path = bar.dataset.path;
+  const EVERY_MS = 15_000;
+  let last = 0;
+  const report = (beacon) => {
+    const duration = video.duration;
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    last = Date.now();
+    const body = JSON.stringify({ path, position: video.currentTime, duration });
+    if (beacon) {
+      // Leaving the page: fetch may be cut off, a beacon isn't.
+      navigator.sendBeacon("/api/watch", new Blob([body], { type: "application/json" }));
+    } else {
+      fetch("/api/watch", { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: true });
+    }
+  };
+  video.addEventListener("timeupdate", () => {
+    if (!video.paused && Date.now() - last >= EVERY_MS) report(false);
+  });
+  video.addEventListener("pause", () => report(false));
+  video.addEventListener("ended", () => report(false));
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden" && video.currentTime > 0) report(true);
+  });
+  const resume = Number(bar.dataset.resume);
+  if (resume > 0) {
+    const seek = () => {
+      video.currentTime = resume;
+      const again = document.createElement("button");
+      again.type = "button";
+      again.className = "border small start-over";
+      again.innerHTML = '<i aria-hidden="true">replay</i><span>Start over</span>';
+      again.addEventListener("click", () => {
+        video.currentTime = 0;
+        again.remove();
+      });
+      video.closest(".viewer").append(again);
+      setTimeout(() => again.remove(), 10_000);
+    };
+    if (video.readyState >= 1) seek();
+    else video.addEventListener("loadedmetadata", seek, { once: true });
+  }
+}
+
+for (const t of document.querySelectorAll(".watchlog time[datetime]")) {
+  t.textContent = new Date(t.dateTime).toLocaleString();
+}
+
+for (const b of document.querySelectorAll("[data-unwatch-id]")) {
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    const r = await post("/api/history/delete", { id: b.dataset.unwatchId });
+    if (r.ok) b.closest("li").remove();
+    else b.disabled = false;
+  });
+}
+
+document.querySelector("[data-clear-history]")?.addEventListener("click", async (e) => {
+  if (!e.currentTarget.dataset.armed) {
+    // Two clicks, no dialog: the second one deletes.
+    e.currentTarget.dataset.armed = "1";
+    e.currentTarget.querySelector("span").textContent = "Click again to clear everything";
+    return;
+  }
+  const r = await post("/api/history/clear");
   if (r.ok) location.reload();
 });

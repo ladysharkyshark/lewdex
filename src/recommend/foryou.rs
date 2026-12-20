@@ -1,18 +1,18 @@
 //! For you (#66): each user's own ranking of every video, and of every
-//! photo, built from their likes, dislikes and orgasm log.
+//! photo, built from their likes, dislikes, orgasm log and watch history.
 //!
 //! A user's taste is a profile per kind (plan: "Pornvault recommendations
 //! plan"): the files they signalled, each weighted by what the signal was
-//! (log +3, like +1, dislike −1.5) and faded by its age (120-day
+//! (log +3, like +1, watched to the end +0.5, dislike −1.5) and faded by its age (120-day
 //! half-life). Every visible file of that kind is then scored against the
 //! profile with the same family blend as More like this, and:
 //!
 //! 1. files the user disliked are dropped;
-//! 2. files they liked, or logged in the last 14 days, are pushed down
-//!    (×0.5);
+//! 2. files they liked, watched, or logged in the last 14 days, are pushed
+//!    down (×0.5);
 //! 3. about a fifth of the slots go to discovery: recent additions the user
 //!    hasn't voted on or logged, that score above the median, in an order
-//!    seeded per user per day;
+//!    seeded per user per day (none they watched);
 //! 4. no page holds more than 3 files of one performer or one top-level
 //!    studio.
 //!
@@ -59,6 +59,9 @@ pub enum Signal {
     Log,
     Like,
     Dislike,
+    /// Played to the end (watch history, #52). How far into a video the
+    /// user is doesn't count.
+    Watched,
 }
 
 /// One signal: which content, what, and when.
@@ -85,6 +88,8 @@ pub struct Tuning {
     pub like: f32,
     /// `REC_W_DISLIKE` (negative: it points the profile away).
     pub dislike: f32,
+    /// `REC_W_WATCHED`: weight of a video watched to the end.
+    pub watched: f32,
     /// `REC_HALF_LIFE_DAYS`: a signal this old counts half.
     pub half_life_days: f32,
     /// `REC_RECENT_DAYS`: files logged this recently are pushed down.
@@ -93,6 +98,8 @@ pub struct Tuning {
     pub recent_factor: f32,
     /// `REC_LIKED_FACTOR`: what a liked file's score is multiplied by.
     pub liked_factor: f32,
+    /// `REC_WATCHED_FACTOR`: what a watched video's score is multiplied by.
+    pub watched_factor: f32,
     /// `REC_EXPLORE`: share of slots used for discovery, 0 to 1.
     pub explore: f32,
     /// `REC_MAX_PER_SOURCE`: cards per performer or top-level studio on
@@ -106,10 +113,12 @@ impl Default for Tuning {
             log: 3.0,
             like: 1.0,
             dislike: -1.5,
+            watched: 0.5,
             half_life_days: 120.0,
             recent_days: 14.0,
             recent_factor: 0.5,
             liked_factor: 0.5,
+            watched_factor: 0.5,
             explore: 0.2,
             max_per_source: 3,
         }
@@ -131,6 +140,7 @@ impl Tuning {
             log: num("REC_W_LOG", d.log, any, "a number")?,
             like: num("REC_W_LIKE", d.like, any, "a number")?,
             dislike: num("REC_W_DISLIKE", d.dislike, any, "a number")?,
+            watched: num("REC_W_WATCHED", d.watched, any, "a number")?,
             half_life_days: num(
                 "REC_HALF_LIFE_DAYS",
                 d.half_life_days,
@@ -155,6 +165,12 @@ impl Tuning {
                 fraction,
                 "a number from 0 to 1",
             )?,
+            watched_factor: num(
+                "REC_WATCHED_FACTOR",
+                d.watched_factor,
+                fraction,
+                "a number from 0 to 1",
+            )?,
             explore: num("REC_EXPLORE", d.explore, fraction, "a number from 0 to 1")?,
             max_per_source: vars.count("REC_MAX_PER_SOURCE", d.max_per_source)?,
         })
@@ -165,6 +181,7 @@ impl Tuning {
             Signal::Log => self.log,
             Signal::Like => self.like,
             Signal::Dislike => self.dislike,
+            Signal::Watched => self.watched,
         }
     }
 
@@ -216,6 +233,7 @@ struct Taste {
     /// Logged at least once inside the recent window.
     recent: bool,
     logged: bool,
+    watched: bool,
 }
 
 impl Inputs<'_> {
@@ -331,6 +349,9 @@ impl Inputs<'_> {
         if taste.recent {
             factor = factor.min(self.tuning.recent_factor);
         }
+        if taste.watched {
+            factor = factor.min(self.tuning.watched_factor);
+        }
         // Pushing down a negative score would lift it.
         if score > 0.0 {
             score *= factor;
@@ -412,6 +433,7 @@ impl Inputs<'_> {
             match e.signal {
                 Signal::Like => t.liked = true,
                 Signal::Dislike => t.disliked = true,
+                Signal::Watched => t.watched = true,
                 Signal::Log => {
                     t.logged = true;
                     if now.duration_since(e.at).map_or(true, |age| age <= recent) {
@@ -424,8 +446,8 @@ impl Inputs<'_> {
     }
 
     /// Discovery picks, in the order they fill their slots: among the
-    /// newest quarter of the candidates, those the user never voted on or
-    /// logged that score above the median, shuffled by `seed`.
+    /// newest quarter of the candidates, those the user never voted on,
+    /// logged or watched that score above the median, shuffled by `seed`.
     fn discovery(&self, scored: &[(FileId, f32, Taste)], seed: u64) -> Vec<FileId> {
         if scored.is_empty() {
             return Vec::new();
@@ -440,7 +462,12 @@ impl Inputs<'_> {
         let mut pool: Vec<FileId> = scored
             .iter()
             .filter(|(f, s, t)| {
-                newest.contains(f) && *s > median && !t.liked && !t.disliked && !t.logged
+                newest.contains(f)
+                    && *s > median
+                    && !t.liked
+                    && !t.disliked
+                    && !t.logged
+                    && !t.watched
             })
             .map(|s| s.0)
             .collect();

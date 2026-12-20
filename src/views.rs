@@ -155,7 +155,8 @@ fn account_menu(who: &Principal) -> Html {
             }
             li.divider-item { hr; }
             li { a href="/liked" { (beer::icon("thumb_up")) span { "Liked videos" } } }
-            li { a href="/me/log" { (beer::icon("history")) span { "My log" } } }
+            li { a href="/me/log" { (beer::icon("water_drop")) span { "My log" } } }
+            li { a href="/me/history" { (beer::icon("history")) span { "History" } } }
             li { a href="/account" { (beer::icon("manage_accounts")) span { "Account" } } }
             @if who.identity().is_admin() {
                 li.divider-item { hr; }

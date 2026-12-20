@@ -30,6 +30,9 @@ cargo run --release
 | `CACHE_DIR`  | `./cache`        | Thumbnails live in `<CACHE_DIR>/thumbs`, metadata snapshots in `<CACHE_DIR>/meta`; both are pruned hourly to what the library still holds |
 | `STATE_DIR`  | `./state`        | What can't be rebuilt from the media (accounts, guest passes, section visibility, ratings). Created with mode `0700`, files `0600`, written atomically; locked while the server runs. Must not be inside `CACHE_DIR` or `MEDIA_ROOT` (or contain them): the server refuses to start. Back it up |
 | `RATING_MIN_VOTES` | `3` | Votes a video needs before its like and dislike totals are shown (admins always see them). Keeps one person's vote from showing when only a few people use the server. `0` shows totals always |
+| `RESUME_MIN_PCT` | `5` | Watch history: a video stopped before this percentage isn't recorded and gets no resume spot (Jellyfin's default) |
+| `RESUME_MAX_PCT` | `90` | Watch history: a video stopped at or past this percentage is marked watched and its resume spot cleared |
+| `RESUME_MIN_SECS` | `300` | Watch history: videos shorter than this many seconds never get a resume spot |
 | `BIND`       | `127.0.0.1:3000` | Listen address                           |
 | `ALLOWED_HOSTS` | (none)        | Comma-separated host names the server answers to, besides IP addresses and `localhost` (e.g. `vault.home.arpa`) |
 | `THUMB_SIZE` | `480`             | Still thumbnails, in pixels: photos and covers fit within a square this size (never upscaled), frames from videos are this wide. 16 to 4096 |
@@ -225,10 +228,12 @@ instead of repeating or skipping cards.
 | `REC_W_LOG` | `3` | Weight of each orgasm-log entry |
 | `REC_W_LIKE` | `1` | Weight of a like |
 | `REC_W_DISLIKE` | `-1.5` | Weight of a dislike |
+| `REC_W_WATCHED` | `0.5` | Weight of a video watched to the end (watch history) |
 | `REC_HALF_LIFE_DAYS` | `120` | Days after which a signal counts half (above 0) |
 | `REC_RECENT_DAYS` | `14` | Files logged this recently are pushed down |
 | `REC_RECENT_FACTOR` | `0.5` | What their score is multiplied by (0 to 1) |
 | `REC_LIKED_FACTOR` | `0.5` | What a liked file's score is multiplied by (0 to 1) |
+| `REC_WATCHED_FACTOR` | `0.5` | What a watched video's score is multiplied by (0 to 1) |
 | `REC_EXPLORE` | `0.2` | Share of cards used for discovery (0 to 1) |
 | `REC_MAX_PER_SOURCE` | `3` | Cards per performer or top-level studio on a page of 24 |
 
@@ -250,7 +255,8 @@ startup, naming the variable.
 | `/thumb/<path>`            | 480px JPEG thumbnail, generated on first request and cached |
 | `/login`, `/logout`        | Log in (the only page a stranger sees; everything else redirects here, `/api` answers 401) and out |
 | `/setup/<token>`           | One-time link: choose a password (or create the first admin) |
-| `/account`                 | Your sessions and password                                |
+| `/account`                 | Your preferences (watch history, resume), sessions and password |
+| `/me/history`              | Your watch history, newest first (only you see it); turn it off or clear it from `/account` |
 | `/admin/users`             | Accounts (admins only; 404 for everyone else)             |
 | `/admin/sections`          | Who may see each section (admins only)                    |
 

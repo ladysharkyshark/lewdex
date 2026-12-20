@@ -193,13 +193,20 @@ h2 {
 :is(#liked-videos, #liked-photos, #liked-gone, #log-videos, #log-photos, #log-gone, #log-entries) > h2 { margin-block-end: .9rem; }
 .private-note { color: var(--on-surface-variant); margin: 0; }
 /* Rows aren't links (the title is), so no pointer over the whole row. */
-.orgasmlog > li { cursor: auto; padding-inline-end: .25rem; }
-.orgasmlog .max { min-inline-size: 0; }
-.orgasmlog .max > :is(a, .gone, time) { display: block; }
-.orgasmlog .max > a:hover { text-decoration: underline; text-underline-offset: 2px; }
-.orgasmlog time { color: var(--on-surface-variant); }
-.orgasmlog .gone { color: var(--on-surface-variant); font-style: italic; }
-.orgasmlog > li > i { color: var(--primary); }
+:is(.orgasmlog, .watchlog) > li { cursor: auto; padding-inline-end: .25rem; }
+:is(.orgasmlog, .watchlog) .max { min-inline-size: 0; }
+:is(.orgasmlog, .watchlog) .max > :is(a, .gone, time, div) { display: block; }
+:is(.orgasmlog, .watchlog) .max > a:hover { text-decoration: underline; text-underline-offset: 2px; }
+:is(.orgasmlog, .watchlog) :is(time, .small-text) { color: var(--on-surface-variant); }
+:is(.orgasmlog, .watchlog) .gone { color: var(--on-surface-variant); font-style: italic; }
+:is(.orgasmlog, .watchlog) > li > i { color: var(--primary); }
+.watchlog { margin-block-start: 1.5rem; }
+.history-off { color: var(--on-surface-variant); margin-block: .5rem 0; }
+/* Over the player's top corner for a few seconds after resuming. */
+.viewer .start-over { position: absolute; inset-block-start: .75rem; inset-inline-end: .75rem; z-index: 1; }
+.prefs .checkbox { display: flex; margin-block-start: .75rem; }
+.prefs p.small-text { color: var(--on-surface-variant); margin: .25rem 0 0 2.25rem; }
+.prefs .row { margin-block-start: 1rem; }
 .clear-log { margin-block-start: 1rem; }
 
 /* ------------------------------------------------------------------ item page: info + editor */
@@ -225,7 +232,7 @@ h2 {
 .watch-main { min-inline-size: 0; display: flex; flex-direction: column; gap: .75rem; }
 .viewer {
   background: #000; border-radius: .75rem; overflow: hidden;
-  display: flex; justify-content: center;
+  display: flex; justify-content: center; position: relative;
 }
 .viewer video, .viewer img { display: block; max-inline-size: 100%; max-block-size: 78vh; }
 .viewer video { inline-size: 100%; aspect-ratio: 16 / 9; }

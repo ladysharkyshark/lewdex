@@ -392,7 +392,13 @@ impl Auth {
         self.page(
             status,
             "Account",
-            pages::account(&user.account, &rows, error, notice),
+            pages::account(
+                &user.account,
+                &self.account_sections(&user.account.id),
+                &rows,
+                error,
+                notice,
+            ),
         )
     }
 }

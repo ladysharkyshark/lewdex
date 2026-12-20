@@ -106,7 +106,8 @@ struct AppState {
     media_ids: Arc<MediaIds>,
     /// mediasig signatures by content ID and the pass that extracts them.
     features: Arc<Features>,
-    /// Likes, dislikes and orgasm logs, per user.
+    /// Likes, dislikes, orgasm logs, watch history and preferences, per
+    /// user.
     user_data: Arc<userdata::http::UserData>,
     clock: Arc<dyn Clock>,
     policy: Policy,
@@ -223,11 +224,16 @@ impl App {
         metadata.follow(lib.index())?;
         media_ids.follow(lib.index())?;
         features.follow(lib.index())?;
-        let user_data = open_user_data(&state_dir, settings.rating_min_votes)?;
+        let user_data = open_user_data(&state_dir, settings.rating_min_votes, settings.resume)?;
         // A removed account takes its votes and its log with it.
         auth.on_account_removed({
             let data = Arc::clone(&user_data);
             move |id| data.forget(id)
+        });
+        // Preferences (#52) go on the account page.
+        auth.account_section({
+            let data = Arc::clone(&user_data);
+            move |id| userdata::http::prefs_section(&data, id)
         });
         let recommender = Arc::new(recommend::Recommender::new(
             settings.recommend,
@@ -590,16 +596,20 @@ fn open_state_dir(path: &FsPath, others: &[&FsPath]) -> std::io::Result<statedir
     Ok(state)
 }
 
-/// Ratings and orgasm logs, in `STATE_DIR/users`. Blocking (it reads every
+/// Ratings, orgasm logs, watch history and preferences, in
+/// `STATE_DIR/users`. Blocking (it reads every
 /// user's votes to build the totals).
 fn open_user_data(
     state_dir: &statedir::StateDir,
     min_votes: u32,
+    resume: userdata::history::Bounds,
 ) -> std::io::Result<Arc<userdata::http::UserData>> {
     let users = state_dir.subdir(userdata::USERS)?;
     Ok(Arc::new(userdata::http::UserData {
         ratings: userdata::ratings::Ratings::open(users.clone(), min_votes)?,
-        log: userdata::orgasms::OrgasmLog::new(users),
+        log: userdata::orgasms::OrgasmLog::new(users.clone()),
+        history: userdata::history::History::new(users.clone(), resume),
+        prefs: userdata::prefs::PrefStore::open(users)?,
     }))
 }
 
@@ -919,8 +929,9 @@ async fn view(
         MetaState::Unsupported => views::ItemMeta::Unsupported,
     };
 
-    // Totals and the rating and log buttons (#48, #49, #64). A file the
-    // hashing pass hasn't reached yet goes to the front of its queue.
+    // Totals and the rating and log buttons (#48, #49, #64), and what the
+    // player reports and where it starts (#52). A file the hashing pass
+    // hasn't reached yet goes to the front of its queue.
     let user_bar = {
         let id = app.media_ids.pass().store().id_of(key, stamp);
         if id.is_none() {
@@ -929,13 +940,19 @@ async fn view(
                 path: app.lib.safe_join(key).unwrap_or_default(),
             });
         }
+        let data = Arc::clone(&app.user_data);
+        let viewer = who.clone();
+        let playback = match kind {
+            Kind::Video => blocking(move || userdata::http::playback(&data, &viewer, id)).await?,
+            Kind::Photo => userdata::http::Playback::default(),
+        };
         let state = userdata::http::UserState {
             lib: Arc::clone(&app.lib),
             ids: Arc::clone(&app.media_ids),
             data: Arc::clone(&app.user_data),
             clock: Arc::clone(&app.clock),
         };
-        userdata::http::bar(&state, &who, key, kind, id)
+        userdata::http::bar(&state, &who, key, kind, id, playback)
     };
 
     tracing::debug!(path = %rel, ?kind, size, "media view resolved");

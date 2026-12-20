@@ -196,6 +196,8 @@ pub struct Settings {
     pub allowed_hosts: AllowedHosts,
     /// `RATING_MIN_VOTES`.
     pub rating_min_votes: u32,
+    /// `RESUME_MIN_PCT`, `RESUME_MAX_PCT` and `RESUME_MIN_SECS`.
+    pub resume: crate::userdata::history::Bounds,
     /// `THUMB_SIZE` and `PREVIEW_SIZE`.
     pub thumb_sizes: thumbs::Sizes,
     /// `THUMB_JOBS` and `PREVIEW_JOBS`: ffmpeg runs at once for stills and
@@ -248,6 +250,7 @@ impl Settings {
                 crate::userdata::ratings::DEFAULT_MIN_VOTES,
                 |v| v.parse().map_err(|_| "expected a whole number".to_owned()),
             )?,
+            resume: crate::userdata::history::Bounds::from_vars(vars)?,
             thumb_sizes: thumbs::Sizes {
                 still: vars.get("THUMB_SIZE", sizes.still, |v| {
                     thumbs::parse_edge(v).ok_or_else(|| {

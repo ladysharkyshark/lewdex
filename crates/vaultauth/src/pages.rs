@@ -202,6 +202,7 @@ pub(crate) struct SessionRow<'a> {
 
 pub(crate) fn account(
     account: &Account,
+    app_sections: &Html,
     sessions: &[SessionRow<'_>],
     error_text: Option<&str>,
     notice_text: Option<&str>,
@@ -220,6 +221,7 @@ pub(crate) fn account(
             }
             (error(error_text))
             (notice(notice_text))
+            (app_sections)
             h2 { "Sessions" }
             ul.list.border.auth-list {
                 @for s in sessions {
