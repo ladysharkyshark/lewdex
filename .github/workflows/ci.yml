@@ -63,6 +63,25 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  audit:
+    name: Advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Nix store
+        uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          # The test job saves the same store under this key.
+          save: false
+      # Fails on any RustSec vulnerability in Cargo.lock (fetches the
+      # advisory database each run); unmaintained or yanked crates only warn.
+      - run: nix develop --command cargo audit
+
   coverage:
     name: Coverage report
     runs-on: ubuntu-latest

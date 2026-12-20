@@ -1,0 +1,12 @@
+# `cargo audit` (CI job "Advisories"). Every ignore says why and when it goes.
+[advisories]
+ignore = [
+    # quick-xml 0.40, through xmpkit 0.1.6 (latest; it requires ^0.40).
+    # Quadratic time on start tags with many attributes: only XMP inside
+    # library photos is parsed, and those are files the owner put there.
+    # Drop once xmpkit allows quick-xml >= 0.41.
+    "RUSTSEC-2026-0194",
+    # quick-xml NsReader allocation: xmpkit only uses the plain Reader, never
+    # NsReader. Drop with the one above.
+    "RUSTSEC-2026-0195",
+]

@@ -88,7 +88,9 @@ vaultclock = { path = "crates/vaultclock" }
 parking_lot = "0.12.5"
 tagpatch = { path = "crates/tagpatch" }
 mediasig = { path = "crates/mediasig" }
-xmpkit = "0.1.6"
+# Photo metadata is JPEG and PNG only; the default full-formats pull in lopdf
+# and chrono. mutli-thread (sic) makes XmpMeta Send.
+xmpkit = { version = "0.1.6", default-features = false, features = ["mutli-thread", "jpeg", "png"] }
 kamadak-exif = "0.6.2"
 webp = { version = "0.3.1", default-features = false }
 flate2 = "1.1.11"

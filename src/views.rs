@@ -202,7 +202,35 @@ fn page_full(title: &str, head: Html, body: Html, query: Option<&str>) -> Html {
             body {
                 (top_bar(&who, query))
                 main { (body) }
+                (footer())
             }
+        }
+    }
+}
+
+const REPO: &str = "https://github.com/ladysharkyshark/lewdex";
+
+/// "Lewdex 0.1.0 · 697f028" (#182). A release build (the flake's
+/// `release-image`, which the release workflow publishes only from tag
+/// `v<version>`) links to the release; any other build with a known commit
+/// links to that commit, also when dirty.
+fn footer() -> Html {
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+    let commit = option_env!("LEWDEX_COMMIT");
+    let link = if option_env!("LEWDEX_RELEASE").is_some() {
+        Some(format!("{REPO}/releases/tag/v{VERSION}"))
+    } else {
+        commit.map(|c| format!("{REPO}/commit/{}", c.trim_end_matches("-dirty")))
+    };
+    let label = html! {
+        "Lewdex " (VERSION)
+        @if let Some(c) = commit {
+            " · " (c.get(..7).unwrap_or(c)) @if c.ends_with("-dirty") { "-dirty" }
+        }
+    };
+    html! {
+        footer.version {
+            @if let Some(href) = link { a href=(href) rel="noreferrer" { (label) } } @else { (label) }
         }
     }
 }

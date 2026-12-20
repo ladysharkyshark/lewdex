@@ -1,7 +1,7 @@
 name: Release image
 
 # Publishing a GitHub release tagged vX.Y.Z (X.Y.Z = Cargo.toml's version)
-# builds the flake's container image (`nix build .#image`) and pushes it to
+# builds the flake's release image (`nix build .#release-image`) and pushes it to
 # ghcr.io/ladysharkyshark/lewdex as :X.Y.Z, and as :latest unless the
 # release is a pre-release. Nothing else publishes images. The tagged commit
 # is expected to have passed CI on main; this doesn't run the tests again.
@@ -43,7 +43,7 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Build the image
-        run: nix build .#image
+        run: nix build .#release-image
       - name: Push to ghcr.io
         env:
           VERSION: ${{ steps.version.outputs.version }}
