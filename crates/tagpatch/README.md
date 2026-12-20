@@ -52,8 +52,9 @@ output  | Src            | Bytes    | Src                     |
 
 Such a plan is *in place*: the output is the source with a few ranges
 overwritten (`Plan::patches`), so a multi-gigabyte video is retagged by
-writing a few kilobytes. On a copy-on-write filesystem, patching a reflinked
-copy shares every untouched block with the original. Plans that move data are
+writing a few kilobytes. `Plan::patch_in_place` applies it to a file, writing
+only the 4 KiB windows that change, so on a copy-on-write filesystem a
+reflinked copy keeps sharing every untouched block with the original. Plans that move data are
 streamed with `Plan::write_to` instead.
 
 ## Guarantees

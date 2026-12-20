@@ -92,6 +92,7 @@ impl From<tagpatch::Error> for MetaError {
             tagpatch::Error::Malformed(s) => MetaError::Parse(s),
             tagpatch::Error::Unsupported(s) => MetaError::Unsupported(s),
             tagpatch::Error::InvalidEdit(s) => MetaError::Invalid(s),
+            e @ tagpatch::Error::NotInPlace => io::Error::other(e).into(),
         }
     }
 }

@@ -15,7 +15,7 @@ use axum::{
 };
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::beer;
+use crate::{beer, http::reply::not_modified};
 
 const JS: &str = "text/javascript; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
@@ -83,15 +83,7 @@ fn serve(asset: &'static Asset, etag: &HeaderValue, headers: &HeaderMap) -> Resp
         (header::ETAG, etag.clone()),
         (header::CACHE_CONTROL, HeaderValue::from_static(asset.cache)),
     ];
-    // RFC 9110 §13.1.2: a weak comparison, over a comma-separated list or `*`.
-    let fresh = headers
-        .get_all(header::IF_NONE_MATCH)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(|tag| tag.trim())
-        .any(|tag| tag == "*" || tag.trim_start_matches("W/").as_bytes() == etag.as_bytes());
-    if fresh {
+    if not_modified(etag, headers) {
         return (StatusCode::NOT_MODIFIED, cache).into_response();
     }
     (

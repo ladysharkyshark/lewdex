@@ -8,6 +8,7 @@ rust-version = "1.88"
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 serde = "1.0.230"
 tempfile = "3.27.0"
+thiserror = "2.0.21"
 xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh3"] }
 
 [dev-dependencies]
