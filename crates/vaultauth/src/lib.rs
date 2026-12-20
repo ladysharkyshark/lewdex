@@ -60,6 +60,36 @@ pub use passes::{Pass, Passes};
 pub use users::{Account, Role, Users};
 pub use vaultclock::{Clock, ManualClock, SystemClock};
 
+/// Makes the first admin with a password, for the app's `create-admin`
+/// command: the way in when the loopback-only first-admin link can't be
+/// opened, as in a container. `state` is locked, so no server is running.
+/// Same rules as the setup page; refused once any account exists.
+pub fn create_first_admin(
+    state: &StateDir,
+    username: &str,
+    password: &str,
+    confirm: &str,
+) -> Result<Account, String> {
+    let users = Users::open(
+        state.subdir("auth").map_err(|e| e.to_string())?,
+        Arc::new(SystemClock),
+    )
+    .map_err(|e| e.to_string())?;
+    if !users.is_empty() {
+        return Err("accounts already exist; an admin makes more at /admin/users".to_owned());
+    }
+    if users::valid_username(username).is_none() {
+        return Err(users::Refused::BadName.to_string());
+    }
+    routes::new_password(password, confirm)?;
+    let id = users
+        .create_first_admin(username, password_auth::generate_hash(password))
+        .map_err(|e| e.to_string())?;
+    users
+        .get(&id)
+        .ok_or_else(|| users::Refused::NoSuchUser.to_string())
+}
+
 /// Name of the session cookie.
 pub const COOKIE: &str = "pornvault_session";
 
@@ -381,4 +411,41 @@ async fn identify(State(auth): State<Auth>, mut req: Request, next: Next) -> Res
             .append(header::SET_COOKIE, auth.cookie_removal(GUEST_COOKIE));
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_first_admin_makes_one_admin_then_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = StateDir::open(tmp.path().join("state")).unwrap();
+        let admin = create_first_admin(&state, "Aya", "long enough", "long enough").unwrap();
+        assert_eq!(admin.username, "aya");
+        assert!(admin.is_admin());
+        let hash = admin.password_hash.unwrap();
+        assert!(password_auth::verify_password("long enough", &hash).is_ok());
+
+        let again = create_first_admin(&state, "other", "long enough", "long enough");
+        assert!(again.unwrap_err().contains("already exist"));
+        // And it was written: a fresh store sees it.
+        let users = Users::open(state.subdir("auth").unwrap(), Arc::new(SystemClock)).unwrap();
+        assert!(users.by_name("aya").is_some_and(|a| a.is_admin()));
+    }
+
+    #[test]
+    fn create_first_admin_checks_like_the_setup_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = StateDir::open(tmp.path()).unwrap();
+        for (name, password, confirm) in [
+            ("no spaces", "long enough", "long enough"),
+            ("aya", "short", "short"),
+            ("aya", "long enough", "long enougH"),
+        ] {
+            assert!(create_first_admin(&state, name, password, confirm).is_err());
+        }
+        let users = Users::open(state.subdir("auth").unwrap(), Arc::new(SystemClock)).unwrap();
+        assert!(users.is_empty());
+    }
 }

@@ -1,0 +1,62 @@
+name: Release image
+
+# Publishing a GitHub release tagged vX.Y.Z (X.Y.Z = Cargo.toml's version)
+# builds the flake's container image (`nix build .#image`) and pushes it to
+# ghcr.io/ladysharkyshark/pornvault as :X.Y.Z, and as :latest unless the
+# release is a pre-release. Nothing else publishes images. The tagged commit
+# is expected to have passed CI on main; this doesn't run the tests again.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: release-image
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/ladysharkyshark/pornvault
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache Nix store
+        uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+      - name: Check the tag matches Cargo.toml
+        id: version
+        run: |
+          version=$(nix eval --raw .#pornvault.version)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::release tag $GITHUB_REF_NAME doesn't match Cargo.toml's version $version (expected v$version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Build the image
+        run: nix build .#image
+      - name: Push to ghcr.io
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          # skopeo from the flake's pinned nixpkgs. --insecure-policy: it only
+          # skips the signature policy file (none on the runner); it copies
+          # our own build, nothing pulled from elsewhere.
+          skopeo() { nix run --inputs-from . nixpkgs#skopeo -- "$@"; }
+          echo "$TOKEN" | skopeo login ghcr.io --username "$ACTOR" --password-stdin
+          skopeo copy --insecure-policy "docker-archive:result" "docker://$IMAGE:$VERSION"
+          if [ "$PRERELEASE" != "true" ]; then
+            skopeo copy --insecure-policy "docker://$IMAGE:$VERSION" "docker://$IMAGE:latest"
+          fi

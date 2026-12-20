@@ -30,6 +30,10 @@ cargo run --release
 # → http://127.0.0.1:3000
 ```
 
+or `nix run` (the flake pins the toolchain and an ffmpeg).
+`pornvault settings` lists the variables below, with their defaults;
+`pornvault --help` lists the commands.
+
 | Variable     | Default          | Meaning                                  |
 |--------------|------------------|------------------------------------------|
 | `MEDIA_ROOT` | `./media`        | Library root, created if missing. Only its folders with a `section.toml` are served (see [Sections](#sections)) |
@@ -86,6 +90,54 @@ also carries `X-Content-Type-Options: nosniff`,
 and `X-Robots-Tag: noindex, nofollow, noarchive`; `/robots.txt` disallows
 everything.
 
+## Docker
+
+Each GitHub release `vX.Y.Z` publishes an image built by the flake
+(`nix build .#image`, see `.github/workflows/release.yml`) to
+`ghcr.io/ladysharkyshark/pornvault`, tagged `X.Y.Z` and `latest`
+(pre-releases only get `X.Y.Z`). The package is private like the repository,
+so log in once on the server with a token that has `read:packages`:
+`docker login ghcr.io`. To try a local build instead:
+`docker load < $(nix build .#image --print-out-paths)`.
+
+The image runs `pornvault serve` as uid/gid `1000:1000`, listening on port
+3000, with `MEDIA_ROOT=/media`, `CACHE_DIR=/cache` and `STATE_DIR=/state`.
+The process needs to read and write all three (metadata edits write into
+the media files), so mount host folders owned by the user it runs as, and
+set `user:` if that isn't 1000.
+
+```yaml
+# compose.yaml
+services:
+  pornvault:
+    image: ghcr.io/ladysharkyshark/pornvault:latest
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      ALLOWED_HOSTS: vault.example.org  # the name the proxy passes through
+      TRUSTED_PROXIES: 172.16.0.0/12    # the proxy's Docker network
+    volumes:
+      - /srv/media:/media
+      - ./cache:/cache
+      - ./state:/state                  # back this up
+    networks: [proxy]
+
+networks:
+  proxy:
+    external: true
+```
+
+Behind a reverse proxy the first-admin `/setup` link can't be used (it only
+works from loopback), so make the first admin before the first start:
+
+```sh
+docker compose run --rm -it pornvault create-admin <username>
+docker compose up -d
+```
+
+Any other setting goes in `environment:`; `docker compose run --rm pornvault
+settings` lists them.
+
 ## Sections
 
 The library is split into sections, one per top-level folder of `MEDIA_ROOT`
@@ -140,6 +192,10 @@ and manage accounts; **users** browse and watch.
   loopback with no `X-Forwarded-For`/`Forwarded`/`X-Real-IP`, so not through a
   reverse proxy) and choose a username and password. The link is new on every
   start and stops working once an account exists.
+  Where that isn't possible (a container, a remote server), stop the server
+  and run `pornvault create-admin <username>` instead: it asks for the
+  password twice and exits (`--password-stdin` reads one line from standard
+  input). It is refused once an account exists.
 * **More accounts** (`/admin/users`): an admin picks a username and a role and
   gets a one-time setup link (valid for `SETUP_LINK_TTL`) to send to the
   person, who chooses their own password. "New setup link" does the same for a
