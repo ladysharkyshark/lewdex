@@ -36,7 +36,7 @@ use super::model::{Snapshot, Stamp};
 
 /// Bump the version whenever `Snapshot`, a schema or the records change
 /// meaning; an older store is then dropped and rebuilt by the next pass.
-const STORE: Store = Store::new(*b"PVMETA\0\0", 5);
+const STORE: Store = Store::new(*b"PVMETA\0\0", 6);
 
 /// Name of the store inside `CACHE_DIR`.
 pub const FILE_NAME: &str = "meta.bin";
@@ -52,6 +52,23 @@ pub enum MetaState {
     Unreadable(Arc<str>),
     /// No metadata backend for this file type.
     Unsupported,
+}
+
+impl MetaState {
+    /// Same state, comparing snapshots by pointer first.
+    pub fn same(&self, other: &MetaState) -> bool {
+        match (self, other) {
+            (MetaState::Ready(a), MetaState::Ready(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => self == other,
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<&Arc<Snapshot>> {
+        match self {
+            MetaState::Ready(s) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -16,7 +16,7 @@ use crate::{
     },
     mediaid::worker::MediaIds,
     meta::{
-        cache::{self, MetaCache},
+        cache::MetaCache,
         model::Stamp,
         worker::{MetaChange, MetadataWorker},
     },
@@ -40,20 +40,88 @@ pub enum Kind {
 
 impl Kind {
     pub fn from_path(path: &Path) -> Option<Kind> {
-        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "bmp" => Some(Kind::Photo),
-            "mp4" | "m4v" | "webm" | "mkv" | "mov" | "avi" | "wmv" | "mpg" | "mpeg" => {
-                Some(Kind::Video)
-            }
-            _ => None,
-        }
+        MediaType::of(path).map(MediaType::kind)
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Kind::Photo => "Photo",
             Kind::Video => "Video",
+        }
+    }
+}
+
+/// The file types the library serves, one per container family. The one
+/// table of extensions: the scan, thumbnails, sidecars, the metadata pass
+/// ([`crate::meta::format_for`]) and content IDs all go by it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MediaType {
+    Jpeg,
+    Png,
+    Webp,
+    Avif,
+    Gif,
+    Bmp,
+    /// MP4 and QuickTime (`.mov`): the same box structure.
+    Mp4,
+    /// Matroska and WebM.
+    Matroska,
+    Avi,
+    /// Windows Media (`.wmv`).
+    Asf,
+    /// MPEG program stream (`.mpg`).
+    Mpeg,
+}
+
+/// Extension (lowercase) to type. Photos come first, in the order a folder
+/// cover or a video still is preferred when several fit.
+const TYPES: [(&str, MediaType); 16] = [
+    ("jpg", MediaType::Jpeg),
+    ("jpeg", MediaType::Jpeg),
+    ("png", MediaType::Png),
+    ("webp", MediaType::Webp),
+    ("avif", MediaType::Avif),
+    ("gif", MediaType::Gif),
+    ("bmp", MediaType::Bmp),
+    ("mp4", MediaType::Mp4),
+    ("m4v", MediaType::Mp4),
+    ("mov", MediaType::Mp4),
+    ("mkv", MediaType::Matroska),
+    ("webm", MediaType::Matroska),
+    ("avi", MediaType::Avi),
+    ("wmv", MediaType::Asf),
+    ("mpg", MediaType::Mpeg),
+    ("mpeg", MediaType::Mpeg),
+];
+
+impl MediaType {
+    /// By extension, ignoring case.
+    pub fn of(path: &Path) -> Option<MediaType> {
+        let ext = path.extension()?.to_str()?;
+        TYPES
+            .iter()
+            .find(|(e, _)| e.eq_ignore_ascii_case(ext))
+            .map(|(_, t)| *t)
+    }
+
+    /// Where `ext` comes in the table, ignoring case.
+    pub fn position(ext: &str) -> Option<usize> {
+        TYPES.iter().position(|(e, _)| e.eq_ignore_ascii_case(ext))
+    }
+
+    pub fn kind(self) -> Kind {
+        match self {
+            MediaType::Jpeg
+            | MediaType::Png
+            | MediaType::Webp
+            | MediaType::Avif
+            | MediaType::Gif
+            | MediaType::Bmp => Kind::Photo,
+            MediaType::Mp4
+            | MediaType::Matroska
+            | MediaType::Avi
+            | MediaType::Asf
+            | MediaType::Mpeg => Kind::Video,
         }
     }
 }
@@ -150,10 +218,11 @@ fn stored_updates(cache: &MetaCache, ids: Vec<(FileId, String)>) -> Vec<RecordUp
             let record = cache.get(&rel);
             RecordUpdate {
                 id,
-                meta: Some(match record.as_ref().map(|r| &r.state) {
-                    Some(cache::MetaState::Ready(s)) => MetaState::Ready(Arc::clone(s)),
-                    _ => MetaState::Pending,
-                }),
+                meta: Some(
+                    record
+                        .as_ref()
+                        .map_or(MetaState::Pending, |r| r.state.clone()),
+                ),
                 added: record.map(|r| crate::clock::unix_ns(r.added)),
             }
         })
@@ -484,5 +553,31 @@ impl Library {
             .into_iter()
             .filter_map(|f| Some((self.safe_join(&f.rel)?, f)))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn types_follow_the_extension_ignoring_case() {
+        for (name, ty) in [
+            ("a.MP4", Some(MediaType::Mp4)),
+            ("a.mov", Some(MediaType::Mp4)),
+            ("a.webm", Some(MediaType::Matroska)),
+            ("a.JPEG", Some(MediaType::Jpeg)),
+            ("a.avif", Some(MediaType::Avif)),
+            ("a.mpg", Some(MediaType::Mpeg)),
+            ("a.txt", None),
+            ("noext", None),
+        ] {
+            assert_eq!(MediaType::of(Path::new(name)), ty, "{name}");
+        }
+        assert_eq!(Kind::from_path(Path::new("a.gif")), Some(Kind::Photo));
+        assert_eq!(Kind::from_path(Path::new("a.wmv")), Some(Kind::Video));
+        // Every photo comes before every video: the sidecar preference.
+        let kinds: Vec<Kind> = TYPES.iter().map(|(_, t)| t.kind()).collect();
+        assert!(kinds.is_sorted_by_key(|k| *k == Kind::Video));
     }
 }

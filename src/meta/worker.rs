@@ -707,12 +707,12 @@ mod tests {
         let rig = Rig::new(|r| {
             r.put("pro/S/a.mp4", 1, Some(10), Ok("A"));
             r.put("pro/S/b.mp4", 1, None, Ok("B"));
-            r.put("pro/S/c.webm", 1, Some(30), Ok("never read"));
+            r.put("pro/S/c.avi", 1, Some(30), Ok("never read"));
         });
         rig.worker.wait_idle();
         assert_eq!(rig.title("pro/S/a.mp4").as_deref(), Some("A"));
         assert_eq!(rig.title("pro/S/b.mp4").as_deref(), Some("B"));
-        let webm = rig.record("pro/S/c.webm").unwrap();
+        let webm = rig.record("pro/S/c.avi").unwrap();
         assert_eq!(webm.state, MetaState::Unsupported);
         assert_eq!(
             webm.added,

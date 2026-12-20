@@ -49,9 +49,9 @@ use crate::{
 use super::{
     MetaError,
     auth::{Policy, Principal},
-    cache::stamp_of,
+    cache::{MetaState, stamp_of},
     model::{CoverEdit, CoverEdits, CoverInfo, CoverSlot, Field, Metadata, Snapshot},
-    store::{Lookup, MetaStore},
+    store::MetaStore,
 };
 
 /// Largest accepted cover upload.
@@ -169,10 +169,10 @@ async fn get_meta(
         .await
         .expect("blocking task panicked")?;
     let (snapshot, etag) = match state.store.lookup(rel.trim_matches('/'), Some(current)) {
-        Lookup::Ready(s, e) => (s, e),
-        Lookup::Pending => return Err(MetaError::Pending.into()),
-        Lookup::Unreadable(e) => return Err(MetaError::Parse(e.to_string()).into()),
-        Lookup::Unsupported => {
+        (MetaState::Ready(s), e) => (s, e),
+        (MetaState::Pending, _) => return Err(MetaError::Pending.into()),
+        (MetaState::Unreadable(e), _) => return Err(MetaError::Parse(e.to_string()).into()),
+        (MetaState::Unsupported, _) => {
             return Err(
                 MetaError::Unsupported("no metadata support for this file type".into()).into(),
             );

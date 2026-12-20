@@ -30,38 +30,12 @@ use std::{
 use xxhash_rust::xxh3::Xxh3Default;
 
 use super::MediaId;
+use crate::library::MediaType;
 
 /// Bytes read per call while hashing.
 const CHUNK: usize = 1 << 20;
 /// A JPEG is scanned in memory; anything larger is hashed whole.
 const MAX_JPEG: u64 = 512 << 20;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
-    Mp4,
-    Matroska,
-    Jpeg,
-    Png,
-    /// No payload parser: the whole file.
-    Whole,
-}
-
-impl Format {
-    /// By extension, like the rest of the app.
-    pub fn of(path: &Path) -> Format {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase);
-        match ext.as_deref() {
-            Some("mp4" | "m4v" | "mov") => Format::Mp4,
-            Some("mkv" | "webm") => Format::Matroska,
-            Some("jpg" | "jpeg") => Format::Jpeg,
-            Some("png") => Format::Png,
-            _ => Format::Whole,
-        }
-    }
-}
 
 /// The media ID of the file at `path`.
 pub fn hash_file(path: &Path) -> io::Result<MediaId> {
@@ -69,21 +43,22 @@ pub fn hash_file(path: &Path) -> io::Result<MediaId> {
     // Hashing reads a whole library once: read ahead, and don't let it push
     // everything else out of the page cache. Both are only hints.
     let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::Sequential);
-    let id = hash(&file, Format::of(path));
+    let id = hash(&file, MediaType::of(path));
     let _ = rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed);
     id
 }
 
-/// The media ID of `r`, read as `format`.
-pub fn hash(r: impl Read + Seek, format: Format) -> io::Result<MediaId> {
+/// The media ID of `r`, read as `ty`; an unknown or unparsed type is hashed
+/// whole.
+pub fn hash(r: impl Read + Seek, ty: Option<MediaType>) -> io::Result<MediaId> {
     let mut src = Src::new(r)?;
     let mut sink = Sink::default();
-    let parsed = match format {
-        Format::Mp4 => mp4(&mut src, &mut sink),
-        Format::Matroska => matroska(&mut src, &mut sink),
-        Format::Jpeg => jpeg(&mut src, &mut sink),
-        Format::Png => png(&mut src, &mut sink),
-        Format::Whole => Err(Bad::Malformed("hashed whole")),
+    let parsed = match ty {
+        Some(MediaType::Mp4) => mp4(&mut src, &mut sink),
+        Some(MediaType::Matroska) => matroska(&mut src, &mut sink),
+        Some(MediaType::Jpeg) => jpeg(&mut src, &mut sink),
+        Some(MediaType::Png) => png(&mut src, &mut sink),
+        _ => Err(Bad::Malformed("hashed whole")),
     };
     match parsed {
         Ok(()) if sink.bytes > 0 => return Ok(sink.finish()),

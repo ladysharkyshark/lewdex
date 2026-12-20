@@ -100,8 +100,20 @@ fn key_of(id: &DataIdent) -> String {
     }
 }
 
+/// Only the item list and its pictures: the audio sample entry parser
+/// refuses QuickTime's version 1 entries (most `.mov` files with AAC), and
+/// the file's facts come from `info` anyway.
+const READ: mp4ameta::ReadConfig = mp4ameta::ReadConfig {
+    read_meta_items: true,
+    read_image_data: true,
+    read_chapter_list: false,
+    read_chapter_track: false,
+    read_audio_info: false,
+    chpl_timescale: mp4ameta::ChplTimescale::DEFAULT,
+};
+
 fn read_tag(path: &Path) -> Result<Tag, MetaError> {
-    Tag::read_from_path(path).map_err(|e| MetaError::Parse(e.to_string()))
+    Tag::read_with_path(path, &READ).map_err(|e| MetaError::Parse(e.to_string()))
 }
 
 impl Format for Mp4 {
