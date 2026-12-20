@@ -1,0 +1,10 @@
+[package]
+name = "testmedia"
+version = "0.1.0"
+description = "Test-only: builders for synthetic MP4 and Matroska bytes, and one deterministic RNG"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

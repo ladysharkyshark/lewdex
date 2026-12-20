@@ -896,14 +896,8 @@ mod tests {
             ff(&args);
             sources.push((name, std::fs::read(&out).unwrap()));
         }
-        // xorshift64*: reproducible without a dependency.
-        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-        let mut next = move |n: usize| {
-            state ^= state >> 12;
-            state ^= state << 25;
-            state ^= state >> 27;
-            (state.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize
-        };
+        let mut rng = testmedia::Rng::new(1);
+        let mut next = move |n: usize| rng.below(n);
         for (name, src) in &sources {
             let ext = name.rsplit('.').next().unwrap();
             let f = dir.join(format!("damaged.{ext}"));
