@@ -13,20 +13,17 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use axum_login::AuthSession;
 use maud::Html;
 use serde::Deserialize;
 
 use crate::{
-    Account, Auth, Client, Role, UserId,
+    Account, Auth, COOKIE, Client, Role, UserId,
     pages::{self, MAX_PASSWORD, MIN_PASSWORD},
     secret,
-    sessions::{Backend, SessionUser, device_label},
+    sessions::{Session, SessionUser, device_label},
     throttle::Key,
     users::{Refused, valid_username},
 };
-
-pub(crate) type Session = AuthSession<Backend>;
 
 pub(crate) fn router(auth: Auth) -> Router {
     Router::new()
@@ -76,53 +73,36 @@ impl Auth {
         )
     }
 
-    /// Starts a session for `account` in `session` and records it.
-    async fn log_in(
+    /// Starts a new session for `account`, ending `current` (whatever
+    /// session the browser had), and returns it with the `Set-Cookie` that
+    /// hands it over. The login token is always new, so no cookie from
+    /// before the login, planted or not, is ever a session.
+    fn log_in(
         &self,
-        session: &Session,
-        raw: &tower_sessions::Session,
+        current: Option<SessionUser>,
         account: Account,
         headers: &HeaderMap,
-    ) -> Result<(), Response> {
+    ) -> (SessionUser, HeaderValue) {
+        if let Some(old) = current {
+            self.inner.logins.end(&old.login, &old.account.id);
+        }
         let device = device_label(
             headers
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok()),
         );
-        // Always a fresh session ID: `axum-login` only rotates it for a
-        // session that never had a user, so a session planted by someone
-        // else (their own, or a revoked one) would otherwise carry over.
-        if let Some(old) = Auth::current(session).await {
-            self.inner.logins.end(&old.login, &old.account.id);
-        }
-        let reset = match session.logout().await {
-            // `flush` keeps the record's old ID for the next save; a new
-            // one has to be asked for.
-            Ok(_) => raw.cycle_id().await.map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        };
-        if let Err(error) = reset {
-            tracing::error!(%error, "cannot reset the session before logging in");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        }
-        let login = self
-            .inner
-            .logins
-            .start(account.id.clone(), device, self.now());
-        self.inner
-            .logins
-            .prune(self.inner.config.session_ttl, self.now());
-        if let Err(error) = session.login(&SessionUser { account, login }).await {
-            tracing::error!(%error, "cannot start a session");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        }
-        Ok(())
+        let now = self.now();
+        self.inner.logins.prune(self.inner.config.session_ttl, now);
+        let login = self.inner.logins.start(account.id.clone(), device, now);
+        let cookie = self.session_cookie(&login);
+        (SessionUser { account, login }, cookie)
     }
+}
 
-    /// The logged-in account behind `session`, read fresh.
-    async fn current(session: &Session) -> Option<SessionUser> {
-        session.user().await
-    }
+/// `resp` with `cookie` set.
+fn with_cookie(mut resp: Response, cookie: HeaderValue) -> Response {
+    resp.headers_mut().append(header::SET_COOKIE, cookie);
+    resp
 }
 
 /// Runs blocking work (Argon2, state file writes) off the async workers.
@@ -168,7 +148,7 @@ async fn login_page(
     Query(q): Query<NextQuery>,
 ) -> Response {
     let next = safe_next(q.next.as_deref());
-    if Auth::current(&session).await.is_some() {
+    if session.user().is_some() {
         return Redirect::to(&next).into_response();
     }
     auth.page(
@@ -191,7 +171,6 @@ const WRONG: &str = "Wrong username or password.";
 async fn login(
     State(auth): State<Auth>,
     session: Session,
-    raw: tower_sessions::Session,
     Extension(client): Extension<Client>,
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
@@ -256,21 +235,18 @@ async fn login(
             ),
         );
     }
-    if let Err(resp) = auth.log_in(&session, &raw, account, &headers).await {
-        return resp;
-    }
-    Redirect::to(&next).into_response()
+    let (_, cookie) = auth.log_in(session.user(), account, &headers);
+    with_cookie(Redirect::to(&next).into_response(), cookie)
 }
 
 async fn logout(State(auth): State<Auth>, session: Session) -> Response {
-    if let Some(user) = Auth::current(&session).await {
+    if let Some(user) = session.user() {
         auth.inner.logins.end(&user.login, &user.account.id);
     }
-    if let Err(error) = session.logout().await {
-        tracing::error!(%error, "cannot end a session");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-    Redirect::to("/login").into_response()
+    with_cookie(
+        Redirect::to("/login").into_response(),
+        auth.cookie_removal(COOKIE),
+    )
 }
 
 // ---------------------------------------------------------------- setup
@@ -337,7 +313,6 @@ struct SetupForm {
 async fn setup(
     State(auth): State<Auth>,
     session: Session,
-    raw: tower_sessions::Session,
     Extension(client): Extension<Client>,
     Path(token): Path<String>,
     headers: HeaderMap,
@@ -389,10 +364,8 @@ async fn setup(
         tracing::info!(user = %account.id, "first admin created");
     }
     auth.inner.logins.end_all(&account.id);
-    if let Err(resp) = auth.log_in(&session, &raw, account, &headers).await {
-        return resp;
-    }
-    Redirect::to("/").into_response()
+    let (_, cookie) = auth.log_in(session.user(), account, &headers);
+    with_cookie(Redirect::to("/").into_response(), cookie)
 }
 
 // ---------------------------------------------------------------- account
@@ -436,7 +409,7 @@ fn to_login(path: &str) -> Response {
 }
 
 async fn account_page(State(auth): State<Auth>, session: Session) -> Response {
-    match Auth::current(&session).await {
+    match session.user() {
         Some(user) => auth.account_view(&user, None, None, StatusCode::OK),
         None => to_login("/account"),
     }
@@ -452,7 +425,7 @@ async fn end_session(
     session: Session,
     Form(form): Form<EndForm>,
 ) -> Response {
-    let Some(user) = Auth::current(&session).await else {
+    let Some(user) = session.user() else {
         return to_login("/account");
     };
     let target = auth
@@ -464,29 +437,24 @@ async fn end_session(
     if let Some((login, _)) = target {
         auth.inner.logins.end(&login, &user.account.id);
         if login == user.login {
-            let _ = session.logout().await;
-            return Redirect::to("/login").into_response();
+            return with_cookie(
+                Redirect::to("/login").into_response(),
+                auth.cookie_removal(COOKIE),
+            );
         }
     }
     Redirect::to("/account").into_response()
 }
 
 async fn end_all_sessions(State(auth): State<Auth>, session: Session) -> Response {
-    let Some(user) = Auth::current(&session).await else {
+    let Some(user) = session.user() else {
         return to_login("/account");
     };
-    let (users, id) = (auth.users().clone(), user.account.id.clone());
-    if let Err(e) = blocking(move || users.end_sessions(&id)).await {
-        return auth.account_view(
-            &user,
-            Some(&e.to_string()),
-            None,
-            StatusCode::INTERNAL_SERVER_ERROR,
-        );
-    }
     auth.inner.logins.end_all(&user.account.id);
-    let _ = session.logout().await;
-    Redirect::to("/login").into_response()
+    with_cookie(
+        Redirect::to("/login").into_response(),
+        auth.cookie_removal(COOKIE),
+    )
 }
 
 #[derive(Deserialize)]
@@ -499,11 +467,10 @@ struct PasswordForm {
 async fn change_password(
     State(auth): State<Auth>,
     session: Session,
-    raw: tower_sessions::Session,
     headers: HeaderMap,
     Form(form): Form<PasswordForm>,
 ) -> Response {
-    let Some(user) = Auth::current(&session).await else {
+    let Some(user) = session.user() else {
         return to_login("/account");
     };
     let key = Key::Account(user.account.username.clone());
@@ -549,20 +516,16 @@ async fn change_password(
             );
         }
     };
-    // Every other session ended with the key change; this one goes on.
+    // Every session ends; this browser gets a new one.
     auth.inner.logins.end_all(&account.id);
-    if let Err(resp) = auth.log_in(&session, &raw, account, &headers).await {
-        return resp;
-    }
-    let Some(user) = Auth::current(&session).await else {
-        return to_login("/account");
-    };
-    auth.account_view(
+    let (user, cookie) = auth.log_in(None, account, &headers);
+    let page = auth.account_view(
         &user,
         None,
         Some("Password changed. Your other sessions were logged out."),
         StatusCode::OK,
-    )
+    );
+    with_cookie(page, cookie)
 }
 
 // ---------------------------------------------------------------- admin
@@ -575,10 +538,8 @@ impl FromRequestParts<Auth> for Admin {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, auth: &Auth) -> Result<Admin, Response> {
-        let session = Session::from_request_parts(parts, auth)
-            .await
-            .map_err(IntoResponse::into_response)?;
-        match Auth::current(&session).await {
+        let Ok(Session(user)) = Session::from_request_parts(parts, auth).await;
+        match user {
             Some(u) if u.account.is_admin() => Ok(Admin(u)),
             _ => Err(auth.not_found()),
         }

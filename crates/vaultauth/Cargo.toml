@@ -8,8 +8,6 @@ publish = false
 
 [dependencies]
 axum = "0.8.9"
-axum-login = "0.19.0"
-tower-sessions = { version = "0.15.0", default-features = false, features = ["axum-core", "memory-store"] }
 # CsrfLayer, in Auth::wrap.
 tower-http = { version = "0.7.1", default-features = false, features = ["csrf"] }
 password-auth = "2.0.0"
@@ -32,6 +30,7 @@ hmac = "0.13.0"
 subtle = "2.6.1"
 ipnet = "2.12.3"
 strum = { version = "0.28", features = ["derive"] }
+cookie = "0.18.4"
 
 [features]
 # Lets the app's tests set a request's Identity directly (AssumeIdentity).

@@ -16,11 +16,11 @@ use axum::{
     routing::{get, post},
 };
 use serde::Deserialize;
-use tower_sessions::cookie::{Cookie, SameSite};
 
 use crate::{
     Auth, GUEST_COOKIE, Pass, pages,
-    routes::{Admin, Session, blocking},
+    routes::{Admin, blocking},
+    sessions::Session,
 };
 
 pub(crate) fn router(auth: Auth) -> Router {
@@ -34,46 +34,22 @@ pub(crate) fn router(auth: Auth) -> Router {
 /// The pass ID and secret in the request's guest cookie, if it has one
 /// that is well formed.
 pub(crate) fn presented(headers: &HeaderMap) -> Option<(String, String)> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| Cookie::split_parse(v.to_owned()))
-        .filter_map(Result::ok)
-        .find(|c| c.name() == GUEST_COOKIE)
-        .and_then(|c| {
-            let (id, secret) = c.value().split_once('.')?;
-            Some((id.to_owned(), secret.to_owned()))
-        })
+    let value = crate::read_cookie(headers, GUEST_COOKIE)?;
+    let (id, secret) = value.split_once('.')?;
+    Some((id.to_owned(), secret.to_owned()))
 }
 
 impl Auth {
-    fn guest_cookie(&self, value: String) -> Cookie<'static> {
-        Cookie::build((GUEST_COOKIE, value))
-            .http_only(true)
-            .same_site(SameSite::Lax)
-            .secure(self.inner.config.secure_cookie)
-            .path("/")
-            .build()
-    }
-
     /// `Set-Cookie` for `pass`: lasts exactly as long as the pass.
     fn guest_cookie_for(&self, pass: &Pass, secret: &str) -> HeaderValue {
-        let mut cookie = self.guest_cookie(format!("{}.{secret}", pass.id));
+        let mut cookie = self.cookie(GUEST_COOKIE, format!("{}.{secret}", pass.id));
         let left = pass
             .expires
             .saturating_sub(vaultclock::unix_secs(self.now()));
         cookie.set_max_age(time::Duration::seconds(
             i64::try_from(left).unwrap_or(i64::MAX),
         ));
-        HeaderValue::from_str(&cookie.to_string()).expect("a cookie is a valid header value")
-    }
-
-    /// `Set-Cookie` that deletes the guest cookie.
-    pub(crate) fn guest_cookie_removal(&self) -> HeaderValue {
-        let mut cookie = self.guest_cookie(String::new());
-        cookie.make_removal();
-        HeaderValue::from_str(&cookie.to_string()).expect("a cookie is a valid header value")
+        crate::header_value(&cookie)
     }
 }
 
@@ -95,7 +71,7 @@ async fn redeem(
     Path((id, secret)): Path<(String, String)>,
 ) -> Response {
     // Someone logged in already sees more than a guest: leave them be.
-    if session.user().await.is_some() {
+    if session.user().is_some() {
         return sealed(Redirect::to("/").into_response());
     }
     match auth.passes().check(&id, &secret) {
