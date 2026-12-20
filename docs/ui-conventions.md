@@ -75,7 +75,7 @@ inline SVG icons.
 
 | Need | Markup |
 |---|---|
-| Page shell | `body > header.fixed.surface-container#top > nav.topbar` (menu bar), then one `main`. Our `main` is capped at 1400 px and centred. |
+| Page shell | `body > header.fixed.surface-container#top > nav.topbar` (menu bar), then one `main`, then `footer.version` (version and commit, from `views::page_full`). Our `main` is capped at 1400 px and centred. |
 | Icon-only button or link | `button.circle.transparent` / `a.button.circle.transparent`. Use `.fill` for the tonal one under the player (download, share, "I came"). |
 | Main action | plain `button` (filled primary). |
 | Other actions | `button.border` / `a.button.border`. Add `.small` in dense rows (list rows, cover tools). For a destructive action add `.error-text`, or `.error-border.error-text` when it stands alone. |

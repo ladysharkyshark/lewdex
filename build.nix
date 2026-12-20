@@ -12,6 +12,11 @@
   makeWrapper,
   ffmpeg-headless,
   toolchain,
+  # The commit for the page footer (#182): the flake passes `self.rev`, or
+  # `self.dirtyRev` for a tree with uncommitted changes.
+  commit ? null,
+  # Footer links to the GitHub release v<version>; only `release-image` sets it.
+  release ? false,
 }:
 let
   rustPlatform = makeRustPlatform {
@@ -31,6 +36,7 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [
       ./Cargo.toml
       ./Cargo.lock
+      ./build.rs
       ./README.md
       ./src
       ./crates
@@ -44,6 +50,10 @@ rustPlatform.buildRustPackage {
     "lewdex"
   ];
   doCheck = false;
+
+  env =
+    lib.optionalAttrs (commit != null) { LEWDEX_COMMIT = commit; }
+    // lib.optionalAttrs release { LEWDEX_RELEASE = "1"; };
 
   nativeBuildInputs = [ makeWrapper ];
   postInstall = ''

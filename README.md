@@ -93,7 +93,7 @@ everything.
 ## Docker
 
 Each GitHub release `vX.Y.Z` publishes an image built by the flake
-(`nix build .#image`, see `.github/workflows/release.yml`) to
+(`nix build .#release-image`, see `.github/workflows/release.yml`) to
 `ghcr.io/ladysharkyshark/lewdex`, tagged `X.Y.Z` and `latest`
 (pre-releases only get `X.Y.Z`). The package is private like the repository,
 so log in once on the server with a token that has `read:packages`:
