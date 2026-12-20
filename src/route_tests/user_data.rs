@@ -95,7 +95,7 @@ async fn ratings_follow_the_video_through_a_move() {
     )
     .unwrap();
     app.state.lib.tasks().rescan.trigger().unwrap();
-    let ids = Arc::clone(app.state.media_ids.store());
+    let ids = Arc::clone(app.state.media_ids.pass().store());
     eventually("the move", || ids.get("pro/T/moved.mp4").is_some()).await;
 
     let Resp {
@@ -246,7 +246,14 @@ async fn removing_an_account_removes_its_votes_and_log() {
         .await;
     let id = format!("{:032x}", 1).parse::<UserId>().unwrap();
     app.state.user_data.forget(&id);
-    let a: MediaId = app.state.media_ids.store().get("pro/S/a.mp4").unwrap().1;
+    let a: MediaId = app
+        .state
+        .media_ids
+        .pass()
+        .store()
+        .get("pro/S/a.mp4")
+        .unwrap()
+        .1;
     let totals = app.state.user_data.ratings.totals(a, true).unwrap();
     assert_eq!(totals.likes, 1);
     let Resp { body: mine, .. } = app.get("/me/log").as_(&user(1)).send().await;
@@ -444,7 +451,7 @@ async fn photo_ratings_and_log_follow_the_photo_through_a_move() {
     )
     .unwrap();
     app.state.lib.tasks().rescan.trigger().unwrap();
-    let ids = Arc::clone(app.state.media_ids.store());
+    let ids = Arc::clone(app.state.media_ids.pass().store());
     eventually("the move", || ids.get("pro/T/moved.jpg").is_some()).await;
 
     let Resp { body: liked, .. } = app.get("/liked").as_(&user(1)).send().await;

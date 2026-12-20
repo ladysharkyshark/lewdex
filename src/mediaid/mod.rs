@@ -11,7 +11,7 @@
 //! background ([`worker`]), shows up in the status panel, resumes after a
 //! restart, and only rehashes a file when its stamp (mtime and size)
 //! changes. A file someone needs an ID for right now can be hashed straight
-//! away with [`worker::MediaIds::ensure`].
+//! away with [`worker::IdPass::ensure`].
 //!
 //! Two files with the same payload (an exact copy, or the same streams under
 //! different tags) share an ID until #54 decides otherwise.

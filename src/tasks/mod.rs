@@ -3,10 +3,11 @@
 //!
 //! Anything long-running implements [`BackgroundTask`] and is registered in
 //! the [`TaskRegistry`] at startup. Tasks a user may start by hand (the
-//! metadata scan, the full library rescan and generating every thumbnail,
-//! nothing per-file) also
-//! implement [`Triggerable`]. The registry, [`api`] and the header icon only
-//! read [`BackgroundTask::status`]; they never reach into a task.
+//! metadata scan, the similarity walk, the full library rescan and
+//! generating every thumbnail, nothing per-file) say so with
+//! [`BackgroundTask::triggerable`]. Every task keeps its status in a
+//! [`StatusCell`]. The registry, [`api`] and the header icon only read
+//! [`BackgroundTask::status`]; they never reach into a task.
 
 pub mod api;
 mod cell;
@@ -36,6 +37,18 @@ pub enum Outcome {
     Failed(String),
 }
 
+impl Outcome {
+    /// Ok, or "1 file could not be read" / "3 files could not be read":
+    /// `words` are the noun, its plural and what happened.
+    pub fn failures(n: u64, (one, many, what): (&str, &str, &str)) -> Outcome {
+        match n {
+            0 => Outcome::Ok,
+            1 => Outcome::Failed(format!("1 {one} {what}")),
+            n => Outcome::Failed(format!("{n} {many} {what}")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskStatus {
     /// Nothing has run yet, or the task is waiting for work.
@@ -57,7 +70,7 @@ impl TaskStatus {
     }
 }
 
-/// [`Triggerable::trigger`] while a run is in progress or already queued.
+/// [`BackgroundTask::trigger`] while a run is in progress or already queued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AlreadyRunning;
 
@@ -82,9 +95,15 @@ pub trait BackgroundTask: Send + Sync {
     fn detail(&self) -> Option<String> {
         None
     }
-}
 
-pub trait Triggerable: BackgroundTask {
-    /// Starts (or queues) a run and returns without waiting for it.
-    fn trigger(&self) -> Result<(), AlreadyRunning>;
+    /// Whether a user may start a run by hand ([`Self::trigger`]).
+    fn triggerable(&self) -> bool {
+        false
+    }
+
+    /// Starts (or queues) a run and returns without waiting for it. Only
+    /// called on a task that is [`Self::triggerable`].
+    fn trigger(&self) -> Result<(), AlreadyRunning> {
+        Err(AlreadyRunning)
+    }
 }

@@ -8,7 +8,11 @@ use mediasig::{ContainerStats, Signature};
 
 use super::*;
 use crate::{
-    clock::ManualClock, recommend::source::SignatureSource, similarity::store::FAILURE_MEMORY,
+    clock::ManualClock,
+    pass::File,
+    recommend::source::SignatureSource,
+    similarity::store::FAILURE_MEMORY,
+    tasks::{AlreadyRunning, BackgroundTask, Outcome, TaskStatus},
     testutil::scratch,
 };
 
@@ -120,31 +124,41 @@ impl World {
     }
 
     /// The library, as the catalogue hands it over: rel = path.
-    fn files(&self) -> Vec<(String, PathBuf)> {
-        let mut v: Vec<(String, PathBuf)> = self
-            .ids
+    fn files(ids: &IdStore) -> Vec<File> {
+        let mut v: Vec<File> = ids
             .rels()
             .into_iter()
-            .map(|r| (r.clone(), PathBuf::from(r)))
+            .map(|r| File {
+                path: PathBuf::from(&r),
+                rel: r,
+            })
             .collect();
-        v.sort();
+        v.sort_by(|a, b| a.rel.cmp(&b.rel));
         v
     }
 
     /// Starts the pass, with the catalogue's first batch.
-    fn start(&self, store: Arc<FeatureStore>, jobs: usize) -> Features {
+    /// A rescan by hand replays the library as the catalogue would.
+    fn start(&self, store: Arc<FeatureStore>, jobs: usize) -> Arc<Features> {
         let fake = Arc::clone(&self.fake);
-        let f = Features::start(Setup {
+        let pass = FeaturePass::new(
             store,
-            ids: Arc::clone(&self.ids),
-            root: PathBuf::new(),
-            extractor: Arc::new(Arc::clone(&self.fake)),
-            slots: Arc::clone(&self.slots),
-            jobs,
-            clock: Arc::<ManualClock>::clone(&self.clock),
-            stat: Arc::new(move |p| fake.stamps.lock().get(p).copied()),
+            Arc::clone(&self.ids),
+            Arc::new(Arc::clone(&self.fake)),
+            Arc::clone(&self.slots),
+            Arc::<ManualClock>::clone(&self.clock),
+            Arc::new(move |p| fake.stamps.lock().get(p).copied()),
+        );
+        let clock = Arc::<ManualClock>::clone(&self.clock);
+        let f = Arc::new(Features::start(Arc::new(pass), jobs, PathBuf::new(), clock).unwrap());
+        let (me, ids) = (Arc::downgrade(&f), Arc::clone(&self.ids));
+        f.rescan_by(move || {
+            me.upgrade().is_some_and(|f| {
+                f.all(Self::files(&ids), Why::Rescan);
+                true
+            })
         });
-        f.walk(self.files());
+        f.all(Self::files(&self.ids), Why::Startup);
         f
     }
 
@@ -165,9 +179,9 @@ async fn startup_walks_ids_without_signatures_and_publishes() {
     w.file("b.jpg", 2);
     w.file("notes.txt", 3);
     let f = w.start(w.store(), 1);
-    f.wait_idle().await;
+    f.wait_idle();
     assert_eq!(w.fake.calls(), paths(&["a.mp4", "b.jpg"]));
-    let store = f.store();
+    let store = f.pass().store();
     assert_eq!(store.get(MediaId([1; 16])).map(|r| r.0), Some(Kind::Video));
     assert_eq!(store.get(MediaId([2; 16])).map(|r| r.0), Some(Kind::Photo));
     // Published on idle.
@@ -184,7 +198,7 @@ async fn startup_walks_ids_without_signatures_and_publishes() {
     // A restart extracts nothing again.
     drop(f);
     let f = w.start(w.store(), 1);
-    f.wait_idle().await;
+    f.wait_idle();
     assert!(w.fake.calls().is_empty());
 }
 
@@ -192,17 +206,17 @@ async fn startup_walks_ids_without_signatures_and_publishes() {
 async fn hand_offs_are_extracted_once() {
     let w = World::new();
     let f = w.start(w.store(), 2);
-    f.wait_idle().await;
+    f.wait_idle();
     w.hand_off(&f, "a.mp4", 1);
     w.hand_off(&f, "a.mp4", 1);
     // A duplicate file: same ID, nothing more to do.
     w.hand_off(&f, "copy.mp4", 1);
-    f.wait_idle().await;
+    f.wait_idle();
     assert_eq!(w.fake.calls(), paths(&["a.mp4"]));
-    assert!(f.store().has(MediaId([1; 16])));
+    assert!(f.pass().store().has(MediaId([1; 16])));
     // Unknown kinds aren't handed on.
     w.hand_off(&f, "x.txt", 9);
-    f.wait_idle().await;
+    f.wait_idle();
     assert!(w.fake.calls().is_empty());
 }
 
@@ -212,11 +226,11 @@ async fn failures_wait_a_day_or_a_trigger() {
     w.file("bad.mp4", 1);
     w.fake.broken.lock().insert("bad.mp4".into());
     let f = w.start(w.store(), 1);
-    f.wait_idle().await;
+    f.wait_idle();
     assert_eq!(w.fake.calls(), paths(&["bad.mp4"]));
     assert!(matches!(
         f.status(),
-        TaskStatus::Finished { outcome: Outcome::Failed(ref why), .. } if why == "1 files could not be decoded"
+        TaskStatus::Finished { outcome: Outcome::Failed(ref why), .. } if why == "1 file could not be decoded"
     ));
     assert_eq!(
         f.detail().as_deref(),
@@ -225,25 +239,25 @@ async fn failures_wait_a_day_or_a_trigger() {
 
     // Not retried by a hand-off or a restart within the day.
     w.hand_off(&f, "bad.mp4", 1);
-    f.wait_idle().await;
+    f.wait_idle();
     drop(f);
     let f = w.start(w.store(), 1);
-    f.wait_idle().await;
+    f.wait_idle();
     assert!(w.fake.calls().is_empty());
 
     // A day later, a restart tries again.
     w.clock.advance(FAILURE_MEMORY);
     drop(f);
     let f = w.start(w.store(), 1);
-    f.wait_idle().await;
+    f.wait_idle();
     assert_eq!(w.fake.calls(), paths(&["bad.mp4"]));
 
     // A trigger tries again at once; this time it works.
     w.fake.broken.lock().clear();
-    f.rescan_with(w.files()).unwrap();
-    f.wait_idle().await;
+    f.trigger().unwrap();
+    f.wait_idle();
     assert_eq!(w.fake.calls(), paths(&["bad.mp4"]));
-    assert!(f.store().has(MediaId([1; 16])));
+    assert!(f.pass().store().has(MediaId([1; 16])));
 }
 
 #[tokio::test]
@@ -252,10 +266,10 @@ async fn a_file_that_changes_while_read_is_discarded() {
     w.file("a.mp4", 1);
     w.fake.changing.lock().insert("a.mp4".into());
     let f = w.start(w.store(), 1);
-    f.wait_idle().await;
+    f.wait_idle();
     assert_eq!(w.fake.calls(), paths(&["a.mp4"]));
-    assert!(!f.store().has(MediaId([1; 16])));
-    assert_eq!(f.store().failures(w.clock.now()), 0, "not a failure");
+    assert!(!f.pass().store().has(MediaId([1; 16])));
+    assert_eq!(f.pass().store().failures(w.clock.now()), 0, "not a failure");
 }
 
 #[tokio::test]
@@ -265,7 +279,7 @@ async fn a_stale_id_is_skipped_without_decoding() {
     // Edited while the server was down: the ID store hasn't caught up.
     w.fake.stamps.lock().insert("a.mp4".into(), stamp(50));
     let f = w.start(w.store(), 1);
-    f.wait_idle().await;
+    f.wait_idle();
     assert!(w.fake.calls().is_empty());
 }
 
@@ -276,17 +290,17 @@ async fn missing_ffmpeg_stops_the_pass_until_triggered() {
     w.file("b.mp4", 2);
     w.fake.no_tools.store(true, Ordering::SeqCst);
     let f = w.start(w.store(), 1);
-    f.wait_idle().await;
+    f.wait_idle();
     assert_eq!(w.fake.calls().len(), 1, "gave up after the first");
     assert!(matches!(
         f.status(),
         TaskStatus::Finished { outcome: Outcome::Failed(ref why), .. } if why.starts_with("cannot run ffmpeg")
     ));
-    assert_eq!(f.store().failures(w.clock.now()), 0);
+    assert_eq!(f.pass().store().failures(w.clock.now()), 0);
 
     w.fake.no_tools.store(false, Ordering::SeqCst);
-    f.rescan_with(w.files()).unwrap();
-    f.wait_idle().await;
+    f.trigger().unwrap();
+    f.wait_idle();
     assert_eq!(w.fake.calls(), paths(&["a.mp4", "b.mp4"]));
 }
 
@@ -297,7 +311,7 @@ async fn holds_at_most_jobs_slots() {
         w.file(&format!("{name}.mp4"), i as u8 + 1);
     }
     let f = w.start(w.store(), 2);
-    f.wait_idle().await;
+    f.wait_idle();
     assert_eq!(w.fake.calls().len(), 6);
     assert_eq!(w.fake.peak.load(Ordering::SeqCst), 2);
 }
@@ -325,7 +339,7 @@ async fn waits_behind_on_screen_thumbnails() {
     assert!(w.fake.calls().is_empty(), "no free slot yet");
     drop(held);
     assert_eq!(viewer.await.unwrap(), 0);
-    f.wait_idle().await;
+    f.wait_idle();
     assert_eq!(w.fake.calls(), paths(&["a.mp4"]));
 }
 
@@ -340,6 +354,6 @@ async fn trigger_while_running_is_refused() {
     while !f.status().is_running() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    assert_eq!(f.rescan_with(w.files()), Err(AlreadyRunning));
-    f.wait_idle().await;
+    assert_eq!(f.trigger(), Err(AlreadyRunning));
+    f.wait_idle();
 }

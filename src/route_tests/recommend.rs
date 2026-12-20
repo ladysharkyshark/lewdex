@@ -27,7 +27,7 @@ fn visual(look: u8) -> Signature {
 /// Waits for the content ID of `rel`, as the file is now.
 async fn content_id(app: &TestApp, rel: &str) -> crate::mediaid::MediaId {
     let stamp = Stamp::of(&std::fs::metadata(app.media.join(rel)).unwrap());
-    let ids = app.state.media_ids.store();
+    let ids = app.state.media_ids.pass().store();
     let mut id = None;
     eventually("the content ID", || {
         id = ids.id_of(rel, stamp);
@@ -65,10 +65,10 @@ async fn signatures_from_the_features_store_rank_more_like_this() {
     ];
     // These aren't real videos: let the features pass give up on them
     // first, so only the hand-made signatures below are in the store.
-    app.state.features.wait_idle().await;
+    app.state.features.wait_idle();
     assert!(rec.more_like_this("pro/A/q.mp4", None).is_empty());
 
-    let store = app.state.features.store();
+    let store = app.state.features.pass().store();
     store.put(ids[0], Kind::Video, visual(1));
     store.put(ids[1], Kind::Video, visual(1));
     store.put(ids[2], Kind::Video, visual(4));

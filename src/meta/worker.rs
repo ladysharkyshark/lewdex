@@ -1,9 +1,9 @@
 //! The metadata pass: the only place media files are read for metadata.
 //!
-//! [`MetadataWorker`] follows the catalogue and owns a dedicated thread with
-//! a queue. Change events ([`MetaChange`]) go to the front of the queue; a
-//! full scan (the catalogue's first batch at startup, or a replay of it
-//! triggered from the status panel) goes behind them. For every file it
+//! [`MetaPass`] runs on the [`pass`](crate::pass) engine ([`MetadataWorker`]),
+//! which follows the catalogue: changes and files someone is looking at go
+//! first, the full scan (the catalogue's first batch at startup, or a replay
+//! of it triggered from the status panel) behind them. For every file it
 //!
 //! 1. stats it, and stops there if the store already describes that version
 //!    (same stamp), so a rescan of an unchanged library reads nothing;
@@ -19,27 +19,24 @@
 //! each, no reads), so date added is available for sorting within moments of
 //! startup, and then reads in a second sweep.
 //!
-//! The store is written every few seconds while busy and whenever the queue
-//! runs dry.
+//! The store is written whenever the queue runs dry, and while busy at a
+//! gap that grows with how long the last write took.
 
 use parking_lot::Mutex;
 use std::{
     borrow::Cow,
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     fs, io,
-    path::{Path, PathBuf},
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    thread,
+    path::Path,
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
+use futures_util::future::BoxFuture;
+
 use crate::{
-    index::{Follower, LibraryIndex, Replay, Source, Update},
-    tasks::{AlreadyRunning, BackgroundTask, Outcome, TaskId, TaskStatus, Triggerable},
+    pass::{Committed, Engine, File, Pass, Why},
+    tasks::TaskId,
 };
 
 use super::{
@@ -103,389 +100,36 @@ impl FileStat {
     }
 }
 
-/// What changed in the library. The catalogue's change feed maps its
-/// `Added`/`Changed`/`Removed` events onto these.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MetaChange {
-    /// The file exists (new, or possibly changed): bring its record up to date.
-    Seen { rel: String, path: PathBuf },
-    /// The file is gone: drop its record.
-    Gone { rel: String },
+/// The metadata pass, running.
+pub type MetadataWorker = Engine<MetaPass>;
+
+/// One file to bring up to date.
+pub struct Job {
+    rel: String,
+    path: std::path::PathBuf,
+    /// A rescan by hand: also retry a file that was unreadable.
+    retry_unreadable: bool,
 }
 
-enum Msg {
-    Change(MetaChange),
-    /// Every file in the library, as `(rel, path on disk)`.
-    All {
-        files: Vec<(String, PathBuf)>,
-        /// The catalogue's first batch: records of other files go.
-        startup: bool,
-    },
-    /// Answered once everything sent before it has been processed.
-    #[cfg(test)]
-    Idle(mpsc::Sender<()>),
-}
-
-struct Shared {
-    status: Mutex<TaskStatus>,
-    /// A full scan is queued or running.
-    scanning: AtomicBool,
-}
-
-impl Shared {
-    fn set(&self, s: TaskStatus) {
-        *self.status.lock() = s;
-    }
-}
-
-pub struct MetadataWorker {
-    tx: mpsc::Sender<Msg>,
-    shared: Arc<Shared>,
+/// Reads metadata into the [`MetaCache`].
+pub struct MetaPass {
     cache: Arc<MetaCache>,
-    /// Where catalogue paths are on disk.
-    root: PathBuf,
-    /// Asks the catalogue for every file again; set once it is followed.
-    replay: OnceLock<Replay>,
+    reader: Arc<dyn MetadataReader>,
+    /// Gap between writes while busy; see [`FLUSH_COST_FACTOR`].
+    flush_every: Mutex<Duration>,
 }
 
-impl std::fmt::Debug for MetadataWorker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MetadataWorker")
-            .field("status", &self.status())
-            .finish_non_exhaustive()
-    }
-}
-
-impl MetadataWorker {
-    /// Starts the worker thread for the library at `root`; the startup scan
-    /// comes with the catalogue's first batch ([`Self::follow`]). The thread
-    /// writes the store out and stops once the worker is dropped.
-    pub fn start(
-        cache: Arc<MetaCache>,
-        reader: Arc<dyn MetadataReader>,
-        root: PathBuf,
-    ) -> io::Result<Self> {
-        let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared {
-            status: Mutex::new(TaskStatus::Idle),
-            scanning: AtomicBool::new(false),
-        });
-        let mut run = Run {
-            cache: Arc::clone(&cache),
-            reader,
-            shared: Arc::clone(&shared),
-            urgent: VecDeque::new(),
-            queued: HashSet::new(),
-            scan: VecDeque::new(),
-            done: 0,
-            busy: false,
-            unreadable: 0,
-            last_flush: Instant::now(),
-            flush_every: FLUSH_EVERY,
-            #[cfg(test)]
-            idle_waiters: Vec::new(),
-        };
-        thread::Builder::new()
-            .name("metadata".into())
-            .spawn(move || run.run(&rx))?;
-        Ok(Self {
-            tx,
-            shared,
+impl MetaPass {
+    pub fn new(cache: Arc<MetaCache>, reader: Arc<dyn MetadataReader>) -> Self {
+        Self {
             cache,
-            root,
-            replay: OnceLock::new(),
-        })
-    }
-
-    /// Follows `index` from now on: its first batch is the startup scan.
-    pub fn follow(self: &Arc<Self>, index: &LibraryIndex) -> io::Result<()> {
-        let replay = index.follow("index-to-metadata", self)?;
-        let _ = self.replay.set(replay);
-        Ok(())
+            reader,
+            flush_every: Mutex::new(FLUSH_EVERY),
+        }
     }
 
     pub fn cache(&self) -> &Arc<MetaCache> {
         &self.cache
-    }
-
-    /// Queues one change, ahead of any scan in progress.
-    pub fn notify(&self, change: MetaChange) {
-        let _ = self.tx.send(Msg::Change(change));
-    }
-
-    /// Blocks until everything queued so far has been processed.
-    #[cfg(test)]
-    pub fn wait_idle(&self) {
-        let (tx, rx) = mpsc::channel();
-        self.tx.send(Msg::Idle(tx)).unwrap();
-        rx.recv().unwrap();
-    }
-}
-
-impl BackgroundTask for MetadataWorker {
-    fn id(&self) -> TaskId {
-        TASK_ID
-    }
-
-    fn label(&self) -> Cow<'static, str> {
-        Cow::Borrowed("Metadata scan")
-    }
-
-    fn status(&self) -> TaskStatus {
-        self.shared.status.lock().clone()
-    }
-}
-
-impl Triggerable for MetadataWorker {
-    /// Rescans the whole library, retrying files that were unreadable.
-    fn trigger(&self) -> Result<(), AlreadyRunning> {
-        self.rescan(|| self.replay.get().is_some_and(Replay::replay))
-    }
-}
-
-impl MetadataWorker {
-    /// Starts a rescan by hand, unless one is running: `replay` asks for
-    /// every file again and says whether it will come.
-    fn rescan(&self, replay: impl FnOnce() -> bool) -> Result<(), AlreadyRunning> {
-        if self.shared.scanning.swap(true, Ordering::AcqRel) {
-            return Err(AlreadyRunning);
-        }
-        self.shared.set(TaskStatus::Running { done: 0, total: 0 });
-        if !replay() {
-            // Not following the catalogue (any more); nothing will come.
-            tracing::error!("the metadata pass is not following the catalogue");
-            self.shared.scanning.store(false, Ordering::Release);
-            self.shared.set(TaskStatus::Idle);
-        }
-        Ok(())
-    }
-}
-
-impl Follower for MetadataWorker {
-    fn apply(&self, source: Source, updates: Vec<Update>) {
-        let path = |rel: &str| self.root.join(rel);
-        if source == Source::Changes {
-            for u in updates {
-                match u {
-                    Update::Seen(_, r) => self.notify(MetaChange::Seen {
-                        rel: r.rel.to_string(),
-                        path: path(&r.rel),
-                    }),
-                    Update::Gone(_, rel) => self.notify(MetaChange::Gone {
-                        rel: rel.to_string(),
-                    }),
-                    Update::Touched(..) => {}
-                }
-            }
-            return;
-        }
-        let files = updates
-            .into_iter()
-            .filter_map(|u| match u {
-                Update::Seen(_, r) => Some((r.rel.to_string(), path(&r.rel))),
-                Update::Touched(..) | Update::Gone(..) => None,
-            })
-            .collect();
-        let startup = source == Source::Startup;
-        if startup {
-            self.shared.scanning.store(true, Ordering::Release);
-        }
-        let _ = self.tx.send(Msg::All { files, startup });
-    }
-}
-
-enum Job {
-    /// Make sure the file has a record (date added); no reading.
-    Seed { rel: String, path: PathBuf },
-    /// Bring the record up to date.
-    Read {
-        rel: String,
-        path: PathBuf,
-        retry_unreadable: bool,
-    },
-}
-
-struct Run {
-    cache: Arc<MetaCache>,
-    reader: Arc<dyn MetadataReader>,
-    shared: Arc<Shared>,
-    /// Change events, served first.
-    urgent: VecDeque<MetaChange>,
-    /// `Seen` paths waiting in `urgent`, so a burst of events reads once.
-    queued: HashSet<String>,
-    scan: VecDeque<Job>,
-    /// Jobs finished since the worker last went idle.
-    done: u64,
-    busy: bool,
-    unreadable: u64,
-    last_flush: Instant,
-    /// Gap between writes while busy; see [`FLUSH_COST_FACTOR`].
-    flush_every: Duration,
-    #[cfg(test)]
-    idle_waiters: Vec<mpsc::Sender<()>>,
-}
-
-impl Run {
-    fn run(&mut self, rx: &mpsc::Receiver<Msg>) {
-        loop {
-            while let Ok(m) = rx.try_recv() {
-                self.accept(m);
-            }
-            if self.step() {
-                if self.last_flush.elapsed() >= self.flush_every {
-                    self.flush();
-                }
-                continue;
-            }
-            self.went_idle();
-            match rx.recv_timeout(FLUSH_EVERY) {
-                Ok(m) => self.accept(m),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.flush();
-                    return;
-                }
-            }
-        }
-    }
-
-    fn accept(&mut self, m: Msg) {
-        match m {
-            Msg::Change(c) => {
-                match &c {
-                    MetaChange::Seen { rel, .. } => {
-                        if !self.queued.insert(rel.clone()) {
-                            return;
-                        }
-                    }
-                    // A later `Seen` must be queued again, behind this.
-                    MetaChange::Gone { rel } => {
-                        self.queued.remove(rel);
-                    }
-                }
-                self.urgent.push_back(c);
-            }
-            Msg::All { files, startup } => self.plan(files, startup),
-            #[cfg(test)]
-            Msg::Idle(tx) => self.idle_waiters.push(tx),
-        }
-    }
-
-    /// Queues every file of the library. At startup, records of files that
-    /// are not in it go; a scan by hand retries unreadable files instead.
-    fn plan(&mut self, files: Vec<(String, PathBuf)>, startup: bool) {
-        let manual = !startup;
-        self.shared.scanning.store(true, Ordering::Release);
-        self.busy = true;
-        if startup {
-            let listed: HashSet<&str> = files.iter().map(|(rel, _)| rel.as_str()).collect();
-            let dropped = self.cache.retain(|rel| listed.contains(rel));
-            if dropped > 0 {
-                tracing::info!(
-                    records = dropped,
-                    "dropped metadata of files no longer in the library"
-                );
-            }
-        }
-        // Unknown files first, stat only, so every file has a date added
-        // before the slow part starts.
-        for (rel, path) in &files {
-            if self.cache.get(rel).is_none() {
-                self.scan.push_back(Job::Seed {
-                    rel: rel.clone(),
-                    path: path.clone(),
-                });
-            }
-        }
-        for (rel, path) in files {
-            self.scan.push_back(Job::Read {
-                rel,
-                path,
-                retry_unreadable: manual,
-            });
-        }
-        tracing::info!(
-            files = listed_len(&self.scan),
-            manual,
-            "metadata scan started"
-        );
-    }
-
-    /// Does one unit of work; false when there is none.
-    fn step(&mut self) -> bool {
-        if let Some(c) = self.urgent.pop_front() {
-            match c {
-                MetaChange::Seen { rel, path } => {
-                    self.queued.remove(&rel);
-                    self.refresh(&rel, &path, false);
-                }
-                MetaChange::Gone { rel } => self.cache.remove(&rel),
-            }
-        } else if let Some(job) = self.scan.pop_front() {
-            match job {
-                Job::Seed { rel, path } => self.seed(&rel, &path),
-                Job::Read {
-                    rel,
-                    path,
-                    retry_unreadable,
-                } => self.refresh(&rel, &path, retry_unreadable),
-            }
-        } else {
-            return false;
-        }
-        self.busy = true;
-        self.done += 1;
-        let left = (self.urgent.len() + self.scan.len()) as u64;
-        self.shared.set(TaskStatus::Running {
-            done: self.done,
-            total: self.done + left,
-        });
-        true
-    }
-
-    fn went_idle(&mut self) {
-        if self.busy {
-            self.busy = false;
-            if self.shared.scanning.swap(false, Ordering::AcqRel) {
-                tracing::info!(
-                    files = self.done,
-                    unreadable = self.unreadable,
-                    "metadata scan finished"
-                );
-            }
-            self.shared.set(TaskStatus::Finished {
-                at: self.cache.clock().now(),
-                outcome: Outcome::Ok,
-            });
-            self.done = 0;
-            self.unreadable = 0;
-        }
-        self.flush();
-        #[cfg(test)]
-        for tx in self.idle_waiters.drain(..) {
-            let _ = tx.send(());
-        }
-    }
-
-    fn flush(&mut self) {
-        let started = Instant::now();
-        match self.cache.flush() {
-            Ok(Some(bytes)) => {
-                let took = started.elapsed();
-                self.flush_every = took
-                    .saturating_mul(FLUSH_COST_FACTOR)
-                    .clamp(FLUSH_EVERY, FLUSH_AT_MOST);
-                tracing::debug!(
-                    bytes,
-                    elapsed_ms = took.as_millis(),
-                    next_s = self.flush_every.as_secs(),
-                    "metadata store written"
-                );
-            }
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "cannot write the metadata store"),
-        }
-        self.last_flush = Instant::now();
     }
 
     fn added(&self, old: Option<&Record>, stat: &FileStat) -> SystemTime {
@@ -494,7 +138,12 @@ impl Run {
             .unwrap_or_else(|| self.cache.clock().now())
     }
 
+    /// Gives a file the store has never seen a pending record (a stat, no
+    /// read), so its date added is known before the slow part.
     fn seed(&self, rel: &str, path: &Path) {
+        if self.cache.get(rel).is_some() {
+            return;
+        }
         let Ok(stat) = self.reader.stat(path) else {
             return;
         };
@@ -507,14 +156,15 @@ impl Run {
         });
     }
 
-    fn refresh(&mut self, rel: &str, path: &Path, retry_unreadable: bool) {
+    /// Brings `rel`'s record up to date; true if the file is unreadable.
+    fn refresh(&self, rel: &str, path: &Path, retry_unreadable: bool) -> bool {
         let stat = match self.reader.stat(path) {
             Ok(s) => s,
-            // Its `Gone` event (or the next scan) drops the record.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            // Its `Gone` (or the next startup) drops the record.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
             Err(error) => {
                 tracing::warn!(path = rel, %error, "cannot stat file for metadata");
-                return;
+                return false;
             }
         };
         let old = self.cache.get(rel);
@@ -522,8 +172,8 @@ impl Run {
             && r.stamp == Some(stat.stamp)
         {
             match r.state {
-                MetaState::Ready(_) | MetaState::Unsupported => return,
-                MetaState::Unreadable(_) if !retry_unreadable => return,
+                MetaState::Ready(_) | MetaState::Unsupported => return false,
+                MetaState::Unreadable(_) if !retry_unreadable => return false,
                 MetaState::Unreadable(_) | MetaState::Pending => {}
             }
         }
@@ -534,7 +184,7 @@ impl Run {
                 added: old.map_or(added, |r| r.added),
                 state: MetaState::Unsupported,
             });
-            return;
+            return false;
         }
         if old.is_none() {
             self.cache.update(rel, |old| {
@@ -547,19 +197,18 @@ impl Run {
         }
         // The record as the read starts: an edit made meanwhile replaces it.
         let before = self.cache.get(rel);
-        let state = match self.reader.read(path) {
-            Ok(s) => MetaState::Ready(Arc::new(s)),
-            Err(MetaError::NotFound) => return,
+        let (state, unreadable) = match self.reader.read(path) {
+            Ok(s) => (MetaState::Ready(Arc::new(s)), false),
+            Err(MetaError::NotFound) => return false,
             Err(error) => {
                 // Recorded with the file's stamp, so each version is
                 // reported once.
                 tracing::info!(path = rel, %error, "metadata unreadable");
-                self.unreadable += 1;
                 let why = match error {
                     MetaError::Parse(why) => why,
                     other => other.to_string(),
                 };
-                MetaState::Unreadable(why.into())
+                (MetaState::Unreadable(why.into()), true)
             }
         };
         // Stat outside the store's lock (handlers read it on the async
@@ -583,21 +232,107 @@ impl Run {
                 "file changed while its metadata was read; discarded"
             );
         }
+        applied && unreadable
     }
 }
 
-fn listed_len(scan: &VecDeque<Job>) -> usize {
-    scan.iter()
-        .filter(|j| matches!(j, Job::Read { .. }))
-        .count()
+impl Pass for MetaPass {
+    type Job = Job;
+    type Key = String;
+    /// Whether the file was unreadable.
+    type Done = bool;
+
+    const ID: TaskId = TASK_ID;
+    const TRIGGERABLE: bool = true;
+    const FAILED: (&'static str, &'static str, &'static str) =
+        ("file", "files", "could not be read");
+
+    fn label(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Metadata scan")
+    }
+
+    fn key(job: &Job) -> String {
+        job.rel.clone()
+    }
+
+    fn wanted(&self, file: File, why: Why) -> impl IntoIterator<Item = Job> {
+        if why != Why::Changed {
+            self.seed(&file.rel, &file.path);
+        }
+        Some(Job {
+            rel: file.rel,
+            path: file.path,
+            retry_unreadable: why == Why::Rescan,
+        })
+    }
+
+    fn run(self: Arc<Self>, job: Job) -> BoxFuture<'static, bool> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                self.refresh(&job.rel, &job.path, job.retry_unreadable)
+            })
+            .await
+            .unwrap_or(false)
+        })
+    }
+
+    fn commit(&self, unreadable: bool) -> Committed {
+        if unreadable {
+            Committed::Failed
+        } else {
+            Committed::Ok
+        }
+    }
+
+    fn gone(&self, rel: &str) {
+        self.cache.remove(rel);
+    }
+
+    fn prune(&self, keep: &HashSet<&str>) {
+        let dropped = self.cache.retain(|rel| keep.contains(rel));
+        if dropped > 0 {
+            tracing::info!(
+                records = dropped,
+                "dropped metadata of files no longer in the library"
+            );
+        }
+    }
+
+    fn flush(&self) -> Duration {
+        let mut every = self.flush_every.lock();
+        let started = Instant::now();
+        match self.cache.flush() {
+            Ok(Some(bytes)) => {
+                let took = started.elapsed();
+                *every = took
+                    .saturating_mul(FLUSH_COST_FACTOR)
+                    .clamp(FLUSH_EVERY, FLUSH_AT_MOST);
+                tracing::debug!(
+                    bytes,
+                    elapsed_ms = took.as_millis(),
+                    next_s = every.as_secs(),
+                    "metadata store written"
+                );
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "cannot write the metadata store"),
+        }
+        *every
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
+    use std::{path::PathBuf, thread};
+
     use super::*;
-    use crate::{clock::Clock, meta::model::Metadata};
+    use crate::{
+        clock::Clock,
+        meta::model::Metadata,
+        tasks::{AlreadyRunning, BackgroundTask, Outcome, TaskStatus},
+    };
 
     use crate::clock::from_unix_secs as at;
 
@@ -633,6 +368,20 @@ mod tests {
         }
         fn delete(&self, rel: &str) {
             self.files.lock().remove(Path::new(rel));
+        }
+        /// Every file, as the catalogue would list it.
+        fn listing(&self) -> Vec<File> {
+            let mut files: Vec<File> = self
+                .files
+                .lock()
+                .keys()
+                .map(|p| File {
+                    rel: p.to_string_lossy().into_owned(),
+                    path: p.clone(),
+                })
+                .collect();
+            files.sort_by(|a, b| a.rel.cmp(&b.rel));
+            files
         }
         fn reads(&self) -> Vec<String> {
             self.reads
@@ -684,7 +433,7 @@ mod tests {
         _dir: tempfile::TempDir,
         clock: Arc<crate::clock::ManualClock>,
         reader: Arc<FakeReader>,
-        worker: MetadataWorker,
+        worker: Arc<MetadataWorker>,
     }
 
     impl Rig {
@@ -704,47 +453,39 @@ mod tests {
                 })
                 .unwrap(),
             );
-            let worker = MetadataWorker::start(
-                cache,
-                {
-                    let r: Arc<dyn MetadataReader> = Arc::<FakeReader>::clone(&reader);
-                    r
-                },
-                PathBuf::new(),
-            )
-            .unwrap();
-            let rig = Rig {
+            let pass = MetaPass::new(cache, {
+                let r: Arc<dyn MetadataReader> = Arc::<FakeReader>::clone(&reader);
+                r
+            });
+            let worker = Arc::new(
+                MetadataWorker::start(
+                    Arc::new(pass),
+                    1,
+                    PathBuf::new(),
+                    Arc::<crate::clock::ManualClock>::clone(&clock),
+                )
+                .unwrap(),
+            );
+            // The catalogue's replay, played by the fake disk.
+            let (me, disk) = (Arc::downgrade(&worker), Arc::clone(&reader));
+            worker.rescan_by(move || {
+                me.upgrade().is_some_and(|w| {
+                    w.all(disk.listing(), Why::Rescan);
+                    true
+                })
+            });
+            // What the catalogue's first batch would hold.
+            worker.all(reader.listing(), Why::Startup);
+            Rig {
                 _dir: dir,
                 clock,
                 reader,
                 worker,
-            };
-            // What the catalogue's first batch would hold.
-            rig.all(true);
-            rig
-        }
-
-        /// Every file the fake disk holds, as the catalogue hands them over.
-        fn all(&self, startup: bool) -> bool {
-            let mut files: Vec<(String, PathBuf)> = self
-                .reader
-                .files
-                .lock()
-                .keys()
-                .map(|p| (p.to_string_lossy().into_owned(), p.clone()))
-                .collect();
-            files.sort();
-            self.worker.tx.send(Msg::All { files, startup }).is_ok()
-        }
-
-        /// What triggering from the status panel does, with the catalogue's
-        /// replay played by [`Self::all`].
-        fn rescan(&self) -> Result<(), AlreadyRunning> {
-            self.worker.rescan(|| self.all(false))
+            }
         }
 
         fn record(&self, rel: &str) -> Option<Record> {
-            self.worker.cache().get(rel)
+            self.worker.pass().cache().get(rel)
         }
 
         fn title(&self, rel: &str) -> Option<String> {
@@ -755,7 +496,7 @@ mod tests {
         }
 
         fn seen(&self, rel: &str) {
-            self.worker.notify(MetaChange::Seen {
+            self.worker.seen(File {
                 rel: rel.into(),
                 path: rel.into(),
             });
@@ -794,7 +535,7 @@ mod tests {
         ));
 
         // Nothing changed: a rescan reads nothing.
-        rig.rescan().unwrap();
+        rig.worker.trigger().unwrap();
         rig.worker.wait_idle();
         assert!(rig.reader.reads().is_empty());
     }
@@ -820,7 +561,7 @@ mod tests {
             size: 1,
         };
         rig.reader.put("pro/new.mp4", 2, Some(99), Ok("edited"));
-        rig.worker.cache().put(
+        rig.worker.pass().cache().put(
             "pro/new.mp4",
             stamp,
             Arc::new(Snapshot {
@@ -852,9 +593,7 @@ mod tests {
 
         // Removed.
         rig.reader.delete("pro/new.mp4");
-        rig.worker.notify(MetaChange::Gone {
-            rel: "pro/new.mp4".into(),
-        });
+        rig.worker.gone("pro/new.mp4".into());
         rig.worker.wait_idle();
         assert!(rig.record("pro/new.mp4").is_none());
     }
@@ -875,7 +614,7 @@ mod tests {
         // A triggered scan does.
         rig.reader
             .put("pro/bad.mp4", 1, Some(1), Ok("fixed reader"));
-        rig.rescan().unwrap();
+        rig.worker.trigger().unwrap();
         rig.worker.wait_idle();
         assert_eq!(rig.title("pro/bad.mp4").as_deref(), Some("fixed reader"));
     }
@@ -885,7 +624,10 @@ mod tests {
         let rig = Rig::new(|_| {});
         rig.worker.wait_idle();
         rig.reader.put("pro/a.mp4", 1, Some(1), Ok("old"));
-        let (reader, cache) = (Arc::clone(&rig.reader), Arc::clone(rig.worker.cache()));
+        let (reader, cache) = (
+            Arc::clone(&rig.reader),
+            Arc::clone(rig.worker.pass().cache()),
+        );
         *rig.reader.during_read.lock() = Some(Box::new(move || {
             // The editor renames the new file in and records it.
             reader.put("pro/a.mp4", 2, Some(1), Ok("edited"));
@@ -920,7 +662,7 @@ mod tests {
         rig.worker.wait_idle();
         // A rescan by hand prunes nothing.
         rig.reader.delete("pro/a.mp4");
-        rig.rescan().unwrap();
+        rig.worker.trigger().unwrap();
         rig.worker.wait_idle();
         assert!(rig.record("pro/a.mp4").is_some());
         let Rig {
@@ -946,20 +688,20 @@ mod tests {
     fn trigger_while_scanning_is_already_running() {
         let rig = Rig::new(|r| r.put("pro/a.mp4", 1, Some(1), Ok("A")));
         // The startup scan is still queued or running.
-        let second = rig.rescan();
+        let second = rig.worker.trigger();
         rig.worker.wait_idle();
         // Either it was refused, or the first scan had already finished.
         if second.is_err() {
             assert_eq!(second, Err(AlreadyRunning));
         }
-        assert!(rig.rescan().is_ok());
+        assert!(rig.worker.trigger().is_ok());
         rig.worker.wait_idle();
         let TaskStatus::Finished { at: when, .. } = rig.worker.status() else {
             panic!("not finished: {:?}", rig.worker.status());
         };
         assert_eq!(when, at(1_000));
         rig.clock.advance(Duration::from_secs(1_000));
-        rig.rescan().unwrap();
+        rig.worker.trigger().unwrap();
         rig.worker.wait_idle();
         assert!(
             matches!(rig.worker.status(), TaskStatus::Finished { at: t, .. } if t == at(2_000))

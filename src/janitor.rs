@@ -7,8 +7,6 @@
 //! setting, for an old key scheme) is an orphan, and [`run`] deletes it:
 //!
 //! * thumbnails and their failure markers in `CACHE_DIR/thumbs`;
-//! * records in the metadata store (`CACHE_DIR/meta.bin`) of files the
-//!   library no longer holds (the store is then written out);
 //! * staged cover uploads in `CACHE_DIR/staged` older than their TTL;
 //! * temp files left behind by a crash.
 //!
@@ -19,6 +17,10 @@
 //!
 //! An empty index prunes nothing: that is what an unmounted media drive looks
 //! like, and it should not wipe the cache.
+//!
+//! The per-file stores (metadata, content IDs) are not swept here: their
+//! passes drop a file's record when the catalogue reports it gone, and on
+//! startup drop every record the catalogue's first batch doesn't hold.
 
 use std::{
     fs, io,
@@ -60,13 +62,13 @@ pub fn run(lib: &Library, thumbs: &Thumbs, meta: &MetaStore) {
     let mut pictures = files.clone();
     pictures.extend(lib.sidecar_images());
     let thumbs_swept = thumbs.prune(&pictures);
-    let meta_swept = meta.prune(&files);
+    let staged_swept = meta.prune();
     tracing::info!(
         files = files.len(),
         thumbnails_removed = thumbs_swept.files,
         thumbnail_bytes = thumbs_swept.bytes,
-        metadata_removed = meta_swept.files,
-        metadata_bytes = meta_swept.bytes,
+        staged_removed = staged_swept.files,
+        staged_bytes = staged_swept.bytes,
         "caches pruned"
     );
 }
@@ -186,23 +188,11 @@ mod tests {
 
     /// Fills every cache with entries that belong to no indexed file, old
     /// enough to go, and returns a check of which of them are left.
-    fn add_orphans(c: &Caches) -> impl Fn() -> [bool; 3] + '_ {
-        use crate::meta::model::{Snapshot, Stamp};
-        let stamp = Stamp {
-            mtime_ns: 1,
-            size: 1,
-        };
-        let records = c.meta.cache();
-        records.put(
-            "pro/gone.mp4",
-            stamp,
-            std::sync::Arc::new(Snapshot::default()),
-        );
+    fn add_orphans(c: &Caches) -> impl Fn() -> [bool; 2] + '_ {
         aged(&c.cache.join("thumbs"), "orphan.jpg", ORPHAN_GRACE * 2);
         aged(&c.cache.join("staged"), "0123.img", ORPHAN_GRACE * 2);
         move || {
             [
-                records.get("pro/gone.mp4").is_some(),
                 c.cache.join("thumbs/orphan.jpg").exists(),
                 c.cache.join("staged/0123.img").exists(),
             ]
@@ -215,11 +205,11 @@ mod tests {
         let c = caches(&[]);
         let left = add_orphans(&c);
         run(&c.lib, &c.thumbs, &c.meta);
-        assert_eq!(left(), [true; 3]);
+        assert_eq!(left(), [true; 2]);
     }
 
     #[test]
-    fn a_pass_drops_every_orphan_and_writes_the_store() {
+    fn a_pass_drops_every_orphan_but_leaves_metadata_to_its_pass() {
         use crate::meta::model::{Snapshot, Stamp};
         let c = caches(&["pro/S/here.mp4"]);
         let stamp = Stamp {
@@ -227,7 +217,7 @@ mod tests {
             size: 1,
         };
         c.meta.cache().put(
-            "pro/S/here.mp4",
+            "pro/gone.mp4",
             stamp,
             std::sync::Arc::new(Snapshot::default()),
         );
@@ -236,16 +226,9 @@ mod tests {
         aged(&c.cache.join("thumbs"), "recent.jpg", ORPHAN_GRACE / 2);
 
         run(&c.lib, &c.thumbs, &c.meta);
-        assert_eq!(left(), [false; 3]);
-        assert!(c.meta.cache().get("pro/S/here.mp4").is_some());
+        assert_eq!(left(), [false; 2]);
         assert!(c.cache.join("thumbs/recent.jpg").exists());
-        let stored = crate::meta::cache::MetaCache::open(
-            c.cache.join(crate::meta::cache::FILE_NAME),
-            std::sync::Arc::new(crate::clock::SystemClock),
-        )
-        .unwrap();
-        assert!(stored.get("pro/S/here.mp4").is_some());
-        assert!(stored.get("pro/gone.mp4").is_none());
+        assert!(c.meta.cache().get("pro/gone.mp4").is_some());
     }
 
     #[test]
@@ -266,7 +249,7 @@ mod tests {
             .unwrap();
 
         run(&c.lib, &c.thumbs, &c.meta);
-        assert_eq!(left(), [false; 3], "the pass did run");
+        assert_eq!(left(), [false; 2], "the pass did run");
         assert_eq!(
             auth.read("users.json").unwrap().as_deref(),
             Some(&b"[]"[..])

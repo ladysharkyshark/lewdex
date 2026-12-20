@@ -1235,7 +1235,7 @@ mod tests {
 #[cfg(test)]
 mod task_tests {
     use super::*;
-    use crate::tasks::{BackgroundTask, TaskStatus, Triggerable};
+    use crate::tasks::{BackgroundTask, TaskStatus};
 
     #[test]
     fn triggered_rescan_runs_on_the_worker_and_reports_back() {
