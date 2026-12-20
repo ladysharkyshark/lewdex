@@ -1,7 +1,7 @@
 //! For you (#66): each user's own ranking of every video, and of every
 //! photo, built from their likes, dislikes, orgasm log and watch history.
 //!
-//! A user's taste is a profile per kind (plan: "Pornvault recommendations
+//! A user's taste is a profile per kind (plan: "Lewdex recommendations
 //! plan"): the files they signalled, each weighted by what the signal was
 //! (log +3, like +1, watched to the end +0.5, dislike −1.5) and faded by its age (120-day
 //! half-life). Every visible file of that kind is then scored against the

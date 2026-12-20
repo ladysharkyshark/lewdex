@@ -312,7 +312,7 @@ format_duration="12.5"
     #[tokio::test]
     async fn run_reports_missing_program_failure_and_timeout() {
         let missing = run(
-            OsStr::new("/nonexistent/pornvault-tool"),
+            OsStr::new("/nonexistent/lewdex-tool"),
             ["-version"],
             Duration::from_secs(5),
             |_| {},

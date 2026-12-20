@@ -16,10 +16,10 @@
 //! | date        | `©day`                                           |
 //! | tags        | `keyw`, `©gen`                                   |
 //! | description | `desc`, `ldes`, `©cmt`                           |
-//! | source      | `----:com.pornvault:source`, `purl`, `©url`      |
+//! | source      | `----:com.lewdex:source`, `purl`, `©url`         |
 //!
-//! Covers: the still is `----:com.pornvault:cover` (WebP, any size), then the
-//! standard `covr`; the animated preview is `----:com.pornvault:preview`.
+//! Covers: the still is `----:com.lewdex:cover` (WebP, any size), then the
+//! standard `covr`; the animated preview is `----:com.lewdex:preview`.
 //! `covr` can only hold JPEG/PNG/BMP, so WebP pictures live in our own
 //! freeform atoms; other players will not show them. See the notes in the
 //! README. Pictures are sorted by what they are (see [`Covers::sort`]): an
@@ -41,8 +41,8 @@ use super::super::{
 
 pub struct Mp4;
 
-const COVER_KEY: &str = "----:com.pornvault:cover";
-const PREVIEW_KEY: &str = "----:com.pornvault:preview";
+const COVER_KEY: &str = "----:com.lewdex:cover";
+const PREVIEW_KEY: &str = "----:com.lewdex:preview";
 
 pub static SCHEMA: Schema = Schema {
     name: "mp4",
@@ -74,7 +74,7 @@ pub static SCHEMA: Schema = Schema {
         },
         Rule {
             field: Field::Source,
-            read: &["----:com.pornvault:source", "purl", "©url"],
+            read: &["----:com.lewdex:source", "purl", "©url"],
             codec: Codec::Text,
         },
     ],
@@ -454,7 +454,7 @@ mod tests {
             &a,
             &b,
             &[
-                rw("----:com.pornvault:source", &["https://example.com/a"]),
+                rw("----:com.lewdex:source", &["https://example.com/a"]),
                 rw("©ART", &["Ann", "Bo"]),
             ],
             &CoverEdits::still(CoverEdit::Set(cover.clone())),
@@ -463,12 +463,12 @@ mod tests {
         assert!(crate::testutil::decodes_cleanly(&b));
         let t = mp4ameta::Tag::read_from_path(&b).unwrap();
         assert_eq!(t.artists().collect::<Vec<_>>(), ["Ann", "Bo"]);
-        let ours = mp4ameta::DataIdent::freeform("com.pornvault", "source");
+        let ours = mp4ameta::DataIdent::freeform("com.lewdex", "source");
         assert_eq!(
             t.strings_of(&ours).collect::<Vec<_>>(),
             ["https://example.com/a"]
         );
-        let cov = mp4ameta::DataIdent::freeform("com.pornvault", "cover");
+        let cov = mp4ameta::DataIdent::freeform("com.lewdex", "cover");
         assert!(
             matches!(t.data_of(&cov).next(), Some(mp4ameta::Data::Reserved(x)) if *x == cover.bytes)
         );
@@ -579,7 +579,7 @@ mod tests {
         );
         let t = mp4ameta::Tag::read_from_path(&moved).unwrap();
         let atom = |name: &'static str| {
-            let id = mp4ameta::DataIdent::freeform("com.pornvault", name);
+            let id = mp4ameta::DataIdent::freeform("com.lewdex", name);
             t.data_of(&id).next().cloned()
         };
         assert!(matches!(atom("cover"), Some(mp4ameta::Data::Reserved(x)) if x == still.bytes));

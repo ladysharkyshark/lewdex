@@ -923,7 +923,7 @@ async fn cards_and_item_pages_show_titles_over_file_names() {
     assert!(body.contains(r#"title="c.mp4">c.mp4</div>"#), "{body}");
 
     let Resp { body, .. } = app.get(&view("pro/S/a.mp4")).send().await;
-    assert!(body.contains("<title>Zebra · PornVault</title>"), "{body}");
+    assert!(body.contains("<title>Zebra · Lewdex</title>"), "{body}");
     assert!(
         body.contains(r#"<span class="here">Zebra</span>"#),
         "{body}"
@@ -935,7 +935,7 @@ async fn cards_and_item_pages_show_titles_over_file_names() {
         body.contains(r#"title="Zebra">Zebra</div><div class="sub">S</div>"#),
         "{body}"
     );
-    assert!(body.contains("<title>b.mp4 · PornVault</title>"), "{body}");
+    assert!(body.contains("<title>b.mp4 · Lewdex</title>"), "{body}");
 
     // Name sorts by title, else file name; Filename by file name only.
     let (seen, _) = all_pages(&app, "/pro/S", "?sort=name").await;

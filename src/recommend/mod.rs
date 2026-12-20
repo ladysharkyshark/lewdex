@@ -1,4 +1,4 @@
-//! Content-based recommendations (#65, plan: "Pornvault recommendations
+//! Content-based recommendations (#65, plan: "Lewdex recommendations
 //! plan").
 //!
 //! Every pair of files gets one score, blended from each similarity family

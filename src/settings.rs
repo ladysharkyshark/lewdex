@@ -23,7 +23,7 @@ pub struct Documented {
 
 /// Every setting the README documents, in its order: each table row whose
 /// first cell is one or more `NAME`s. A test checks these are exactly the
-/// variables [`Settings::from_vars`] reads, so `pornvault settings` can
+/// variables [`Settings::from_vars`] reads, so `lewdex settings` can
 /// print them.
 pub fn documented() -> impl Iterator<Item = Documented> {
     include_str!("../README.md").lines().filter_map(|line| {

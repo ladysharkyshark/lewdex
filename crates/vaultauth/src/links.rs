@@ -32,7 +32,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub const KEY_FILE: &str = "link.key";
 
 /// Keeps this use of the key apart from any other added later.
-const DOMAIN: &[u8] = b"pornvault media link v1";
+const DOMAIN: &[u8] = b"lewdex media link v1";
 
 /// Mints and checks signed links. Cheap to clone.
 #[derive(Clone)]

@@ -15,7 +15,7 @@ env:
 
 # Both jobs run inside the flake's default dev shell, so CI uses the same
 # Rust toolchain, ffmpeg and cargo tools as `nix develop` (pinned by
-# flake.lock). The shell also sets PORNVAULT_REQUIRE_FFMPEG=1.
+# flake.lock). The shell also sets LEWDEX_REQUIRE_FFMPEG=1.
 jobs:
   test:
     name: Test (x86_64-unknown-linux-gnu)

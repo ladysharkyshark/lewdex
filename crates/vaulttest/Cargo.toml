@@ -1,7 +1,7 @@
 [package]
 name = "vaulttest"
 version = "0.1.0"
-description = "Test-only: one request builder for driving PornVault's axum routers"
+description = "Test-only: one request builder for driving Lewdex's axum routers"
 edition.workspace = true
 license.workspace = true
 publish = false
