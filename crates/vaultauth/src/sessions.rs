@@ -1,48 +1,27 @@
-//! Sessions: `tower-sessions` keeps the cookie and its data (in memory),
-//! `axum-login` ties it to an account, and [`Logins`] is this crate's own
-//! index of each account's sessions, because a session store can't be asked
-//! for them.
-//!
-//! Every session holds a login ID besides the account. A request's session
-//! counts only while its login ID is still in [`Logins`] and its account's
-//! `session_key` is still the one it logged in with, so one session can be
-//! ended by dropping its login ID, and all of an account's by changing its
-//! key.
+//! Sessions, the same way guests have them: the session cookie holds a
+//! random login token, minted at login, and [`Logins`] is the table of live
+//! tokens. A request is logged in only while its token is in the table and
+//! has been used within the session lifetime, so a session ends by dropping
+//! its token, and all of an account's by dropping theirs. A cookie a
+//! browser had before logging in never becomes a session: the token is
+//! always new.
 
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
-    convert::Infallible,
     fmt,
-    sync::Arc,
     time::{Duration, SystemTime},
 };
 
-use axum_login::{AuthUser, AuthnBackend};
-use serde::{Deserialize, Serialize};
+use axum::{extract::FromRequestParts, http::request::Parts};
 
-use vaultclock::Clock;
-
-use crate::{UserId, secret, users::Account, users::Users};
-
-/// What a session stores through `axum-login`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionKey {
-    pub user: UserId,
-    pub login: String,
-}
-
-impl fmt::Display for SessionKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Logged by axum-login: the account only, never the login ID.
-        write!(f, "{}", self.user)
-    }
-}
+use crate::{UserId, secret, users::Account};
 
 /// An account as seen through one session.
 #[derive(Clone)]
 pub struct SessionUser {
     pub account: Account,
+    /// The session's login token: as good as the session itself.
     pub login: String,
 }
 
@@ -54,18 +33,25 @@ impl fmt::Debug for SessionUser {
     }
 }
 
-impl AuthUser for SessionUser {
-    type Id = SessionKey;
+/// The logged-in session of a request, if any, as `identify` found it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Session(pub Option<SessionUser>);
 
-    fn id(&self) -> SessionKey {
-        SessionKey {
-            user: self.account.id.clone(),
-            login: self.login.clone(),
-        }
+impl Session {
+    pub(crate) fn user(&self) -> Option<SessionUser> {
+        self.0.clone()
     }
+}
 
-    fn session_auth_hash(&self) -> &[u8] {
-        self.account.session_key().as_bytes()
+impl<S: Send + Sync> FromRequestParts<S> for Session {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Session, Self::Rejection> {
+        Ok(parts
+            .extensions
+            .get::<Session>()
+            .cloned()
+            .unwrap_or_default())
     }
 }
 
@@ -107,18 +93,32 @@ impl Logins {
         id
     }
 
-    /// Whether `login` is a live session of `user`; marks it seen.
-    fn touch(&self, login: &str, user: &UserId, now: SystemTime) -> bool {
+    /// The account whose live session `login` is, and whether its
+    /// `last_seen` moved on (so the cookie's lifetime should too). A
+    /// session idle for longer than `ttl` is ended instead.
+    pub(crate) fn touch(
+        &self,
+        login: &str,
+        now: SystemTime,
+        ttl: Duration,
+    ) -> Option<(UserId, bool)> {
         let mut map = self.map();
-        match map.get_mut(login) {
-            Some(l) if l.user == *user => {
-                if now.duration_since(l.last_seen).unwrap_or_default() >= TOUCH_EVERY {
-                    l.last_seen = now;
-                }
-                true
-            }
-            _ => false,
+        let l = map.get_mut(login)?;
+        let idle = now.duration_since(l.last_seen).unwrap_or_default();
+        if idle > ttl {
+            map.remove(login);
+            return None;
         }
+        let moved = idle >= TOUCH_EVERY;
+        if moved {
+            l.last_seen = now;
+        }
+        Some((l.user.clone(), moved))
+    }
+
+    /// Whether `login` is still a live session.
+    pub(crate) fn contains(&self, login: &str) -> bool {
+        self.map().contains_key(login)
     }
 
     /// Ends one session of `user`. False if it wasn't theirs or is gone.
@@ -154,42 +154,6 @@ impl Logins {
     pub(crate) fn prune(&self, ttl: Duration, now: SystemTime) {
         self.map()
             .retain(|_, l| now.duration_since(l.last_seen).unwrap_or_default() <= ttl);
-    }
-}
-
-/// The `axum-login` backend. Credentials are checked by the login handler
-/// itself (it needs the throttle and the password policy first), so
-/// [`AuthnBackend::authenticate`] can't be called.
-#[derive(Clone)]
-pub struct Backend {
-    pub users: Users,
-    pub logins: Arc<Logins>,
-    pub clock: Arc<dyn Clock>,
-}
-
-impl fmt::Debug for Backend {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Backend").finish_non_exhaustive()
-    }
-}
-
-impl AuthnBackend for Backend {
-    type User = SessionUser;
-    type Credentials = Infallible;
-    type Error = Infallible;
-
-    async fn authenticate(&self, creds: Infallible) -> Result<Option<SessionUser>, Infallible> {
-        match creds {}
-    }
-
-    async fn get_user(&self, key: &SessionKey) -> Result<Option<SessionUser>, Infallible> {
-        if !self.logins.touch(&key.login, &key.user, self.clock.now()) {
-            return Ok(None);
-        }
-        Ok(self.users.get(&key.user).map(|account| SessionUser {
-            account,
-            login: key.login.clone(),
-        }))
     }
 }
 
@@ -251,20 +215,29 @@ mod tests {
         let a1 = l.start(a.clone(), "x".into(), t);
         let a2 = l.start(a.clone(), "y".into(), t);
         let b1 = l.start(b.clone(), "z".into(), t);
-        assert!(l.touch(&a1, &a, t));
-        assert!(!l.touch(&a1, &b, t), "a session belongs to one account");
+        let ttl = Duration::from_secs(3600);
+        assert_eq!(l.touch(&a1, t, ttl), Some((a.clone(), false)));
         assert!(!l.end(&b1, &a), "nobody ends another account's session");
         assert!(l.end(&a1, &a));
-        assert!(!l.touch(&a1, &a, t));
+        assert_eq!(l.touch(&a1, t, ttl), None);
         assert_eq!(l.of(&a).len(), 1);
         l.end_all(&a);
-        assert!(!l.touch(&a2, &a, t));
-        assert!(l.touch(&b1, &b, t));
+        assert_eq!(l.touch(&a2, t, ttl), None);
+        assert_eq!(l.touch(&b1, t, ttl), Some((b.clone(), false)));
+        assert_eq!(l.touch("made up", t, ttl), None);
 
         let later = t + Duration::from_secs(120);
-        assert!(l.touch(&b1, &b, later));
+        assert_eq!(l.touch(&b1, later, ttl), Some((b.clone(), true)));
         assert_eq!(l.of(&b)[0].1.last_seen, later);
-        l.prune(Duration::from_secs(60), later + Duration::from_secs(61));
+        assert_eq!(
+            l.touch(&b1, later + ttl + Duration::from_secs(1), ttl),
+            None,
+            "idle too long"
+        );
         assert!(l.of(&b).is_empty());
+
+        let c1 = l.start(b.clone(), "z".into(), t);
+        l.prune(Duration::from_secs(60), t + Duration::from_secs(61));
+        assert!(!l.contains(&c1));
     }
 }
