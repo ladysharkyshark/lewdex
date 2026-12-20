@@ -14,16 +14,15 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::{HeaderValue, StatusCode, header},
+    http::StatusCode,
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
     routing::{get, post},
 };
-use serde_json::json;
 
-use crate::http::access::Routes;
+use crate::http::{access::Routes, reply::AppError};
 
 use super::{TaskRegistry, registry::TriggerError};
 
@@ -45,18 +44,8 @@ pub fn routes(state: TasksState) -> Routes {
     }
 }
 
-fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response()
-}
-
-fn no_store(mut resp: Response) -> Response {
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
-}
-
 async fn status(State(state): State<TasksState>) -> Response {
-    no_store(Json(state.registry.snapshot()).into_response())
+    Json(state.registry.snapshot()).into_response()
 }
 
 async fn events(State(state): State<TasksState>) -> Response {
@@ -74,11 +63,9 @@ async fn events(State(state): State<TasksState>) -> Response {
             .unwrap_or_else(|_| Event::default().comment("unserializable status"));
         Some((Ok::<_, Infallible>(event), (rx, l)))
     });
-    no_store(
-        Sse::new(stream)
-            .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
-            .into_response(),
-    )
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
+        .into_response()
 }
 
 /// Lives as long as one status panel's event stream.
@@ -90,15 +77,16 @@ impl Drop for Listener {
     }
 }
 
-async fn run(State(state): State<TasksState>, Path(id): Path<String>) -> Response {
+async fn run(
+    State(state): State<TasksState>,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
     match state.registry.trigger(&id) {
-        Ok(()) => no_store((StatusCode::ACCEPTED, Json(state.registry.snapshot())).into_response()),
-        Err(TriggerError::NotTriggerable) => not_found(),
-        Err(TriggerError::AlreadyRunning) => (
-            StatusCode::CONFLICT,
-            Json(json!({ "error": "already running" })),
-        )
-            .into_response(),
+        Ok(()) => Ok((StatusCode::ACCEPTED, Json(state.registry.snapshot())).into_response()),
+        Err(TriggerError::NotTriggerable) => Err(AppError::not_found()),
+        Err(TriggerError::AlreadyRunning) => {
+            Err(AppError::new(StatusCode::CONFLICT, "already running"))
+        }
     }
 }
 
@@ -106,7 +94,7 @@ async fn run(State(state): State<TasksState>, Path(id): Path<String>) -> Respons
 mod tests {
     use axum::{
         body::Body,
-        http::{Method, Request},
+        http::{Method, Request, header},
     };
     use futures_util::StreamExt;
     use tower::ServiceExt;

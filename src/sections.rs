@@ -30,7 +30,11 @@ use serde::{Deserialize, Serialize};
 use statedir::{JsonDoc, StateDir};
 use vaultauth::Identity;
 
-use crate::{beer, http::access::Routes, views};
+use crate::{
+    beer,
+    http::{access::Routes, reply::blocking},
+    views,
+};
 
 /// File name in `STATE_DIR`.
 pub const FILE: &str = "sections.json";
@@ -193,16 +197,8 @@ fn view(sections: &Sections, error: Option<&str>) -> Html {
     )
 }
 
-fn no_store(mut resp: Response) -> Response {
-    resp.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-store"),
-    );
-    resp
-}
-
-async fn page(State(sections): State<Arc<Sections>>) -> Response {
-    no_store(view(&sections, None).into_response())
+async fn page(State(sections): State<Arc<Sections>>) -> Html {
+    view(&sections, None)
 }
 
 #[derive(Deserialize)]
@@ -213,41 +209,34 @@ struct ChangeForm {
 
 async fn change(State(sections): State<Arc<Sections>>, Form(form): Form<ChangeForm>) -> Response {
     let Some(visibility) = Visibility::parse(&form.visibility) else {
-        return no_store(
-            (
-                StatusCode::BAD_REQUEST,
-                view(&sections, Some("Unknown visibility.")),
-            )
-                .into_response(),
-        );
+        return (
+            StatusCode::BAD_REQUEST,
+            view(&sections, Some("Unknown visibility.")),
+        )
+            .into_response();
     };
     let s = Arc::clone(&sections);
     let name = form.section.clone();
-    let result = tokio::task::spawn_blocking(move || s.set(&name, visibility))
-        .await
-        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-    match result {
-        Ok(true) => {
+    match blocking(move || s.set(&name, visibility)).await {
+        Ok(Ok(true)) => {
             tracing::info!(section = %form.section, visibility = visibility.as_str(), "section visibility changed");
             Redirect::to("/admin/sections").into_response()
         }
-        Ok(false) => no_store(
-            (
-                StatusCode::BAD_REQUEST,
-                view(&sections, Some("There is no such section.")),
-            )
-                .into_response(),
-        ),
-        Err(error) => {
+        Ok(Ok(false)) => (
+            StatusCode::BAD_REQUEST,
+            view(&sections, Some("There is no such section.")),
+        )
+            .into_response(),
+        Ok(Err(error)) => {
             tracing::error!(%error, "cannot save section visibility");
-            no_store(
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    view(&sections, Some("The change couldn't be saved.")),
-                )
-                    .into_response(),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                view(&sections, Some("The change couldn't be saved.")),
             )
+                .into_response()
         }
+        // Logged by the panic hook.
+        Err(error) => error.into_response(),
     }
 }
 

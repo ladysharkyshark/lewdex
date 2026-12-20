@@ -137,23 +137,20 @@ object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 ///   or archive anything here, media and images included (which
 ///   `robots.txt` alone can't promise: a URL linked from elsewhere may be
 ///   indexed without being crawled).
-pub async fn response_headers(req: Request, next: Next) -> Response {
-    let mut resp = next.run(req).await;
-    let h = resp.headers_mut();
-    h.insert(
+pub const RESPONSE_HEADERS: [(HeaderName, HeaderValue); 3] = [
+    (
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
-    );
-    h.insert(
+    ),
+    (
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(CSP),
-    );
-    h.insert(
+    ),
+    (
         HeaderName::from_static("x-robots-tag"),
         HeaderValue::from_static(ROBOTS_TAG),
-    );
-    resp
-}
+    ),
+];
 
 /// `X-Robots-Tag` on every response.
 pub const ROBOTS_TAG: &str = "noindex, nofollow, noarchive";

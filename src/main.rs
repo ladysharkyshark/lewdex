@@ -57,11 +57,17 @@ use axum::{
 };
 use percent_encoding::utf8_percent_encode;
 use tower::ServiceExt;
-use tower_http::{catch_panic::CatchPanicLayer, services::ServeFile, trace::TraceLayer};
+use tower_http::{
+    catch_panic::CatchPanicLayer, services::ServeFile, set_header::SetResponseHeaderLayer,
+    trace::TraceLayer,
+};
 use tracing_subscriber::EnvFilter;
 
 use clock::{Clock, SystemClock};
-use http::access::{Access, LibPath, Policy, Principal, Routes};
+use http::{
+    access::{Access, LibPath, Policy, Principal, Routes},
+    reply::{AppError, blocking},
+};
 use index::ScanRules;
 use library::{AMATEUR, Kind, Library, PRO};
 use mediaid::{
@@ -320,15 +326,15 @@ async fn main() -> std::io::Result<()> {
     // Whatever the background pass read since its last write.
     let store = Arc::clone(&app.state.meta);
     match blocking(move || store.cache().flush()).await {
-        Ok(Some(bytes)) => tracing::info!(bytes, "metadata store written"),
-        Ok(None) => {}
-        Err(error) => tracing::error!(%error, "cannot write the metadata store on shutdown"),
+        Ok(Ok(Some(bytes))) => tracing::info!(bytes, "metadata store written"),
+        Ok(Ok(None)) | Err(_) => {}
+        Ok(Err(error)) => tracing::error!(%error, "cannot write the metadata store on shutdown"),
     }
     let ids = Arc::clone(&app.state.media_ids);
     match blocking(move || ids.pass().store().flush()).await {
-        Ok(Some(bytes)) => tracing::info!(bytes, "media ID store written"),
-        Ok(None) => {}
-        Err(error) => tracing::error!(%error, "cannot write the media ID store on shutdown"),
+        Ok(Ok(Some(bytes))) => tracing::info!(bytes, "media ID store written"),
+        Ok(Ok(None)) | Err(_) => {}
+        Ok(Err(error)) => tracing::error!(%error, "cannot write the media ID store on shutdown"),
     }
     drop(app);
     tracing::info!("stopped");
@@ -447,7 +453,7 @@ fn router(
         .merge(search::http::routes(search))
         .merge(section_admin)
         .build(access.clone())
-        .fallback(|| async { not_found() })
+        .fallback(|| async { (StatusCode::NOT_FOUND, views::not_found()) })
         // Every request gets its principal, the login pages' included; it
         // reads the identity, so the auth layers wrap it.
         .layer(middleware::from_fn_with_state(
@@ -460,11 +466,16 @@ fn router(
             Arc::clone(&limiter),
             limits::guard,
         ));
-    auth.wrap(app)
+    let app = auth
+        .wrap(app)
         // The real client, for the limits and for vaultauth.
         .layer(middleware::from_fn_with_state(limiter, limits::identify))
-        .layer(middleware::from_fn_with_state(hosts, security::host_guard))
-        .layer(middleware::from_fn(security::response_headers))
+        .layer(middleware::from_fn_with_state(hosts, security::host_guard));
+    security::RESPONSE_HEADERS
+        .into_iter()
+        .fold(app, |app, (name, value)| {
+            app.layer(SetResponseHeaderLayer::overriding(name, value))
+        })
         // A handler that panics answers 500 instead of dropping the
         // connection; the panic hook has logged it.
         .layer(CatchPanicLayer::new())
@@ -520,7 +531,8 @@ async fn prune_caches(app: AppState) {
             Arc::clone(&app.thumbs),
             Arc::clone(&app.meta),
         );
-        blocking(move || janitor::run(&lib, &thumbs, &meta)).await;
+        // A panic is logged by the hook; the next round tries again.
+        let _ = blocking(move || janitor::run(&lib, &thumbs, &meta)).await;
     }
 }
 
@@ -614,17 +626,6 @@ fn start_features(
     Features::start(Arc::new(pass), jobs, root.to_owned(), clock)
 }
 
-/// Directory walks are synchronous; keep them off the async workers.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(f)
-        .await
-        .expect("blocking task panicked")
-}
-
-fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, views::not_found()).into_response()
-}
-
 // ---------------------------------------------------------------- pages
 
 /// Which part of a For you list a page shows.
@@ -681,7 +682,7 @@ fn entries_of(lib: &Library, rels: &[Arc<str>]) -> Vec<library::FileEntry> {
     })
 }
 
-async fn home(State(app): State<AppState>, who: Principal) -> Response {
+async fn home(State(app): State<AppState>, who: Principal) -> Result<Response, AppError> {
     let visible = who.visible_sections();
     let open = !who.sections().is_empty();
     let identity = who.identity().clone();
@@ -702,7 +703,7 @@ async fn home(State(app): State<AppState>, who: Principal) -> Response {
             )
         })
     })
-    .await;
+    .await?;
     let sections: Vec<views::ForYou<'_>> = lists
         .iter()
         .filter(|(_, files, ..)| !files.is_empty())
@@ -714,14 +715,14 @@ async fn home(State(app): State<AppState>, who: Principal) -> Response {
             reasons: reasons.as_ref(),
         })
         .collect();
-    views::home(&sections, open).into_response()
+    Ok(views::home(&sections, open).into_response())
 }
 
 async fn for_you_videos(
     State(app): State<AppState>,
     who: Principal,
     RawQuery(q): RawQuery,
-) -> Response {
+) -> Result<Response, AppError> {
     for_you_kind(app, who, Kind::Video, q).await
 }
 
@@ -729,7 +730,7 @@ async fn for_you_photos(
     State(app): State<AppState>,
     who: Principal,
     RawQuery(q): RawQuery,
-) -> Response {
+) -> Result<Response, AppError> {
     for_you_kind(app, who, Kind::Photo, q).await
 }
 
@@ -757,7 +758,7 @@ async fn for_you_kind(
     who: Principal,
     kind: Kind,
     query: Option<String>,
-) -> Response {
+) -> Result<Response, AppError> {
     let (after, partial) = parse_for_you(query.as_deref());
     let visible = who.visible_sections();
     let identity = who.identity().clone();
@@ -779,16 +780,16 @@ async fn for_you_kind(
         let (start, restarted) = page_start(&ranked);
         (ranked, start, restarted, reasons)
     })
-    .await;
+    .await?;
     if partial && restarted {
-        return views::for_you_restart(kind).into_response();
+        return Ok(views::for_you_restart(kind).into_response());
     }
     let end = (start + recommend::foryou::PAGE).min(ranked.files.len());
     let files = blocking({
         let ranked = Arc::clone(&ranked);
         move || entries_of(&lib, &ranked.files[start..end])
     })
-    .await;
+    .await?;
     let page = views::ForYouPage {
         section: views::ForYou {
             kind,
@@ -800,11 +801,11 @@ async fn for_you_kind(
         next: (end < ranked.files.len()).then(|| format!("{}.{end}", ranked.token)),
         restarted,
     };
-    if partial {
+    Ok(if partial {
         views::for_you_items(&page).into_response()
     } else {
         views::for_you_page(&page).into_response()
-    }
+    })
 }
 
 async fn foryou_js() -> impl IntoResponse {
@@ -916,10 +917,10 @@ async fn browse(
     State(app): State<AppState>,
     LibPath(rel): LibPath,
     RawQuery(query): RawQuery,
-) -> Response {
+) -> Result<Response, AppError> {
     let Ok((browse, after, partial)) = parse_browse(query.as_deref()) else {
         tracing::debug!(path = %rel, "rejected browse cursor");
-        return (StatusCode::BAD_REQUEST, "Invalid or outdated page link.").into_response();
+        return Err(AppError::bad_request("Invalid or outdated page link."));
     };
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
@@ -929,9 +930,9 @@ async fn browse(
         after,
         limit: views::PAGE_SIZE,
     };
-    let Some(page) = blocking(move || lib.page(&r, &request)).await else {
+    let Some(page) = blocking(move || lib.page(&r, &request)).await? else {
         tracing::debug!(path = %rel, "browse directory unavailable");
-        return not_found();
+        return Err(AppError::not_found());
     };
     tracing::debug!(path = %rel, ?browse, partial, shown = page.items.len(), more = page.next.is_some(), "directory listed");
     let view = views::Browse {
@@ -939,14 +940,18 @@ async fn browse(
         page: &page,
         query: browse,
     };
-    if partial {
+    Ok(if partial {
         views::browse_items(&view).into_response()
     } else {
         views::browse(&view).into_response()
-    }
+    })
 }
 
-async fn view(State(app): State<AppState>, who: Principal, LibPath(rel): LibPath) -> Response {
+async fn view(
+    State(app): State<AppState>,
+    who: Principal,
+    LibPath(rel): LibPath,
+) -> Result<Response, AppError> {
     let lib = Arc::clone(&app.lib);
     let rec = Arc::clone(&app.recommend);
     let visible = who.visible_sections();
@@ -965,10 +970,10 @@ async fn view(State(app): State<AppState>, who: Principal, LibPath(rel): LibPath
             reasons,
         ))
     })
-    .await;
+    .await?;
     let Some((path, kind, size, stamp, related, reasons)) = found else {
         tracing::debug!(path = %rel, "media view unavailable");
-        return not_found();
+        return Err(AppError::not_found());
     };
 
     // Metadata comes only from the background pass. A file it hasn't caught
@@ -1007,13 +1012,13 @@ async fn view(State(app): State<AppState>, who: Principal, LibPath(rel): LibPath
             data: Arc::clone(&app.user_data),
             clock: Arc::clone(&app.clock),
         };
-        userdata::http::bar(&state, who.identity(), key, kind, id)
+        userdata::http::bar(&state, &who, key, kind, id)
     };
 
     tracing::debug!(path = %rel, ?kind, size, "media view resolved");
     let name = rel.rsplit('/').next().unwrap_or(&rel);
 
-    views::item(&views::Item {
+    Ok(views::item(&views::Item {
         rel: &rel,
         name,
         kind,
@@ -1025,7 +1030,7 @@ async fn view(State(app): State<AppState>, who: Principal, LibPath(rel): LibPath
         meta: item_meta,
         user_bar,
     })
-    .into_response()
+    .into_response())
 }
 
 /// "More like this" for the file at `key`: recommendations from the
@@ -1065,15 +1070,19 @@ fn related(
 /// Mints a signed link to one file for the logged-in user (#44). Minting
 /// stores nothing, so a plain `GET` is safe: a page that tricks a user into
 /// opening this can't read the answer.
-async fn share(State(app): State<AppState>, who: Principal, LibPath(rel): LibPath) -> Response {
+async fn share(
+    State(app): State<AppState>,
+    who: Principal,
+    LibPath(rel): LibPath,
+) -> Result<Response, AppError> {
     let Some(user) = who.identity().user_id() else {
         // Guests can't share: the page doesn't exist for them.
-        return not_found();
+        return Err(AppError::not_found());
     };
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
-    if !blocking(move || lib.media_file(&r).is_some()).await {
-        return not_found();
+    if !blocking(move || lib.media_file(&r).is_some()).await? {
+        return Err(AppError::not_found());
     }
     let key = rel.as_str();
     let links = app.auth.media_links();
@@ -1082,10 +1091,11 @@ async fn share(State(app): State<AppState>, who: Principal, LibPath(rel): LibPat
     tracing::debug!(user = %user, "signed media link minted");
     let name = key.rsplit('/').next().unwrap_or(key);
     let days = links.ttl().as_secs().div_ceil(86_400);
-    let mut resp = views::share(key, name, &link, days).into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
+    Ok((
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        views::share(key, name, &link, days),
+    )
+        .into_response())
 }
 
 // ---------------------------------------------------------------- files
@@ -1109,17 +1119,21 @@ async fn serve_path(path: &FsPath, req: Request) -> Response {
     }
 }
 
-async fn file(State(app): State<AppState>, LibPath(rel): LibPath, req: Request) -> Response {
+async fn file(
+    State(app): State<AppState>,
+    LibPath(rel): LibPath,
+    req: Request,
+) -> Result<Response, AppError> {
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
-    let Some((path, kind)) = blocking(move || lib.media_file(&r)).await else {
+    let Some((path, kind)) = blocking(move || lib.media_file(&r)).await? else {
         tracing::debug!(path = %rel, "requested media file unavailable");
-        return not_found();
+        return Err(AppError::not_found());
     };
     let paced = limits::Paced::of(&req);
     let mut resp = serve_path(&path, req).await;
     resp.headers_mut().insert(header::CACHE_CONTROL, PRIVATE);
-    pace(&app, paced, &rel, kind, resp)
+    Ok(pace(&app, paced, &rel, kind, resp))
 }
 
 /// Paces a file response for a limited client, at the file's own bit rate
@@ -1146,17 +1160,17 @@ async fn download(
     who: Principal,
     LibPath(rel): LibPath,
     req: Request,
-) -> Response {
+) -> Result<Response, AppError> {
     // After the section check, so a hidden file is a 404 here too.
     if matches!(who.identity(), vaultauth::Identity::Guest { .. }) {
         // Guests browse and stream; downloading is for accounts.
-        return (StatusCode::FORBIDDEN, "downloads need an account").into_response();
+        return Err(AppError::forbidden("downloads need an account"));
     }
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
-    let Some((path, kind)) = blocking(move || lib.media_file(&r)).await else {
+    let Some((path, kind)) = blocking(move || lib.media_file(&r)).await? else {
         tracing::debug!(path = %rel, "requested media file unavailable");
-        return not_found();
+        return Err(AppError::not_found());
     };
     let paced = limits::Paced::of(&req);
     let mut resp = serve_path(&path, req).await;
@@ -1168,7 +1182,7 @@ async fn download(
         resp.headers_mut()
             .insert(header::CONTENT_DISPOSITION, value);
     }
-    resp
+    Ok(resp)
 }
 
 /// `attachment` header with an ASCII fallback plus the RFC 5987 UTF-8 name.
@@ -1190,16 +1204,29 @@ fn attachment(name: &str) -> Option<HeaderValue> {
     .ok()
 }
 
-async fn thumb(State(app): State<AppState>, LibPath(rel): LibPath, req: Request) -> Response {
+async fn thumb(
+    State(app): State<AppState>,
+    LibPath(rel): LibPath,
+    req: Request,
+) -> Result<Response, AppError> {
     thumbnail(&app, rel, req, Variant::Still).await
 }
 
 /// Animated WebP grid thumbnail of a video; its first frame is the static image.
-async fn preview(State(app): State<AppState>, LibPath(rel): LibPath, req: Request) -> Response {
+async fn preview(
+    State(app): State<AppState>,
+    LibPath(rel): LibPath,
+    req: Request,
+) -> Result<Response, AppError> {
     thumbnail(&app, rel, req, Variant::Animated).await
 }
 
-async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) -> Response {
+async fn thumbnail(
+    app: &AppState,
+    rel: String,
+    req: Request,
+    variant: Variant,
+) -> Result<Response, AppError> {
     let (lib, thumbs, meta) = (
         Arc::clone(&app.lib),
         Arc::clone(&app.thumbs),
@@ -1208,10 +1235,10 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
     // One trip off the async workers: resolve the file (stat it for its
     // stamp), ask whether it has a stored cover, look in the cache.
     let r = rel.clone();
-    let found = blocking(move || thumb_jobs::locate(&lib, &meta, &thumbs, &r, variant)).await;
+    let found = blocking(move || thumb_jobs::locate(&lib, &meta, &thumbs, &r, variant)).await?;
     let Some((source, cached)) = found else {
         tracing::debug!(path = %rel, "thumbnail source unavailable");
-        return not_found();
+        return Err(AppError::not_found());
     };
     let has_cover = source.has_cover;
     let made = match cached {
@@ -1231,7 +1258,7 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
             let mut resp = serve_path(&stale, req).await;
             resp.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            return resp;
+            return Ok(resp);
         }
         thumbs::Lookup::Miss { latest: None } => make_thumbnail(app, source).await,
         // A stored cover that can't be made into one shouldn't leave the
@@ -1250,7 +1277,7 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
     };
     let Some(cached) = made else {
         tracing::debug!(path = %rel, ?variant, "thumbnail unavailable");
-        return not_found();
+        return Err(AppError::not_found());
     };
     // The URL stays the same when the file is edited or replaced, so the
     // browser must ask each time: `ServeFile` tags the cached thumbnail by its
@@ -1263,7 +1290,7 @@ async fn thumbnail(app: &AppState, rel: String, req: Request, variant: Variant) 
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=0, stale-while-revalidate=604800"),
     );
-    resp
+    Ok(resp)
 }
 
 #[cfg(test)]

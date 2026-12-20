@@ -22,6 +22,7 @@ use axum::{
 
 use vaultauth::{Identity, MediaLinks, Users};
 
+use super::reply::{self, AppError};
 use crate::{
     library,
     sections::{self, Sections},
@@ -187,8 +188,9 @@ impl Routes {
         }
     }
 
-    /// One router, each group behind its gate. The outer gate of a pair
-    /// runs first.
+    /// One router, each group behind its gate (the outer gate of a pair
+    /// runs first). Errors are pages in the page groups and JSON in the
+    /// API groups ([`reply::html_errors`]); admin answers are never stored.
     pub fn build(self, access: Access) -> Router {
         // axum refuses a `route_layer` on a router with no routes.
         fn gate(group: Router, layer: impl FnOnce(Router) -> Router) -> Router {
@@ -201,17 +203,26 @@ impl Routes {
         let pages = || middleware::from_fn(pages);
         let api = || middleware::from_fn(api);
         let admin = || middleware::from_fn(admin);
+        let html = || middleware::map_response(reply::html_errors);
         self.public
-            .merge(gate(self.pages, |r| r.route_layer(pages())))
+            .merge(gate(self.pages, |r| {
+                r.route_layer(pages()).route_layer(html())
+            }))
             .merge(gate(self.media, |r| {
                 r.route_layer(middleware::from_fn_with_state(access, media))
+                    .route_layer(html())
             }))
             .merge(gate(self.api, |r| r.route_layer(api())))
             .merge(gate(self.admin_pages, |r| {
-                r.route_layer(admin()).route_layer(pages())
+                r.route_layer(admin())
+                    .route_layer(pages())
+                    .route_layer(html())
+                    .route_layer(reply::no_store())
             }))
             .merge(gate(self.admin_api, |r| {
-                r.route_layer(admin()).route_layer(api())
+                r.route_layer(admin())
+                    .route_layer(api())
+                    .route_layer(reply::no_store())
             }))
     }
 }
@@ -226,10 +237,6 @@ fn login_redirect(uri: &Uri) -> Response {
     Redirect::to(&format!("/login?next={next}")).into_response()
 }
 
-fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, views::not_found()).into_response()
-}
-
 async fn pages(who: Principal, req: Request, next: Next) -> Response {
     if who.identity.is_stranger() {
         return login_redirect(req.uri());
@@ -239,14 +246,14 @@ async fn pages(who: Principal, req: Request, next: Next) -> Response {
 
 async fn api(who: Principal, req: Request, next: Next) -> Response {
     if who.identity.is_stranger() {
-        return (StatusCode::UNAUTHORIZED, "log in first").into_response();
+        return AppError::new(StatusCode::UNAUTHORIZED, "log in first").into_response();
     }
     next.run(req).await
 }
 
 async fn admin(who: Principal, req: Request, next: Next) -> Response {
     if !who.identity.is_admin() {
-        return not_found();
+        return AppError::not_found().into_response();
     }
     next.run(req).await
 }
@@ -292,13 +299,13 @@ async fn media(
 pub struct LibPath(pub String);
 
 impl<S: Send + Sync> FromRequestParts<S> for LibPath {
-    type Rejection = Response;
+    type Rejection = AppError;
 
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Response> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, AppError> {
         let Ok(Path(params)) =
             Path::<Vec<(String, String)>>::from_request_parts(parts, state).await
         else {
-            return Err(not_found());
+            return Err(AppError::not_found());
         };
         let joined: Vec<&str> = params
             .iter()
@@ -312,7 +319,7 @@ impl<S: Send + Sync> FromRequestParts<S> for LibPath {
             .unwrap_or_else(|never| match never {});
         if !rel.split('/').all(library::safe_segment) || !who.can_view(rel) {
             tracing::debug!(path = %rel, "hidden or unsafe library path");
-            return Err(not_found());
+            return Err(AppError::not_found());
         }
         Ok(LibPath(rel.to_owned()))
     }

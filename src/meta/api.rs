@@ -42,7 +42,10 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    http::access::{LibPath, Policy, Principal, Routes},
+    http::{
+        access::{LibPath, Policy, Principal, Routes},
+        reply::{AppError, blocking},
+    },
     library::{Kind, Library},
     thumbs::{Thumbs, Variant},
 };
@@ -50,7 +53,7 @@ use crate::{
 use super::{
     MetaError,
     cache::{MetaState, stamp_of},
-    model::{CoverEdit, CoverEdits, CoverInfo, CoverSlot, Field, Metadata, Snapshot},
+    model::{CoverEdit, CoverEdits, CoverInfo, CoverSlot, Metadata, Snapshot},
     store::MetaStore,
 };
 
@@ -105,30 +108,16 @@ async fn editors_only(
     next: Next,
 ) -> Response {
     if !who.can_edit(&policy) {
-        return ApiError::from(MetaError::Forbidden).into_response();
+        return AppError::from(MetaError::Forbidden).into_response();
     }
     next.run(req).await
 }
 
 // ------------------------------------------------------------------ errors
 
-pub struct ApiError(MetaError, Option<Field>);
-
-impl From<MetaError> for ApiError {
-    fn from(e: MetaError) -> Self {
-        ApiError(e, None)
-    }
-}
-
-#[derive(Serialize)]
-struct ErrorBody<'a> {
-    error: String,
-    field: Option<&'a Field>,
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let status = match &self.0 {
+impl From<MetaError> for AppError {
+    fn from(e: MetaError) -> AppError {
+        let status = match &e {
             MetaError::Invalid(_) => StatusCode::BAD_REQUEST,
             MetaError::NotFound => StatusCode::NOT_FOUND,
             MetaError::Forbidden => StatusCode::FORBIDDEN,
@@ -140,16 +129,9 @@ impl IntoResponse for ApiError {
             MetaError::Pending => StatusCode::SERVICE_UNAVAILABLE,
         };
         if status.is_server_error() || status == StatusCode::UNPROCESSABLE_ENTITY {
-            tracing::warn!(error = %self.0, "metadata request failed");
+            tracing::warn!(error = %e, "metadata request failed");
         }
-        (
-            status,
-            Json(ErrorBody {
-                error: self.0.to_string(),
-                field: self.1.as_ref(),
-            }),
-        )
-            .into_response()
+        AppError::new(status, e.to_string())
     }
 }
 
@@ -162,31 +144,25 @@ pub struct MetaResponse {
     pub editable: bool,
 }
 
-async fn resolve(state: &ApiState, rel: &str) -> Result<std::path::PathBuf, MetaError> {
+async fn resolve(state: &ApiState, rel: &str) -> Result<std::path::PathBuf, AppError> {
     resolve_kind(state, rel).await.map(|(p, _)| p)
 }
 
-async fn resolve_kind(
-    state: &ApiState,
-    rel: &str,
-) -> Result<(std::path::PathBuf, Kind), MetaError> {
+async fn resolve_kind(state: &ApiState, rel: &str) -> Result<(std::path::PathBuf, Kind), AppError> {
     let lib = Arc::clone(&state.lib);
     let rel = rel.to_owned();
-    tokio::task::spawn_blocking(move || lib.media_file(&rel))
-        .await
-        .expect("blocking task panicked")
-        .ok_or(MetaError::NotFound)
+    blocking(move || lib.media_file(&rel))
+        .await?
+        .ok_or_else(AppError::not_found)
 }
 
 async fn get_meta(
     State(state): State<ApiState>,
     who: Principal,
     LibPath(rel): LibPath,
-) -> Result<Json<MetaResponse>, ApiError> {
+) -> Result<Json<MetaResponse>, AppError> {
     let path = resolve(&state, &rel).await?;
-    let current = tokio::task::spawn_blocking(move || stamp_of(&path))
-        .await
-        .expect("blocking task panicked")?;
+    let current = blocking(move || stamp_of(&path)).await??;
     let (snapshot, etag) = match state.store.lookup(&rel, Some(current)) {
         (MetaState::Ready(s), e) => (s, e),
         (MetaState::Pending, _) => return Err(MetaError::Pending.into()),
@@ -230,12 +206,12 @@ async fn put_meta(
     State(state): State<ApiState>,
     LibPath(rel): LibPath,
     Json(req): Json<EditRequest>,
-) -> Result<Json<MetaResponse>, ApiError> {
+) -> Result<Json<MetaResponse>, AppError> {
     let (path, kind) = resolve_kind(&state, &rel).await?;
     let metadata = req
         .metadata
         .sanitize()
-        .map_err(|e| ApiError(MetaError::Invalid(e.message), Some(e.field)))?;
+        .map_err(|e| AppError::from(MetaError::Invalid(e.message)).on(e.field))?;
     let edit = async |action| -> Result<CoverEdit, MetaError> {
         Ok(match action {
             CoverAction::Keep => CoverEdit::Keep,
@@ -260,13 +236,8 @@ async fn put_meta(
         // Only metadata changed, not the pictures: the thumbnails made before
         // still apply. (A photo's could not: its orientation is metadata.)
         let (thumbs, before, after) = (Arc::clone(&state.thumbs), edited.before, edited.after);
-        if let Err(e) = tokio::task::spawn_blocking(move || {
-            thumbs.carry_over(&path, before, after, same_cover);
-        })
-        .await
-        {
-            tracing::error!(error = %e, "carrying thumbnails over an edit failed");
-        }
+        // A panic is logged by the hook; the edit itself is saved.
+        let _ = blocking(move || thumbs.carry_over(&path, before, after, same_cover)).await;
     }
     Ok(Json(MetaResponse {
         snapshot: edited.snapshot,
@@ -282,7 +253,7 @@ struct Staged {
     preview_url: String,
 }
 
-async fn stage_cover(State(state): State<ApiState>, body: Bytes) -> Result<Json<Staged>, ApiError> {
+async fn stage_cover(State(state): State<ApiState>, body: Bytes) -> Result<Json<Staged>, AppError> {
     let (token, cover) = state.store.stage(body.into()).await?;
     Ok(Json(Staged {
         preview_url: format!("/api/cover-stage/{token}"),
@@ -305,7 +276,7 @@ async fn stage_generated(
     State(state): State<ApiState>,
     Path((which, _)): Path<(Generated, String)>,
     LibPath(rel): LibPath,
-) -> Result<Json<Staged>, ApiError> {
+) -> Result<Json<Staged>, AppError> {
     let (path, kind) = resolve_kind(&state, &rel).await?;
     if kind != Kind::Video {
         return Err(MetaError::Unsupported(
@@ -318,13 +289,12 @@ async fn stage_generated(
         Generated::Animated => Variant::Animated,
         Generated::Sidecar => {
             let lib = Arc::clone(&state.lib);
-            let read = tokio::task::spawn_blocking(move || {
-                let (still, _) = lib.video_still(&rel).ok_or(MetaError::NotFound)?;
-                std::fs::read(still).map_err(|_| MetaError::NotFound)
-            });
-            let bytes = read
-                .await
-                .map_err(|e| MetaError::Io(std::io::Error::other(e)))??;
+            let bytes = blocking(move || {
+                let (still, _) = lib.video_still(&rel)?;
+                std::fs::read(still).ok()
+            })
+            .await?
+            .ok_or_else(AppError::not_found)?;
             return staged(&state, bytes).await;
         }
     };
@@ -337,7 +307,7 @@ async fn stage_generated(
 }
 
 /// Stages `bytes` as a picture for the editor to save.
-async fn staged(state: &ApiState, bytes: Vec<u8>) -> Result<Json<Staged>, ApiError> {
+async fn staged(state: &ApiState, bytes: Vec<u8>) -> Result<Json<Staged>, AppError> {
     let (token, cover) = state.store.stage(bytes).await?;
     Ok(Json(Staged {
         preview_url: format!("/api/cover-stage/{token}"),
@@ -349,7 +319,7 @@ async fn staged(state: &ApiState, bytes: Vec<u8>) -> Result<Json<Staged>, ApiErr
 async fn get_staged(
     State(state): State<ApiState>,
     Path(token): Path<String>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, AppError> {
     let c = state
         .store
         .staged(&token)
@@ -362,7 +332,7 @@ async fn get_cover(
     state: State<ApiState>,
     rel: LibPath,
     headers: HeaderMap,
-) -> Result<Response, ApiError> {
+) -> Result<Response, AppError> {
     stored_picture(state, rel, headers, CoverSlot::Still).await
 }
 
@@ -370,7 +340,7 @@ async fn get_preview_cover(
     state: State<ApiState>,
     rel: LibPath,
     headers: HeaderMap,
-) -> Result<Response, ApiError> {
+) -> Result<Response, AppError> {
     stored_picture(state, rel, headers, CoverSlot::Preview).await
 }
 
@@ -379,7 +349,7 @@ async fn stored_picture(
     LibPath(rel): LibPath,
     headers: HeaderMap,
     slot: CoverSlot,
-) -> Result<Response, ApiError> {
+) -> Result<Response, AppError> {
     let path = resolve(&state, &rel).await?;
     let (cover, etag) = state
         .store
@@ -417,6 +387,7 @@ fn image_response(mime: String, bytes: Vec<u8>, etag: Option<String>, req: &Head
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meta::model::Field;
 
     #[tokio::test]
     async fn every_error_has_its_status_and_a_json_body() {
@@ -449,7 +420,11 @@ mod tests {
             (MetaError::Pending, None, StatusCode::SERVICE_UNAVAILABLE),
         ] {
             let message = error.to_string();
-            let resp = ApiError(error, field).into_response();
+            let mut error = AppError::from(error);
+            if let Some(field) = field {
+                error = error.on(field);
+            }
+            let resp = error.into_response();
             assert_eq!(resp.status(), status, "{message}");
             assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/json");
             let body = axum::body::to_bytes(resp.into_body(), usize::MAX)

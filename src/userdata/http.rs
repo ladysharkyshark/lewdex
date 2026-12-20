@@ -12,18 +12,20 @@ use std::{path::Path, sync::Arc, time::SystemTime};
 use axum::{
     Json, Router,
     extract::State,
-    http::{HeaderValue, StatusCode, header},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use maud::{Html, html};
 use serde::{Deserialize, Serialize};
-use vaultauth::Identity;
 
 use crate::{
     beer,
     clock::Clock,
-    http::access::{Principal, Routes},
+    http::{
+        access::{Principal, Routes},
+        reply::{AppError, blocking, no_store},
+    },
     library::{Kind, Library},
     mediaid::{MediaId, worker::MediaIds},
     recommend, views,
@@ -100,6 +102,7 @@ pub struct UserState {
     pub clock: Arc<dyn Clock>,
 }
 
+/// Nothing here is kept by any cache: it is one user's own.
 pub fn routes(state: UserState) -> Routes {
     Routes {
         api: Router::new()
@@ -107,52 +110,42 @@ pub fn routes(state: UserState) -> Routes {
             .route("/api/came", post(came))
             .route("/api/came/delete", post(delete_entry))
             .route("/api/came/clear", post(clear_log))
+            .route_layer(no_store())
             .with_state(state.clone()),
         pages: Router::new()
             .route("/liked", get(liked_page))
             .route("/me/log", get(log_page))
+            .route_layer(no_store())
             .with_state(state),
         public: Router::new().route("/static/userdata.js", get(script)),
         ..Routes::default()
     }
 }
 
-fn user_of(identity: &Identity) -> Option<UserKey> {
-    UserKey::new(identity.user_id()?.as_str())
-}
-
-fn hidden() -> Response {
-    (StatusCode::NOT_FOUND, views::not_found()).into_response()
-}
-
-fn failed() -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Couldn't save that; try again.",
-    )
-        .into_response()
-}
-
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    tokio::task::spawn_blocking(f).await.ok()
+/// The signed-in user's key; anyone else is answered 404.
+fn user_of(who: &Principal) -> Result<UserKey, AppError> {
+    who.identity()
+        .user_id()
+        .and_then(|id| UserKey::new(id.as_str()))
+        .ok_or_else(AppError::not_found)
 }
 
 /// The ID of the video or photo at `rel`, hashing it now if needed. `None`
 /// if there is no such file (sidecars are not media of their own), it is in
 /// a section `who` may not see (the path comes in the body, so the guard's
 /// per-path check doesn't cover it), or it can't be read.
-async fn media_id(state: &UserState, who: &Principal, rel: &str) -> Option<MediaId> {
+async fn media_id(state: &UserState, who: &Principal, rel: &str) -> Result<MediaId, AppError> {
     let rel = rel.trim_matches('/').to_owned();
     if !who.can_view(&rel) {
-        return None;
+        return Err(AppError::not_found());
     }
     let (lib, ids) = (Arc::clone(&state.lib), Arc::clone(&state.ids));
     blocking(move || {
         let (path, _) = lib.media_file(&rel)?;
         ids.pass().ensure(&rel, &path).ok()
     })
-    .await
-    .flatten()
+    .await?
+    .ok_or_else(AppError::not_found)
 }
 
 // ------------------------------------------------------------------ ratings
@@ -185,25 +178,15 @@ async fn rate(
     State(state): State<UserState>,
     who: Principal,
     Json(req): Json<RateRequest>,
-) -> Response {
-    let Some(user) = user_of(who.identity()) else {
-        return hidden();
-    };
+) -> Result<Json<RateResponse>, AppError> {
+    let user = user_of(&who)?;
     let vote = match req.vote.as_str() {
         "like" => Some(Vote::Like),
         "dislike" => Some(Vote::Dislike),
         "none" => None,
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                "vote must be like, dislike or none",
-            )
-                .into_response();
-        }
+        _ => return Err(AppError::bad_request("vote must be like, dislike or none")),
     };
-    let Some(id) = media_id(&state, &who, &req.path).await else {
-        return hidden();
-    };
+    let id = media_id(&state, &who, &req.path).await?;
     let now = state.clock.now();
     let data = Arc::clone(&state.data);
     let admin = who.identity().is_admin();
@@ -217,15 +200,8 @@ async fn rate(
             min_votes: data.ratings.min_votes(),
         })
     })
-    .await;
-    match done {
-        Some(Ok(r)) => Json(r).into_response(),
-        Some(Err(error)) => {
-            tracing::error!(%error, "cannot save a vote");
-            failed()
-        }
-        None => failed(),
-    }
+    .await??;
+    Ok(Json(done))
 }
 
 // ------------------------------------------------------------------ the log
@@ -239,16 +215,12 @@ async fn came(
     State(state): State<UserState>,
     who: Principal,
     Json(req): Json<CameRequest>,
-) -> Response {
-    let Some(user) = user_of(who.identity()) else {
-        return hidden();
-    };
-    let Some(id) = media_id(&state, &who, &req.path).await else {
-        return hidden();
-    };
+) -> Result<Response, AppError> {
+    let user = user_of(&who)?;
+    let id = media_id(&state, &who, &req.path).await?;
     let now = state.clock.now();
     let data = Arc::clone(&state.data);
-    let done = blocking(move || {
+    let count = blocking(move || {
         data.log.append(&user, id, now)?;
         let count = data
             .log
@@ -258,15 +230,8 @@ async fn came(
             .map_or(0, |l| l.count);
         Ok::<_, std::io::Error>(count)
     })
-    .await;
-    match done {
-        Some(Ok(count)) => Json(serde_json::json!({ "count": count })).into_response(),
-        Some(Err(error)) => {
-            tracing::error!(%error, "cannot add to an orgasm log");
-            failed()
-        }
-        None => failed(),
-    }
+    .await??;
+    Ok(Json(serde_json::json!({ "count": count })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -281,39 +246,25 @@ async fn delete_entry(
     State(state): State<UserState>,
     who: Principal,
     Json(req): Json<DeleteRequest>,
-) -> Response {
-    let Some(user) = user_of(who.identity()) else {
-        return hidden();
-    };
+) -> Result<StatusCode, AppError> {
+    let user = user_of(&who)?;
     let (Ok(id), Ok(at)) = (req.id.parse::<MediaId>(), req.at.parse::<i64>()) else {
-        return (StatusCode::BAD_REQUEST, "bad entry").into_response();
+        return Err(AppError::bad_request("bad entry"));
     };
     let data = Arc::clone(&state.data);
     let at = crate::clock::from_unix_ns(at);
-    match blocking(move || data.log.delete(&user, id, at)).await {
-        Some(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
-        Some(Ok(false)) => StatusCode::NOT_FOUND.into_response(),
-        Some(Err(error)) => {
-            tracing::error!(%error, "cannot delete an orgasm log entry");
-            failed()
-        }
-        None => failed(),
+    if blocking(move || data.log.delete(&user, id, at)).await?? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::not_found())
     }
 }
 
-async fn clear_log(State(state): State<UserState>, who: Principal) -> Response {
-    let Some(user) = user_of(who.identity()) else {
-        return hidden();
-    };
+async fn clear_log(State(state): State<UserState>, who: Principal) -> Result<StatusCode, AppError> {
+    let user = user_of(&who)?;
     let data = Arc::clone(&state.data);
-    match blocking(move || data.log.clear(&user)).await {
-        Some(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-        Some(Err(error)) => {
-            tracing::error!(%error, "cannot clear an orgasm log");
-            failed()
-        }
-        None => failed(),
-    }
+    blocking(move || data.log.clear(&user)).await??;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ------------------------------------------------------------------ pages
@@ -359,14 +310,6 @@ fn rfc3339_utc(secs: u64) -> String {
         rem % 3600 / 60,
         rem % 60
     )
-}
-
-/// The page is about one person; no shared cache may keep it.
-fn private(page: Html) -> Response {
-    let mut resp = page.into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
 }
 
 /// A file on one of the lists, as `who` may see it: where it is and its
@@ -448,11 +391,9 @@ impl<T> ByKind<T> {
     }
 }
 
-async fn liked_page(State(state): State<UserState>, who: Principal) -> Response {
-    let Some(user) = user_of(who.identity()) else {
-        return hidden();
-    };
-    let Some(items) = blocking(move || {
+async fn liked_page(State(state): State<UserState>, who: Principal) -> Result<Html, AppError> {
+    let user = user_of(&who)?;
+    let items = blocking(move || {
         state
             .data
             .ratings
@@ -461,11 +402,8 @@ async fn liked_page(State(state): State<UserState>, who: Principal) -> Response 
             .map(|(id, _)| ((), named(&state, &who, id)))
             .collect::<ByKind<()>>()
     })
-    .await
-    else {
-        return failed();
-    };
-    private(views::page(
+    .await?;
+    Ok(views::page(
         "Liked",
         html! {
             h1 { "Liked" }
@@ -478,11 +416,9 @@ async fn liked_page(State(state): State<UserState>, who: Principal) -> Response 
     ))
 }
 
-async fn log_page(State(state): State<UserState>, who: Principal) -> Response {
-    let Some(user) = user_of(who.identity()) else {
-        return hidden();
-    };
-    let Some(Ok((playlist, entries))) = blocking(move || {
+async fn log_page(State(state): State<UserState>, who: Principal) -> Result<Html, AppError> {
+    let user = user_of(&who)?;
+    let (playlist, entries) = blocking(move || {
         let s = &state;
         let playlist: ByKind<_> = s
             .data
@@ -499,11 +435,8 @@ async fn log_page(State(state): State<UserState>, who: Principal) -> Response {
             .collect();
         Ok::<_, std::io::Error>((playlist, entries))
     })
-    .await
-    else {
-        return failed();
-    };
-    private(views::page_with(
+    .await??;
+    Ok(views::page_with(
         "My log",
         html! { script type="module" src="/static/userdata.js" {} },
         html! {
@@ -558,16 +491,11 @@ async fn script() -> impl IntoResponse {
 /// The rating and log controls under a video or photo. Totals are shown to
 /// everyone (hidden below the minimum, except to admins); the buttons only
 /// to users.
-pub fn bar(
-    state: &UserState,
-    identity: &Identity,
-    rel: &str,
-    kind: Kind,
-    id: Option<MediaId>,
-) -> Html {
+pub fn bar(state: &UserState, who: &Principal, rel: &str, kind: Kind, id: Option<MediaId>) -> Html {
     let data = &state.data;
-    let totals: Option<Tally> = id.and_then(|id| data.ratings.totals(id, identity.is_admin()));
-    let user = user_of(identity);
+    let totals: Option<Tally> =
+        id.and_then(|id| data.ratings.totals(id, who.identity().is_admin()));
+    let user = user_of(who).ok();
     let mine = user
         .as_ref()
         .zip(id)
