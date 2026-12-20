@@ -11,12 +11,13 @@ use xxhash_rust::xxh3::xxh3_128;
 
 use super::{
     MediaId,
-    payload::{Format, hash, hash_file},
+    payload::{hash, hash_file},
     store::IdStore,
     worker::{Hasher, MediaIds},
 };
 use crate::{
     clock::SystemClock,
+    library::MediaType,
     meta::{
         self,
         model::{Cover, CoverEdit, CoverEdits, Stamp},
@@ -34,7 +35,7 @@ fn xx(b: &[u8]) -> MediaId {
     MediaId::from_u128(xxh3_128(b))
 }
 
-fn id_of(bytes: &[u8], format: Format) -> MediaId {
+fn id_of(bytes: &[u8], format: Option<MediaType>) -> MediaId {
     hash(Cursor::new(bytes), format).unwrap()
 }
 
@@ -57,25 +58,6 @@ fn ids_print_and_parse_as_32_hex_digits() {
         "g123456789abcdef0011223344556677",
     ] {
         assert!(bad.parse::<MediaId>().is_err(), "{bad:?}");
-    }
-}
-
-#[test]
-fn formats_follow_the_extension() {
-    for (name, f) in [
-        ("a.MP4", Format::Mp4),
-        ("a.m4v", Format::Mp4),
-        ("a.mov", Format::Mp4),
-        ("a.mkv", Format::Matroska),
-        ("a.webm", Format::Matroska),
-        ("a.JPG", Format::Jpeg),
-        ("a.jpeg", Format::Jpeg),
-        ("a.png", Format::Png),
-        ("a.avi", Format::Whole),
-        ("a.gif", Format::Whole),
-        ("noext", Format::Whole),
-    ] {
-        assert_eq!(Format::of(Path::new(name)), f, "{name}");
     }
 }
 
@@ -111,7 +93,7 @@ fn mp4_id_is_pinned() {
     ]
     .concat();
     assert_eq!(
-        id_of(&file, Format::Mp4).to_string(),
+        id_of(&file, Some(MediaType::Mp4)).to_string(),
         "8aa667571022958aa40bd4ce27861f4f"
     );
 }
@@ -122,7 +104,7 @@ fn mp4_hashes_only_mdat_bodies() {
     let mdat = mp4_box(b"mdat", b"frames");
     let base = [ftyp.clone(), mp4_box(b"moov", b"old tags"), mdat.clone()].concat();
     let want = xx(b"frames");
-    assert_eq!(id_of(&base, Format::Mp4), want);
+    assert_eq!(id_of(&base, Some(MediaType::Mp4)), want);
 
     let same = [
         // moov rewritten and grown, padding added, mdat moved behind it
@@ -153,7 +135,7 @@ fn mp4_hashes_only_mdat_bodies() {
         .concat(),
     ];
     for (i, f) in same.iter().enumerate() {
-        assert_eq!(id_of(f, Format::Mp4), want, "variant {i}");
+        assert_eq!(id_of(f, Some(MediaType::Mp4)), want, "variant {i}");
     }
     let other = [
         ftyp,
@@ -161,23 +143,23 @@ fn mp4_hashes_only_mdat_bodies() {
         mp4_box(b"mdat", b"framez"),
     ]
     .concat();
-    assert_ne!(id_of(&other, Format::Mp4), want);
+    assert_ne!(id_of(&other, Some(MediaType::Mp4)), want);
 }
 
 #[test]
 fn unparsable_or_payloadless_files_are_hashed_whole() {
-    let cases: [(&[u8], Format); 6] = [
-        (b"not an mp4 at all, just text", Format::Mp4),
-        (&[0, 0, 0, 8, b'm', b'o', b'o', b'v'], Format::Mp4), // no mdat
-        (b"\x00\x00\x00\x40mdat short", Format::Mp4),         // runs past the end
-        (b"plain text", Format::Matroska),
-        (b"\xFF\xD8 but no scan", Format::Jpeg),
-        (b"\x89PNG\r\n\x1a\n", Format::Png), // no IDAT
+    let cases: [(&[u8], Option<MediaType>); 6] = [
+        (b"not an mp4 at all, just text", Some(MediaType::Mp4)),
+        (&[0, 0, 0, 8, b'm', b'o', b'o', b'v'], Some(MediaType::Mp4)), // no mdat
+        (b"\x00\x00\x00\x40mdat short", Some(MediaType::Mp4)),         // runs past the end
+        (b"plain text", Some(MediaType::Matroska)),
+        (b"\xFF\xD8 but no scan", Some(MediaType::Jpeg)),
+        (b"\x89PNG\r\n\x1a\n", Some(MediaType::Png)), // no IDAT
     ];
     for (bytes, format) in cases {
         assert_eq!(id_of(bytes, format), xx(bytes), "{format:?} {bytes:?}");
     }
-    assert_eq!(id_of(b"anything", Format::Whole), xx(b"anything"));
+    assert_eq!(id_of(b"anything", None), xx(b"anything"));
 }
 
 // ------------------------------------------------------------------ Matroska
@@ -276,7 +258,7 @@ fn matroska_hashes_cluster_contents_only() {
         b"\xA3frame-two",
     ]
     .concat());
-    assert_eq!(id_of(&base, Format::Matroska), want);
+    assert_eq!(id_of(&base, Some(MediaType::Matroska)), want);
     for (i, v) in [
         Mkv {
             tags: b"completely different, longer tags",
@@ -307,22 +289,26 @@ fn matroska_hashes_cluster_contents_only() {
     .iter()
     .enumerate()
     {
-        assert_eq!(id_of(&v.bytes(), Format::Matroska), want, "variant {i}");
+        assert_eq!(
+            id_of(&v.bytes(), Some(MediaType::Matroska)),
+            want,
+            "variant {i}"
+        );
     }
     let other = Mkv {
         frame: b"frame-2wo",
         ..Mkv::default()
     }
     .bytes();
-    assert_ne!(id_of(&other, Format::Matroska), want);
+    assert_ne!(id_of(&other, Some(MediaType::Matroska)), want);
 }
 
 #[test]
 fn junk_after_the_segment_is_ignored() {
     let mut bytes = Mkv::default().bytes();
-    let want = id_of(&bytes, Format::Matroska);
+    let want = id_of(&bytes, Some(MediaType::Matroska));
     bytes.extend_from_slice(b"\0\0\0 trailing junk");
-    assert_eq!(id_of(&bytes, Format::Matroska), want);
+    assert_eq!(id_of(&bytes, Some(MediaType::Matroska)), want);
 }
 
 // ------------------------------------------------------------------ JPEG
@@ -359,7 +345,7 @@ fn jpeg_hashes_from_the_first_scan_without_app_segments() {
     };
     let want = xx(&[&sos[..], scan, &dht, &sos2, scan2].concat());
     let base = file(b"", b"", b"");
-    assert_eq!(id_of(&base, Format::Jpeg), want);
+    assert_eq!(id_of(&base, Some(MediaType::Jpeg)), want);
     let edited = file(
         &[
             jpeg_segment(0xE1, b"Exif\0\0lots of exif"),
@@ -369,7 +355,7 @@ fn jpeg_hashes_from_the_first_scan_without_app_segments() {
         &jpeg_segment(0xFE, b"a comment between scans"),
         b"appended after EOI",
     );
-    assert_eq!(id_of(&edited, Format::Jpeg), want);
+    assert_eq!(id_of(&edited, Some(MediaType::Jpeg)), want);
     let changed = [
         &head[..],
         &sos,
@@ -380,7 +366,7 @@ fn jpeg_hashes_from_the_first_scan_without_app_segments() {
         &[0xFF, 0xD9],
     ]
     .concat();
-    assert_ne!(id_of(&changed, Format::Jpeg), want);
+    assert_ne!(id_of(&changed, Some(MediaType::Jpeg)), want);
 }
 
 #[test]
@@ -388,11 +374,18 @@ fn real_jpegs_keep_their_id_through_app_segments() {
     let plain = plain_jpeg(48, 32);
     let tagged = sample_jpeg(); // the same image plus EXIF, ICC and COM
     assert_ne!(plain, tagged);
-    assert_eq!(id_of(&plain, Format::Jpeg), id_of(&tagged, Format::Jpeg));
-    assert_ne!(id_of(&plain, Format::Jpeg), xx(&plain), "not hashed whole");
+    assert_eq!(
+        id_of(&plain, Some(MediaType::Jpeg)),
+        id_of(&tagged, Some(MediaType::Jpeg))
+    );
     assert_ne!(
-        id_of(&plain, Format::Jpeg),
-        id_of(&plain_jpeg(48, 33), Format::Jpeg)
+        id_of(&plain, Some(MediaType::Jpeg)),
+        xx(&plain),
+        "not hashed whole"
+    );
+    assert_ne!(
+        id_of(&plain, Some(MediaType::Jpeg)),
+        id_of(&plain_jpeg(48, 33), Some(MediaType::Jpeg))
     );
 }
 
@@ -402,8 +395,8 @@ fn real_jpegs_keep_their_id_through_app_segments() {
 fn png_hashes_image_data_only() {
     let plain = plain_png(40, 30);
     let tagged = sample_png(); // the same image plus text, eXIf, iCCP...
-    let want = id_of(&plain, Format::Png);
-    assert_eq!(id_of(&tagged, Format::Png), want);
+    let want = id_of(&plain, Some(MediaType::Png));
+    assert_eq!(id_of(&tagged, Some(MediaType::Png)), want);
     let idat: Vec<u8> = png_chunks(&plain)
         .into_iter()
         .filter(|(k, _)| k == b"IDAT")
@@ -423,7 +416,7 @@ fn png_hashes_image_data_only() {
         &png_chunk(b"IEND", b""),
     ]
     .concat();
-    assert_eq!(id_of(&split, Format::Png), want);
+    assert_eq!(id_of(&split, Some(MediaType::Png)), want);
     // APNG frames count.
     let apng = [
         &split[..split.len() - 12],
@@ -431,8 +424,8 @@ fn png_hashes_image_data_only() {
         &png_chunk(b"IEND", b""),
     ]
     .concat();
-    assert_ne!(id_of(&apng, Format::Png), want);
-    assert_ne!(id_of(&plain_png(40, 31), Format::Png), want);
+    assert_ne!(id_of(&apng, Some(MediaType::Png)), want);
+    assert_ne!(id_of(&plain_png(40, 31), Some(MediaType::Png)), want);
     let _ = text_chunk;
 }
 
@@ -443,7 +436,7 @@ proptest! {
 
     #[test]
     fn hashing_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
-        for format in [Format::Mp4, Format::Matroska, Format::Jpeg, Format::Png, Format::Whole] {
+        for format in [Some(MediaType::Mp4), Some(MediaType::Matroska), Some(MediaType::Jpeg), Some(MediaType::Png), None] {
             let _ = hash(Cursor::new(&bytes), format).unwrap();
         }
     }
@@ -451,9 +444,9 @@ proptest! {
     #[test]
     fn mutated_files_never_panic(at in 0usize..4096, byte in any::<u8>(), cut in 0usize..4096) {
         for (format, mut bytes) in [
-            (Format::Matroska, Mkv::default().bytes()),
-            (Format::Jpeg, sample_jpeg()),
-            (Format::Png, sample_png()),
+            (Some(MediaType::Matroska), Mkv::default().bytes()),
+            (Some(MediaType::Jpeg), sample_jpeg()),
+            (Some(MediaType::Png), sample_png()),
         ] {
             let n = bytes.len();
             bytes[at % n] = byte;

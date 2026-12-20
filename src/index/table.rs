@@ -14,7 +14,7 @@ use std::{
 
 use crate::{
     library::{FileEntry, Kind},
-    meta::model::{Snapshot, Stamp},
+    meta::model::Stamp,
     text::SortKey,
 };
 
@@ -28,32 +28,7 @@ impl FileId {
     }
 }
 
-/// Embedded metadata of a file, filled in by the background metadata pass.
-#[derive(Clone, Debug, Default)]
-pub enum MetaState {
-    /// Not read yet (or not readable): shown as "pending".
-    #[default]
-    Pending,
-    Ready(Arc<Snapshot>),
-}
-
-impl MetaState {
-    /// Same state, comparing snapshots by value.
-    pub fn same(&self, other: &MetaState) -> bool {
-        match (self, other) {
-            (MetaState::Pending, MetaState::Pending) => true,
-            (MetaState::Ready(a), MetaState::Ready(b)) => Arc::ptr_eq(a, b) || a == b,
-            _ => false,
-        }
-    }
-
-    pub fn snapshot(&self) -> Option<&Arc<Snapshot>> {
-        match self {
-            MetaState::Pending => None,
-            MetaState::Ready(s) => Some(s),
-        }
-    }
-}
+pub use crate::meta::cache::MetaState;
 
 #[derive(Clone, Debug)]
 pub struct FileRecord {

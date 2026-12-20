@@ -46,7 +46,7 @@ use crate::{
     clock::SystemClock,
     ffmpeg::{self, FFMPEG, Probe, RunError},
     janitor::{self, Swept},
-    library::{FileEntry, Kind},
+    library::{FileEntry, Kind, MediaType},
     meta::{
         cover::{sniff_mime, webp_is_animated},
         model::Stamp,
@@ -802,7 +802,13 @@ impl Shared {
                 let t = tmp.to_path_buf();
                 image_job(src, "cover thumbnail", move || cover_thumb(&bytes, &t, px)).await
             }
-            (Variant::Still, Kind::Photo, None) if is_avif(src) => avif_thumb(src, &tmp, px).await,
+            // AVIF photos go through ffmpeg rather than `image`: the `image`
+            // decoder needs dav1d at build time and ignores tile grids (how
+            // cameras store large AVIFs) and `irot`/`imir` rotation, which
+            // ffmpeg handles (rotation since 8.0, tile grids since 8.1).
+            (Variant::Still, Kind::Photo, None) if MediaType::of(src) == Some(MediaType::Avif) => {
+                avif_thumb(src, &tmp, px).await
+            }
             (Variant::Still, Kind::Photo, None) => {
                 let (s, t) = (src.to_owned(), tmp.to_path_buf());
                 image_job(src, "photo thumbnail", move || photo_thumb(&s, &t, px)).await
@@ -1029,16 +1035,6 @@ fn photo_thumb(src: &Path, dst: &Path, px: u32) -> image::ImageResult<()> {
     img.apply_orientation(orientation);
     image::DynamicImage::ImageRgb8(img.thumbnail(px, px).into_rgb8())
         .save_with_format(dst, image::ImageFormat::Jpeg)
-}
-
-/// Thumbnail from encoded cover bytes (first frame of animated WebP).
-/// AVIF photos go through ffmpeg rather than `image`: the `image` decoder
-/// needs dav1d at build time and ignores tile grids (how cameras store large
-/// AVIFs) and `irot`/`imir` rotation, which ffmpeg handles (rotation since
-/// 8.0, tile grids since 8.1).
-fn is_avif(src: &Path) -> bool {
-    src.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("avif"))
 }
 
 /// Fits inside `px` x `px` without upscaling.

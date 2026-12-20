@@ -29,6 +29,8 @@ pub mod worker;
 
 use std::{fmt, io, path::Path};
 
+use crate::library::MediaType;
+
 use model::{
     Cover, CoverEdit, CoverEdits, CoverInfo, CoverSlot, Covers, FileInfo, Metadata, Snapshot,
 };
@@ -36,7 +38,7 @@ use normalize::{Raw, Schema};
 
 #[derive(Debug)]
 pub enum MetaError {
-    /// This file type has no metadata backend (or the backend is a stub).
+    /// This file type has no metadata backend.
     Unsupported(String),
     /// The file could not be parsed.
     Parse(String),
@@ -145,16 +147,21 @@ pub trait Format: Send + Sync {
     ) -> Result<(), MetaError>;
 }
 
-/// Picks a backend by extension. `None` means "no metadata support": the UI
+/// Picks a backend by file type. `None` means "no metadata support": the UI
 /// still shows the file, just without an editor.
 pub fn format_for(path: &Path) -> Option<&'static dyn Format> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    match ext.as_str() {
-        "mp4" | "m4v" => Some(&video::mp4::Mp4),
-        "mkv" => Some(&video::mkv::Mkv),
-        "jpg" | "jpeg" => Some(&photo::jpeg::Jpeg),
-        "png" => Some(&photo::png::Png),
-        _ => None,
+    match MediaType::of(path)? {
+        MediaType::Mp4 => Some(&video::mp4::Mp4),
+        MediaType::Matroska => Some(&video::mkv::Mkv),
+        MediaType::Jpeg => Some(&photo::JPEG),
+        MediaType::Png => Some(&photo::PNG),
+        MediaType::Webp
+        | MediaType::Avif
+        | MediaType::Gif
+        | MediaType::Bmp
+        | MediaType::Avi
+        | MediaType::Asf
+        | MediaType::Mpeg => None,
     }
 }
 

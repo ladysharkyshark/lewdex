@@ -49,18 +49,6 @@ use super::{
     stage::Stager,
 };
 
-/// The answer to [`MetaStore::lookup`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum Lookup {
-    /// The snapshot and its etag.
-    Ready(Arc<Snapshot>, String),
-    /// Not read yet, or the file changed since.
-    Pending,
-    Unreadable(Arc<str>),
-    /// No metadata support for this file type.
-    Unsupported,
-}
-
 const STAGED_TTL: Duration = Duration::from_secs(60 * 60);
 
 pub struct MetaStore {
@@ -135,33 +123,30 @@ impl MetaStore {
     }
 
     /// What the metadata pass knows about `rel`, for the file as it is at
-    /// `current` (its stamp right now, if the caller has it). Memory only:
-    /// nothing is read, and a file the pass hasn't caught up with is pending.
-    pub fn lookup(&self, rel: &str, current: Option<Stamp>) -> Lookup {
-        let unsupported = super::format_for(Path::new(rel)).is_none();
-        let Some(r) = self.cache.get(rel) else {
-            return if unsupported {
-                Lookup::Unsupported
+    /// `current` (its stamp right now, if the caller has it), with the etag
+    /// of that version (empty unless ready). Memory only: nothing is read,
+    /// and a file the pass hasn't caught up with is pending.
+    pub fn lookup(&self, rel: &str, current: Option<Stamp>) -> (MetaState, String) {
+        let unknown = || {
+            if super::format_for(Path::new(rel)).is_none() {
+                MetaState::Unsupported
             } else {
-                Lookup::Pending
-            };
-        };
-        let current = current.or(r.stamp);
-        if r.stamp.is_none() || r.stamp != current {
-            return if unsupported {
-                Lookup::Unsupported
-            } else {
-                Lookup::Pending
-            };
-        }
-        match r.state {
-            MetaState::Ready(s) => {
-                let etag = r.stamp.map(|s| s.etag()).unwrap_or_default();
-                Lookup::Ready(s, etag)
+                MetaState::Pending
             }
-            MetaState::Unreadable(e) => Lookup::Unreadable(e),
-            MetaState::Unsupported => Lookup::Unsupported,
-            MetaState::Pending => Lookup::Pending,
+        };
+        let Some(r) = self.cache.get(rel) else {
+            return (unknown(), String::new());
+        };
+        match r.stamp {
+            Some(stamp) if current.is_none_or(|c| c == stamp) => {
+                let etag = if matches!(r.state, MetaState::Ready(_)) {
+                    stamp.etag()
+                } else {
+                    String::new()
+                };
+                (r.state, etag)
+            }
+            _ => (unknown(), String::new()),
         }
     }
 
@@ -857,7 +842,7 @@ mod tests {
         let store = sb.store();
         assert_eq!(
             store.lookup("clip.mp4", None),
-            Lookup::Pending,
+            (MetaState::Pending, String::new()),
             "never read on demand"
         );
         let added = crate::clock::from_unix_secs(42);
@@ -885,15 +870,21 @@ mod tests {
         let now = stamp_of(&path).unwrap();
         assert_eq!(
             store.lookup("clip.mp4", Some(now)),
-            Lookup::Ready(snap, etag)
+            (MetaState::Ready(snap), etag)
         );
         // Once the file changes behind the store's back, it is pending again.
         let later = Stamp {
             mtime_ns: now.mtime_ns + 1,
             ..now
         };
-        assert_eq!(store.lookup("clip.mp4", Some(later)), Lookup::Pending);
-        assert_eq!(store.lookup("photo.webm", None), Lookup::Unsupported);
+        assert_eq!(
+            store.lookup("clip.mp4", Some(later)),
+            (MetaState::Pending, String::new())
+        );
+        assert_eq!(
+            store.lookup("clip.avi", None),
+            (MetaState::Unsupported, String::new())
+        );
     }
 
     #[tokio::test]

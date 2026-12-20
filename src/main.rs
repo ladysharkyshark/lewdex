@@ -68,7 +68,8 @@ use mediaid::{
 use meta::{
     api::ApiState,
     auth::Policy,
-    store::{Lookup, MetaStore},
+    cache::MetaState,
+    store::MetaStore,
     worker::{FileList, FsReader, MetaChange, MetadataWorker},
 };
 use settings::Settings;
@@ -978,21 +979,21 @@ async fn view(
     // Metadata comes only from the background pass. A file it hasn't caught
     // up with is shown as pending, and moved to the front of its queue.
     let key = rel.trim_matches('/');
-    let looked_up = app.meta.lookup(key, stamp);
-    if looked_up == Lookup::Pending {
+    let (state, etag) = app.meta.lookup(key, stamp);
+    if state == MetaState::Pending {
         app.metadata.notify(MetaChange::Seen {
             rel: key.to_owned(),
             path,
         });
     }
-    let item_meta = match &looked_up {
-        Lookup::Ready(s, e) => views::ItemMeta::Ready {
+    let item_meta = match &state {
+        MetaState::Ready(s) => views::ItemMeta::Ready {
             snapshot: s,
-            etag: e,
+            etag: &etag,
         },
-        Lookup::Pending => views::ItemMeta::Pending,
-        Lookup::Unreadable(e) => views::ItemMeta::Unreadable(e),
-        Lookup::Unsupported => views::ItemMeta::Unsupported,
+        MetaState::Pending => views::ItemMeta::Pending,
+        MetaState::Unreadable(e) => views::ItemMeta::Unreadable(e),
+        MetaState::Unsupported => views::ItemMeta::Unsupported,
     };
 
     // Totals and the rating and log buttons (#48, #49, #64). A file the
@@ -1024,7 +1025,7 @@ async fn view(
         size,
         related: &related,
         reasons: reasons.as_ref(),
-        editable: who.can_edit(&app.policy, &rel) && matches!(looked_up, Lookup::Ready(..)),
+        editable: who.can_edit(&app.policy, &rel) && matches!(state, MetaState::Ready(_)),
         sidecar: kind == Kind::Video && app.lib.index().still_of(&rel).is_some(),
         meta: item_meta,
         user_bar,
@@ -1146,7 +1147,7 @@ fn pace(
         return resp;
     };
     let bit_rate = match (kind, app.meta.lookup(rel.trim_matches('/'), None)) {
-        (Kind::Video, Lookup::Ready(snapshot, _)) => snapshot.info.average_bit_rate(),
+        (Kind::Video, (MetaState::Ready(snapshot), _)) => snapshot.info.average_bit_rate(),
         _ => None,
     };
     paced.file(resp, bit_rate)

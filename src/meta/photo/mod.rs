@@ -1,4 +1,5 @@
-//! Photo backends. JPEG and PNG are implemented; WebP and AVIF are declared stubs.
+//! The photo backend, [`Photo`], for JPEG and PNG. WebP and AVIF are not
+//! implemented: they come back to [`crate::meta::format_for`] when they are.
 //!
 //! # Scheme
 //!
@@ -54,8 +55,14 @@
 //!
 //! Photos have no cover art (`supports_cover` is false).
 
-pub mod jpeg;
-pub mod png;
+use std::path::Path;
+
+use super::{
+    Format, Loaded, MetaError,
+    model::{CoverEdits, Covers},
+    normalize::{RawWrite, Schema},
+    stage::Stager,
+};
 
 mod common;
 mod exif;
@@ -63,6 +70,50 @@ mod jpegscan;
 mod pngscan;
 mod schema;
 mod xmp;
+
+/// One photo container: XMP is read and written, EXIF, PNG text chunks and
+/// the JPEG comment are read-only fallbacks (see the module docs).
+pub struct Photo {
+    kind: common::Kind,
+    schema: &'static Schema,
+}
+
+pub static JPEG: Photo = Photo {
+    kind: common::Kind::Jpeg,
+    schema: &schema::JPEG,
+};
+
+pub static PNG: Photo = Photo {
+    kind: common::Kind::Png,
+    schema: &schema::PNG,
+};
+
+impl Format for Photo {
+    fn schema(&self) -> &'static Schema {
+        self.schema
+    }
+
+    fn load(&self, path: &Path) -> Result<Loaded, MetaError> {
+        common::load(self.kind, self.schema, path)
+    }
+
+    fn covers(&self, _path: &Path) -> Result<Covers, MetaError> {
+        Ok(Covers::default())
+    }
+
+    fn save(
+        &self,
+        src: &Path,
+        dst: &Path,
+        writes: &[RawWrite],
+        covers: &CoverEdits,
+        stage: &Stager,
+    ) -> Result<(), MetaError> {
+        // These files are rewritten whole (small, and the XMP segment shifts the rest).
+        stage.ensure_space_like(src, dst)?;
+        common::save(self.kind, self.schema, src, dst, writes, covers)
+    }
+}
 
 #[cfg(test)]
 mod tests;

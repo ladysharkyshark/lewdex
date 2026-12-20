@@ -11,7 +11,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::{library::Kind, meta::model::Stamp};
+use crate::{
+    library::{Kind, MediaType},
+    meta::model::Stamp,
+};
 
 use super::{ScannedFile, last_segment};
 
@@ -40,20 +43,15 @@ pub struct Sidecar {
 /// File name stem of a folder cover.
 const COVER_STEM: &str = "cover";
 
-/// When several images fit, the one with the extension that comes first wins.
-const PREFERENCE: [&str; 8] = ["jpg", "jpeg", "png", "webp", "avif", "gif", "bmp", ""];
-
 /// Splits `name` into stem and extension at the last dot.
 fn split_ext(name: &str) -> (&str, &str) {
     name.rsplit_once('.').unwrap_or((name, ""))
 }
 
+/// When several images fit, the one whose extension comes first in the
+/// [`MediaType`] table wins.
 fn rank(name: &str) -> usize {
-    let ext = split_ext(name).1.to_ascii_lowercase();
-    PREFERENCE
-        .iter()
-        .position(|p| *p == ext)
-        .unwrap_or(PREFERENCE.len())
+    MediaType::position(split_ext(name).1).unwrap_or(usize::MAX)
 }
 
 /// The preferred of `candidates`, ties broken by name so scans agree.
