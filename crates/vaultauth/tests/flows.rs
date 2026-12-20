@@ -603,3 +603,49 @@ async fn accounts_survive_a_restart_but_sessions_do_not() {
     assert_eq!(whoami(&t, &cookie).await, "Stranger");
     assert!(login(&t, "aya", PW).await.1.is_some());
 }
+
+#[tokio::test]
+async fn a_cookie_from_before_login_is_never_the_session() {
+    let t = setup();
+    let admin = first_admin(&t).await;
+    // A cookie the browser already had: one made up, and one from a
+    // session that has since ended.
+    let made_up = format!("{}=planted-before-login", vaultauth::COOKIE);
+    let ended = admin.clone();
+    req(&t, Method::POST, "/logout").cookie(&ended).send().await;
+    for before in [made_up, ended] {
+        let resp = req(&t, Method::POST, "/login")
+            .cookie(&before)
+            .fields(&[("username", "aya"), ("password", PW)])
+            .send()
+            .await;
+        let after = session_cookie(&resp).unwrap();
+        assert_ne!(after, before);
+        assert!(whoami(&t, &after).await.contains("admin: true"));
+        assert_eq!(whoami(&t, &before).await, "Stranger", "{before}");
+    }
+}
+
+#[tokio::test]
+async fn sessions_end_after_the_lifetime_idle_and_renew_while_used() {
+    let clock = Arc::new(vaultauth::ManualClock::at_secs(1_000_000));
+    let ttl = std::time::Duration::from_secs(3600);
+    let t = setup_with(Config {
+        clock: Arc::<vaultauth::ManualClock>::clone(&clock),
+        session_ttl: ttl,
+        ..Config::default()
+    });
+    let cookie = first_admin(&t).await;
+
+    // In use: every so often the cookie's lifetime is renewed.
+    clock.advance(std::time::Duration::from_secs(1800));
+    let resp = req(&t, Method::GET, "/whoami").cookie(&cookie).send().await;
+    assert!(resp.body.contains("User"));
+    assert_eq!(session_cookie(&resp).as_deref(), Some(cookie.as_str()));
+    let resp = req(&t, Method::GET, "/whoami").cookie(&cookie).send().await;
+    assert_eq!(session_cookie(&resp), None, "not on every request");
+
+    // Idle for longer than the lifetime: over.
+    clock.advance(ttl + std::time::Duration::from_secs(1));
+    assert_eq!(whoami(&t, &cookie).await, "Stranger");
+}
