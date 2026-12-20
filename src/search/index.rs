@@ -37,11 +37,29 @@ pub const BONUS_POOL: usize = 500;
 const BONUS_SHARE: f32 = 0.25;
 
 /// Facets the panel filters and counts by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Its URL parameter is the lowercase name; its label is the message.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumMessage,
+)]
+#[strum(serialize_all = "lowercase")]
 pub enum Facet {
+    #[strum(message = "Tags")]
     Tag,
+    #[strum(message = "Performers")]
     Performer,
+    #[strum(message = "Studios")]
     Studio,
+    #[strum(message = "Collections")]
     Collection,
 }
 
@@ -53,26 +71,13 @@ impl Facet {
         Facet::Collection,
     ];
 
+    /// The URL parameter.
     pub fn param(self) -> &'static str {
-        match self {
-            Facet::Tag => "tag",
-            Facet::Performer => "performer",
-            Facet::Studio => "studio",
-            Facet::Collection => "collection",
-        }
+        self.into()
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Facet::Tag => "Tags",
-            Facet::Performer => "Performers",
-            Facet::Studio => "Studios",
-            Facet::Collection => "Collections",
-        }
-    }
-
-    pub fn from_param(s: &str) -> Option<Facet> {
-        Facet::ALL.into_iter().find(|f| f.param() == s)
+        strum::EnumMessage::get_message(&self).unwrap_or_default()
     }
 
     fn slot(self) -> usize {

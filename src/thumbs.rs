@@ -4,14 +4,14 @@
 //!
 //! Two variants exist:
 //!
-//! - [`Variant::Still`], a JPEG: photos (decoded with `image`, except AVIF,
+//! - [`Picture::Still`], a JPEG: photos (decoded with `image`, except AVIF,
 //!   which goes through ffmpeg), and the poster of the video player.
 //!   For videos it is, in order of preference, a cover image passed in by the
 //!   caller (one set through the editor), the cover art embedded in the file
 //!   (MP4/MOV `covr`, MKV cover attachment, anything ffmpeg exposes as an
 //!   `attached_pic` stream) unless embedded thumbnails are switched off, a
 //!   frame from the middle, or a frame from the very start.
-//! - [`Variant::Animated`], videos only: the grid's hover preview, an
+//! - [`Picture::Animated`], videos only: the grid's hover preview, an
 //!   animated WebP cropped to the grid's 16:10 cards, made of evenly spaced
 //!   clips. The grid shows the still first and plays this over it once it
 //!   has arrived, so it carries no cover of its own: stills and covers never
@@ -171,13 +171,7 @@ const JPEG_ARGS: [&str; 2] = ["-q:v", "4"];
 /// ([`crate::meta::cover::WEBP_QUALITY`]; a test keeps them equal).
 const WEBP_STILL_ARGS: [&str; 6] = ["-c:v", "libwebp", "-quality", "88", "-f", "webp"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Variant {
-    /// JPEG fitted within [`Sizes::still`] (480x480 by default).
-    Still,
-    /// Animated WebP, videos only; see the module docs.
-    Animated,
-}
+use crate::meta::model::Picture;
 
 /// Fetches the bytes of a stored cover, only once a thumbnail has to be made
 /// from it: reading a cover means parsing the container, which a cache hit
@@ -234,7 +228,7 @@ struct Shared {
     /// What the status panel shows about generation.
     queue: Arc<ThumbQueue>,
     /// Thumbnails being made in the background while a stale one is served.
-    refreshing: Mutex<HashSet<(PathBuf, Variant)>>,
+    refreshing: Mutex<HashSet<(PathBuf, Picture)>>,
     /// Generation jobs by output file. A request that finds its thumbnail
     /// already being made waits for that job instead of starting another.
     jobs: Mutex<HashMap<PathBuf, Arc<Job>>>,
@@ -243,7 +237,7 @@ struct Shared {
 /// Held by a background refresh; see [`Thumbs::refresh`].
 pub struct Refresh {
     shared: Arc<Shared>,
-    key: (PathBuf, Variant),
+    key: (PathBuf, Picture),
 }
 
 impl Drop for Refresh {
@@ -262,7 +256,7 @@ struct Spec {
     src: PathBuf,
     stamp: Stamp,
     kind: Kind,
-    variant: Variant,
+    variant: Picture,
     /// Whether an embedded cover may be used (off for covers made to embed).
     embedded: bool,
     has_cover: bool,
@@ -333,7 +327,7 @@ impl Thumbs {
 
     /// Claims the background refresh of `src`'s `variant`; `None` if one is
     /// already running. Dropping the claim releases it.
-    pub fn refresh(&self, src: &Path, variant: Variant) -> Option<Refresh> {
+    pub fn refresh(&self, src: &Path, variant: Picture) -> Option<Refresh> {
         let key = (src.to_owned(), variant);
         lock(&self.shared.refreshing)
             .insert(key.clone())
@@ -350,10 +344,10 @@ impl Thumbs {
         src: &Path,
         stamp: Stamp,
         kind: Kind,
-        variant: Variant,
+        variant: Picture,
         has_cover: bool,
     ) -> Lookup {
-        if variant == Variant::Animated && kind != Kind::Video {
+        if variant == Picture::Animated && kind != Kind::Video {
             return Lookup::Failed;
         }
         let spec = Spec {
@@ -387,7 +381,7 @@ impl Thumbs {
         &self,
         src: &Path,
         kind: Kind,
-        variant: Variant,
+        variant: Picture,
         has_cover: bool,
     ) -> Option<PathBuf> {
         let stamp = stamp_of(src).await?;
@@ -406,16 +400,16 @@ impl Thumbs {
             return;
         }
         let (embedded, sizes) = (self.shared.embedded, self.shared.sizes);
-        let mut names = vec![(Variant::Animated, false, false)];
+        let mut names = vec![(Picture::Animated, false, false)];
         if same_cover {
             names.extend([
-                (Variant::Still, false, embedded),
-                (Variant::Still, true, embedded),
-                (Variant::Animated, false, embedded),
-                (Variant::Animated, true, embedded),
+                (Picture::Still, false, embedded),
+                (Picture::Still, true, embedded),
+                (Picture::Animated, false, embedded),
+                (Picture::Animated, true, embedded),
             ]);
         } else if !embedded {
-            names.push((Variant::Still, false, false));
+            names.push((Picture::Still, false, false));
         }
         let mut moved = 0;
         for (variant, cover, embedded) in names {
@@ -455,7 +449,7 @@ impl Thumbs {
 
     #[cfg(test)]
     /// Cache file for `src`.
-    fn cache_path(&self, src: &Path, kind: Kind, variant: Variant, cover: bool) -> Option<PathBuf> {
+    fn cache_path(&self, src: &Path, kind: Kind, variant: Picture, cover: bool) -> Option<PathBuf> {
         let stamp = Stamp::of(&std::fs::metadata(src).ok()?)?;
         Some(self.shared.dir.join(file_name(
             src,
@@ -480,18 +474,18 @@ impl Thumbs {
                     path, stamp, f.kind, variant, cover, embedded, sizes,
                 ));
             };
-            add(Variant::Still, false);
+            add(Picture::Still, false);
             if f.kind == Kind::Video {
                 // A stored cover may or may not exist; keeping both costs nothing.
-                add(Variant::Still, true);
-                add(Variant::Animated, false);
-                add(Variant::Animated, true);
+                add(Picture::Still, true);
+                add(Picture::Animated, false);
+                add(Picture::Animated, true);
             }
             // What is shown while the current ones are made.
-            current.insert(latest_name(path, Variant::Still, embedded));
+            current.insert(latest_name(path, Picture::Still, embedded));
             if f.kind == Kind::Video {
-                current.insert(latest_name(path, Variant::Animated, embedded));
-                current.insert(latest_name(path, Variant::Animated, false));
+                current.insert(latest_name(path, Picture::Animated, embedded));
+                current.insert(latest_name(path, Picture::Animated, false));
             }
         }
         janitor::sweep_dir(&self.shared.dir, |name, age| {
@@ -515,7 +509,7 @@ impl Thumbs {
         &self,
         src: &Path,
         kind: Kind,
-        variant: Variant,
+        variant: Picture,
         cover: Option<&[u8]>,
     ) -> Option<PathBuf> {
         let stamp = stamp_of(src).await?;
@@ -541,7 +535,7 @@ impl Thumbs {
     /// animated: the first frame is used) replaces the video's own image as
     /// the still, or as the first frame of the animation; `load_cover` fetches
     /// it only if the thumbnail has to be made. `None` if it cannot be made,
-    /// if the cover comes back empty, or for [`Variant::Animated`] of a photo.
+    /// if the cover comes back empty, or for [`Picture::Animated`] of a photo.
     ///
     /// The work runs detached from the caller: if every caller waiting for
     /// it goes away before it starts, it is dropped; once started, it
@@ -553,12 +547,12 @@ impl Thumbs {
         src: &Path,
         stamp: Stamp,
         kind: Kind,
-        variant: Variant,
+        variant: Picture,
         has_cover: bool,
         load_cover: CoverLoader,
         priority: Priority,
     ) -> Option<PathBuf> {
-        if variant == Variant::Animated && kind != Kind::Video {
+        if variant == Picture::Animated && kind != Kind::Video {
             return None;
         }
         let spec = Spec {
@@ -577,14 +571,14 @@ impl Thumbs {
     /// A WebP of `video` made from its own pictures alone, ignoring any stored
     /// or embedded cover, for writing into the file as its cover.
     ///
-    /// [`Variant::Animated`] is the grid preview of a video with no preview
-    /// stored in it: the very cache entry the grid uses. [`Variant::Still`] is the frame the
+    /// [`Picture::Animated`] is the grid preview of a video with no preview
+    /// stored in it: the very cache entry the grid uses. [`Picture::Still`] is the frame the
     /// still thumbnail uses (the middle of the video, else its start) at the
     /// same size, as a lossy WebP; it is made on each call, as it is wanted
     /// once.
-    pub async fn generated(&self, video: &Path, variant: Variant) -> Option<Vec<u8>> {
+    pub async fn generated(&self, video: &Path, variant: Picture) -> Option<Vec<u8>> {
         let path = match variant {
-            Variant::Animated => {
+            Picture::Animated => {
                 let spec = Spec {
                     src: video.to_owned(),
                     stamp: stamp_of(video).await?,
@@ -597,7 +591,7 @@ impl Thumbs {
                     .join(spec, no_cover(), Priority::Viewing)
                     .await?
             }
-            Variant::Still => {
+            Picture::Still => {
                 let shared = &self.shared;
                 let waiting = shared.queue.enter();
                 let _permit = shared.stills.acquire(Priority::Viewing).await;
@@ -750,8 +744,8 @@ impl Shared {
         tracing::debug!(path = %src.display(), kind = ?spec.kind, variant = ?spec.variant, "thumbnail cache miss");
         let waiting = self.queue.enter();
         let slots = match spec.variant {
-            Variant::Still => &self.stills,
-            Variant::Animated => &self.previews,
+            Picture::Still => &self.stills,
+            Picture::Animated => &self.previews,
         };
         let _permit = tokio::select! {
             permit = slot(slots, job.viewing.subscribe()) => permit,
@@ -795,10 +789,10 @@ impl Shared {
         let (kind, variant, embedded) = (spec.kind, spec.variant, spec.embedded);
         let px = self.sizes.still;
         let outcome = match (variant, kind, cover) {
-            (Variant::Animated, _, cover) => {
+            (Picture::Animated, _, cover) => {
                 animated(src, &tmp, cover.as_deref(), self.sizes.preview()).await
             }
-            (Variant::Still, _, Some(bytes)) => {
+            (Picture::Still, _, Some(bytes)) => {
                 let t = tmp.to_path_buf();
                 image_job(src, "cover thumbnail", move || cover_thumb(&bytes, &t, px)).await
             }
@@ -806,14 +800,14 @@ impl Shared {
             // decoder needs dav1d at build time and ignores tile grids (how
             // cameras store large AVIFs) and `irot`/`imir` rotation, which
             // ffmpeg handles (rotation since 8.0, tile grids since 8.1).
-            (Variant::Still, Kind::Photo, None) if MediaType::of(src) == Some(MediaType::Avif) => {
+            (Picture::Still, Kind::Photo, None) if MediaType::of(src) == Some(MediaType::Avif) => {
                 avif_thumb(src, &tmp, px).await
             }
-            (Variant::Still, Kind::Photo, None) => {
+            (Picture::Still, Kind::Photo, None) => {
                 let (s, t) = (src.to_owned(), tmp.to_path_buf());
                 image_job(src, "photo thumbnail", move || photo_thumb(&s, &t, px)).await
             }
-            (Variant::Still, Kind::Video, None) => {
+            (Picture::Still, Kind::Video, None) => {
                 video_thumb(src, &tmp, embedded, &JPEG_ARGS, px).await
             }
         };
@@ -974,15 +968,15 @@ fn link_into(dir: &Path, from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// The name of the latest thumbnail of `src`'s `variant` made with
 /// `embedded`, whatever the file's stamp or cover then; see [`remember`].
-fn latest_name(src: &Path, variant: Variant, embedded: bool) -> String {
+fn latest_name(src: &Path, variant: Picture, embedded: bool) -> String {
     let (tag, ext) = match variant {
-        Variant::Still => ("still", "jpg"),
-        Variant::Animated => ("animated", "webp"),
+        Picture::Still => ("still", "jpg"),
+        Picture::Animated => ("animated", "webp"),
     };
     let key = Key::new("thumb-latest")
         .os_str(src.as_os_str())
         .str(tag)
-        .u64((embedded && variant == Variant::Still).into());
+        .u64((embedded && variant == Picture::Still).into());
     format!("{}.{ext}", key.finish())
 }
 
@@ -995,7 +989,7 @@ pub fn file_name(
     src: &Path,
     stamp: Stamp,
     kind: Kind,
-    variant: Variant,
+    variant: Picture,
     cover: bool,
     embedded: bool,
     sizes: Sizes,
@@ -1005,23 +999,23 @@ pub fn file_name(
         .i64(stamp.mtime_ns)
         .u64(stamp.size);
     let key = match variant {
-        Variant::Still => key.str("still-px").u64(sizes.still.into()),
-        Variant::Animated => key
+        Picture::Still => key.str("still-px").u64(sizes.still.into()),
+        Picture::Animated => key
             .str("preview-px")
             .u64(sizes.preview.0.into())
             .u64(sizes.preview.1.into()),
     };
     let (key, ext) = match (variant, cover) {
-        (Variant::Still, true) => (key.str(COVER_KEY_TAG), "jpg"),
-        (Variant::Still, false) if kind == Kind::Video => (
+        (Picture::Still, true) => (key.str(COVER_KEY_TAG), "jpg"),
+        (Picture::Still, false) if kind == Kind::Video => (
             key.str("video")
                 .u64(VIDEO_CACHE_VERSION.into())
                 .u64(embedded.into()),
             "jpg",
         ),
-        (Variant::Still, false) => (key.str("photo"), "jpg"),
+        (Picture::Still, false) => (key.str("photo"), "jpg"),
         // Embedded covers play no part in previews.
-        (Variant::Animated, cover) => (key.str(ANIM_KEY_TAG).u64(cover.into()), "webp"),
+        (Picture::Animated, cover) => (key.str(ANIM_KEY_TAG).u64(cover.into()), "webp"),
     };
     format!("{}.{ext}", key.finish())
 }
@@ -1436,7 +1430,7 @@ mod tests {
         let clip = make_clip(dir);
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         let out = thumbs
-            .get(&clip, Kind::Video, Variant::Animated, None)
+            .get(&clip, Kind::Video, Picture::Animated, None)
             .await
             .expect("preview");
         assert_eq!(out.extension().unwrap(), "webp");
@@ -1468,7 +1462,7 @@ mod tests {
         image::RgbImage::new(8, 8).save(&photo).unwrap();
         assert!(
             thumbs
-                .get(&photo, Kind::Photo, Variant::Animated, None)
+                .get(&photo, Kind::Photo, Picture::Animated, None)
                 .await
                 .is_none()
         );
@@ -1517,21 +1511,21 @@ mod tests {
             ..default
         };
         assert_ne!(
-            name(Variant::Still, big_still),
-            name(Variant::Still, default)
+            name(Picture::Still, big_still),
+            name(Picture::Still, default)
         );
         assert_ne!(
-            name(Variant::Animated, big_preview),
-            name(Variant::Animated, default)
+            name(Picture::Animated, big_preview),
+            name(Picture::Animated, default)
         );
         // Each size keys only its own variant.
         assert_eq!(
-            name(Variant::Animated, big_still),
-            name(Variant::Animated, default)
+            name(Picture::Animated, big_still),
+            name(Picture::Animated, default)
         );
         assert_eq!(
-            name(Variant::Still, big_preview),
-            name(Variant::Still, default)
+            name(Picture::Still, big_preview),
+            name(Picture::Still, default)
         );
     }
 
@@ -1550,16 +1544,16 @@ mod tests {
         let thumbs = Thumbs::with_jobs(dir.join("cache"), true, 2, 1, sizes).unwrap();
 
         let still = thumbs
-            .get(&clip, Kind::Video, Variant::Still, None)
+            .get(&clip, Kind::Video, Picture::Still, None)
             .await
             .expect("still");
         assert_eq!(image::open(&still).unwrap().width(), 200);
-        let generated = thumbs.generated(&clip, Variant::Still).await.unwrap();
+        let generated = thumbs.generated(&clip, Picture::Still).await.unwrap();
         let generated = image::load_from_memory(&generated).unwrap();
         assert_eq!(generated.width(), 200);
 
         let anim = thumbs
-            .get(&clip, Kind::Video, Variant::Animated, None)
+            .get(&clip, Kind::Video, Picture::Animated, None)
             .await
             .expect("preview");
         let (first, _) = &webp_frames(&anim)[0];
@@ -1569,7 +1563,7 @@ mod tests {
         let photo = dir.join("p.png");
         image::RgbImage::new(800, 400).save(&photo).unwrap();
         let thumb = thumbs
-            .get(&photo, Kind::Photo, Variant::Still, None)
+            .get(&photo, Kind::Photo, Picture::Still, None)
             .await
             .expect("photo");
         let img = image::open(&thumb).unwrap();
@@ -1589,7 +1583,7 @@ mod tests {
         let covered = add_cover(dir, &clip, "mkv");
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
 
-        let still = thumbs.generated(&covered, Variant::Still).await.unwrap();
+        let still = thumbs.generated(&covered, Picture::Still).await.unwrap();
         assert_eq!(crate::meta::cover::sniff_mime(&still), Some("image/webp"));
         assert!(!crate::meta::cover::webp_is_animated(&still));
         let img = image::load_from_memory_with_format(&still, image::ImageFormat::WebP)
@@ -1598,7 +1592,7 @@ mod tests {
         assert_eq!(img.width(), THUMB_PX);
         assert!(is_green(rgb_at_centre(&img)), "middle frame, not the cover");
 
-        let anim = thumbs.generated(&covered, Variant::Animated).await.unwrap();
+        let anim = thumbs.generated(&covered, Picture::Animated).await.unwrap();
         assert!(crate::meta::cover::webp_is_animated(&anim));
         let path = dir.join("anim.webp");
         std::fs::write(&path, &anim).unwrap();
@@ -1636,10 +1630,10 @@ mod tests {
         let cache = dir.join("cache");
         let thumbs = Thumbs::new(cache.clone(), true).unwrap();
         let grid = thumbs
-            .get(&covered, Kind::Video, Variant::Animated, None)
+            .get(&covered, Kind::Video, Picture::Animated, None)
             .await
             .unwrap();
-        let anim = thumbs.generated(&covered, Variant::Animated).await.unwrap();
+        let anim = thumbs.generated(&covered, Picture::Animated).await.unwrap();
         assert_eq!(anim, std::fs::read(&grid).unwrap());
         let previews = std::fs::read_dir(&cache)
             .unwrap()
@@ -1672,7 +1666,7 @@ mod tests {
         let covered = add_cover(dir, &clip, "mp4");
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         let out = thumbs
-            .get(&covered, Kind::Video, Variant::Animated, None)
+            .get(&covered, Kind::Video, Picture::Animated, None)
             .await
             .unwrap();
         assert!(!is_magenta(first(out)), "no embedded cover");
@@ -1682,12 +1676,12 @@ mod tests {
         let mut webp = std::io::Cursor::new(Vec::new());
         cover.write_to(&mut webp, image::ImageFormat::WebP).unwrap();
         let stored = thumbs
-            .get(&clip, Kind::Video, Variant::Animated, Some(webp.get_ref()))
+            .get(&clip, Kind::Video, Picture::Animated, Some(webp.get_ref()))
             .await
             .unwrap();
         assert!(!is_magenta(first(stored)));
         let junk = thumbs
-            .get(&clip, Kind::Video, Variant::Animated, Some(b"junk"))
+            .get(&clip, Kind::Video, Picture::Animated, Some(b"junk"))
             .await;
         assert!(junk.is_some());
         let stray = std::fs::read_dir(dir.join("cache"))
@@ -1800,7 +1794,7 @@ mod tests {
         let clip = make_clip(dir);
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         let out = thumbs
-            .get(&clip, Kind::Video, Variant::Still, None)
+            .get(&clip, Kind::Video, Picture::Still, None)
             .await
             .expect("thumbnail");
         let (_, [r, g, b]) = centre_rgb(&out);
@@ -1856,12 +1850,12 @@ mod tests {
         let fresh = Duration::from_secs(60);
 
         let keep = [
-            name(Variant::Still, false, true),
-            name(Variant::Still, true, true),
-            name(Variant::Animated, false, true),
-            name(Variant::Animated, true, true),
+            name(Picture::Still, false, true),
+            name(Picture::Still, true, true),
+            name(Picture::Animated, false, true),
+            name(Picture::Animated, true, true),
             // Recent failure of a current key.
-            format!("{}.failed", name(Variant::Animated, true, true)),
+            format!("{}.failed", name(Picture::Animated, true, true)),
             // Too young to judge: the index may not have caught up yet.
             "0123456789abcdef0123456789abcdef.jpg".to_owned(),
             ".tmp-7f3a.jpg".to_owned(),
@@ -1871,7 +1865,7 @@ mod tests {
         }
         let doomed = [
             // Made with embedded covers off, which no longer applies.
-            name(Variant::Still, false, false),
+            name(Picture::Still, false, false),
             // A file that is gone, or an older version of this one.
             "ffffffffffffffffffffffffffffffff.webp".to_owned(),
             "ffffffffffffffffffffffffffffffff.webp.failed".to_owned(),
@@ -1886,7 +1880,7 @@ mod tests {
         // An expired failure marker of a current key goes, its key stays.
         aged(
             &cache,
-            &format!("{}.failed", name(Variant::Still, false, true)),
+            &format!("{}.failed", name(Picture::Still, false, true)),
             FAILURE_TTL + fresh,
         );
 
@@ -1916,17 +1910,17 @@ mod tests {
         let clip = make_clip(dir);
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         let get = async |variant| thumbs.get(&clip, Kind::Video, variant, None).await;
-        let made = std::fs::read(get(Variant::Still).await.unwrap()).unwrap();
+        let made = std::fs::read(get(Picture::Still).await.unwrap()).unwrap();
         assert!(
             thumbs
-                .stale(&clip, Kind::Video, Variant::Still, false)
+                .stale(&clip, Kind::Video, Picture::Still, false)
                 .await
                 .is_none(),
             "current"
         );
         assert!(
             thumbs
-                .stale(&clip, Kind::Video, Variant::Animated, false)
+                .stale(&clip, Kind::Video, Picture::Animated, false)
                 .await
                 .is_none(),
             "never made"
@@ -1935,26 +1929,26 @@ mod tests {
         // Replaced by something ffmpeg can't read: the old one stands in...
         std::fs::write(&clip, b"not a video").unwrap();
         let stale = thumbs
-            .stale(&clip, Kind::Video, Variant::Still, false)
+            .stale(&clip, Kind::Video, Picture::Still, false)
             .await
             .unwrap();
         assert_eq!(std::fs::read(stale).unwrap(), made);
         // ...until making the new one has been tried.
-        assert!(get(Variant::Still).await.is_none());
+        assert!(get(Picture::Still).await.is_none());
         assert!(
             thumbs
-                .stale(&clip, Kind::Video, Variant::Still, false)
+                .stale(&clip, Kind::Video, Picture::Still, false)
                 .await
                 .is_none()
         );
 
         // A refresh is claimed once at a time.
         let thumbs = Arc::new(thumbs);
-        let claim = thumbs.refresh(&clip, Variant::Still).unwrap();
-        assert!(thumbs.refresh(&clip, Variant::Still).is_none());
-        assert!(thumbs.refresh(&clip, Variant::Animated).is_some());
+        let claim = thumbs.refresh(&clip, Picture::Still).unwrap();
+        assert!(thumbs.refresh(&clip, Picture::Still).is_none());
+        assert!(thumbs.refresh(&clip, Picture::Animated).is_some());
         drop(claim);
-        assert!(thumbs.refresh(&clip, Variant::Still).is_some());
+        assert!(thumbs.refresh(&clip, Picture::Still).is_some());
     }
 
     #[tokio::test]
@@ -1970,7 +1964,7 @@ mod tests {
             let (thumbs, clip) = (Arc::clone(&thumbs), clip.clone());
             tokio::spawn(async move {
                 thumbs
-                    .get(&clip, Kind::Video, Variant::Animated, None)
+                    .get(&clip, Kind::Video, Picture::Animated, None)
                     .await
             })
         };
@@ -1987,7 +1981,7 @@ mod tests {
         b.abort();
         // ...and the preview is still made and cached.
         let out = thumbs
-            .cache_path(&clip, Kind::Video, Variant::Animated, false)
+            .cache_path(&clip, Kind::Video, Picture::Animated, false)
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(120);
         while !out.is_file() {
@@ -2014,7 +2008,7 @@ mod tests {
         let busy = thumbs.shared.stills.acquire(Priority::Viewing).await;
         let waiting = {
             let (thumbs, photo) = (Arc::clone(&thumbs), photo.clone());
-            tokio::spawn(async move { thumbs.get(&photo, Kind::Photo, Variant::Still, None).await })
+            tokio::spawn(async move { thumbs.get(&photo, Kind::Photo, Picture::Still, None).await })
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while lock(&thumbs.shared.jobs).is_empty() {
@@ -2029,12 +2023,12 @@ mod tests {
         }
         drop(busy);
         let out = thumbs
-            .cache_path(&photo, Kind::Photo, Variant::Still, false)
+            .cache_path(&photo, Kind::Photo, Picture::Still, false)
             .unwrap();
         assert!(!out.exists());
         // Asked again, it is made.
         assert_eq!(
-            thumbs.get(&photo, Kind::Photo, Variant::Still, None).await,
+            thumbs.get(&photo, Kind::Photo, Picture::Still, None).await,
             Some(out)
         );
     }
@@ -2065,7 +2059,7 @@ mod tests {
                         &photo,
                         stamp,
                         Kind::Photo,
-                        Variant::Still,
+                        Picture::Still,
                         false,
                         no_cover(),
                         priority,
@@ -2109,9 +2103,9 @@ mod tests {
         let clip = make_clip(dir);
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         let get = async |variant| thumbs.get(&clip, Kind::Video, variant, None).await;
-        let still = std::fs::read(get(Variant::Still).await.unwrap()).unwrap();
-        let anim = std::fs::read(get(Variant::Animated).await.unwrap()).unwrap();
-        let unembedded = thumbs.generated(&clip, Variant::Animated).await.unwrap();
+        let still = std::fs::read(get(Picture::Still).await.unwrap()).unwrap();
+        let anim = std::fs::read(get(Picture::Animated).await.unwrap()).unwrap();
+        let unembedded = thumbs.generated(&clip, Picture::Animated).await.unwrap();
 
         // An "edit" that ffmpeg can't read back proves nothing is made again.
         let before = stamp(&clip);
@@ -2119,11 +2113,11 @@ mod tests {
         let after = stamp(&clip);
         thumbs.carry_over(&clip, before, after, true);
         assert_eq!(
-            std::fs::read(get(Variant::Still).await.unwrap()).unwrap(),
+            std::fs::read(get(Picture::Still).await.unwrap()).unwrap(),
             still
         );
         assert_eq!(
-            std::fs::read(get(Variant::Animated).await.unwrap()).unwrap(),
+            std::fs::read(get(Picture::Animated).await.unwrap()).unwrap(),
             anim
         );
 
@@ -2131,13 +2125,13 @@ mod tests {
         // carried over; the preview, made from the video alone, is.
         std::fs::write(&clip, b"edited again").unwrap();
         thumbs.carry_over(&clip, after, stamp(&clip), false);
-        assert!(get(Variant::Still).await.is_none());
+        assert!(get(Picture::Still).await.is_none());
         assert_eq!(
-            std::fs::read(get(Variant::Animated).await.unwrap()).unwrap(),
+            std::fs::read(get(Picture::Animated).await.unwrap()).unwrap(),
             anim
         );
         assert_eq!(
-            thumbs.generated(&clip, Variant::Animated).await.unwrap(),
+            thumbs.generated(&clip, Picture::Animated).await.unwrap(),
             unembedded
         );
     }
@@ -2154,7 +2148,7 @@ mod tests {
         cover.resize(30, 0);
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         let out = thumbs
-            .get(&video, Kind::Video, Variant::Animated, Some(&cover))
+            .get(&video, Kind::Video, Picture::Animated, Some(&cover))
             .await
             .unwrap();
         assert_eq!(std::fs::read(out).unwrap(), cover);
@@ -2172,13 +2166,13 @@ mod tests {
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         assert!(
             thumbs
-                .get(&broken, Kind::Video, Variant::Still, None)
+                .get(&broken, Kind::Video, Picture::Still, None)
                 .await
                 .is_none()
         );
 
         let out = thumbs
-            .cache_path(&broken, Kind::Video, Variant::Still, false)
+            .cache_path(&broken, Kind::Video, Picture::Still, false)
             .unwrap();
         let marker = failure_marker(&out);
         assert!(marker.is_file(), "failure recorded");
@@ -2187,7 +2181,7 @@ mod tests {
         let stamp = std::fs::metadata(&marker).unwrap().modified().unwrap();
         assert!(
             thumbs
-                .get(&broken, Kind::Video, Variant::Still, None)
+                .get(&broken, Kind::Video, Picture::Still, None)
                 .await
                 .is_none()
         );
@@ -2220,7 +2214,7 @@ mod tests {
 
             let on = Thumbs::new(dir.join(format!("cache-on-{ext}")), true).unwrap();
             let out = on
-                .get(&covered, Kind::Video, Variant::Still, None)
+                .get(&covered, Kind::Video, Picture::Still, None)
                 .await
                 .expect("thumbnail");
             let (img, [r, g, b]) = centre_rgb(&out);
@@ -2233,7 +2227,7 @@ mod tests {
 
             let off = Thumbs::new(dir.join(format!("cache-off-{ext}")), false).unwrap();
             let out = off
-                .get(&covered, Kind::Video, Variant::Still, None)
+                .get(&covered, Kind::Video, Picture::Still, None)
                 .await
                 .expect("thumbnail");
             let (_, [r, g, b]) = centre_rgb(&out);
@@ -2259,12 +2253,12 @@ mod tests {
         big.write_to(&mut webp, image::ImageFormat::WebP).unwrap();
 
         let a = thumbs
-            .get(&f, Kind::Video, Variant::Still, Some(png.get_ref()))
+            .get(&f, Kind::Video, Picture::Still, Some(png.get_ref()))
             .await
             .expect("png cover thumbnail");
         assert_ne!(
             Some(a.clone()),
-            thumbs.cache_path(&f, Kind::Video, Variant::Still, false)
+            thumbs.cache_path(&f, Kind::Video, Picture::Still, false)
         );
         assert_eq!(
             image::guess_format(&std::fs::read(&a).unwrap()).unwrap(),
@@ -2277,13 +2271,13 @@ mod tests {
         // Same file stamp -> same cache entry; WebP covers decode too.
         assert_eq!(
             thumbs
-                .get(&f, Kind::Video, Variant::Still, Some(webp.get_ref()))
+                .get(&f, Kind::Video, Picture::Still, Some(webp.get_ref()))
                 .await,
             Some(a.clone())
         );
         let _ = std::fs::remove_file(&a);
         let b = thumbs
-            .get(&f, Kind::Video, Variant::Still, Some(webp.get_ref()))
+            .get(&f, Kind::Video, Picture::Still, Some(webp.get_ref()))
             .await
             .expect("webp cover thumbnail");
         let (img, _) = centre_rgb(&b);
@@ -2293,7 +2287,7 @@ mod tests {
         std::fs::write(&f, b"changed, so a new key").unwrap();
         assert!(
             thumbs
-                .get(&f, Kind::Video, Variant::Still, Some(b"junk"))
+                .get(&f, Kind::Video, Picture::Still, Some(b"junk"))
                 .await
                 .is_none()
         );
@@ -2317,26 +2311,26 @@ mod tests {
         let a = Thumbs::new(dir.join("c1"), true).unwrap().cache_path(
             &f,
             Kind::Video,
-            Variant::Still,
+            Picture::Still,
             false,
         );
         let b = Thumbs::new(dir.join("c1"), false).unwrap().cache_path(
             &f,
             Kind::Video,
-            Variant::Still,
+            Picture::Still,
             false,
         );
         assert_ne!(a, b);
         let pa = Thumbs::new(dir.join("c1"), true).unwrap().cache_path(
             &f,
             Kind::Photo,
-            Variant::Still,
+            Picture::Still,
             false,
         );
         let pb = Thumbs::new(dir.join("c1"), false).unwrap().cache_path(
             &f,
             Kind::Photo,
-            Variant::Still,
+            Picture::Still,
             false,
         );
         assert_eq!(pa, pb, "photo keys must not depend on the video setting");
@@ -2381,7 +2375,7 @@ mod tests {
 
         for (src, want) in [(&wide, (480, 270)), (&small, (200, 400))] {
             let out = thumbs
-                .get(src, Kind::Photo, Variant::Still, None)
+                .get(src, Kind::Photo, Picture::Still, None)
                 .await
                 .unwrap_or_else(|| panic!("no thumbnail for {}", src.display()));
             let (img, [r, g, b]) = centre_rgb(&out);

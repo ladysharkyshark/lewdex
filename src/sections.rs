@@ -28,6 +28,7 @@ use axum::{
 use maud::{Html, html};
 use serde::{Deserialize, Serialize};
 use statedir::{JsonDoc, StateDir};
+use strum::VariantArray;
 use vaultauth::Identity;
 
 use crate::{
@@ -40,8 +41,22 @@ use crate::{
 pub const FILE: &str = "sections.json";
 
 /// Who may see a section. Ordered from most to least open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::VariantArray,
+)]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase", ascii_case_insensitive)]
 pub enum Visibility {
     Guests,
     Users,
@@ -49,25 +64,6 @@ pub enum Visibility {
 }
 
 impl Visibility {
-    pub const ALL: [Visibility; 3] = [Visibility::Guests, Visibility::Users, Visibility::Admins];
-
-    pub fn parse(s: &str) -> Option<Visibility> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "guests" => Some(Visibility::Guests),
-            "users" => Some(Visibility::Users),
-            "admins" => Some(Visibility::Admins),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Visibility::Guests => "guests",
-            Visibility::Users => "users",
-            Visibility::Admins => "admins",
-        }
-    }
-
     /// May `who` see a section with this visibility?
     pub fn admits(self, who: &Identity) -> bool {
         match who {
@@ -111,7 +107,7 @@ impl Sections {
                 }
                 Ok::<_, std::io::Error>(())
             })?;
-            tracing::info!(sections = ?added, visibility = default.as_str(), "new sections, visible to");
+            tracing::info!(sections = ?added, visibility = <&str>::from(default), "new sections, visible to");
         }
         Ok(Arc::new(Sections { map }))
     }
@@ -182,8 +178,8 @@ fn view(sections: &Sections, error: Option<&str>) -> Html {
                                 input type="hidden" name="section" value=(name);
                                 div.field.border.small {
                                     select name="visibility" aria-label={ "Who may see " (name) } {
-                                        @for o in Visibility::ALL {
-                                            option value=(o.as_str()) selected[o == v] { (o.as_str()) }
+                                        @for &o in Visibility::VARIANTS {
+                                            option value=(<&str>::from(o)) selected[o == v] { (<&str>::from(o)) }
                                         }
                                     }
                                 }
@@ -204,22 +200,16 @@ async fn page(State(sections): State<Arc<Sections>>) -> Html {
 #[derive(Deserialize)]
 struct ChangeForm {
     section: String,
-    visibility: String,
+    visibility: Visibility,
 }
 
 async fn change(State(sections): State<Arc<Sections>>, Form(form): Form<ChangeForm>) -> Response {
-    let Some(visibility) = Visibility::parse(&form.visibility) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            view(&sections, Some("Unknown visibility.")),
-        )
-            .into_response();
-    };
+    let visibility = form.visibility;
     let s = Arc::clone(&sections);
     let name = form.section.clone();
     match blocking(move || s.set(&name, visibility)).await {
         Ok(Ok(true)) => {
-            tracing::info!(section = %form.section, visibility = visibility.as_str(), "section visibility changed");
+            tracing::info!(section = %form.section, visibility = <&str>::from(visibility), "section visibility changed");
             Redirect::to("/admin/sections").into_response()
         }
         Ok(Ok(false)) => (
@@ -263,11 +253,12 @@ mod tests {
                 && !Visibility::Admins.admits(&user)
                 && Visibility::Admins.admits(&admin)
         );
-        for v in Visibility::ALL {
+        for &v in Visibility::VARIANTS {
             assert!(!v.admits(&stranger));
-            assert_eq!(Visibility::parse(v.as_str()), Some(v));
+            assert_eq!(<&str>::from(v).parse(), Ok(v));
         }
-        assert_eq!(Visibility::parse("everyone"), None);
+        assert!("everyone".parse::<Visibility>().is_err());
+        assert_eq!("Users".parse(), Ok(Visibility::Users));
     }
 
     #[test]

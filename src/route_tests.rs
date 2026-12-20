@@ -995,12 +995,12 @@ async fn the_status_panel_generates_every_thumbnail_up_front() {
     for route in ["/thumb", "/preview"] {
         let lookup = app.state.thumbs.lookup(
             &app.media.join("pro/S/a.mkv"),
-            app.state.lib.media_entry("pro/S/a.mkv").unwrap().2,
+            app.state.lib.media_file("pro/S/a.mkv").unwrap().2,
             crate::library::Kind::Video,
             if route == "/thumb" {
-                crate::thumbs::Variant::Still
+                crate::meta::model::Picture::Still
             } else {
-                crate::thumbs::Variant::Animated
+                crate::meta::model::Picture::Animated
             },
             false,
         );

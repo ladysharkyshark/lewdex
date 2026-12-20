@@ -47,13 +47,13 @@ use crate::{
         reply::{AppError, blocking},
     },
     library::{Kind, Library},
-    thumbs::{Thumbs, Variant},
+    thumbs::Thumbs,
 };
 
 use super::{
     MetaError,
-    cache::{MetaState, stamp_of},
-    model::{CoverEdit, CoverEdits, CoverInfo, CoverSlot, Metadata, Snapshot},
+    cache::MetaState,
+    model::{CoverEdit, CoverEdits, CoverInfo, Metadata, Picture, Snapshot, Stamp},
     store::MetaStore,
 };
 
@@ -93,8 +93,14 @@ pub fn routes(state: ApiState) -> Routes {
             .merge(edits)
             .with_state(state.clone()),
         pages: Router::new()
-            .route("/cover/{*path}", get(get_cover))
-            .route("/cover-preview/{*path}", get(get_preview_cover))
+            .route(
+                "/cover/{*path}",
+                get(|state, rel, headers| stored_picture(state, rel, headers, Picture::Still)),
+            )
+            .route(
+                "/cover-preview/{*path}",
+                get(|state, rel, headers| stored_picture(state, rel, headers, Picture::Animated)),
+            )
             .with_state(state),
         ..Routes::default()
     }
@@ -144,11 +150,10 @@ pub struct MetaResponse {
     pub editable: bool,
 }
 
-async fn resolve(state: &ApiState, rel: &str) -> Result<std::path::PathBuf, AppError> {
-    resolve_kind(state, rel).await.map(|(p, _)| p)
-}
-
-async fn resolve_kind(state: &ApiState, rel: &str) -> Result<(std::path::PathBuf, Kind), AppError> {
+async fn resolve(
+    state: &ApiState,
+    rel: &str,
+) -> Result<(std::path::PathBuf, Kind, Stamp), AppError> {
     let lib = Arc::clone(&state.lib);
     let rel = rel.to_owned();
     blocking(move || lib.media_file(&rel))
@@ -161,8 +166,7 @@ async fn get_meta(
     who: Principal,
     LibPath(rel): LibPath,
 ) -> Result<Json<MetaResponse>, AppError> {
-    let path = resolve(&state, &rel).await?;
-    let current = blocking(move || stamp_of(&path)).await??;
+    let (_, _, current) = resolve(&state, &rel).await?;
     let (snapshot, etag) = match state.store.lookup(&rel, Some(current)) {
         (MetaState::Ready(s), e) => (s, e),
         (MetaState::Pending, _) => return Err(MetaError::Pending.into()),
@@ -207,7 +211,7 @@ async fn put_meta(
     LibPath(rel): LibPath,
     Json(req): Json<EditRequest>,
 ) -> Result<Json<MetaResponse>, AppError> {
-    let (path, kind) = resolve_kind(&state, &rel).await?;
+    let (path, kind, _) = resolve(&state, &rel).await?;
     let metadata = req
         .metadata
         .sanitize()
@@ -277,7 +281,7 @@ async fn stage_generated(
     Path((which, _)): Path<(Generated, String)>,
     LibPath(rel): LibPath,
 ) -> Result<Json<Staged>, AppError> {
-    let (path, kind) = resolve_kind(&state, &rel).await?;
+    let (path, kind, _) = resolve(&state, &rel).await?;
     if kind != Kind::Video {
         return Err(MetaError::Unsupported(
             "only videos have generated thumbnails to embed".into(),
@@ -285,8 +289,8 @@ async fn stage_generated(
         .into());
     }
     let variant = match which {
-        Generated::Still => Variant::Still,
-        Generated::Animated => Variant::Animated,
+        Generated::Still => Picture::Still,
+        Generated::Animated => Picture::Animated,
         Generated::Sidecar => {
             let lib = Arc::clone(&state.lib);
             let bytes = blocking(move || {
@@ -328,29 +332,13 @@ async fn get_staged(
     Ok(image_response(c.mime, c.bytes, None, &HeaderMap::new()))
 }
 
-async fn get_cover(
-    state: State<ApiState>,
-    rel: LibPath,
-    headers: HeaderMap,
-) -> Result<Response, AppError> {
-    stored_picture(state, rel, headers, CoverSlot::Still).await
-}
-
-async fn get_preview_cover(
-    state: State<ApiState>,
-    rel: LibPath,
-    headers: HeaderMap,
-) -> Result<Response, AppError> {
-    stored_picture(state, rel, headers, CoverSlot::Preview).await
-}
-
 async fn stored_picture(
     State(state): State<ApiState>,
     LibPath(rel): LibPath,
     headers: HeaderMap,
-    slot: CoverSlot,
+    slot: Picture,
 ) -> Result<Response, AppError> {
-    let path = resolve(&state, &rel).await?;
+    let (path, ..) = resolve(&state, &rel).await?;
     let (cover, etag) = state
         .store
         .cover(&rel, &path, slot)

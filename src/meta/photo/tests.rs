@@ -5,7 +5,7 @@ use std::path::Path;
 use super::testutil::*;
 use crate::meta::{
     self, MetaError, format_for,
-    model::{CoverEdit, CoverEdits, CoverSlot, Field, Metadata, Snapshot},
+    model::{CoverEdit, CoverEdits, Field, Metadata, Picture, Snapshot},
     read_snapshot, write_edited,
 };
 
@@ -647,7 +647,7 @@ fn photos_have_no_cover() {
     let src = put(&d, "a.png", &plain_png(8, 8));
     let f = format_for(&src).unwrap();
     assert!(!f.supports_cover());
-    assert!(f.cover(&src, CoverSlot::Still).unwrap().is_none());
+    assert!(f.cover(&src, Picture::Still).unwrap().is_none());
     let dst = d.path().join("o.png");
     let cover = meta::model::Cover {
         mime: "image/png".into(),

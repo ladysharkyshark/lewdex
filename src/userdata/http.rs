@@ -141,7 +141,7 @@ async fn media_id(state: &UserState, who: &Principal, rel: &str) -> Result<Media
     }
     let (lib, ids) = (Arc::clone(&state.lib), Arc::clone(&state.ids));
     blocking(move || {
-        let (path, _) = lib.media_file(&rel)?;
+        let (path, ..) = lib.media_file(&rel)?;
         ids.pass().ensure(&rel, &path).ok()
     })
     .await?
@@ -166,12 +166,9 @@ pub struct RateResponse {
     min_votes: u32,
 }
 
+/// `like`, `dislike` or `none`.
 fn vote_name(v: Option<Vote>) -> &'static str {
-    match v {
-        Some(Vote::Like) => "like",
-        Some(Vote::Dislike) => "dislike",
-        None => "none",
-    }
+    v.map_or("none", Into::into)
 }
 
 async fn rate(
@@ -181,10 +178,11 @@ async fn rate(
 ) -> Result<Json<RateResponse>, AppError> {
     let user = user_of(&who)?;
     let vote = match req.vote.as_str() {
-        "like" => Some(Vote::Like),
-        "dislike" => Some(Vote::Dislike),
         "none" => None,
-        _ => return Err(AppError::bad_request("vote must be like, dislike or none")),
+        v => Some(
+            v.parse()
+                .map_err(|_| AppError::bad_request("vote must be like, dislike or none"))?,
+        ),
     };
     let id = media_id(&state, &who, &req.path).await?;
     let now = state.clock.now();

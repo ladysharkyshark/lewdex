@@ -34,9 +34,26 @@ pub fn safe_segment(part: &str) -> bool {
     !part.is_empty() && !part.starts_with('.') && !part.contains(['\\', '\0'])
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+/// `video` or `photo` in URLs (`?kind=`) and JSON; labels are the
+/// messages.
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Debug,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::EnumMessage,
+    serde::Deserialize,
+)]
+#[strum(serialize_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 pub enum Kind {
+    #[strum(message = "Photo")]
     Photo,
+    #[strum(message = "Video")]
     Video,
 }
 
@@ -46,10 +63,7 @@ impl Kind {
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Kind::Photo => "Photo",
-            Kind::Video => "Video",
-        }
+        strum::EnumMessage::get_message(&self).unwrap_or_default()
     }
 }
 
@@ -364,35 +378,20 @@ impl Library {
         Ok(out)
     }
 
-    /// Resolves a servable media file: must sit inside a section (a
-    /// top-level folder), have a recognised extension, and exist.
-    pub fn media_file(&self, rel: &str) -> Option<(PathBuf, Kind)> {
-        let rel = rel.trim_matches('/');
-        if !rel.contains('/') {
-            return None;
-        }
-        let path = self.safe_join(rel)?;
-        let kind = Kind::from_path(&path)?;
-        if self.index.is_sidecar(rel) {
-            return None;
-        }
-        path.is_file().then_some((path, kind))
-    }
-
-    /// [`Library::media_file`] plus the file's current stamp. Always from a
-    /// `stat`: the catalogue's stamp lags an edit until the watcher reports
-    /// it, and a lagging stamp names thumbnails that were carried over.
-    pub fn media_entry(&self, rel: &str) -> Option<(PathBuf, Kind, Stamp)> {
+    /// Resolves a servable media file: it must sit inside a section (a
+    /// top-level folder), have a recognised extension, not be a sidecar, and
+    /// exist. With its current stamp, always from a `stat`: the catalogue's
+    /// lags an edit until the watcher reports it, and a lagging stamp names
+    /// thumbnails that were carried over.
+    pub fn media_file(&self, rel: &str) -> Option<(PathBuf, Kind, Stamp)> {
         let key = rel.trim_matches('/');
-        if !key.contains('/') {
+        if !key.contains('/') || self.index.is_sidecar(key) {
             return None;
         }
         let path = self.safe_join(key)?;
         let kind = Kind::from_path(&path)?;
-        if self.index.is_sidecar(key) {
-            return None;
-        }
-        Some((path.clone(), kind, stat(&path)?))
+        let stamp = stat(&path)?;
+        Some((path, kind, stamp))
     }
 
     /// The still image beside the video at `rel` (a same-name image)

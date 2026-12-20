@@ -13,7 +13,7 @@ use crate::{
     library::{Kind, Library},
     meta::{
         cache::MetaState,
-        model::{CoverSlot, Stamp},
+        model::{Picture, Stamp},
         store::MetaStore,
     },
     pass::{Committed, Engine, File, Pass, Why},
@@ -22,7 +22,7 @@ use crate::{
         TaskId,
         thumbs::{BACKFILL, THUMBNAIL_FAILED},
     },
-    thumbs::{self, Lookup, Thumbs, Variant},
+    thumbs::{self, Lookup, Thumbs},
 };
 
 /// Which thumbnail of which file is wanted.
@@ -32,7 +32,7 @@ pub struct Source {
     pub path: PathBuf,
     pub stamp: Stamp,
     pub kind: Kind,
-    pub variant: Variant,
+    pub variant: Picture,
     pub has_cover: bool,
 }
 
@@ -44,13 +44,13 @@ pub fn locate(
     meta: &MetaStore,
     thumbs: &Thumbs,
     rel: &str,
-    variant: Variant,
+    variant: Picture,
 ) -> Option<(Source, Lookup)> {
     let key = rel.trim_matches('/');
-    let (path, kind, stamp) = match lib.media_entry(key) {
+    let (path, kind, stamp) = match lib.media_file(key) {
         Some(found) => found,
         // A folder card's picture is the still of its cover image.
-        None if variant == Variant::Still => {
+        None if variant == Picture::Still => {
             let (path, stamp) = lib.folder_cover(key)?;
             (path, Kind::Photo, stamp)
         }
@@ -64,15 +64,15 @@ pub fn locate(
     let has_cover = kind == Kind::Video
         && meta.cache().get(key).is_some_and(|r| match &r.state {
             MetaState::Ready(s) => match variant {
-                Variant::Still => s.cover.is_some(),
-                Variant::Animated => s.preview.is_some(),
+                Picture::Still => s.cover.is_some(),
+                Picture::Animated => s.preview.is_some(),
             },
             _ => false,
         });
     // Without one, a video's still is the image beside it (`clip.jpg` for
     // `clip.mp4`), if there is one, made and cached like that photo's.
     let (path, kind, stamp) = match (kind, variant, has_cover) {
-        (Kind::Video, Variant::Still, false) => lib
+        (Kind::Video, Picture::Still, false) => lib
             .video_still(key)
             .map_or((path, kind, stamp), |(path, stamp)| {
                 (path, Kind::Photo, stamp)
@@ -102,10 +102,7 @@ pub async fn make(
 ) -> Option<PathBuf> {
     let loader: thumbs::CoverLoader = {
         let (store, key, path) = (Arc::clone(meta), src.key.clone(), src.path.clone());
-        let slot = match src.variant {
-            Variant::Still => CoverSlot::Still,
-            Variant::Animated => CoverSlot::Preview,
-        };
+        let slot = src.variant;
         Box::new(move || {
             Box::pin(async move {
                 match store.cover(&key, &path, slot).await {
@@ -222,7 +219,7 @@ pub fn backfill(
 }
 
 impl BackfillPass {
-    async fn one(self: Arc<Self>, rel: String, variant: Variant) -> Done {
+    async fn one(self: Arc<Self>, rel: String, variant: Picture) -> Done {
         let me = Arc::clone(&self);
         let found = blocking(move || locate(&me.lib, &me.meta, &me.thumbs, &rel, variant)).await;
         // A panic (logged by the hook) is as good as gone.
@@ -249,8 +246,8 @@ impl BackfillPass {
 }
 
 impl Pass for BackfillPass {
-    type Job = (String, Variant);
-    type Key = (String, Variant);
+    type Job = (String, Picture);
+    type Key = (String, Picture);
     type Done = Done;
 
     const ID: TaskId = BACKFILL;
@@ -277,9 +274,9 @@ impl Pass for BackfillPass {
     fn wanted(&self, file: File, why: Why) -> impl IntoIterator<Item = Self::Job> {
         let wanted = why == Why::Rescan;
         let animated = (wanted && Kind::from_path(&file.path) == Some(Kind::Video))
-            .then(|| (file.rel.clone(), Variant::Animated));
+            .then(|| (file.rel.clone(), Picture::Animated));
         wanted
-            .then_some((file.rel, Variant::Still))
+            .then_some((file.rel, Picture::Still))
             .into_iter()
             .chain(animated)
     }

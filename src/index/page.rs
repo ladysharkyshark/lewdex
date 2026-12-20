@@ -15,20 +15,32 @@ use std::cmp::Ordering;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
+use strum::{EnumMessage, EnumString, IntoStaticStr};
+
 use super::{Catalogue, FileId, FileRecord, Node, last_segment};
 use crate::library::{DirEntry, FileEntry, Kind};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// `?sort=` values are the lowercase names; labels are the messages.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, EnumString, IntoStaticStr, EnumMessage,
+)]
+#[strum(serialize_all = "lowercase")]
 pub enum SortBy {
     /// Title, else file name.
     #[default]
+    #[strum(message = "Name")]
     Name,
     /// File name only.
+    #[strum(message = "Filename")]
     Filename,
+    #[strum(message = "Date added")]
     Added,
+    #[strum(message = "Release date")]
     Released,
+    #[strum(message = "Size")]
     Size,
     /// Search only. Browsing treats it as [`SortBy::Name`].
+    #[strum(message = "Relevance")]
     Relevance,
 }
 
@@ -50,38 +62,8 @@ impl SortBy {
         SortBy::Size,
     ];
 
-    pub fn parse(s: &str) -> Option<SortBy> {
-        Some(match s {
-            "name" => SortBy::Name,
-            "filename" => SortBy::Filename,
-            "added" => SortBy::Added,
-            "released" => SortBy::Released,
-            "size" => SortBy::Size,
-            "relevance" => SortBy::Relevance,
-            _ => return None,
-        })
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SortBy::Name => "name",
-            SortBy::Filename => "filename",
-            SortBy::Added => "added",
-            SortBy::Released => "released",
-            SortBy::Size => "size",
-            SortBy::Relevance => "relevance",
-        }
-    }
-
     pub fn label(self) -> &'static str {
-        match self {
-            SortBy::Name => "Name",
-            SortBy::Filename => "Filename",
-            SortBy::Added => "Date added",
-            SortBy::Released => "Release date",
-            SortBy::Size => "Size",
-            SortBy::Relevance => "Relevance",
-        }
+        self.get_message().unwrap_or_default()
     }
 
     /// Names read A to Z; everything else reads newest or largest first.
@@ -104,31 +86,16 @@ impl SortBy {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, EnumString, IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
 pub enum Direction {
     #[default]
     Asc,
     Desc,
 }
 
-impl Direction {
-    pub fn parse(s: &str) -> Option<Direction> {
-        match s {
-            "asc" => Some(Direction::Asc),
-            "desc" => Some(Direction::Desc),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Direction::Asc => "asc",
-            Direction::Desc => "desc",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, EnumString, IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
 pub enum FolderPlacement {
     #[default]
     First,
@@ -142,23 +109,6 @@ impl FolderPlacement {
         FolderPlacement::Last,
         FolderPlacement::Mixed,
     ];
-
-    pub fn parse(s: &str) -> Option<FolderPlacement> {
-        match s {
-            "first" => Some(FolderPlacement::First),
-            "last" => Some(FolderPlacement::Last),
-            "mixed" => Some(FolderPlacement::Mixed),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            FolderPlacement::First => "first",
-            FolderPlacement::Last => "last",
-            FolderPlacement::Mixed => "mixed",
-        }
-    }
 }
 
 /// Everything that decides the order of a listing.

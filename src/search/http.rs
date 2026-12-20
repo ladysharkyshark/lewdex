@@ -143,23 +143,17 @@ impl Params {
         for (k, v) in form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
             match &*k {
                 "q" if p.q.is_empty() => p.q = truncate_chars(&v, MAX_QUERY_CHARS).to_owned(),
-                "sort" => p.sort = SortBy::parse(&v).unwrap_or(p.sort),
-                "dir" => dir = Direction::parse(&v),
-                "kind" => {
-                    p.kind = match &*v {
-                        "video" => Some(Kind::Video),
-                        "photo" => Some(Kind::Photo),
-                        _ => None,
-                    }
-                }
+                "sort" => p.sort = v.parse().unwrap_or(p.sort),
+                "dir" => dir = v.parse().ok(),
+                "kind" => p.kind = v.parse().ok(),
                 "from" => p.from = truncate_chars(v.trim(), 32).to_owned(),
                 "to" => p.to = truncate_chars(v.trim(), 32).to_owned(),
                 "after" if v.len() <= 4096 => p.after = Some(v.into_owned()),
                 "partial" => p.partial = v == "1",
-                "field" => p.field = Facet::from_param(&v),
+                "field" => p.field = v.parse().ok(),
                 "prefix" => p.prefix = clip(&v),
                 key => {
-                    if let Some(f) = Facet::from_param(key) {
+                    if let Ok(f) = key.parse::<Facet>() {
                         let v = clip(&v);
                         let count = p.facets.iter().filter(|(g, _)| *g == f).count();
                         if !v.is_empty()
@@ -193,11 +187,11 @@ impl Params {
     pub fn to_query(&self, after: Option<&str>, with_filters: bool) -> String {
         let mut s = form_urlencoded::Serializer::new(String::new());
         s.append_pair("q", &self.q);
-        s.append_pair("sort", self.sort.as_str());
-        s.append_pair("dir", self.dir.as_str());
+        s.append_pair("sort", self.sort.into());
+        s.append_pair("dir", self.dir.into());
         if with_filters {
             if let Some(k) = self.kind {
-                s.append_pair("kind", if k == Kind::Video { "video" } else { "photo" });
+                s.append_pair("kind", k.into());
             }
             if !self.from.is_empty() {
                 s.append_pair("from", &self.from);
@@ -474,7 +468,7 @@ fn form(p: &Params) -> Html {
                 div.field.label.border.small.suffix {
                     select #sort name="sort" data-autosubmit {
                         @for s in SortBy::ALL {
-                            option value=(s.as_str()) selected[p.sort == s] { (s.label()) }
+                            option value=(<&str>::from(s)) selected[p.sort == s] { (s.label()) }
                         }
                     }
                     label for="sort" { "Sort by" }

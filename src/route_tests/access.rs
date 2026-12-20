@@ -344,7 +344,7 @@ async fn admins_set_section_visibility_and_nobody_else_can() {
     );
     assert_eq!(
         form(&app, "pro", "everyone").send().await.status,
-        StatusCode::BAD_REQUEST
+        StatusCode::UNPROCESSABLE_ENTITY
     );
     let cross = form(&app, "pro", "guests").header(header::ORIGIN, "https://evil.example");
     assert_eq!(cross.send().await.status, StatusCode::FORBIDDEN);

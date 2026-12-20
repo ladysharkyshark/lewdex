@@ -10,7 +10,7 @@ use crate::index::{self, Direction, FolderPlacement, Order, Page, SortBy};
 use crate::library::{AMATEUR, CardThumb, FileEntry, Kind, PRO};
 use crate::meta::{
     derived::PathAttrs,
-    model::{CoverInfo, CoverSlot, Field, FileInfo, Metadata, Snapshot, StreamInfo, StreamKind},
+    model::{CoverInfo, Field, FileInfo, Metadata, Picture, Snapshot, StreamInfo, StreamKind},
 };
 use crate::recommend::Reasons;
 
@@ -346,7 +346,7 @@ pub fn home(sections: &[ForYou<'_>], open: bool) -> Html {
                 p.empty { "There are no videos or photos yet." }
             }
             @for s in sections {
-                @let id = format!("for-you-{}", kind_param(s.kind));
+                @let id = format!("for-you-{}", <&str>::from(s.kind));
                 section.for-you id=(id) {
                     h2 { (kind_heading(s.kind)) }
                     (for_you_note(s.newest))
@@ -532,33 +532,19 @@ pub struct BrowseQuery {
 
 impl BrowseQuery {
     /// Query string for these settings with `kind` replaced, optionally
-    /// resuming after a cursor. Every value is a fixed ASCII token or
-    /// base64url, so nothing needs escaping.
+    /// resuming after a cursor.
     pub fn href(&self, kind: Option<Kind>, after: Option<&str>) -> String {
-        let mut q = String::from("?");
+        let mut q = form_urlencoded::Serializer::for_suffix(String::from("?"), 1);
         if let Some(kind) = kind {
-            q.push_str("kind=");
-            q.push_str(kind_param(kind));
-            q.push('&');
+            q.append_pair("kind", kind.into());
         }
-        q.push_str("sort=");
-        q.push_str(self.order.sort.as_str());
-        q.push_str("&dir=");
-        q.push_str(self.order.dir.as_str());
-        q.push_str("&folders=");
-        q.push_str(self.order.folders.as_str());
+        q.append_pair("sort", self.order.sort.into());
+        q.append_pair("dir", self.order.dir.into());
+        q.append_pair("folders", self.order.folders.into());
         if let Some(after) = after {
-            q.push_str("&after=");
-            q.push_str(after);
+            q.append_pair("after", after);
         }
-        q
-    }
-}
-
-pub fn kind_param(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Video => "video",
-        Kind::Photo => "photo",
+        q.finish()
     }
 }
 
@@ -638,12 +624,12 @@ pub fn browse(b: &Browse<'_>) -> Html {
                 div.row.groupbar {
                     form.row.browsebar method="get" data-browse {
                         @if let Some(kind) = q.kind {
-                            input type="hidden" name="kind" value=(kind_param(kind));
+                            input type="hidden" name="kind" value=(<&str>::from(kind));
                         }
                         div.field.label.suffix.border.small {
                             select #browse-sort name="sort" {
                                 @for sort in SortBy::BROWSE {
-                                    option value=(sort.as_str()) selected[order.sort == sort] { (sort.label()) }
+                                    option value=(<&str>::from(sort)) selected[order.sort == sort] { (sort.label()) }
                                 }
                             }
                             label for="browse-sort" { "Sort by" }
@@ -661,7 +647,7 @@ pub fn browse(b: &Browse<'_>) -> Html {
                             div.field.label.suffix.border.small {
                                 select #browse-folders name="folders" {
                                     @for f in FolderPlacement::ALL {
-                                        option value=(f.as_str()) selected[order.folders == f] {
+                                        option value=(<&str>::from(f)) selected[order.folders == f] {
                                             @match f {
                                                 FolderPlacement::First => "First",
                                                 FolderPlacement::Last => "Last",
@@ -674,7 +660,7 @@ pub fn browse(b: &Browse<'_>) -> Html {
                                 (beer::icon("arrow_drop_down"))
                             }
                         } @else {
-                            input type="hidden" name="folders" value=(order.folders.as_str());
+                            input type="hidden" name="folders" value=(<&str>::from(order.folders));
                         }
                         noscript { button.border type="submit" { "Apply" } }
                     }
@@ -700,7 +686,7 @@ pub fn browse(b: &Browse<'_>) -> Html {
 fn kind_chip(q: BrowseQuery, kind: Option<Kind>, label: &str, n: usize) -> Html {
     let on = q.kind == kind;
     html! {
-        a.chip.secondary-container[on] data-kind=(kind.map_or("", kind_param)) href=(q.href(kind, None))
+        a.chip.secondary-container[on] data-kind=(kind.map_or("", <&str>::from)) href=(q.href(kind, None))
             aria-current=[on.then_some("true")] {
             @if on { (beer::icon("check")) }
             (label) " (" (n) ")"
@@ -1074,25 +1060,7 @@ fn info_panel(info: &FileInfo, fallback_size: u64, name: &str) -> Html {
 // ---- shared metadata bits
 
 fn field_label(f: Field) -> &'static str {
-    match f {
-        Field::Title => "Title",
-        Field::Performers => "Performers",
-        Field::Date => "Release date",
-        Field::Tags => "Tags",
-        Field::Description => "Description",
-        Field::Source => "Source URL",
-    }
-}
-
-fn field_key(f: Field) -> &'static str {
-    match f {
-        Field::Title => "title",
-        Field::Performers => "performers",
-        Field::Date => "date",
-        Field::Tags => "tags",
-        Field::Description => "description",
-        Field::Source => "source",
-    }
+    strum::EnumMessage::get_message(&f).unwrap_or_default()
 }
 
 /// The raw key a value was read from, when that is not where a save would put it.
@@ -1106,7 +1074,7 @@ fn fallback_key(s: &Snapshot, f: Field) -> Option<&str> {
 fn prov_hint(s: &Snapshot, f: Field) -> Html {
     let key = fallback_key(s, f);
     html! {
-        span.prov data-prov-for=(field_key(f)) hidden[key.is_none()] {
+        span.prov data-prov-for=(<&str>::from(f)) hidden[key.is_none()] {
             @if let Some(k) = key { "from " code { (k) } " (fallback)" }
         }
     }
@@ -1229,7 +1197,7 @@ fn field_meta(s: &Snapshot, f: Field) -> Html {
 /// `static/editor.js` fills in (it marks the `.field` `invalid`, which
 /// swaps the hint for the error).
 fn field_foot(f: Field, hint: &str) -> Html {
-    let k = field_key(f);
+    let k = <&str>::from(f);
     html! {
         output id=(format!("h-{k}")) { (hint) }
         output.invalid id=(format!("e-{k}")) data-error-for=(k) role="alert" hidden {}
@@ -1237,7 +1205,7 @@ fn field_foot(f: Field, hint: &str) -> Html {
 }
 
 fn described(f: Field) -> String {
-    let k = field_key(f);
+    let k = <&str>::from(f);
     format!("h-{k} e-{k}")
 }
 
@@ -1253,7 +1221,7 @@ fn chip_field(
     hint: &str,
     suggest: Option<&str>,
 ) -> Html {
-    let k = field_key(f);
+    let k = <&str>::from(f);
     let input_id = format!("f-{k}");
     let list_id = format!("{input_id}-suggestions");
     html! {
@@ -1294,7 +1262,7 @@ fn text_field(
     placeholder: &str,
     hint: &str,
 ) -> Html {
-    let k = field_key(f);
+    let k = <&str>::from(f);
     let id = format!("f-{k}");
     html! {
         div.editfield data-field=(k) {
@@ -1363,8 +1331,8 @@ fn editor_panel(i: &Item<'_>, s: &Snapshot) -> Html {
 fn cover_editor(i: &Item<'_>, s: &Snapshot) -> Html {
     html! {
         div.covers {
-            (cover_slot(i, CoverSlot::Still, s.cover.as_ref()))
-            (cover_slot(i, CoverSlot::Preview, s.preview.as_ref()))
+            (cover_slot(i, Picture::Still, s.cover.as_ref()))
+            (cover_slot(i, Picture::Animated, s.preview.as_ref()))
         }
         p.hint {
             "Drop an image onto either section or paste one from the clipboard: a still image becomes the cover (PNG and JPEG are converted to WebP), an animated WebP the preview, kept as it is. The generated ones are made from the video itself."
@@ -1372,11 +1340,11 @@ fn cover_editor(i: &Item<'_>, s: &Snapshot) -> Html {
     }
 }
 
-fn cover_slot(i: &Item<'_>, slot: CoverSlot, info: Option<&CoverInfo>) -> Html {
+fn cover_slot(i: &Item<'_>, slot: Picture, info: Option<&CoverInfo>) -> Html {
     // The still keeps the `cover` names it always had.
     let (p, title, route, choose, none) = match slot {
-        CoverSlot::Still => ("cover", "Cover", "/cover", "Choose image…", "No cover"),
-        CoverSlot::Preview => (
+        Picture::Still => ("cover", "Cover", "/cover", "Choose image…", "No cover"),
+        Picture::Animated => (
             "preview",
             "Animated preview",
             "/cover-preview",
@@ -1385,8 +1353,8 @@ fn cover_slot(i: &Item<'_>, slot: CoverSlot, info: Option<&CoverInfo>) -> Html {
         ),
     };
     let (generate, generate_label) = match slot {
-        CoverSlot::Still => ("still", "Use generated still"),
-        CoverSlot::Preview => ("animated", "Use generated preview"),
+        Picture::Still => ("still", "Use generated still"),
+        Picture::Animated => ("animated", "Use generated preview"),
     };
     let has = info.is_some();
     let id = |part: &str| format!("{p}-{part}");
@@ -1408,12 +1376,12 @@ fn cover_slot(i: &Item<'_>, slot: CoverSlot, info: Option<&CoverInfo>) -> Html {
             div.cover-actions {
                 button.border.small type="button" id=(id("choose")) { (choose) }
                 button.border.small type="button" id=(id("gen")) data-generate=(generate) { (generate_label) }
-                @if slot == CoverSlot::Still && i.sidecar {
+                @if slot == Picture::Still && i.sidecar {
                     button.border.small type="button" id=(id("sidecar")) data-generate="sidecar" { "Use sidecar image" }
                 }
                 button.border.small type="button" id=(id("remove")) disabled[!has] { "Remove" }
                 button.border.small type="button" id=(id("undo")) hidden { "Undo" }
-                input type="file" id=(id("file")) accept=(if slot == CoverSlot::Preview { "image/webp" } else { "image/*" }) hidden aria-label=(format!("{title} file"));
+                input type="file" id=(id("file")) accept=(if slot == Picture::Animated { "image/webp" } else { "image/*" }) hidden aria-label=(format!("{title} file"));
             }
             p.field-error.error-text id=(format!("e-{p}")) data-error-for=(p) role="alert" hidden {}
         }
@@ -1673,7 +1641,7 @@ mod tests {
         let snap = hostile_snapshot(true);
         let out = render(Kind::Video, Some(&snap), true);
         for f in Field::ALL {
-            let k = field_key(f);
+            let k = <&str>::from(f);
             assert!(
                 out.contains(&format!(r#"<output class="invalid" id="e-{k}" data-error-for="{k}" role="alert" hidden>"#)),
                 "{k}: {out}"

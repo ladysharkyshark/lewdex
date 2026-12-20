@@ -42,7 +42,7 @@ use super::{
     MetaError,
     cache::{self, MetaCache, MetaState, stamp_of},
     cover, edit_file,
-    model::{Cover, CoverEdit, CoverEdits, CoverInfo, CoverSlot, Metadata, Snapshot, Stamp},
+    model::{Cover, CoverEdit, CoverEdits, CoverInfo, Metadata, Picture, Snapshot, Stamp},
     stage::Stager,
 };
 
@@ -152,7 +152,7 @@ impl MetaStore {
         &self,
         rel: &str,
         path: &Path,
-        slot: CoverSlot,
+        slot: Picture,
     ) -> Result<Option<(Cover, String)>, MetaError> {
         let (rel, path) = (rel.to_owned(), path.to_owned());
         blocking(move || {
@@ -422,7 +422,7 @@ fn sweep(dir: &Path) -> Swept {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meta::model::{Cover, CoverEdits, CoverSlot, Field};
+    use crate::meta::model::{Cover, CoverEdits, Field, Picture};
     use crate::testutil::{have_ffmpeg, scratch};
 
     #[test]
@@ -621,7 +621,7 @@ mod tests {
             ("image/webp", Some(40), Some(30))
         );
         let (got, _) = store
-            .cover("clip.mp4", &path, CoverSlot::Still)
+            .cover("clip.mp4", &path, Picture::Still)
             .await
             .unwrap()
             .unwrap();

@@ -276,7 +276,9 @@ impl Settings {
             reflink: vars.switch("REFLINK", true)?,
             editing: vars.switch("EDITING", true)?,
             new_sections: vars.get("NEW_SECTION_VISIBILITY", Visibility::Admins, |v| {
-                Visibility::parse(v).ok_or_else(|| "expected guests, users or admins".to_owned())
+                v.trim()
+                    .parse()
+                    .map_err(|_| "expected guests, users or admins".to_owned())
             })?,
             auth: auth(vars)?,
             limits: limits::Config::from_vars(vars)?,
@@ -312,8 +314,9 @@ fn auth(vars: &Vars<'_>) -> Result<vaultauth::Config, BadSetting> {
         media_link_ttl: ttl("MEDIA_LINK_TTL", d.media_link_ttl)?,
         guest_pass: vaultauth::PassLifetimes { default, min, max },
         password_login: vars.get("PASSWORD_LOGIN", d.password_login, |v| {
-            vaultauth::PasswordLogin::parse(v)
-                .ok_or_else(|| "expected all, admins or off".to_owned())
+            v.trim()
+                .parse()
+                .map_err(|_| "expected all, admins or off".to_owned())
         })?,
         ..d
     })

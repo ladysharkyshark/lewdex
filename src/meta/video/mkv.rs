@@ -444,7 +444,7 @@ fn codec_name(codec_id: &str) -> String {
 mod tests {
     use super::*;
     use crate::meta::MetaError;
-    use crate::meta::model::{CoverEdit, CoverSlot};
+    use crate::meta::model::{CoverEdit, Picture};
     use crate::testutil::{decodes_cleanly, ffmpeg, ffmpeg_stdout, ffprobe, have_ffmpeg, scratch};
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -800,7 +800,7 @@ mod tests {
             (ci.mime.as_str(), ci.width, ci.height, ci.bytes),
             ("image/webp", Some(32), Some(24), cover.bytes.len() as u64)
         );
-        let got = Mkv.cover(&out, CoverSlot::Still).unwrap().unwrap();
+        let got = Mkv.cover(&out, Picture::Still).unwrap().unwrap();
         assert_eq!((got.mime.as_str(), got.bytes), ("image/webp", cover.bytes));
 
         // (2) (3) (5) decodes, same frames, seeks, structure is valid
@@ -852,8 +852,8 @@ mod tests {
         .unwrap();
         assert_eq!(read_snapshot(&again).unwrap().metadata, w2);
         assert_eq!(
-            Mkv.cover(&again, CoverSlot::Still).unwrap().unwrap().bytes,
-            Mkv.cover(&out, CoverSlot::Still).unwrap().unwrap().bytes
+            Mkv.cover(&again, Picture::Still).unwrap().unwrap().bytes,
+            Mkv.cover(&out, Picture::Still).unwrap().unwrap().bytes
         );
         assert_decodes_and_seeks(&again);
         check_structure(&again);
@@ -1038,7 +1038,7 @@ mod tests {
         );
         assert!(differing_blocks(&one, &two) <= 6);
         assert_eq!(
-            Mkv.cover(&two, CoverSlot::Still).unwrap().unwrap().bytes,
+            Mkv.cover(&two, Picture::Still).unwrap().unwrap().bytes,
             bigger.bytes
         );
         check_structure(&two);
@@ -1058,7 +1058,7 @@ mod tests {
             std::fs::metadata(&two).unwrap().len(),
             std::fs::metadata(&three).unwrap().len()
         );
-        assert!(Mkv.cover(&three, CoverSlot::Still).unwrap().is_none());
+        assert!(Mkv.cover(&three, Picture::Still).unwrap().is_none());
         check_structure(&three);
         assert_decodes_and_seeks(&three);
     }
@@ -1255,7 +1255,7 @@ mod tests {
         assert!(snap.preview.unwrap().animated);
         assert!(snap.cover.is_none());
         assert_eq!(
-            Mkv.cover(&out, CoverSlot::Preview).unwrap().unwrap().bytes,
+            Mkv.cover(&out, Picture::Animated).unwrap().unwrap().bytes,
             bytes
         );
         assert_decodes_and_seeks(&out);
@@ -1317,10 +1317,7 @@ mod tests {
         .unwrap();
         assert_eq!(names(&moved), ["cover.webp", "preview.webp"]);
         assert_eq!(
-            Mkv.cover(&moved, CoverSlot::Preview)
-                .unwrap()
-                .unwrap()
-                .bytes,
+            Mkv.cover(&moved, Picture::Animated).unwrap().unwrap().bytes,
             bytes
         );
     }
