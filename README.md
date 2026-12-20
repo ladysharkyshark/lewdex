@@ -90,6 +90,54 @@ also carries `X-Content-Type-Options: nosniff`,
 and `X-Robots-Tag: noindex, nofollow, noarchive`; `/robots.txt` disallows
 everything.
 
+## Docker
+
+Each GitHub release `vX.Y.Z` publishes an image built by the flake
+(`nix build .#image`, see `.github/workflows/release.yml`) to
+`ghcr.io/ladysharkyshark/pornvault`, tagged `X.Y.Z` and `latest`
+(pre-releases only get `X.Y.Z`). The package is private like the repository,
+so log in once on the server with a token that has `read:packages`:
+`docker login ghcr.io`. To try a local build instead:
+`docker load < $(nix build .#image --print-out-paths)`.
+
+The image runs `pornvault serve` as uid/gid `1000:1000`, listening on port
+3000, with `MEDIA_ROOT=/media`, `CACHE_DIR=/cache` and `STATE_DIR=/state`.
+The process needs to read and write all three (metadata edits write into
+the media files), so mount host folders owned by the user it runs as, and
+set `user:` if that isn't 1000.
+
+```yaml
+# compose.yaml
+services:
+  pornvault:
+    image: ghcr.io/ladysharkyshark/pornvault:latest
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      ALLOWED_HOSTS: vault.example.org  # the name the proxy passes through
+      TRUSTED_PROXIES: 172.16.0.0/12    # the proxy's Docker network
+    volumes:
+      - /srv/media:/media
+      - ./cache:/cache
+      - ./state:/state                  # back this up
+    networks: [proxy]
+
+networks:
+  proxy:
+    external: true
+```
+
+Behind a reverse proxy the first-admin `/setup` link can't be used (it only
+works from loopback), so make the first admin before the first start:
+
+```sh
+docker compose run --rm -it pornvault create-admin <username>
+docker compose up -d
+```
+
+Any other setting goes in `environment:`; `docker compose run --rm pornvault
+settings` lists them.
+
 ## Sections
 
 The library is split into sections, one per top-level folder of `MEDIA_ROOT`

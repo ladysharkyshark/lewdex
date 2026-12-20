@@ -86,6 +86,38 @@
       packages.${system} = rec {
         pornvault = pkgs.callPackage ./build.nix { toolchain = pkgs.rust-bin.stable.latest.minimal; };
         default = pornvault;
+
+        # `nix build .#image`: a container image tarball (`docker load < result`).
+        # The release workflow pushes it to ghcr.io; see README "Docker".
+        image = pkgs.dockerTools.buildLayeredImage {
+          name = "ghcr.io/ladysharkyshark/pornvault";
+          tag = pornvault.version;
+          # Mount points, owned by the default user, and a /tmp for tempfile.
+          fakeRootCommands = ''
+            mkdir -p media cache state tmp
+            chown 1000:1000 media cache state
+            chmod 1777 tmp
+          '';
+          config = {
+            # `docker run IMAGE create-admin aya` replaces only the command.
+            Entrypoint = [ (pkgs.lib.getExe pornvault) ];
+            Cmd = [ "serve" ];
+            User = "1000:1000";
+            Env = [
+              "BIND=0.0.0.0:3000"
+              "MEDIA_ROOT=/media"
+              "CACHE_DIR=/cache"
+              "STATE_DIR=/state"
+            ];
+            ExposedPorts."3000/tcp" = { };
+            Labels = {
+              "org.opencontainers.image.source" = "https://github.com/ladysharkyshark/pornvault";
+              "org.opencontainers.image.version" = pornvault.version;
+              "org.opencontainers.image.revision" = self.rev or "dirty";
+              "org.opencontainers.image.licenses" = "Unlicense";
+            };
+          };
+        };
       };
 
       formatter.${system} = pkgs.nixfmt;
