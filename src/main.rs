@@ -325,17 +325,21 @@ async fn main() -> std::io::Result<()> {
     )
     .await;
     // Whatever the background pass read since its last write.
-    let store = Arc::clone(&app.state.meta);
-    match blocking(move || store.cache().flush()).await {
-        Ok(Ok(Some(bytes))) => tracing::info!(bytes, "metadata store written"),
-        Ok(Ok(None)) | Err(_) => {}
-        Ok(Err(error)) => tracing::error!(%error, "cannot write the metadata store on shutdown"),
-    }
+    let meta = Arc::clone(&app.state.meta);
     let ids = Arc::clone(&app.state.media_ids);
-    match blocking(move || ids.pass().store().flush()).await {
-        Ok(Ok(Some(bytes))) => tracing::info!(bytes, "media ID store written"),
-        Ok(Ok(None)) | Err(_) => {}
-        Ok(Err(error)) => tracing::error!(%error, "cannot write the media ID store on shutdown"),
+    let written = blocking(move || {
+        [
+            ("metadata", meta.cache().flush()),
+            ("media ID", ids.pass().store().flush()),
+        ]
+    })
+    .await;
+    for (store, result) in written.into_iter().flatten() {
+        match result {
+            Ok(Some(bytes)) => tracing::info!(store, bytes, "store written"),
+            Ok(None) => {}
+            Err(error) => tracing::error!(store, %error, "cannot write the store on shutdown"),
+        }
     }
     drop(app);
     tracing::info!("stopped");
@@ -967,12 +971,7 @@ fn related(
 ) -> (Vec<library::FileEntry>, Option<recommend::Reasons>) {
     let picks = rec.more_like_this(key, visible);
     let reasons = explain.then(|| rec.explain_like(key, &picks));
-    let mut out: Vec<library::FileEntry> = lib.index().with_files(|t| {
-        picks
-            .iter()
-            .filter_map(|r| Some(t.get(t.id_of(r)?)?.entry()))
-            .collect()
-    });
+    let mut out = entries_of(lib, &picks);
     let want = recommend::MORE_LIKE_THIS.saturating_sub(out.len());
     if want > 0 {
         let fill = lib

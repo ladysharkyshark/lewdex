@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     http::{
         access::{LibPath, Policy, Principal, Routes},
-        reply::{AppError, blocking},
+        reply::{AppError, blocking, not_modified},
     },
     library::{Kind, Library},
     thumbs::Thumbs,
@@ -258,12 +258,7 @@ struct Staged {
 }
 
 async fn stage_cover(State(state): State<ApiState>, body: Bytes) -> Result<Json<Staged>, AppError> {
-    let (token, cover) = state.store.stage(body.into()).await?;
-    Ok(Json(Staged {
-        preview_url: format!("/api/cover-stage/{token}"),
-        token,
-        cover,
-    }))
+    staged(&state, body.into()).await
 }
 
 /// Which generated thumbnail `cover-generate` stages.
@@ -353,10 +348,8 @@ async fn stored_picture(
 }
 
 fn image_response(mime: String, bytes: Vec<u8>, etag: Option<String>, req: &HeaderMap) -> Response {
-    let quoted = etag.map(|e| format!("\"{e}\""));
-    if let Some(q) = &quoted
-        && req.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(q.as_str())
-    {
+    let etag = etag.and_then(|e| HeaderValue::try_from(format!("\"{e}\"")).ok());
+    if etag.as_ref().is_some_and(|e| not_modified(e, req)) {
         return StatusCode::NOT_MODIFIED.into_response();
     }
     let mut resp = bytes.into_response();
@@ -366,7 +359,7 @@ fn image_response(mime: String, bytes: Vec<u8>, etag: Option<String>, req: &Head
     }
     // Revalidate every time; the etag makes that cheap.
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Some(v) = quoted.and_then(|q| HeaderValue::from_str(&q).ok()) {
+    if let Some(v) = etag {
         h.insert(header::ETAG, v);
     }
     resp
@@ -437,6 +430,13 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
         let resp = image_response("image/webp".into(), vec![1], Some("v2".into()), &req);
         assert_eq!(resp.status(), StatusCode::OK);
+        // A weak tag in a list still matches.
+        req.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("\"v0\", W/\"v2\""),
+        );
+        let resp = image_response("image/webp".into(), vec![1], Some("v2".into()), &req);
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
         // No etag (a staged cover): never 304, and no tag sent.
         let resp = image_response("image/webp".into(), vec![1], None, &req);
         assert_eq!(resp.status(), StatusCode::OK);

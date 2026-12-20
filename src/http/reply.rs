@@ -1,4 +1,5 @@
-//! How handlers fail, and the off-thread helper they use.
+//! How handlers fail, and the helpers they share: the off-thread runner and
+//! the `If-None-Match` check.
 //!
 //! A handler returns `Result<_, AppError>`. The error answers as JSON,
 //! `{ "error": "message", "field": "date" | null }`, with its status; the
@@ -10,7 +11,7 @@ use std::borrow::Cow;
 
 use axum::{
     Json,
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -124,6 +125,18 @@ pub async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(f)
         .await
         .map_err(AppError::internal)
+}
+
+/// Whether `req`'s `If-None-Match` names `etag` (a quoted tag), so the
+/// answer is `304 Not Modified`. RFC 9110 §13.1.2: a weak comparison, over a
+/// comma-separated list or `*`.
+pub fn not_modified(etag: &HeaderValue, req: &HeaderMap) -> bool {
+    req.get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.trim_start_matches("W/").as_bytes() == etag.as_bytes())
 }
 
 #[cfg(test)]

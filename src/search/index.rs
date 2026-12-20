@@ -172,7 +172,7 @@ pub struct Page<Id> {
     pub highlighter: Highlighter,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct FacetCount {
     pub value: String,
     pub count: usize,
