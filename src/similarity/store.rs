@@ -70,74 +70,15 @@ pub type Live = Arc<dyn Fn(MediaId) -> bool + Send + Sync>;
 pub enum Entry {
     Signature {
         id: [u8; 16],
-        kind: StoredKind,
-        sig: SigBytes,
+        kind: Kind,
+        #[serde(with = "serde_bytes")]
+        sig: [u8; SIGNATURE_LEN],
     },
     Failed {
         id: [u8; 16],
         /// Seconds since the Unix epoch.
         at: u64,
     },
-}
-
-/// [`Kind`] as stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum StoredKind {
-    Photo,
-    Video,
-}
-
-impl From<Kind> for StoredKind {
-    fn from(k: Kind) -> Self {
-        match k {
-            Kind::Photo => StoredKind::Photo,
-            Kind::Video => StoredKind::Video,
-        }
-    }
-}
-
-impl From<StoredKind> for Kind {
-    fn from(k: StoredKind) -> Self {
-        match k {
-            StoredKind::Photo => Kind::Photo,
-            StoredKind::Video => Kind::Video,
-        }
-    }
-}
-
-/// A signature's bytes, stored as one postcard byte string (serde has no
-/// impls for arrays this long).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct SigBytes(pub [u8; SIGNATURE_LEN]);
-
-impl fmt::Debug for SigBytes {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Signature::from_bytes(self.0).fmt(f)
-    }
-}
-
-impl Serialize for SigBytes {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for SigBytes {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl serde::de::Visitor<'_> for V {
-            type Value = SigBytes;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{SIGNATURE_LEN} bytes")
-            }
-            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<SigBytes, E> {
-                <[u8; SIGNATURE_LEN]>::try_from(v)
-                    .map(SigBytes)
-                    .map_err(|_| E::invalid_length(v.len(), &self))
-            }
-        }
-        d.deserialize_bytes(V)
-    }
 }
 
 #[derive(Default)]
@@ -153,8 +94,7 @@ impl Records {
             Entry::Signature { id, kind, sig } => {
                 let id = MediaId(id);
                 self.failed.remove(&id);
-                self.sigs
-                    .insert(id, (kind.into(), Signature::from_bytes(sig.0)));
+                self.sigs.insert(id, (kind, Signature::from_bytes(sig)));
             }
             Entry::Failed { id, at } => {
                 let id = MediaId(id);
@@ -171,8 +111,8 @@ impl Records {
             .iter()
             .map(|(id, (kind, sig))| Entry::Signature {
                 id: id.0,
-                kind: (*kind).into(),
-                sig: SigBytes(*sig.as_bytes()),
+                kind: *kind,
+                sig: *sig.as_bytes(),
             })
             .chain(self.failed.iter().map(|(id, at)| Entry::Failed {
                 id: id.0,
@@ -327,8 +267,8 @@ impl FeatureStore {
     pub fn put(&self, id: MediaId, kind: Kind, sig: Signature) {
         self.record(Entry::Signature {
             id: id.0,
-            kind: kind.into(),
-            sig: SigBytes(*sig.as_bytes()),
+            kind,
+            sig: *sig.as_bytes(),
         });
     }
 

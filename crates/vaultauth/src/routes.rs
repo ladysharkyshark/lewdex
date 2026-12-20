@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use axum::{
     Extension, Form, Router,
-    extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{FromRequestParts, Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -96,15 +96,6 @@ impl Auth {
         let login = self.inner.logins.start(account.id.clone(), device, now);
         let cookie = self.session_cookie(&login);
         (SessionUser { account, login }, cookie)
-    }
-
-    /// The logged-in admin, or the response to give anyone else: admin
-    /// pages don't exist for them.
-    pub(crate) fn admin(&self, session: &Session) -> Result<SessionUser, Response> {
-        match session.user() {
-            Some(u) if u.account.is_admin() => Ok(u),
-            _ => Err(self.not_found()),
-        }
     }
 }
 
@@ -539,6 +530,22 @@ async fn change_password(
 
 // ---------------------------------------------------------------- admin
 
+/// The logged-in admin, as an extractor. Anyone else gets the 404 page:
+/// admin pages don't exist for them.
+pub(crate) struct Admin(pub SessionUser);
+
+impl FromRequestParts<Auth> for Admin {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, auth: &Auth) -> Result<Admin, Response> {
+        let Ok(Session(user)) = Session::from_request_parts(parts, auth).await;
+        match user {
+            Some(u) if u.account.is_admin() => Ok(Admin(u)),
+            _ => Err(auth.not_found()),
+        }
+    }
+}
+
 impl Auth {
     fn admin_view(
         &self,
@@ -557,11 +564,8 @@ impl Auth {
     }
 }
 
-async fn admin_page(State(auth): State<Auth>, session: Session) -> Response {
-    match auth.admin(&session) {
-        Ok(me) => auth.admin_view(&me.account, None, None, StatusCode::OK),
-        Err(resp) => resp,
-    }
+async fn admin_page(State(auth): State<Auth>, Admin(me): Admin) -> Response {
+    auth.admin_view(&me.account, None, None, StatusCode::OK)
 }
 
 #[derive(Deserialize)]
@@ -572,13 +576,9 @@ struct CreateForm {
 
 async fn admin_create(
     State(auth): State<Auth>,
-    session: Session,
+    Admin(me): Admin,
     Form(form): Form<CreateForm>,
 ) -> Response {
-    let me = match auth.admin(&session) {
-        Ok(me) => me,
-        Err(resp) => return resp,
-    };
     let role = form.role;
     let (users, ttl, name) = (
         auth.users().clone(),
@@ -615,13 +615,9 @@ fn parse_id(id: &str) -> Option<UserId> {
 
 async fn admin_reset(
     State(auth): State<Auth>,
-    session: Session,
+    Admin(me): Admin,
     Path(id): Path<String>,
 ) -> Response {
-    let me = match auth.admin(&session) {
-        Ok(me) => me,
-        Err(resp) => return resp,
-    };
     let Some(id) = parse_id(&id) else {
         return auth.not_found();
     };
@@ -660,14 +656,10 @@ struct RoleForm {
 
 async fn admin_role(
     State(auth): State<Auth>,
-    session: Session,
+    Admin(me): Admin,
     Path(id): Path<String>,
     Form(form): Form<RoleForm>,
 ) -> Response {
-    let me = match auth.admin(&session) {
-        Ok(me) => me,
-        Err(resp) => return resp,
-    };
     let role = form.role;
     let Some(id) = parse_id(&id) else {
         return auth.admin_view(
@@ -695,13 +687,9 @@ async fn admin_role(
 
 async fn admin_remove(
     State(auth): State<Auth>,
-    session: Session,
+    Admin(me): Admin,
     Path(id): Path<String>,
 ) -> Response {
-    let me = match auth.admin(&session) {
-        Ok(me) => me,
-        Err(resp) => return resp,
-    };
     let Some(id) = parse_id(&id) else {
         return auth.not_found();
     };

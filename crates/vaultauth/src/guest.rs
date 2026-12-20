@@ -17,7 +17,11 @@ use axum::{
 };
 use serde::Deserialize;
 
-use crate::{Auth, GUEST_COOKIE, Pass, pages, routes::blocking, sessions::Session};
+use crate::{
+    Auth, GUEST_COOKIE, Pass, pages,
+    routes::{Admin, blocking},
+    sessions::Session,
+};
 
 pub(crate) fn router(auth: Auth) -> Router {
     Router::new()
@@ -114,11 +118,8 @@ impl Auth {
     }
 }
 
-async fn admin_page(State(auth): State<Auth>, session: Session) -> Response {
-    match auth.admin(&session) {
-        Ok(_) => auth.passes_view(None, None, StatusCode::OK),
-        Err(resp) => resp,
-    }
+async fn admin_page(State(auth): State<Auth>, _: Admin) -> Response {
+    auth.passes_view(None, None, StatusCode::OK)
 }
 
 #[derive(Deserialize)]
@@ -141,12 +142,9 @@ fn lifetime(amount: &str, unit: &str) -> Option<Duration> {
 
 async fn admin_create(
     State(auth): State<Auth>,
-    session: Session,
+    _: Admin,
     Form(form): Form<CreateForm>,
 ) -> Response {
-    if let Err(resp) = auth.admin(&session) {
-        return resp;
-    }
     let Some(wanted) = lifetime(&form.amount, &form.unit) else {
         return auth.passes_view(
             Some("The lifetime must be a whole number of hours or days."),
@@ -170,14 +168,7 @@ async fn admin_create(
     }
 }
 
-async fn admin_revoke(
-    State(auth): State<Auth>,
-    session: Session,
-    Path(id): Path<String>,
-) -> Response {
-    if let Err(resp) = auth.admin(&session) {
-        return resp;
-    }
+async fn admin_revoke(State(auth): State<Auth>, _: Admin, Path(id): Path<String>) -> Response {
     let passes = auth.passes().clone();
     let target = id.clone();
     match blocking(move || passes.revoke(&target)).await {

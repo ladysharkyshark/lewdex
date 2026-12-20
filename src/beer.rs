@@ -2,16 +2,10 @@
 //! the Material Symbols icon font it ships (Apache-2.0).
 //!
 //! Both are vendored under `static/vendor/beercss/` (see `VERSION.md`
-//! there) and compiled into the binary: no CDN and no build step. The URLs
-//! carry the version, so browsers may keep them for good; a new version is a
-//! new URL.
+//! there) and compiled into the binary (`http::assets`): no CDN and no
+//! build step. The URLs carry the version, so browsers may keep them for
+//! good; a new version is a new URL.
 
-use axum::{
-    Router,
-    http::{HeaderValue, header},
-    response::IntoResponse,
-    routing::get,
-};
 use maud::{Html, html};
 
 /// The vendored Beer CSS release: the URLs below carry it. Bump them all
@@ -22,46 +16,7 @@ const VERSION: &str = "5.0.3";
 /// Where pages link the stylesheet. The icon font sits next to it, because
 /// the stylesheet names it by a relative URL.
 pub const CSS_URL: &str = "/static/vendor/beercss/5.0.3/beer.min.css";
-const FONT_URL: &str = "/static/vendor/beercss/5.0.3/material-symbols-outlined.woff2";
-
-const CSS: &str = include_str!("../static/vendor/beercss/beer.min.css");
-const FONT: &[u8] = include_bytes!("../static/vendor/beercss/material-symbols-outlined.woff2");
-
-/// The URL names the exact version, so the file behind it never changes.
-const FOREVER: HeaderValue = HeaderValue::from_static("public, max-age=31536000, immutable");
-
-pub fn router() -> Router {
-    Router::new()
-        .route(
-            CSS_URL,
-            get(|| async {
-                (
-                    [
-                        (
-                            header::CONTENT_TYPE,
-                            HeaderValue::from_static("text/css; charset=utf-8"),
-                        ),
-                        (header::CACHE_CONTROL, FOREVER),
-                    ],
-                    CSS,
-                )
-                    .into_response()
-            }),
-        )
-        .route(
-            FONT_URL,
-            get(|| async {
-                (
-                    [
-                        (header::CONTENT_TYPE, HeaderValue::from_static("font/woff2")),
-                        (header::CACHE_CONTROL, FOREVER),
-                    ],
-                    FONT,
-                )
-                    .into_response()
-            }),
-        )
-}
+pub const FONT_URL: &str = "/static/vendor/beercss/5.0.3/material-symbols-outlined.woff2";
 
 /// A Material Symbols icon: Beer's `<i>` holding the symbol's ligature name
 /// (`"movie"`, `"account_circle"`, … see <https://fonts.google.com/icons>).
@@ -73,6 +28,9 @@ pub fn icon(name: &str) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CSS: &str = include_str!("../static/vendor/beercss/beer.min.css");
+    const FONT: &[u8] = include_bytes!("../static/vendor/beercss/material-symbols-outlined.woff2");
 
     #[test]
     fn urls_carry_the_version() {
