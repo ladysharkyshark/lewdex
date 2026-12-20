@@ -1,8 +1,9 @@
 //! Attributes that come from where a file sits, not from what it says.
+//! What a folder means depends on its section's type:
 //!
 //! ```text
-//! pro/<Studio>/<Sub-studio>/…/<file>     studios: [Studio, Sub-studio, …]
-//! amateur/<Person>/<Coll>/…/<file>       performer: Person, collections: [Coll, …]
+//! <pro section>/<Studio>/<Sub-studio>/…/<file>   studios: [Studio, Sub-studio, …]
+//! <amateur section>/<Person>/<Coll>/…/<file>     performer: Person, collections: [Coll, …]
 //! ```
 //!
 //! Studios and collections come only from folders, never from embedded
@@ -10,15 +11,17 @@
 //! to a file or to the metadata store: it is worked out from the path
 //! whenever it is needed, which is cheap.
 
-use crate::library::{AMATEUR, PRO};
+use crate::sections::defs::{self, Type};
 
 use super::model::Metadata;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PathAttrs<'a> {
-    /// The chain of studios, outermost first (`pro/` only).
+    /// The section's folder, when the path is in a defined section.
+    pub section: &'a str,
+    /// The chain of studios, outermost first (pro sections only).
     pub studios: Vec<&'a str>,
-    /// The person an `amateur/` folder is for.
+    /// The person an amateur section's folder is for.
     pub performer: Option<&'a str>,
     /// The chain of collections under that person, outermost first.
     pub collections: Vec<&'a str>,
@@ -28,33 +31,41 @@ impl<'a> PathAttrs<'a> {
     /// `rel` is a file's path relative to the media root.
     pub fn of(rel: &'a str) -> PathAttrs<'a> {
         let mut parts = rel.trim_matches('/').split('/');
-        let section = parts.next();
+        let Some(section) = parts.next() else {
+            return PathAttrs::default();
+        };
         let mut folders: Vec<&str> = parts.collect();
         folders.pop(); // the file name
-        match section {
-            Some(PRO) => PathAttrs {
+        match defs::defs().get(section).map(|s| s.kind) {
+            Some(Type::Pro) => PathAttrs {
+                section,
                 studios: folders,
                 ..PathAttrs::default()
             },
-            Some(AMATEUR) if !folders.is_empty() => PathAttrs {
+            Some(Type::Amateur) if !folders.is_empty() => PathAttrs {
+                section,
                 performer: Some(folders.remove(0)),
                 collections: folders,
                 ..PathAttrs::default()
             },
-            _ => PathAttrs::default(),
+            Some(Type::Amateur) => PathAttrs {
+                section,
+                ..PathAttrs::default()
+            },
+            None => PathAttrs::default(),
         }
     }
 
     /// The folder (relative path) that the `i`th studio stands for.
     pub fn studio_rel(&self, i: usize) -> Option<String> {
-        Some(chain_rel(PRO, self.studios.get(..=i)?))
+        Some(chain_rel(self.section, self.studios.get(..=i)?))
     }
 
     /// The folder (relative path) that the `i`th collection stands for.
     pub fn collection_rel(&self, i: usize) -> Option<String> {
         let mut chain: Vec<&str> = self.performer.into_iter().collect();
         chain.extend(self.collections.get(..=i)?);
-        Some(chain_rel(AMATEUR, &chain))
+        Some(chain_rel(self.section, &chain))
     }
 
     /// Performers to show and index: the folder's person first, then those
@@ -114,7 +125,8 @@ mod tests {
 
         let b = PathAttrs::of("amateur/Jane Doe/p.jpg");
         assert_eq!((b.performer, b.collections.len()), (Some("Jane Doe"), 0));
-        assert_eq!(PathAttrs::of("amateur/p.jpg"), PathAttrs::default());
+        let loose = PathAttrs::of("amateur/p.jpg");
+        assert_eq!((loose.performer, loose.collections.len()), (None, 0));
         assert_eq!(PathAttrs::of("elsewhere/x/p.jpg"), PathAttrs::default());
     }
 

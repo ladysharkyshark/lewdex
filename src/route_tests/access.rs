@@ -371,36 +371,27 @@ async fn admins_set_section_visibility_and_nobody_else_can() {
 }
 
 #[tokio::test]
-async fn a_new_top_level_folder_is_a_section_of_its_own() {
+async fn a_folder_without_a_section_file_is_ignored() {
     let app = app(&[
         ("pro/S/a.mp4".to_owned(), 3),
         ("Holiday/Day 1/c.jpg".to_owned(), 3),
     ]);
-    // Found at startup, with NEW_SECTION_VISIBILITY (admins by default).
-    assert_eq!(app.state.sections.get("Holiday"), Some(Visibility::Admins));
+    assert_eq!(app.state.sections.get("Holiday"), None);
+    assert_eq!(app.state.lib.stats("Holiday").items, 0);
+    // Not even admins see it.
     for uri in [
         "/Holiday",
         "/Holiday/Day%201",
         "/view/Holiday/Day%201/c.jpg",
         "/file/Holiday/Day%201/c.jpg",
     ] {
-        assert_eq!(app.get(uri).send().await.status, StatusCode::OK, "{uri}");
+        assert_eq!(
+            app.get(uri).send().await.status,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
     }
     let Resp { body: html, .. } = app.get("/").send().await;
-    assert!(html.contains(r#"href="/Holiday""#), "{html}");
-    let user = as_(app, user(1));
-    assert_eq!(
-        user.get("/Holiday/Day%201").send().await.status,
-        StatusCode::NOT_FOUND
-    );
-    user.state
-        .sections
-        .set("Holiday", Visibility::Users)
-        .unwrap();
-    assert_eq!(
-        user.get("/Holiday/Day%201").send().await.status,
-        StatusCode::OK
-    );
-    let Resp { body: html, .. } = user.get("/").send().await;
-    assert!(html.contains(r#"href="/Holiday""#), "{html}");
+    assert!(!html.contains(r#"href="/Holiday""#), "{html}");
+    assert!(html.contains(r#"href="/pro""#), "{html}");
 }

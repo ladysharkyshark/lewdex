@@ -1,9 +1,12 @@
 //! Filesystem-backed catalogue. The directory layout *is* the database:
+//! each top-level folder with a `section.toml` is a section
+//! ([`crate::sections::defs`]), and its type says what the folders in it
+//! mean:
 //!
 //! ```text
 //! media/
-//!   pro/<Studio>/<Sub-studio>/.../<file>     studios nest to any depth
-//!   amateur/<Person>/<file>                  one folder per person
+//!   <pro section>/<Studio>/<Sub-studio>/.../<file>   studios nest to any depth
+//!   <amateur section>/<Person>/<file>                one folder per person
 //! ```
 //!
 //! A shared in-memory index serves listings, counts and covers.
@@ -24,7 +27,10 @@ use std::{
     thread,
 };
 
+/// The sections tests use ([`crate::sections::defs::defs`]).
+#[cfg(test)]
 pub const PRO: &str = "pro";
+#[cfg(test)]
 pub const AMATEUR: &str = "amateur";
 
 /// May a URL path segment name something in the library? Not if it is
@@ -270,7 +276,7 @@ impl IdSink for Library {
 }
 
 impl Library {
-    /// Creates the section folders if needed, pins the root to an absolute
+    /// Pins the root to an absolute
     /// path and scans it. Dates added come from the metadata store, which
     /// remembers when it first saw each file: load it first, so the initial
     /// scan already sorts by the remembered dates.
@@ -293,8 +299,6 @@ impl Library {
         added: Box<dyn AddedSource>,
         rules: ScanRules,
     ) -> std::io::Result<Self> {
-        std::fs::create_dir_all(root.join(PRO))?;
-        std::fs::create_dir_all(root.join(AMATEUR))?;
         let root = root.canonicalize()?;
         tracing::debug!(path = %root.display(), "library initialized");
         let index = LibraryIndex::start_with(root.clone(), clock, added, rules)?;
@@ -363,30 +367,16 @@ impl Library {
         Some(path)
     }
 
-    /// The top-level folders, which are the library's sections, by name.
-    /// Blocking.
-    pub fn sections(&self) -> std::io::Result<Vec<String>> {
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(&self.root)? {
-            let entry = entry?;
-            if let Ok(name) = entry.file_name().into_string()
-                && safe_segment(&name)
-                && entry.path().is_dir()
-            {
-                out.push(name);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Resolves a servable media file: it must sit inside a section (a
-    /// top-level folder), have a recognised extension, not be a sidecar, and
+    /// Resolves a servable media file: it must sit inside a section, have a recognised extension, not be a sidecar, and
     /// exist. With its current stamp, always from a `stat`: the catalogue's
     /// lags an edit until the watcher reports it, and a lagging stamp names
     /// thumbnails that were carried over.
     pub fn media_file(&self, rel: &str) -> Option<(PathBuf, Kind, Stamp)> {
         let key = rel.trim_matches('/');
-        if !key.contains('/') || self.index.is_sidecar(key) {
+        if !key.contains('/')
+            || crate::sections::defs::defs().of(key).is_none()
+            || self.index.is_sidecar(key)
+        {
             return None;
         }
         let path = self.safe_join(key)?;

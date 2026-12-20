@@ -1,17 +1,15 @@
-//! Who may see each top-level section of the library (`pro`, `amateur`, and
-//! any later ones), stored in `STATE_DIR/sections.json` and set from
-//! `/admin/sections`.
+//! The library's sections: what they are ([`defs`], from each folder's
+//! `section.toml`) and who may see each one, stored in
+//! `STATE_DIR/sections.json` and set from `/admin/sections`.
 //!
 //! * `guests`: anyone with a guest pass or an account;
 //! * `users`: accounts only;
 //! * `admins`: admins only.
 //!
-//! Every top-level folder of the media root is a section. One found at
-//! startup for the first time gets `NEW_SECTION_VISIBILITY` (default
-//! `admins`) and is written down at once, so a new folder stays private
-//! until an admin opens it up, and changing the variable later doesn't flip
-//! sections that already have a setting. A folder made while the server
-//! runs is seen by admins only until the next start.
+//! A section found at startup for the first time gets
+//! `NEW_SECTION_VISIBILITY` (default `admins`) and is written down at once,
+//! so a new section stays private until an admin opens it up, and changing
+//! the variable later doesn't flip sections that already have a setting.
 //!
 //! Anything in a section someone may not see answers 404, never 403: only
 //! people with access learn that it exists.
@@ -36,6 +34,8 @@ use crate::{
     http::{access::Routes, reply::blocking},
     views,
 };
+
+pub mod defs;
 
 /// File name in `STATE_DIR`.
 pub const FILE: &str = "sections.json";
@@ -118,11 +118,13 @@ impl Sections {
         self.map.read().get(section).copied()
     }
 
-    /// Every section with a setting, by name.
+    /// Every section (one with a setting but no longer defined is left
+    /// out), by folder name.
     pub fn all(&self) -> Vec<(String, Visibility)> {
         self.map
             .read()
             .iter()
+            .filter(|(k, _)| defs::defs().get(k).is_some())
             .map(|(k, v)| (k.clone(), *v))
             .collect()
     }
@@ -165,15 +167,19 @@ fn view(sections: &Sections, error: Option<&str>) -> Html {
                 div.row.auth-head {
                     h1.max { "Sections" }
                 }
-                p { "Who may see each top-level folder of the library. Anything hidden answers \"not found\" to everyone else." }
+                p { "Who may see each section of the library. Anything hidden answers \"not found\" to everyone else." }
                 @if let Some(e) = error {
                     div.auth-alert.error-container role="alert" { (beer::icon("error")) span { (e) } }
                 }
                 ul.list.border.auth-list {
                     @for (name, v) in sections.all() {
+                        @let def = defs::defs().get(&name);
                         li {
-                            (beer::icon("folder"))
-                            div.max { strong { (name) } }
+                            (beer::icon(def.map_or("folder", |d| d.icon.as_str())))
+                            div.max {
+                                strong { (def.map_or(name.as_str(), |d| d.name.as_str())) }
+                                div { code { (name) "/" } }
+                            }
                             form.auth-actions method="post" action="/admin/sections" {
                                 input type="hidden" name="section" value=(name);
                                 div.field.border.small {
@@ -293,9 +299,10 @@ mod tests {
                 .sections()
                 .to_vec()
         };
-        assert_eq!(sees(user(1)), ["new", "pro"]);
+        // "new" keeps its setting but isn't a defined section.
+        assert_eq!(sees(user(1)), ["pro"]);
         assert_eq!(sees(guest()), ["pro"]);
-        assert_eq!(sees(admin()), ["amateur", "new", "pro"]);
+        assert_eq!(sees(admin()), ["amateur", "pro"]);
     }
 
     #[test]

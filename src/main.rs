@@ -69,7 +69,7 @@ use http::{
     reply::{AppError, blocking},
 };
 use index::ScanRules;
-use library::{AMATEUR, Kind, Library, PRO};
+use library::{Kind, Library};
 use mediaid::{
     store::IdStore,
     worker::{FsHasher, IdPass, MediaIds},
@@ -159,11 +159,18 @@ impl App {
         // The metadata store loads before the library's first scan, so date
         // added is known as soon as there is anything to sort.
         let meta = Arc::new(MetaStore::new(cache_dir, Arc::clone(&clock))?.with_stager(stager));
-        meta.check_temp_dir(&[
-            media_root.clone(),
-            media_root.join(PRO),
-            media_root.join(AMATEUR),
-        ]);
+        // The sections, before the first scan: it only walks them.
+        std::fs::create_dir_all(media_root)?;
+        let defs = sections::defs::Defs::read(media_root).inspect_err(
+            |error| tracing::error!(%error, path = %media_root.display(), "cannot list the media root"),
+        )?;
+        if defs.iter().next().is_none() {
+            tracing::warn!(path = %media_root.display(), "no sections: the library is empty until a folder has a section.toml (see the README)");
+        }
+        let mut roots = vec![media_root.clone()];
+        roots.extend(defs.iter().map(|s| media_root.join(&s.dir)));
+        meta.check_temp_dir(&roots);
+        sections::defs::install(defs);
         let lib = Arc::new(Library::with_metadata(
             media_root.clone(),
             &clock,
@@ -178,10 +185,11 @@ impl App {
         remove_crash_leftovers(state_dir.path())?;
         let auth = vaultauth::Auth::open(&state_dir, settings.auth.clone(), Arc::new(views::page))
             .inspect_err(|error| tracing::error!(%error, "cannot open the account store"))?;
-        // Every top-level folder is a section; one seen for the first time
-        // gets NEW_SECTION_VISIBILITY.
-        let found = lib.sections()?;
-        let known: Vec<&str> = found.iter().map(String::as_str).collect();
+        // A section seen for the first time gets NEW_SECTION_VISIBILITY.
+        let known: Vec<&str> = sections::defs::defs()
+            .iter()
+            .map(|s| s.dir.as_str())
+            .collect();
         let sections =
             sections::Sections::open(state_dir.clone(), settings.new_sections, &known)
                 .inspect_err(|error| tracing::error!(%error, "cannot open the section settings"))?;
