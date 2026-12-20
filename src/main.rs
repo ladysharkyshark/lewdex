@@ -3,6 +3,7 @@
 mod beer;
 mod cachekey;
 mod clock;
+mod ffmpeg;
 mod flushed;
 mod generation;
 mod index;
@@ -135,7 +136,7 @@ impl App {
             ..
         } = settings;
         tracing::info!(media_root = %media_root.display(), cache_dir = %cache_dir.display(), state_dir = %state_path.display(), embedded_thumbs = settings.embedded_thumbs, sidecar_stills = settings.sidecar_stills, "starting PornVault");
-        thumbs::log_tools();
+        ffmpeg::log_tools();
         // Before anything writes there.
         remove_crash_leftovers(cache_dir)?;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);

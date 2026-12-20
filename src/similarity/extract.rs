@@ -19,18 +19,18 @@
 //! Every process is killed when its future is dropped or its time runs out.
 
 use std::{
-    collections::BTreeMap,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io,
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
 
 use mediasig::{AudioExtractor, ContainerStats, FRAME_BYTES, Signature, VisualExtractor};
-use tokio::{io::AsyncReadExt as _, process::Command};
 
-use crate::library::Kind;
+use crate::{
+    ffmpeg::{self, FFMPEG, FFPROBE, RunError},
+    library::Kind,
+};
 
 /// Aim for one sampled keyframe per this many seconds of video.
 pub const SECONDS_PER_FRAME: f64 = 20.0;
@@ -104,7 +104,9 @@ impl Extractor for Ffmpeg {
             if !tokio::fs::try_exists(path).await.unwrap_or(false) {
                 return Err(ExtractError::Gone);
             }
-            let probe = parse_probe(&ffprobe(probe_args(path)).await?);
+            let probe = ffmpeg::probe(path, PROBE_TIMEOUT)
+                .await
+                .map_err(|e| failed("ffprobe", e))?;
             let Some(video) = probe.video else {
                 return Err(ExtractError::Failed("no video stream".into()));
             };
@@ -177,22 +179,6 @@ pub fn frame_interval(duration: f64) -> f64 {
     duration / wanted
 }
 
-fn probe_args(path: &Path) -> Vec<OsString> {
-    let mut args: Vec<OsString> = [
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration:stream=index,codec_type,width,height,avg_frame_rate:stream_disposition=attached_pic",
-        "-of",
-        "flat=s=_",
-        "-i",
-    ]
-    .map(OsString::from)
-    .into();
-    args.push(path.into());
-    args
-}
-
 fn packet_args(path: &Path, stream: u32) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["-v", "error", "-select_streams"]
         .map(OsString::from)
@@ -237,22 +223,18 @@ const SCALE: &str = "scale=64:40:flags=area";
 
 /// Runs ffprobe and returns its stdout.
 async fn ffprobe(args: Vec<OsString>) -> Result<String, ExtractError> {
-    let run = Command::new(&*crate::thumbs::FFPROBE)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(PROBE_TIMEOUT, run).await {
-        Ok(Ok(out)) if out.status.success() => {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-        }
-        Ok(Ok(out)) => Err(ExtractError::Failed(format!(
-            "ffprobe: {}",
-            crate::thumbs::last_line(&out.stderr)
-        ))),
-        Ok(Err(e)) => Err(ExtractError::NoTools(e)),
-        Err(_) => Err(ExtractError::Failed("ffprobe timed out".into())),
+    let mut out = Vec::new();
+    ffmpeg::run(&FFPROBE, args, PROBE_TIMEOUT, |b| out.extend_from_slice(b))
+        .await
+        .map_err(|e| failed("ffprobe", e))?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Missing tools stop the pass; anything else is the file's failure.
+fn failed(tool: &str, e: RunError) -> ExtractError {
+    match e {
+        RunError::Start(e) => ExtractError::NoTools(e),
+        e => ExtractError::Failed(format!("{tool}: {e}")),
     }
 }
 
@@ -267,148 +249,26 @@ async fn decode(
     frames: &Path,
     pcm: &mut AudioExtractor,
 ) -> Result<(), ExtractError> {
-    let mut cmd = Command::new(&*crate::thumbs::FFMPEG);
-    cmd.args(["-nostdin", "-v", "error", "-y"]);
+    let mut args: Vec<&OsStr> = ["-nostdin", "-v", "error", "-y"].map(OsStr::new).into();
     if keyframes {
         // Audio decoders ignore it.
-        cmd.args(["-skip_frame", "nokey"]);
+        args.extend(["-skip_frame", "nokey"].map(OsStr::new));
     }
-    cmd.arg("-i").arg(src);
-    cmd.args(frame_args)
-        .args(["-pix_fmt", "rgb24", "-f", "rawvideo"])
-        .arg(frames);
+    args.extend([OsStr::new("-i"), src.as_os_str()]);
+    args.extend(frame_args.iter().map(OsStr::new));
+    args.extend(["-pix_fmt", "rgb24", "-f", "rawvideo"].map(OsStr::new));
+    args.push(frames.as_os_str());
     if audio {
-        cmd.args([
-            "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
-        ]);
+        args.extend(
+            [
+                "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
+            ]
+            .map(OsStr::new),
+        );
     }
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(ExtractError::NoTools)?;
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let work = async {
-        let read_err = async {
-            let mut buf = Vec::new();
-            if let Some(e) = stderr.as_mut() {
-                let _ = e.read_to_end(&mut buf).await;
-            }
-            buf
-        };
-        let read_pcm = async {
-            if let Some(out) = stdout.as_mut() {
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    match out.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => pcm.push_le_bytes(buf.get(..n).unwrap_or_default()),
-                    }
-                }
-            }
-        };
-        let (err, ()) = tokio::join!(read_err, read_pcm);
-        (child.wait().await, err)
-    };
-    match tokio::time::timeout(DECODE_TIMEOUT, work).await {
-        Ok((Ok(status), _)) if status.success() => Ok(()),
-        Ok((Ok(_), err)) => Err(ExtractError::Failed(format!(
-            "ffmpeg: {}",
-            crate::thumbs::last_line(&err)
-        ))),
-        Ok((Err(e), _)) => Err(ExtractError::Failed(format!("ffmpeg: {e}"))),
-        Err(_) => Err(ExtractError::Failed("ffmpeg timed out".into())),
-    }
-}
-
-/// What the first ffprobe call says.
-#[derive(Debug, Default, PartialEq)]
-struct Probe {
-    duration: Option<f64>,
-    video: Option<VideoStream>,
-    audio: bool,
-}
-
-#[derive(Debug, Default, PartialEq)]
-struct VideoStream {
-    index: u32,
-    width: u32,
-    height: u32,
-    fps: f64,
-}
-
-/// Parses `ffprobe -of flat=s=_` stream and format fields.
-fn parse_probe(out: &str) -> Probe {
-    #[derive(Default)]
-    struct Stream {
-        index: Option<u32>,
-        kind: String,
-        cover: bool,
-        width: u32,
-        height: u32,
-        fps: f64,
-    }
-    let mut duration = None;
-    let mut streams: BTreeMap<u32, Stream> = BTreeMap::new();
-    for line in out.lines() {
-        let Some((key, val)) = line.split_once('=') else {
-            continue;
-        };
-        let val = val.trim().trim_matches('"');
-        if key == "format_duration" {
-            duration = val
-                .parse::<f64>()
-                .ok()
-                .filter(|d| d.is_finite() && *d > 0.0);
-        } else if let Some(rest) = key.strip_prefix("streams_stream_")
-            && let Some((n, field)) = rest.split_once('_')
-            && let Ok(n) = n.parse::<u32>()
-        {
-            let st = streams.entry(n).or_default();
-            match field {
-                "index" => st.index = val.parse().ok(),
-                "codec_type" => st.kind = val.to_owned(),
-                "disposition_attached_pic" => st.cover = val == "1",
-                "width" => st.width = val.parse().unwrap_or(0),
-                "height" => st.height = val.parse().unwrap_or(0),
-                "avg_frame_rate" => st.fps = parse_rate(val),
-                _ => {}
-            }
-        }
-    }
-    let video = streams
-        .iter()
-        .find(|(_, s)| s.kind == "video" && !s.cover && s.width > 0 && s.height > 0)
-        .map(|(n, s)| VideoStream {
-            index: s.index.unwrap_or(*n),
-            width: s.width,
-            height: s.height,
-            fps: s.fps,
-        });
-    Probe {
-        duration,
-        video,
-        audio: streams.values().any(|s| s.kind == "audio"),
-    }
-}
-
-/// `"30000/1001"` → 29.97; anything unusable → 0.
-fn parse_rate(s: &str) -> f64 {
-    let rate = match s.split_once('/') {
-        Some((n, d)) => match (n.parse::<f64>(), d.parse::<f64>()) {
-            (Ok(n), Ok(d)) if d != 0.0 => n / d,
-            _ => 0.0,
-        },
-        None => s.parse().unwrap_or(0.0),
-    };
-    if rate.is_finite() && rate > 0.0 {
-        rate
-    } else {
-        0.0
-    }
+    ffmpeg::run(&FFMPEG, args, DECODE_TIMEOUT, |b| pcm.push_le_bytes(b))
+        .await
+        .map_err(|e| failed("ffmpeg", e))
 }
 
 /// Parses `ffprobe -show_entries packet=pts_time,size,flags -of csv=p=0`
