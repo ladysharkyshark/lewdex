@@ -9,6 +9,7 @@ crc32fast = "1.5.6"
 
 [dev-dependencies]
 mp4ameta = "0.13.0"
+testmedia = { path = "../testmedia" }
 
 [lints]
 workspace = true

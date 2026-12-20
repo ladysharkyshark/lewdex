@@ -1524,6 +1524,7 @@ dependencies = [
  "proptest",
  "realfft",
  "tempfile",
+ "testmedia",
 ]
 
 [[package]]
@@ -1867,6 +1868,7 @@ dependencies = [
  "statedir",
  "tagpatch",
  "tempfile",
+ "testmedia",
  "tokio",
  "tower",
  "tower-http",
@@ -2479,6 +2481,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "mp4ameta",
+ "testmedia",
 ]
 
 [[package]]
@@ -2503,6 +2506,10 @@ dependencies = [
  "rustix",
  "windows-sys",
 ]
+
+[[package]]
+name = "testmedia"
+version = "0.1.0"
 
 [[package]]
 name = "thiserror"

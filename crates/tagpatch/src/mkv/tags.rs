@@ -450,9 +450,7 @@ mod tests {
         e
     }
 
-    fn el(id: u32, body: &[u8]) -> Vec<u8> {
-        element_bytes(id, body).unwrap()
-    }
+    use testmedia::el;
 
     /// A `SimpleTag` with a name, a string value and nested `SimpleTag`s.
     fn simple(name: &str, value: &str, nested: &[Vec<u8>]) -> Vec<u8> {

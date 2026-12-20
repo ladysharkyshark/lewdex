@@ -527,7 +527,7 @@ fn many_edits_in_a_row_keep_the_file_consistent() {
         ..MkvSpec::default()
     });
     let media = clusters(&f);
-    let mut rng = Rng(0xA11C_E5ED);
+    let mut rng = Rng::new(0xA11C_E5ED);
     for i in 0..60 {
         let mut e = Edit::new();
         match i % 5 {
@@ -560,7 +560,7 @@ fn random_damage_never_panics() {
         tags_pad: 50,
         ..MkvSpec::default()
     });
-    let mut rng = Rng(0x5EED_0000_4D4B_5600);
+    let mut rng = Rng::new(0x5EED_0000_4D4B_5600);
     for i in 0..3000 {
         let bad = mutate(&src, &mut rng);
         let mut e = Edit::new();
