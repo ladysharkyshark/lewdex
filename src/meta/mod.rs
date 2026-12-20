@@ -30,7 +30,7 @@ use std::{fmt, io, path::Path};
 use crate::library::MediaType;
 
 use model::{
-    Cover, CoverEdit, CoverEdits, CoverInfo, CoverSlot, Covers, FileInfo, Metadata, Snapshot,
+    Cover, CoverEdit, CoverEdits, CoverInfo, Covers, FileInfo, Metadata, Picture, Snapshot,
 };
 use normalize::{Raw, Schema};
 
@@ -122,7 +122,7 @@ pub trait Format: Send + Sync {
     fn covers(&self, path: &Path) -> Result<Covers, MetaError>;
 
     /// The picture stored in `slot`.
-    fn cover(&self, path: &Path, slot: CoverSlot) -> Result<Option<Cover>, MetaError> {
+    fn cover(&self, path: &Path, slot: Picture) -> Result<Option<Cover>, MetaError> {
         self.covers(path).map(|c| c.take(slot))
     }
 

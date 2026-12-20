@@ -74,6 +74,7 @@ use mediaid::{
     store::IdStore,
     worker::{FsHasher, IdPass, MediaIds},
 };
+use meta::model::Picture;
 use meta::{
     api::ApiState,
     cache::MetaState,
@@ -86,7 +87,7 @@ use tasks::{
     TaskRegistry,
     library::{RescanTask, ScanTask, WatcherTask},
 };
-use thumbs::{Thumbs, Variant};
+use thumbs::Thumbs;
 
 /// `RUST_LOG` when unset: this app and its own crates.
 const DEFAULT_LOG: &str = "pornvault=info,vaultauth=info,statedir=info";
@@ -431,8 +432,14 @@ fn router(
             .merge(auth.routes()),
         pages: Router::new()
             .route("/", get(home))
-            .route("/for-you/videos", get(for_you_videos))
-            .route("/for-you/photos", get(for_you_photos))
+            .route(
+                "/for-you/videos",
+                get(|app, who, q| for_you_kind(app, who, Kind::Video, q)),
+            )
+            .route(
+                "/for-you/photos",
+                get(|app, who, q| for_you_kind(app, who, Kind::Photo, q)),
+            )
             .route("/{section}", get(browse))
             .route("/{section}/{*path}", get(browse))
             .route("/view/{*path}", get(view))
@@ -441,8 +448,16 @@ fn router(
             .with_state(state.clone()),
         media: Router::new()
             .route("/file/{*path}", get(file))
-            .route("/thumb/{*path}", get(thumb))
-            .route("/preview/{*path}", get(preview))
+            .route(
+                "/thumb/{*path}",
+                get(|app, rel, req| thumbnail(app, rel, req, Picture::Still)),
+            )
+            // Animated WebP grid thumbnail of a video; its first frame is the
+            // static image.
+            .route(
+                "/preview/{*path}",
+                get(|app, rel, req| thumbnail(app, rel, req, Picture::Animated)),
+            )
             .with_state(state),
         ..Routes::default()
     };
@@ -718,29 +733,12 @@ async fn home(State(app): State<AppState>, who: Principal) -> Result<Response, A
     Ok(views::home(&sections, open).into_response())
 }
 
-async fn for_you_videos(
-    State(app): State<AppState>,
-    who: Principal,
-    RawQuery(q): RawQuery,
-) -> Result<Response, AppError> {
-    for_you_kind(app, who, Kind::Video, q).await
-}
-
-async fn for_you_photos(
-    State(app): State<AppState>,
-    who: Principal,
-    RawQuery(q): RawQuery,
-) -> Result<Response, AppError> {
-    for_you_kind(app, who, Kind::Photo, q).await
-}
-
 /// `after` is `<list token>.<offset>`: where the last page ended, in which
 /// list. Anything unreadable is the first page.
 fn parse_for_you(query: Option<&str>) -> (Option<(u64, usize)>, bool) {
     let (mut after, mut partial) = (None, false);
-    for pair in query.unwrap_or("").split('&') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        match key {
+    for (key, value) in form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
+        match &*key {
             "after" => {
                 after = value
                     .split_once('.')
@@ -754,10 +752,10 @@ fn parse_for_you(query: Option<&str>) -> (Option<(u64, usize)>, bool) {
 }
 
 async fn for_you_kind(
-    app: AppState,
+    State(app): State<AppState>,
     who: Principal,
     kind: Kind,
-    query: Option<String>,
+    RawQuery(query): RawQuery,
 ) -> Result<Response, AppError> {
     let (after, partial) = parse_for_you(query.as_deref());
     let visible = who.visible_sections();
@@ -879,19 +877,12 @@ fn parse_browse(
 ) -> Result<(views::BrowseQuery, Option<index::Position>, bool), index::BadCursor> {
     let (mut sort, mut dir, mut folders, mut kind, mut after, mut partial) =
         (None, None, None, None, None, false);
-    for pair in query.unwrap_or("").split('&') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        match key {
-            "sort" => sort = index::SortBy::parse(value),
-            "dir" => dir = index::Direction::parse(value),
-            "folders" => folders = index::FolderPlacement::parse(value),
-            "kind" => {
-                kind = match value {
-                    "video" => Some(Kind::Video),
-                    "photo" => Some(Kind::Photo),
-                    _ => None,
-                }
-            }
+    for (key, value) in form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
+        match &*key {
+            "sort" => sort = value.parse::<index::SortBy>().ok(),
+            "dir" => dir = value.parse().ok(),
+            "folders" => folders = value.parse().ok(),
+            "kind" => kind = value.parse().ok(),
             "after" if !value.is_empty() => after = Some(value),
             "partial" => partial = value == "1",
             _ => {}
@@ -907,7 +898,7 @@ fn parse_browse(
         folders: folders.unwrap_or_default(),
     };
     let after = after
-        .map(|c| index::Cursor::decode(c, order).map(|c| c.position))
+        .map(|c| index::Cursor::decode(&c, order).map(|c| c.position))
         .transpose()?;
     Ok((views::BrowseQuery { order, kind }, after, partial))
 }
@@ -958,17 +949,9 @@ async fn view(
     let r = rel.clone();
     let debug = debug_for(&app, who.identity());
     let found = blocking(move || {
-        let (path, kind) = lib.media_file(&r)?;
-        let stat = std::fs::metadata(&path).ok()?;
+        let (path, kind, stamp) = lib.media_file(&r)?;
         let (related, reasons) = related(&lib, &rec, &r, kind, visible.as_deref(), debug);
-        Some((
-            path,
-            kind,
-            stat.len(),
-            meta::model::Stamp::of(&stat),
-            related,
-            reasons,
-        ))
+        Some((path, kind, stamp.size, Some(stamp), related, reasons))
     })
     .await?;
     let Some((path, kind, size, stamp, related, reasons)) = found else {
@@ -1126,7 +1109,7 @@ async fn file(
 ) -> Result<Response, AppError> {
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
-    let Some((path, kind)) = blocking(move || lib.media_file(&r)).await? else {
+    let Some((path, kind, _)) = blocking(move || lib.media_file(&r)).await? else {
         tracing::debug!(path = %rel, "requested media file unavailable");
         return Err(AppError::not_found());
     };
@@ -1168,7 +1151,7 @@ async fn download(
     }
     let lib = Arc::clone(&app.lib);
     let r = rel.clone();
-    let Some((path, kind)) = blocking(move || lib.media_file(&r)).await? else {
+    let Some((path, kind, _)) = blocking(move || lib.media_file(&r)).await? else {
         tracing::debug!(path = %rel, "requested media file unavailable");
         return Err(AppError::not_found());
     };
@@ -1204,29 +1187,13 @@ fn attachment(name: &str) -> Option<HeaderValue> {
     .ok()
 }
 
-async fn thumb(
-    State(app): State<AppState>,
-    LibPath(rel): LibPath,
-    req: Request,
-) -> Result<Response, AppError> {
-    thumbnail(&app, rel, req, Variant::Still).await
-}
-
-/// Animated WebP grid thumbnail of a video; its first frame is the static image.
-async fn preview(
-    State(app): State<AppState>,
-    LibPath(rel): LibPath,
-    req: Request,
-) -> Result<Response, AppError> {
-    thumbnail(&app, rel, req, Variant::Animated).await
-}
-
 async fn thumbnail(
-    app: &AppState,
-    rel: String,
+    State(app): State<AppState>,
+    LibPath(rel): LibPath,
     req: Request,
-    variant: Variant,
+    variant: Picture,
 ) -> Result<Response, AppError> {
+    let app = &app;
     let (lib, thumbs, meta) = (
         Arc::clone(&app.lib),
         Arc::clone(&app.thumbs),

@@ -20,14 +20,36 @@ pub struct Metadata {
     pub source: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// The editor's fields. Their keys (JSON and the form's `data-*`) are the
+/// snake_case names; their labels are the messages.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+    strum::EnumMessage,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum Field {
+    #[strum(message = "Title")]
     Title,
+    #[strum(message = "Performers")]
     Performers,
+    #[strum(message = "Release date")]
     Date,
+    #[strum(message = "Tags")]
     Tags,
+    #[strum(message = "Description")]
     Description,
+    #[strum(message = "Source URL")]
     Source,
 }
 
@@ -239,14 +261,14 @@ impl CoverEdit {
     }
 }
 
-/// The two pictures a video can carry: a static still (its cover, the
-/// poster and grid image) and an animated preview (an animated WebP, played
-/// on hover). Photos have neither.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CoverSlot {
+/// The two pictures a video can carry, as stored covers and as
+/// thumbnails: a static still (its cover, the poster and grid image; as a
+/// thumbnail, a JPEG fitted within `Sizes::still`) and an animated preview
+/// (an animated WebP, played on hover). Photos have stills only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Picture {
     Still,
-    Preview,
+    Animated,
 }
 
 /// What an edit does to each cover slot.
@@ -287,7 +309,7 @@ impl CoverEdits {
     }
 }
 
-/// The pictures a file holds, one per [`CoverSlot`].
+/// The pictures a file holds, one per [`Picture`].
 #[derive(Clone, Debug, Default)]
 pub struct Covers {
     pub still: Option<Cover>,
@@ -295,10 +317,10 @@ pub struct Covers {
 }
 
 impl Covers {
-    pub fn take(self, slot: CoverSlot) -> Option<Cover> {
+    pub fn take(self, slot: Picture) -> Option<Cover> {
         match slot {
-            CoverSlot::Still => self.still,
-            CoverSlot::Preview => self.preview,
+            Picture::Still => self.still,
+            Picture::Animated => self.preview,
         }
     }
 
@@ -459,9 +481,9 @@ pub struct Snapshot {
     /// can say where a fallback value came from.
     pub provenance: BTreeMap<Field, String>,
     pub info: FileInfo,
-    /// The still ([`CoverSlot::Still`]).
+    /// The still ([`Picture::Still`]).
     pub cover: Option<CoverInfo>,
-    /// The animated preview ([`CoverSlot::Preview`]), videos only.
+    /// The animated preview ([`Picture::Animated`]), videos only.
     #[serde(default)]
     pub preview: Option<CoverInfo>,
     /// Name of the canonical location writes go to, per field.

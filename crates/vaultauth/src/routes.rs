@@ -567,15 +567,7 @@ async fn admin_page(State(auth): State<Auth>, session: Session) -> Response {
 #[derive(Deserialize)]
 struct CreateForm {
     username: String,
-    role: String,
-}
-
-fn role(s: &str) -> Option<Role> {
-    match s {
-        "admin" => Some(Role::Admin),
-        "user" => Some(Role::User),
-        _ => None,
-    }
+    role: Role,
 }
 
 async fn admin_create(
@@ -587,14 +579,7 @@ async fn admin_create(
         Ok(me) => me,
         Err(resp) => return resp,
     };
-    let Some(role) = role(&form.role) else {
-        return auth.admin_view(
-            &me.account,
-            Some("Unknown role."),
-            None,
-            StatusCode::BAD_REQUEST,
-        );
-    };
+    let role = form.role;
     let (users, ttl, name) = (
         auth.users().clone(),
         auth.inner.config.setup_link_ttl,
@@ -670,7 +655,7 @@ async fn admin_reset(
 
 #[derive(Deserialize)]
 struct RoleForm {
-    role: String,
+    role: Role,
 }
 
 async fn admin_role(
@@ -683,10 +668,11 @@ async fn admin_role(
         Ok(me) => me,
         Err(resp) => return resp,
     };
-    let (Some(id), Some(role)) = (parse_id(&id), role(&form.role)) else {
+    let role = form.role;
+    let Some(id) = parse_id(&id) else {
         return auth.admin_view(
             &me.account,
-            Some("Unknown account or role."),
+            Some("Unknown account."),
             None,
             StatusCode::BAD_REQUEST,
         );

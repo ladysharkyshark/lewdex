@@ -107,6 +107,7 @@ governor = { version = "0.10.4", default-features = false, features = ["std", "d
 http-body = "1.1.0"
 humantime = "2.4.0"
 ipnet = "2.12.3"
+strum = { version = "0.28", features = ["derive"] }
 
 [lints]
 workspace = true

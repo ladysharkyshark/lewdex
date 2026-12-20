@@ -5,7 +5,9 @@ use std::{sync::Arc, time::Duration};
 use vaultclock::{Clock, SystemClock};
 
 /// Who may log in with a password (`PASSWORD_LOGIN`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// `all`, `admins` or `off`, case-insensitive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, strum::EnumString)]
+#[strum(serialize_all = "lowercase", ascii_case_insensitive)]
 pub enum PasswordLogin {
     /// Everyone (`all`, the default).
     #[default]
@@ -17,16 +19,6 @@ pub enum PasswordLogin {
 }
 
 impl PasswordLogin {
-    /// `all`, `admins` or `off`, case-insensitive.
-    pub fn parse(s: &str) -> Option<PasswordLogin> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "all" => Some(PasswordLogin::All),
-            "admins" => Some(PasswordLogin::Admins),
-            "off" => Some(PasswordLogin::Off),
-            _ => None,
-        }
-    }
-
     /// May an account with this role log in with a password?
     pub fn allows(self, admin: bool) -> bool {
         match self {

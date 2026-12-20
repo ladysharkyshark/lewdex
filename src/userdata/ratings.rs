@@ -34,7 +34,19 @@ const STORE: Store = Store::new(*b"PVRATE\0\0", 2);
 /// Default for `RATING_MIN_VOTES`.
 pub const DEFAULT_MIN_VOTES: u32 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `like` or `dislike` in the rating API.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "lowercase")]
 pub enum Vote {
     Like,
     Dislike,
