@@ -13,9 +13,10 @@ use crate::{
     meta::model::{Metadata, Snapshot},
     sections::{Sections, Visibility},
     text::SortKey,
+    views::PAGE_SIZE,
 };
 
-use super::{MAX_FACET_VALUES, PAGE_SIZE, Params, marked, routes};
+use super::{MAX_FACET_VALUES, Params, marked, routes};
 use crate::search::{live::SearchService, query::MAX_QUERY_CHARS};
 use crate::testutil::{cards, next_page};
 
