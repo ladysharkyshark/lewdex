@@ -243,7 +243,9 @@ async fn login(
             .to_lowercase()
     }));
     let mut keys = vec![account_key.clone()];
-    keys.extend(client.ip.map(Key::client));
+    if client.ip.is_some() {
+        keys.push(Key::Client(client.key));
+    }
     let wait = auth.inner.throttle.wait(&keys, Instant::now());
     if !wait.is_zero() {
         let secs = wait.as_secs().max(1);

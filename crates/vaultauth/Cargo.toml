@@ -28,6 +28,7 @@ tokio = { version = "1.54.2", features = ["sync", "rt", "time"] }
 tracing = "0.1.44"
 hmac = "0.13.0"
 subtle = "2.6.1"
+ipnet = "2.12.3"
 
 [features]
 # Lets the app's tests set a request's Identity directly (AssumeIdentity).
