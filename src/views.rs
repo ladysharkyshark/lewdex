@@ -1,12 +1,17 @@
 //! HTML templates (maud). Every dynamic value goes through maud's escaping;
 //! URLs are built with `url()` so names containing spaces, `#`, `?` etc. survive.
 
+pub mod controls;
+pub mod fmt;
+
 use maud::{DOCTYPE, Html, html};
+
+use self::fmt::{bit_rate, channels, duration_hms, trim_num};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::beer;
 use crate::http::access::Principal;
-use crate::index::{self, Direction, FolderPlacement, Order, Page, SortBy};
+use crate::index::{self, FolderPlacement, Order, Page, SortBy};
 use crate::library::{AMATEUR, CardThumb, FileEntry, Kind, PRO};
 use crate::meta::{
     derived::PathAttrs,
@@ -29,21 +34,6 @@ pub fn url(prefix: &str, rel: &str) -> String {
         out.extend(utf8_percent_encode(seg, SEGMENT));
     }
     out
-}
-
-pub fn human(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = bytes as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < UNITS.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{v:.1} {}", UNITS[i])
-    }
 }
 
 /// A section's name with its first letter capitalised: `pro` is "Pro".
@@ -380,7 +370,7 @@ pub struct ForYouPage<'a> {
 fn for_you_more(p: &ForYouPage<'_>) -> Html {
     html! {
         @if let Some(next) = &p.next {
-            a.more.button.border data-next href=(format!("{}?after={next}", for_you_href(p.section.kind))) { "Load more" }
+            (controls::load_more(&format!("{}?after={next}", for_you_href(p.section.kind))))
         }
     }
 }
@@ -561,14 +551,14 @@ fn item_card(item: &index::Item) -> Html {
             &url("", &d.rel),
             d.cover.as_ref().map(CardThumb::rel),
             &d.name,
-            &format!("{} items · {}", d.count, human(d.total)),
+            &format!("{} items · {}", d.count, fmt::bytes(d.total)),
             false,
         ),
         index::Item::File(f) => card(
             &url("/view", &f.rel),
             Some(&f.rel),
             f.display_name(),
-            &format!("{} · {}", f.kind.label(), human(f.size)),
+            &format!("{} · {}", f.kind.label(), fmt::bytes(f.size)),
             f.kind == Kind::Video,
         ),
     }
@@ -586,7 +576,7 @@ pub fn browse_items(b: &Browse<'_>) -> Html {
 fn more_link(b: &Browse<'_>) -> Html {
     html! {
         @if let Some(next) = &b.page.next {
-            a.more.button.border data-next href=(b.query.href(b.query.kind, Some(&next.encode()))) { "Load more" }
+            (controls::load_more(&b.query.href(b.query.kind, Some(&next.encode()))))
         }
     }
 }
@@ -626,39 +616,18 @@ pub fn browse(b: &Browse<'_>) -> Html {
                         @if let Some(kind) = q.kind {
                             input type="hidden" name="kind" value=(<&str>::from(kind));
                         }
-                        div.field.label.suffix.border.small {
-                            select #browse-sort name="sort" {
-                                @for sort in SortBy::BROWSE {
-                                    option value=(<&str>::from(sort)) selected[order.sort == sort] { (sort.label()) }
-                                }
-                            }
-                            label for="browse-sort" { "Sort by" }
-                            (beer::icon("arrow_drop_down"))
-                        }
-                        div.field.label.suffix.border.small {
-                            select #browse-dir name="dir" {
-                                option value="asc" selected[order.dir == Direction::Asc] { "Ascending" }
-                                option value="desc" selected[order.dir == Direction::Desc] { "Descending" }
-                            }
-                            label for="browse-dir" { "Order" }
-                            (beer::icon("arrow_drop_down"))
-                        }
+                        (controls::sort_select("browse-sort", &SortBy::BROWSE, order.sort))
+                        (controls::direction_select("browse-dir", order.dir))
                         @if p.dirs > 0 && n_files > 0 {
-                            div.field.label.suffix.border.small {
-                                select #browse-folders name="folders" {
-                                    @for f in FolderPlacement::ALL {
-                                        option value=(<&str>::from(f)) selected[order.folders == f] {
-                                            @match f {
-                                                FolderPlacement::First => "First",
-                                                FolderPlacement::Last => "Last",
-                                                FolderPlacement::Mixed => "Mixed with files",
-                                            }
-                                        }
-                                    }
-                                }
-                                label for="browse-folders" { (dirs_heading) }
-                                (beer::icon("arrow_drop_down"))
-                            }
+                            (controls::select("browse-folders", "folders", dirs_heading,
+                                FolderPlacement::ALL.map(|f| {
+                                    let label = match f {
+                                        FolderPlacement::First => "First",
+                                        FolderPlacement::Last => "Last",
+                                        FolderPlacement::Mixed => "Mixed with files",
+                                    };
+                                    (<&str>::from(f), label, order.folders == f)
+                                })))
                         } @else {
                             input type="hidden" name="folders" value=(<&str>::from(order.folders));
                         }
@@ -907,44 +876,6 @@ fn details_panel(i: &Item<'_>) -> Html {
 
 // ---- info panel
 
-pub fn duration_hms(secs: f64) -> String {
-    let total = if secs.is_finite() && secs > 0.0 {
-        secs.round() as u64
-    } else {
-        0
-    };
-    format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
-}
-
-pub fn bit_rate(bps: u64) -> String {
-    if bps >= 1_000_000 {
-        format!("{:.1} Mb/s", bps as f64 / 1e6)
-    } else if bps >= 1_000 {
-        format!("{:.0} kb/s", bps as f64 / 1e3)
-    } else {
-        format!("{bps} b/s")
-    }
-}
-
-fn trim_num(v: f64, decimals: usize) -> String {
-    let s = format!("{v:.decimals$}");
-    if s.contains('.') {
-        s.trim_end_matches('0').trim_end_matches('.').to_owned()
-    } else {
-        s
-    }
-}
-
-fn channels(n: u32) -> String {
-    match n {
-        1 => "mono".into(),
-        2 => "stereo".into(),
-        6 => "5.1 (6 ch)".into(),
-        8 => "7.1 (8 ch)".into(),
-        n => format!("{n} ch"),
-    }
-}
-
 fn stream_kind_label(k: Option<StreamKind>) -> &'static str {
     match k {
         Some(StreamKind::Video) => "Video",
@@ -1008,7 +939,7 @@ fn tech_line(info: &FileInfo, size: u64) -> String {
     if let Some(d) = info.duration_secs {
         parts.push(duration_hms(d));
     }
-    parts.push(human(size));
+    parts.push(fmt::bytes(size));
     if !info.container.is_empty() {
         parts.push(info.container.clone());
     }
@@ -1028,7 +959,7 @@ fn info_panel(info: &FileInfo, fallback_size: u64, name: &str) -> Html {
                 @if !info.container.is_empty() {
                     dt { "Container" } dd { (info.container) }
                 }
-                dt { "Size" } dd { (human(size)) }
+                dt { "Size" } dd { (fmt::bytes(size)) }
                 @if let Some(d) = info.duration_secs {
                     dt { "Duration" } dd { (duration_hms(d)) }
                 }
@@ -1088,7 +1019,7 @@ fn cover_info_line(c: &CoverInfo) -> String {
     if let (Some(w), Some(h)) = (c.width, c.height) {
         parts.push(format!("{w}×{h}"));
     }
-    parts.push(human(c.bytes));
+    parts.push(fmt::bytes(c.bytes));
     parts.join(" · ")
 }
 
@@ -1629,7 +1560,7 @@ mod tests {
             assert!(out.contains("1920×1080"), "resolution");
             assert!(out.contains("29.97 fps"), "fps");
             assert!(out.contains("48 kHz"), "sample rate");
-            assert!(out.contains("117.7 MB"), "size");
+            assert!(out.contains("117.7 MiB"), "size");
         }
     }
 
@@ -1824,16 +1755,7 @@ mod tests {
     }
 
     #[test]
-    fn formatting_helpers() {
-        assert_eq!(duration_hms(0.0), "0:00:00");
-        assert_eq!(duration_hms(59.6), "0:01:00");
-        assert_eq!(duration_hms(36_000.0), "10:00:00");
-        assert_eq!(duration_hms(f64::NAN), "0:00:00");
-        assert_eq!(bit_rate(999), "999 b/s");
-        assert_eq!(bit_rate(128_000), "128 kb/s");
-        assert_eq!(trim_num(24.0, 3), "24");
-        assert_eq!(trim_num(23.976, 3), "23.976");
-        assert_eq!(trim_num(44.1, 1), "44.1");
+    fn cover_info_line_names_the_type_and_size() {
         assert_eq!(
             cover_info_line(&CoverInfo {
                 mime: "image/webp".into(),

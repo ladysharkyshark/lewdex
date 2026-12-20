@@ -226,6 +226,20 @@ async fn assets_have_their_types() {
             "text/javascript; charset=utf-8",
             "function",
         ),
+        ("/static/search.js", "text/javascript; charset=utf-8", ""),
+        ("/static/scroll.js", "text/javascript; charset=utf-8", ""),
+        ("/static/userdata.js", "text/javascript; charset=utf-8", ""),
+        ("/static/search.css", "text/css; charset=utf-8", "{"),
+        (
+            "/static/vendor/air-datepicker/air-datepicker.js",
+            "text/javascript; charset=utf-8",
+            "",
+        ),
+        (
+            "/static/vendor/air-datepicker/air-datepicker.css",
+            "text/css; charset=utf-8",
+            "{",
+        ),
     ] {
         let Resp {
             status,
@@ -235,7 +249,7 @@ async fn assets_have_their_types() {
         } = app.get(uri).send().await;
         assert_eq!(status, StatusCode::OK, "{uri}");
         assert_eq!(got.as_deref(), Some(ctype), "{uri}");
-        assert!(body.contains(needle), "{uri}");
+        assert!(!body.is_empty() && body.contains(needle), "{uri}");
     }
     let Resp { status, body, .. } = app.get("/no/such/page").send().await;
     assert_eq!(status, StatusCode::NOT_FOUND);

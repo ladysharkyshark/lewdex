@@ -190,7 +190,10 @@ impl Pass for IdPass {
         let bytes = self.bytes.load(Ordering::Relaxed);
         let files = self.store.len();
         Some(if bytes > 0 {
-            format!("{files} files known; {} hashed this run", human(bytes))
+            format!(
+                "{files} files known; {} hashed this run",
+                crate::views::fmt::bytes(bytes)
+            )
         } else {
             format!("{files} files known")
         })
@@ -245,20 +248,5 @@ impl Pass for IdPass {
 
     fn finished(&self) {
         self.bytes.store(0, Ordering::Relaxed);
-    }
-}
-
-fn human(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut n = bytes as f64;
-    let mut unit = 0;
-    while n >= 1024.0 && unit + 1 < UNITS.len() {
-        n /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{n:.1} {}", UNITS[unit])
     }
 }

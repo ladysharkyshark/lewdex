@@ -419,16 +419,8 @@ fn router(
     });
     let own = Routes {
         public: Router::new()
-            .route("/static/foryou.js", get(foryou_js))
-            .route("/static/style.css", get(css))
             .route("/robots.txt", get(robots_txt))
-            .route("/static/share.js", get(share_js))
-            .route("/static/editor.js", get(editor_js))
-            .route("/static/preview.js", get(preview_js))
-            .route("/static/status.js", get(status_js))
-            .route("/static/browse.js", get(browse_js))
-            .route("/static/header.js", get(header_js))
-            .merge(beer::router())
+            .merge(http::assets::router())
             .merge(auth.routes()),
         pages: Router::new()
             .route("/", get(home))
@@ -806,66 +798,10 @@ async fn for_you_kind(
     })
 }
 
-async fn foryou_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../static/foryou.js"),
-    )
-}
-
 async fn robots_txt() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
         security::ROBOTS_TXT,
-    )
-}
-
-async fn css() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        include_str!("../static/style.css"),
-    )
-}
-
-async fn share_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../static/share.js"),
-    )
-}
-
-async fn editor_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../static/editor.js"),
-    )
-}
-
-async fn status_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../static/status.js"),
-    )
-}
-
-async fn browse_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../static/browse.js"),
-    )
-}
-
-async fn header_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../static/header.js"),
-    )
-}
-
-async fn preview_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../static/preview.js"),
     )
 }
 
