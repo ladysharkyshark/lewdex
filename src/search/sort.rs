@@ -1,6 +1,6 @@
 //! Result order and cursors, in the catalogue's terms.
 //!
-//! Search pages with the same [`Cursor`] as folder listings: every result
+//! Search pages with the same [`Cursor`](crate::index::Cursor) as folder listings: every result
 //! gets a [`Position`] whose key plus the file id give a total order, so a
 //! cursor ("everything after this position") pages without duplicates or
 //! gaps even when files change between requests.

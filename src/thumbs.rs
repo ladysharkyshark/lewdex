@@ -24,7 +24,7 @@
 //! - [`Thumbs::carry_over`]: an edit made here rewrites metadata only, never
 //!   the video's pictures, so its thumbnails are moved to the new keys. If the
 //!   cover changed, only those made without any cover are.
-//! - [`Thumbs::stale`]: every thumbnail made is also linked under a key
+//! - `Thumbs::stale`: every thumbnail made is also linked under a key
 //!   without the stamp, the file's latest thumbnail of that variant. When the
 //!   current one is missing, that is served while the new one is made.
 
@@ -287,7 +287,7 @@ impl Thumbs {
         Self::with_jobs(dir, embedded, stills, previews, Sizes::default())
     }
 
-    /// [`Thumbs::new`] with explicit limits on concurrent still and animated
+    /// `Thumbs::new` with explicit limits on concurrent still and animated
     /// preview jobs (at least one each), making thumbnails at `sizes`.
     pub fn with_jobs(
         dir: PathBuf,

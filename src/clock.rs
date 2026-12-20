@@ -59,7 +59,7 @@ impl Ticker for ManualTicker {
 }
 
 /// A [`Ticker`] as a `governor` clock, so its rate limiters run on the same
-/// time as everything else (and on a [`ManualTicker`] in tests).
+/// time as everything else (and on a `ManualTicker` in tests).
 #[derive(Clone, Debug)]
 pub struct GovernorClock(pub std::sync::Arc<dyn Ticker>);
 
