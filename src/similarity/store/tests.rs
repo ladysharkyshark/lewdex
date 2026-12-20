@@ -2,6 +2,8 @@ use std::collections::HashSet;
 
 use mediasig::{ContainerStats, Family};
 
+use vaultfile::{log, snapshot};
+
 use super::*;
 use crate::testutil::scratch;
 

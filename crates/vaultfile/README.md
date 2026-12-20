@@ -15,6 +15,8 @@ log       [header 16 B][len|body|check][len|body|check]...
 * A snapshot is checked as a whole (XXH3-64) and replaced atomically.
 * A log's frames are checked one by one (low half of XXH3-64), so a crash in
   the middle of an append loses that append and nothing before it.
+* A journal pairs a snapshot of every record with a log of changes since,
+  and folds the log into a new snapshot once it outgrows it.
 
 The byte-level specification is the crate documentation (`cargo doc -p
 vaultfile --open`, section *Format*).
