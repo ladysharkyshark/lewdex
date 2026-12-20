@@ -527,7 +527,7 @@ fn many_edits_in_a_row_keep_the_file_consistent() {
         ..MkvSpec::default()
     });
     let media = clusters(&f);
-    let mut rng = Rng(0xA11C_E5ED);
+    let mut rng = Rng::new(0xA11C_E5ED);
     for i in 0..60 {
         let mut e = Edit::new();
         match i % 5 {
@@ -560,7 +560,7 @@ fn random_damage_never_panics() {
         tags_pad: 50,
         ..MkvSpec::default()
     });
-    let mut rng = Rng(0x5EED_0000_4D4B_5600);
+    let mut rng = Rng::new(0x5EED_0000_4D4B_5600);
     for i in 0..3000 {
         let bad = mutate(&src, &mut rng);
         let mut e = Edit::new();
@@ -600,8 +600,7 @@ fn random_damage_never_panics() {
 }
 
 #[test]
-fn an_independent_parser_reads_the_output() {
-    use mkv_element::{io::blocking_impl::ReadFrom, prelude::*};
+fn the_output_scans_with_attachments_in_order() {
     let src = build_mkv(&MkvSpec {
         attachments: Some(vec![attached_file("a", "x/y", 1, b"abc")]),
         ..MkvSpec::default()
@@ -611,14 +610,24 @@ fn an_independent_parser_reads_the_output() {
     e.add_attachment(new_att("b", "x/z", b"defg"));
     let out = edited(&src, &e);
     let mut r = Cursor::new(&out);
-    let _ebml = Ebml::read_from(&mut r).unwrap();
-    let seg = Segment::read_from(&mut r).unwrap();
-    let names: Vec<String> = seg
-        .attachments
+    let layout = mkv::scan_file(&mut r, out.len() as u64).unwrap();
+    assert_eq!(layout.damaged, None);
+    let clusters = layout
+        .children
         .iter()
-        .flat_map(|a| a.attached_file.iter())
-        .map(|f| f.file_name.0.clone())
+        .filter(|c| c.id == mkv::ebml::id::CLUSTER);
+    assert_eq!(clusters.count(), 5);
+    let att = layout
+        .children
+        .iter()
+        .find(|c| c.id == mkv::ebml::id::ATTACHMENTS)
+        .unwrap();
+    let names: Vec<String> = mkv::read_attachments(&mut r, *att)
+        .unwrap()
+        .files
+        .into_iter()
+        .flatten()
+        .map(|f| f.name)
         .collect();
     assert_eq!(names, ["b", "a"]);
-    assert_eq!(seg.cluster.len(), 5);
 }

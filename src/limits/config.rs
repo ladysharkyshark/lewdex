@@ -1,10 +1,10 @@
 //! The limits' settings, read through [`crate::settings`]: a value that is
 //! set but can't be read stops startup with an error naming the variable.
 
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
-use super::client::Cidr;
 use crate::settings::{BadSetting, Vars};
+use ipnet::IpNet;
 
 /// Whether local, unforwarded requests are limited (`RATE_LIMIT_LOCAL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,7 +16,7 @@ pub enum LocalMode {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     /// `TRUSTED_PROXIES`: peers whose `X-Forwarded-For` is believed.
-    pub trusted_proxies: Vec<Cidr>,
+    pub trusted_proxies: Vec<IpNet>,
     /// `RATE_LIMIT_LOCAL`.
     pub local: LocalMode,
     /// `GUEST_RPS`: requests a second per client, sustained.
@@ -91,11 +91,17 @@ impl Config {
     }
 }
 
-fn parse_cidrs(v: &str) -> Result<Vec<Cidr>, String> {
+/// Networks (`10.0.0.0/8`) or single addresses, comma separated.
+fn parse_cidrs(v: &str) -> Result<Vec<IpNet>, String> {
     v.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<Cidr>().map_err(|e| format!("{s:?}: {e}")))
+        .map(|s| {
+            s.parse::<IpNet>()
+                .map(|n| n.trunc())
+                .or_else(|_| s.parse().map(|ip: IpAddr| IpNet::from(ip.to_canonical())))
+                .map_err(|_| format!("{s:?}: not an IP address or CIDR"))
+        })
         .collect()
 }
 
@@ -195,7 +201,8 @@ mod tests {
             ("GUEST_BANDWIDTH_CEILING", "1Gbit/s"),
         ])
         .unwrap();
-        assert_eq!(c.trusted_proxies.len(), 3);
+        let nets: Vec<String> = c.trusted_proxies.iter().map(ToString::to_string).collect();
+        assert_eq!(nets, ["127.0.0.1/32", "10.0.0.0/8", "::1/128"]);
         assert_eq!(c.local, LocalMode::Limit);
         assert_eq!(c.guest_rps, 2.5);
         assert_eq!(c.guest_burst, 60);

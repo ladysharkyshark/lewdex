@@ -1,9 +1,9 @@
 //! Request-rate limits and bandwidth pacing for guests and strangers.
 //!
 //! Two layers. [`identify`], outside the auth layers, works out the
-//! [`Client`] (see [`client`]) and hands it to `vaultauth` too, so login
-//! throttling and the local-only first-admin link see the real client behind
-//! a trusted proxy. [`guard`], inside them so the `Identity` is known, lets
+//! request's [`Client`] once, honouring `TRUSTED_PROXIES`, so these limits,
+//! login throttling and the local-only first-admin link all see the real
+//! client behind a trusted proxy. [`guard`], inside them so the `Identity` is known, lets
 //! exempt requests straight through (signed-in users, and local unforwarded
 //! requests unless `RATE_LIMIT_LOCAL=limit`), and counts
 //! the rest against a per-client limit and then a global one, answering
@@ -15,7 +15,6 @@
 //! addresses stay in memory, are dropped once a client is idle, and are never
 //! logged.
 
-pub mod client;
 pub mod config;
 pub mod pacing;
 
@@ -33,10 +32,10 @@ use governor::{
     state::{InMemoryState, NotKeyed, keyed::DashMapStateStore},
 };
 
-pub use client::{Client, ClientKey};
 pub use config::{Config, LocalMode};
 use pacing::{Bucket, PacedBody, Streams};
 use parking_lot::Mutex;
+use vaultauth::{Client, ClientKey};
 
 use crate::clock::{GovernorClock, Ticker};
 
@@ -218,8 +217,7 @@ impl Paced {
 }
 
 /// Works out the client of a request (honouring `TRUSTED_PROXIES`) and
-/// puts it in the extensions, as a [`Client`] and as a [`vaultauth::Client`].
-/// Goes outside the auth layers.
+/// puts it in the extensions. Goes outside the auth layers.
 pub async fn identify(
     State(limiter): State<Arc<Limiter>>,
     mut req: Request,
@@ -227,10 +225,6 @@ pub async fn identify(
 ) -> Response {
     let client = resolve(&limiter, &req);
     req.extensions_mut().insert(client);
-    req.extensions_mut().insert(vaultauth::Client {
-        ip: client.ip,
-        local: client.local,
-    });
     next.run(req).await
 }
 

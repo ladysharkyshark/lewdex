@@ -67,7 +67,7 @@ use super::{
 mod common;
 mod exif;
 mod jpegscan;
-mod pngscan;
+pub(crate) mod pngscan;
 mod schema;
 mod xmp;
 

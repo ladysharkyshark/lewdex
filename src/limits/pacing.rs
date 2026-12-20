@@ -16,8 +16,8 @@ use std::{
 use axum::body::{Body, Bytes};
 use http_body::{Frame, SizeHint};
 
-use super::client::ClientKey;
 use crate::clock::Ticker;
+use vaultauth::ClientKey;
 
 /// A token bucket, kept as a theoretical arrival time (GCRA): `rate` bytes a
 /// second, of which `burst` may go at once. Sending reserves: the bytes are

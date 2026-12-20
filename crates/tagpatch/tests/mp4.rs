@@ -594,7 +594,7 @@ fn random_damage_never_panics() {
         pad: 128,
         ..Mp4Spec::default()
     });
-    let mut rng = Rng(0x5EED_1234_ABCD_0001);
+    let mut rng = Rng::new(0x5EED_1234_ABCD_0001);
     for i in 0..3000 {
         let base = if i % 2 == 0 { &src } else { &tail };
         let bad = mutate(base, &mut rng);

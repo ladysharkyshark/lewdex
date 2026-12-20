@@ -50,7 +50,7 @@ assert_eq!(seen.len(), 2);
 ```sh
 cargo test -p vaultfile
 cargo bench -p vaultfile        # compare with the same run on main
-nix develop .#nightly -c cargo fuzz run decode --fuzz-dir crates/vaultfile/fuzz
+nix develop .#nightly -c cargo fuzz run vaultfile_decode   # from the repository root
 ```
 
 The benchmarks exist to catch regressions, not to tune: run them on `main`
