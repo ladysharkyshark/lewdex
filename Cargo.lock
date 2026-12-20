@@ -2792,6 +2792,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "vaultclock",
+ "vaultfile",
  "vaulttest",
 ]
 

@@ -16,7 +16,8 @@
 //! minted at login and checked against an in-memory table on every request
 //! (see `sessions`). Passwords are hashed with `password-auth` (Argon2id).
 //! Accounts live in `STATE_DIR/auth/users.json` (see [`users`]); sessions
-//! are in memory and end with the server (#50).
+//! in `STATE_DIR/auth/sessions.bin` and `sessions.log`, by the hash of their
+//! token, so they survive a restart.
 //!
 //! The crate does not decide what anybody may see: that is the app's job,
 //! from the [`Identity`]. It only refuses its own admin pages to non-admins.
@@ -81,7 +82,7 @@ struct Inner {
     users: Users,
     passes: Passes,
     links: MediaLinks,
-    logins: Arc<sessions::Logins>,
+    logins: sessions::Logins,
     throttle: throttle::Throttle,
     /// The first-admin link's secret, while there are no accounts.
     bootstrap: Mutex<Option<String>>,
@@ -118,6 +119,7 @@ impl Auth {
             config.media_link_ttl,
             Arc::clone(&config.clock),
         )?;
+        let logins = sessions::Logins::open(&dir, config.session_ttl, config.clock.now())?;
         // The caller shows the link ([`Auth::bootstrap_token`]): it knows
         // the address and where its logs go.
         let bootstrap = users.is_empty().then(secret::token);
@@ -133,7 +135,7 @@ impl Auth {
                 users,
                 passes,
                 links,
-                logins: Arc::default(),
+                logins,
                 throttle: throttle::Throttle::default(),
                 bootstrap: Mutex::new(bootstrap),
                 page,
