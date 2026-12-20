@@ -3,7 +3,7 @@
 
 use std::{
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{self, BufReader, Read},
     path::Path,
 };
 
@@ -11,7 +11,7 @@ use flate2::read::ZlibDecoder;
 
 use super::super::MetaError;
 
-const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
+pub const PNG_SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
 /// Larger text chunks (and inflated sizes) are ignored.
 const MAX_TEXT: u64 = 4 << 20;
 const XMP_KEYWORD: &str = "XML:com.adobe.xmp";
@@ -53,27 +53,17 @@ pub fn scan(path: &Path) -> Result<PngScan, MetaError> {
     let mut sig = [0u8; 8];
     r.read_exact(&mut sig)
         .map_err(|_| MetaError::Parse("not a PNG".into()))?;
-    if sig != SIGNATURE {
+    if sig != PNG_SIGNATURE {
         return Err(MetaError::Parse("not a PNG".into()));
     }
     let mut out = PngScan::default();
-    loop {
-        let mut head = [0u8; 8];
-        if r.read_exact(&mut head).is_err() {
-            break; // truncated: use what we have
-        }
-        let len = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
-        let kind: [u8; 4] = [head[4], head[5], head[6], head[7]];
+    // A truncated file: use what we have.
+    while let Ok(Some((kind, len))) = next_chunk(&mut r) {
         let wanted = matches!(&kind, b"IHDR" | b"pHYs" | b"iCCP" | b"sRGB" | b"acTL")
             || (matches!(&kind, b"tEXt" | b"zTXt" | b"iTXt") && len <= MAX_TEXT);
-        if &kind == b"IEND" {
-            break;
-        }
         if !wanted {
-            if r.seek(SeekFrom::Current(
-                i64::try_from(len + 4).unwrap_or(i64::MAX),
-            ))
-            .is_err()
+            if r.seek_relative(i64::try_from(len + 4).unwrap_or(i64::MAX))
+                .is_err()
             {
                 break;
             }
@@ -122,6 +112,22 @@ pub fn scan(path: &Path) -> Result<PngScan, MetaError> {
         }
     }
     Ok(out)
+}
+
+/// The next chunk of a PNG stream whose signature has been read: its type and
+/// data length. The reader is left at the data; the caller consumes the data
+/// and the 4-byte CRC after it. `None` at `IEND` or a clean end of input; input
+/// that ends inside the chunk header is `UnexpectedEof`.
+pub fn next_chunk(r: &mut impl Read) -> io::Result<Option<([u8; 4], u64)>> {
+    let mut head = [0u8; 8];
+    if r.read(&mut head[..1])? == 0 {
+        return Ok(None);
+    }
+    r.read_exact(&mut head[1..])?;
+    let [a, b, c, d, t0, t1, t2, t3] = head;
+    let kind = [t0, t1, t2, t3];
+    let len = u64::from(u32::from_be_bytes([a, b, c, d]));
+    Ok((&kind != b"IEND").then_some((kind, len)))
 }
 
 fn split_nul(data: &[u8]) -> Option<(&[u8], &[u8])> {

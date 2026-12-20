@@ -1,8 +1,8 @@
 //! Matroska (`.mkv`) backend.
 //!
 //! Reading walks the element headers only (Cluster bodies are skipped, so a
-//! multi-GB file costs a handful of small reads); tags and attachments are parsed
-//! with the `tagpatch` crate's EBML layer and `mkv-element`. Writing never
+//! multi-GB file costs a handful of small reads); tags, attachments and tracks
+//! are parsed with the `tagpatch` crate's EBML layer. Writing never
 //! touches the source: `save` asks `tagpatch::mkv::plan` for the edited file, in
 //! which every Cluster is copied byte-for-byte and only SeekHead, Tags,
 //! Attachments and Cues are rebuilt, and the stager executes that plan.
@@ -36,8 +36,6 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
-
-use mkv_element::prelude::{Element, TrackEntry};
 
 use crate::meta::{
     Format, Loaded, MetaError,
@@ -366,46 +364,117 @@ fn parse_tracks(body: &[u8], bps: &std::collections::HashMap<u64, u64>) -> Vec<S
             continue;
         }
         // An entry we cannot decode is skipped rather than failing the whole load.
-        let Ok(mut eb) = ebml::body_of(body, &e) else {
+        let Some(t) = ebml::body_of(body, &e).ok().and_then(track_entry) else {
             continue;
         };
-        let Ok(t) = TrackEntry::decode_body(&mut eb) else {
-            continue;
-        };
-        let kind = match *t.track_type {
+        let kind = match t.track_type {
             1 => StreamKind::Video,
             2 => StreamKind::Audio,
             17 => StreamKind::Subtitle,
             _ => StreamKind::Other,
         };
-        let lang = t
-            .language_bcp47
-            .as_ref()
-            .map(|l| l.0.clone())
-            .filter(|l| !l.is_empty())
-            .unwrap_or_else(|| t.language.0.clone());
+        let lang = t.language;
         let mut s = StreamInfo {
             kind: Some(kind),
-            codec: codec_name(&t.codec_id.0),
+            codec: codec_name(&t.codec_id),
             language: (!lang.is_empty() && lang != "und").then_some(lang),
             fps: t
                 .default_duration
-                .filter(|d| d.0 > 0 && kind == StreamKind::Video)
-                .map(|d| (1e9 / d.0 as f64 * 1000.0).round() / 1000.0),
-            bit_rate: bps.get(&t.track_uid.0).copied(),
+                .filter(|d| *d > 0 && kind == StreamKind::Video)
+                .map(|d| (1e9 / d as f64 * 1000.0).round() / 1000.0),
+            bit_rate: t.uid.and_then(|uid| bps.get(&uid)).copied(),
+            width: t.width.and_then(|w| u32::try_from(w).ok()),
+            height: t.height.and_then(|h| u32::try_from(h).ok()),
             ..StreamInfo::default()
         };
-        if let Some(v) = &t.video {
-            s.width = u32::try_from(v.pixel_width.0).ok();
-            s.height = u32::try_from(v.pixel_height.0).ok();
-        }
-        if let Some(a) = &t.audio {
-            s.channels = u32::try_from(a.channels.0).ok();
-            s.sample_rate = Some(a.sampling_frequency.0.round() as u32).filter(|r| *r > 0);
+        if kind == StreamKind::Audio {
+            s.channels = u32::try_from(t.channels).ok();
+            s.sample_rate = Some(t.sampling_frequency.round() as u32).filter(|r| *r > 0);
         }
         out.push(s);
     }
     out
+}
+
+/// What we read of a `TrackEntry`, with the specification's defaults.
+struct Track {
+    track_type: u64,
+    uid: Option<u64>,
+    codec_id: String,
+    /// `LanguageBCP47` when present, else `Language` (default `eng`).
+    language: String,
+    default_duration: Option<u64>,
+    width: Option<u64>,
+    height: Option<u64>,
+    channels: u64,
+    sampling_frequency: f64,
+}
+
+/// TrackEntry children (RFC 9559, section 5.1.4.1).
+mod track_id {
+    pub const TRACK_TYPE: u32 = 0x83;
+    pub const TRACK_UID: u32 = 0x73C5;
+    pub const CODEC_ID: u32 = 0x86;
+    pub const LANGUAGE: u32 = 0x22_B59C;
+    pub const LANGUAGE_BCP47: u32 = 0x22_B59D;
+    pub const DEFAULT_DURATION: u32 = 0x23_E383;
+    pub const VIDEO: u32 = 0xE0;
+    pub const PIXEL_WIDTH: u32 = 0xB0;
+    pub const PIXEL_HEIGHT: u32 = 0xBA;
+    pub const AUDIO: u32 = 0xE1;
+    pub const SAMPLING_FREQUENCY: u32 = 0xB5;
+    pub const CHANNELS: u32 = 0x9F;
+}
+
+/// A `TrackEntry` body; `None` without the mandatory TrackType or CodecID.
+fn track_entry(body: &[u8]) -> Option<Track> {
+    use track_id::*;
+    let mut t = Track {
+        track_type: 0,
+        uid: None,
+        codec_id: String::new(),
+        language: "eng".into(),
+        default_duration: None,
+        width: None,
+        height: None,
+        channels: 1,
+        sampling_frequency: 8000.0,
+    };
+    let (mut track_type, mut codec_id, mut bcp47) = (None, None, None);
+    let (_, body) = ebml::strip_crc(body);
+    for e in ebml::scan_slice(body).ok()? {
+        let b = ebml::body_of(body, &e).ok()?;
+        match e.id {
+            TRACK_TYPE => track_type = Some(ebml::read_uint(b)),
+            TRACK_UID => t.uid = Some(ebml::read_uint(b)),
+            CODEC_ID => codec_id = Some(ebml::read_text(b)),
+            LANGUAGE => t.language = ebml::read_text(b),
+            LANGUAGE_BCP47 => bcp47 = Some(ebml::read_text(b)).filter(|l| !l.is_empty()),
+            DEFAULT_DURATION => t.default_duration = Some(ebml::read_uint(b)),
+            VIDEO | AUDIO => {
+                let (_, b) = ebml::strip_crc(b);
+                for c in ebml::scan_slice(b).ok()? {
+                    let v = ebml::body_of(b, &c).ok()?;
+                    match c.id {
+                        PIXEL_WIDTH => t.width = Some(ebml::read_uint(v)),
+                        PIXEL_HEIGHT => t.height = Some(ebml::read_uint(v)),
+                        CHANNELS => t.channels = ebml::read_uint(v),
+                        SAMPLING_FREQUENCY => {
+                            t.sampling_frequency = ebml::read_float(v).unwrap_or(0.0)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    t.track_type = track_type?;
+    t.codec_id = codec_id?;
+    if let Some(l) = bcp47 {
+        t.language = l;
+    }
+    Some(t)
 }
 
 fn codec_name(codec_id: &str) -> String {

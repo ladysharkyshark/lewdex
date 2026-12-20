@@ -6,10 +6,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Seek};
 
-use mkv_element::io::blocking_impl::WriteTo;
-use mkv_element::prelude::*;
-
-use super::ebml::{self, Elem, bad, id, read_body, scan_known};
+use super::ebml::{self, Elem, id, read_body, scan_known};
 use crate::{Error, Result as Res};
 
 /// Longest name / media type read from an attachment.
@@ -137,16 +134,19 @@ pub(crate) fn encode_attached_file(a: &NewAttachment, taken: &HashSet<u64>) -> R
             "an attachment needs a name and a media type".into(),
         ));
     }
-    let el = AttachedFile {
-        file_description: a.description.clone().map(FileDescription),
-        file_name: FileName(a.name.clone()),
-        file_media_type: FileMediaType(a.media_type.clone()),
-        file_data: FileData(a.data.clone().into()),
-        file_uid: FileUid(fresh_uid(taken)),
-        ..AttachedFile::default()
-    };
-    let mut out = Vec::with_capacity(a.data.len().saturating_add(128));
-    el.write_to(&mut out)
-        .map_err(|e| bad(format!("encoding an attachment: {e}")))?;
-    Ok(out)
+    let mut body = Vec::with_capacity(a.data.len().saturating_add(128));
+    if let Some(d) = &a.description {
+        body.extend(ebml::element_bytes(id::FILE_DESCRIPTION, d.as_bytes())?);
+    }
+    body.extend(ebml::element_bytes(id::FILE_NAME, a.name.as_bytes())?);
+    body.extend(ebml::element_bytes(
+        id::FILE_MEDIA_TYPE,
+        a.media_type.as_bytes(),
+    )?);
+    body.extend(ebml::element_bytes(id::FILE_DATA, &a.data)?);
+    body.extend(ebml::element_bytes(
+        id::FILE_UID,
+        &fresh_uid(taken).to_be_bytes(),
+    )?);
+    ebml::element_bytes(id::ATTACHED_FILE, &body)
 }

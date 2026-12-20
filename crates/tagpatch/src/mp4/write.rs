@@ -21,6 +21,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+use super::read::{box_header, read_header};
 use super::{BoxInfo, Data, Edit, Op, Options};
 use crate::plan::{Piece, Plan};
 use crate::{
@@ -36,28 +37,15 @@ pub(super) fn top_level<R: Read + Seek + ?Sized>(f: &mut R, len: u64) -> Result<
     // inside the file.
     while len.saturating_sub(pos) >= 8 {
         let left = len.saturating_sub(pos);
-        f.seek(SeekFrom::Start(pos))?;
-        let mut h = [0u8; 16];
-        let n = usize::try_from(left.min(16)).unwrap_or(16);
-        f.read_exact(h.get_mut(..n).unwrap_or_default())?;
-        let [s0, s1, s2, s3, t0, t1, t2, t3, large @ ..] = h;
-        let typ = [t0, t1, t2, t3];
-        let (hdr, mut size) = match u32::from_be_bytes([s0, s1, s2, s3]) {
-            0 => (8, left),
-            1 if n >= 16 => (16, u64::from_be_bytes(large)),
-            1 => return Err(parse_err("truncated box header")),
-            s => (8, u64::from(s)),
-        };
-        if size < hdr {
-            return Err(parse_err("box smaller than its own header"));
-        }
+        let h = read_header(f, pos, left)?;
+        let mut size = h.size;
         if size > left {
-            if typ == *b"mdat" {
+            if h.typ == *b"mdat" {
                 size = left; // a truncated download: keep what is there
             } else {
                 return Err(parse_err(format!(
                     "{} box runs past the end of the file",
-                    String::from_utf8_lossy(&typ)
+                    String::from_utf8_lossy(&h.typ)
                 )));
             }
         }
@@ -66,9 +54,9 @@ pub(super) fn top_level<R: Read + Seek + ?Sized>(f: &mut R, len: u64) -> Result<
         }
         out.push(BoxInfo {
             start: pos,
-            header_len: hdr,
+            header_len: h.len,
             size,
-            typ,
+            typ: h.typ,
         });
         pos = pos.saturating_add(size);
     }
@@ -125,21 +113,22 @@ fn kids(buf: &[u8], from: usize, to: usize) -> Result<Vec<Kid>> {
     let mut p = from;
     while to.saturating_sub(p) >= 8 {
         let room = to.saturating_sub(p);
-        let s = usize::try_from(be32(buf, p)?)
-            .map_err(|_| unsupported("box too large for this platform"))?;
-        let typ = chunk::<4>(buf, p.saturating_add(4))?;
-        let size = match s {
-            0 => room,
-            1 => return Err(unsupported("64-bit box inside moov")),
-            s => s,
-        };
-        if size < 8 || size > room {
-            return Err(parse_err("malformed box inside moov"));
+        let h = box_header(sl(buf, p, to)?, room as u64)?;
+        if h.len == 16 {
+            return Err(unsupported("64-bit box inside moov"));
         }
+        let size = usize::try_from(h.size)
+            .ok()
+            .filter(|s| *s <= room)
+            .ok_or_else(|| parse_err("malformed box inside moov"))?;
         if out.len() == MAX_CHILDREN {
             return Err(unsupported("too many boxes inside moov"));
         }
-        out.push(Kid { off: p, size, typ });
+        out.push(Kid {
+            off: p,
+            size,
+            typ: h.typ,
+        });
         p = p.saturating_add(size);
     }
     Ok(out)

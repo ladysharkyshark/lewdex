@@ -47,10 +47,7 @@ use crate::{
     ffmpeg::{self, FFMPEG, Probe, RunError},
     janitor::{self, Swept},
     library::{FileEntry, Kind, MediaType},
-    meta::{
-        cover::{sniff_mime, webp_is_animated},
-        model::Stamp,
-    },
+    meta::{cover::webp_is_animated, model::Stamp},
     slots::{Permit, Priority, Slots},
     tasks::thumbs::ThumbQueue,
 };
@@ -1303,16 +1300,12 @@ fn preview_args(src: &Path, stream: Option<u32>, plan: &Plan, p: Preview) -> Vec
     args
 }
 
-fn is_animated_webp(bytes: &[u8]) -> bool {
-    sniff_mime(bytes) == Some("image/webp") && webp_is_animated(bytes)
-}
-
 /// Animated preview of `src` at `dst`; see the module docs. A `cover` that
 /// is an animated WebP is the preview; any other is no business of it. If
 /// the planned clips fail (e.g. a broken index), falls back to one clip from
 /// the start. `p` is [`PREVIEW`] at the configured size.
 async fn animated(src: &Path, dst: &Path, cover: Option<&[u8]>, p: Preview) -> Outcome {
-    if let Some(bytes) = cover.filter(|b| is_animated_webp(b)) {
+    if let Some(bytes) = cover.filter(|b| webp_is_animated(b)) {
         // Already a preview (the editor embeds them): nothing to make.
         let (bytes, out) = (bytes.to_vec(), dst.to_owned());
         return match blocking(move || std::fs::write(&out, &bytes)).await {
@@ -2148,10 +2141,24 @@ mod tests {
         let dir = tmp.path();
         let video = dir.join("v.mkv");
         std::fs::write(&video, b"never decoded").unwrap();
-        // The smallest animated WebP header: RIFF, WEBP, VP8X with the
-        // animation flag. Only sniffed, never decoded.
-        let mut cover = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x02".to_vec();
-        cover.resize(30, 0);
+        // The smallest animated WebP header: VP8X with the animation flag,
+        // ANIM, and one ANMF holding an empty frame. Only sniffed, never decoded.
+        let chunk = |fourcc: &[u8], data: &[u8]| {
+            [
+                fourcc,
+                &u32::try_from(data.len()).unwrap().to_le_bytes(),
+                data,
+            ]
+            .concat()
+        };
+        let body = [
+            &b"WEBP"[..],
+            &chunk(b"VP8X", &[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            &chunk(b"ANIM", &[0; 6]),
+            &chunk(b"ANMF", &[&[0; 16][..], &chunk(b"VP8L", &[])].concat()),
+        ]
+        .concat();
+        let cover = chunk(b"RIFF", &body);
         let thumbs = Thumbs::new(dir.join("cache"), true).unwrap();
         let out = thumbs
             .get(&video, Kind::Video, Variant::Animated, Some(&cover))

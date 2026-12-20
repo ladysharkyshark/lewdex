@@ -148,10 +148,9 @@ fn mp4_hashes_only_mdat_bodies() {
 
 #[test]
 fn unparsable_or_payloadless_files_are_hashed_whole() {
-    let cases: [(&[u8], Option<MediaType>); 6] = [
+    let cases: [(&[u8], Option<MediaType>); 5] = [
         (b"not an mp4 at all, just text", Some(MediaType::Mp4)),
         (&[0, 0, 0, 8, b'm', b'o', b'o', b'v'], Some(MediaType::Mp4)), // no mdat
-        (b"\x00\x00\x00\x40mdat short", Some(MediaType::Mp4)),         // runs past the end
         (b"plain text", Some(MediaType::Matroska)),
         (b"\xFF\xD8 but no scan", Some(MediaType::Jpeg)),
         (b"\x89PNG\r\n\x1a\n", Some(MediaType::Png)), // no IDAT
@@ -160,6 +159,17 @@ fn unparsable_or_payloadless_files_are_hashed_whole() {
         assert_eq!(id_of(bytes, format), xx(bytes), "{format:?} {bytes:?}");
     }
     assert_eq!(id_of(b"anything", None), xx(b"anything"));
+}
+
+#[test]
+fn a_truncated_last_mdat_hashes_what_is_there() {
+    // An interrupted download: the mdat claims 64 bytes, the file has 6.
+    let file = [
+        mp4_box(b"moov", b"x"),
+        b"\x00\x00\x00\x40mdat short".to_vec(),
+    ]
+    .concat();
+    assert_eq!(id_of(&file, Some(MediaType::Mp4)), xx(b" short"));
 }
 
 // ------------------------------------------------------------------ Matroska
