@@ -1,6 +1,6 @@
 //! Who is asking: the one thing the app learns from this crate.
 
-use std::{convert::Infallible, fmt, net::IpAddr};
+use std::{convert::Infallible, fmt};
 
 use axum::{extract::FromRequestParts, http::request::Parts};
 use serde::{Deserialize, Serialize};
@@ -136,42 +136,10 @@ impl<S: Send + Sync> FromRequestParts<S> for Identity {
     }
 }
 
-/// Where a request came from, as far as this crate needs to know. The layer
-/// fills it in from the TCP peer (`ConnectInfo<SocketAddr>`) unless an outer
-/// layer already put one in the request's extensions, which is how a layer
-/// that knows the trusted proxies (`TRUSTED_PROXIES`) hands over the real
-/// client address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Client {
-    /// The client's address, if known. Login failures are throttled per
-    /// address.
-    pub ip: Option<IpAddr>,
-    /// The request came straight from this machine: a loopback peer and no
-    /// forwarding header. Only such a request may use the first-admin setup
-    /// link.
-    pub local: bool,
-}
-
-impl Client {
-    /// From the TCP peer and the request headers, trusting no proxy: any
-    /// forwarding header makes the request non-local, and the address is the
-    /// peer's.
-    pub fn from_peer(peer: Option<IpAddr>, headers: &axum::http::HeaderMap) -> Client {
-        let forwarded = ["forwarded", "x-forwarded-for", "x-real-ip"]
-            .iter()
-            .any(|h| headers.contains_key(*h));
-        Client {
-            ip: peer,
-            local: !forwarded && peer.is_some_and(|ip| ip.to_canonical().is_loopback()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixtures;
-    use axum::http::{HeaderMap, HeaderValue};
 
     #[test]
     fn user_ids_are_32_hex_digits() {
@@ -185,22 +153,6 @@ mod tests {
         let json = serde_json::to_string(&id).unwrap();
         assert_eq!(serde_json::from_str::<UserId>(&json).unwrap(), id);
         assert!(serde_json::from_str::<UserId>("\"../x\"").is_err());
-    }
-
-    #[test]
-    fn only_an_unforwarded_loopback_peer_is_local() {
-        let none = HeaderMap::new();
-        let mut fwd = HeaderMap::new();
-        fwd.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
-        let lo: IpAddr = "127.0.0.1".parse().unwrap();
-        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
-        let lan: IpAddr = "192.168.1.2".parse().unwrap();
-        assert!(Client::from_peer(Some(lo), &none).local);
-        assert!(Client::from_peer(Some(mapped), &none).local);
-        assert!(Client::from_peer(Some("::1".parse().unwrap()), &none).local);
-        assert!(!Client::from_peer(Some(lo), &fwd).local);
-        assert!(!Client::from_peer(Some(lan), &none).local);
-        assert!(!Client::from_peer(None, &none).local);
     }
 
     #[test]

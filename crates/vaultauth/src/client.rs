@@ -1,88 +1,17 @@
 //! Who is asking: the client address a request is counted against.
 //!
-//! The client is the TCP peer, unless the peer is a trusted proxy
-//! (`TRUSTED_PROXIES`, for Caddy in front of the server), in which case it is
+//! The client is the TCP peer, unless the peer is a trusted proxy (the app's
+//! `TRUSTED_PROXIES`, for Caddy in front of the server), in which case it is
 //! the address the proxy says it forwarded for. Addresses only ever live in
 //! memory: they are never logged or written anywhere.
 
 use std::{
     fmt,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
-    str::FromStr,
+    net::{IpAddr, SocketAddr},
 };
 
 use axum::http::HeaderMap;
-
-/// An IP network, like `10.0.0.0/8` or `fd00::/8`. A bare address is a
-/// network of one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Cidr {
-    net: IpAddr,
-    prefix: u8,
-}
-
-impl fmt::Debug for Cidr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.net, self.prefix)
-    }
-}
-
-impl FromStr for Cidr {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Cidr, String> {
-        let (addr, prefix) = s.split_once('/').map_or((s, None), |(a, p)| (a, Some(p)));
-        let net: IpAddr = addr
-            .parse()
-            .map_err(|_| "not an IP address or CIDR".to_owned())?;
-        let net = canonical(net);
-        let max = if net.is_ipv4() { 32 } else { 128 };
-        let prefix = match prefix {
-            None => max,
-            Some(p) => p
-                .parse::<u8>()
-                .ok()
-                .filter(|p| *p <= max)
-                .ok_or_else(|| format!("prefix must be 0 to {max}"))?,
-        };
-        Ok(Cidr {
-            net: mask(net, prefix),
-            prefix,
-        })
-    }
-}
-
-impl Cidr {
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        let ip = canonical(ip);
-        ip.is_ipv4() == self.net.is_ipv4() && mask(ip, self.prefix) == self.net
-    }
-}
-
-/// IPv4-mapped IPv6 (`::ffff:1.2.3.4`, what a dual-stack socket reports for
-/// an IPv4 peer) as plain IPv4, so one client has one form.
-fn canonical(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        IpAddr::V4(_) => ip,
-    }
-}
-
-/// `ip` with all but its first `prefix` bits cleared.
-fn mask(ip: IpAddr, prefix: u8) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => {
-            let bits = u32::from(v4);
-            let keep = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
-            IpAddr::V4((bits & keep).into())
-        }
-        IpAddr::V6(v6) => {
-            let bits = u128::from(v6);
-            let keep = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
-            IpAddr::V6(Ipv6Addr::from(bits & keep))
-        }
-    }
-}
+use ipnet::{IpNet, Ipv6Net};
 
 /// What requests are counted against: an IPv4 address, or an IPv6 /64 (one
 /// home or phone network is handed a whole /64, so counting single IPv6
@@ -92,16 +21,15 @@ pub struct ClientKey(IpAddr);
 
 impl ClientKey {
     pub fn of(ip: IpAddr) -> ClientKey {
-        let ip = canonical(ip);
-        ClientKey(match ip {
-            IpAddr::V4(_) => ip,
-            IpAddr::V6(_) => mask(ip, 64),
+        ClientKey(match ip.to_canonical() {
+            IpAddr::V6(v6) => IpAddr::V6(Ipv6Net::new_assert(v6, 64).network()),
+            v4 => v4,
         })
     }
 
     /// For a request whose peer isn't known (only in tests that call the
     /// router directly).
-    pub const UNKNOWN: ClientKey = ClientKey(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+    pub const UNKNOWN: ClientKey = ClientKey(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
 }
 
 /// Never prints the address, so a stray `{:?}` can't put one in the log.
@@ -111,17 +39,19 @@ impl fmt::Debug for ClientKey {
     }
 }
 
-/// The client of one request, put in its extensions by
-/// [`identify`](super::identify) for any later layer or handler to read.
+/// The client of one request. The app's outermost layer puts it in the
+/// request's extensions, knowing its trusted proxies; [`Auth`](crate::Auth)'s
+/// layer fills it in, trusting no proxy, only when nothing did.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Client {
-    /// What limits count against.
+    /// What request limits and login delays count against.
     pub key: ClientKey,
     /// The client's own address (not grouped), when the peer is known.
     pub ip: Option<IpAddr>,
     /// Came straight from this machine (a loopback peer) with no
     /// forwarding headers. A request through a proxy, even one running on
-    /// this machine, is never local.
+    /// this machine, is never local. Only such a request may use the
+    /// first-admin setup link.
     pub local: bool,
 }
 
@@ -140,8 +70,8 @@ const FORWARDING: [&str; 3] = ["x-forwarded-for", "forwarded", "x-real-ip"];
 impl Client {
     /// The client of a request from `peer` (unknown when the router is
     /// called without a socket) with these headers.
-    pub fn resolve(peer: Option<SocketAddr>, headers: &HeaderMap, trusted: &[Cidr]) -> Client {
-        let Some(peer) = peer.map(|p| canonical(p.ip())) else {
+    pub fn resolve(peer: Option<SocketAddr>, headers: &HeaderMap, trusted: &[IpNet]) -> Client {
+        let Some(peer) = peer.map(|p| p.ip().to_canonical()) else {
             return Client {
                 key: ClientKey::UNKNOWN,
                 ip: None,
@@ -149,7 +79,7 @@ impl Client {
             };
         };
         let forwarded = FORWARDING.iter().any(|h| headers.contains_key(*h));
-        let is_trusted = |ip: IpAddr| trusted.iter().any(|c| c.contains(ip));
+        let is_trusted = |ip: IpAddr| trusted.iter().any(|n| n.contains(&ip.to_canonical()));
         let ip = if is_trusted(peer) {
             forwarded_for(headers, is_trusted).unwrap_or(peer)
         } else {
@@ -157,7 +87,7 @@ impl Client {
         };
         Client {
             key: ClientKey::of(ip),
-            ip: Some(canonical(ip)),
+            ip: Some(ip.to_canonical()),
             local: peer.is_loopback() && !forwarded,
         }
     }
@@ -204,8 +134,13 @@ mod tests {
 
     use super::*;
 
-    fn cidrs(list: &[&str]) -> Vec<Cidr> {
-        list.iter().map(|c| c.parse().unwrap()).collect()
+    fn cidrs(list: &[&str]) -> Vec<IpNet> {
+        list.iter()
+            .map(|c| {
+                c.parse()
+                    .unwrap_or_else(|_| IpNet::from(c.parse::<IpAddr>().unwrap()))
+            })
+            .collect()
     }
 
     fn peer(s: &str) -> Option<SocketAddr> {
@@ -225,27 +160,10 @@ mod tests {
     }
 
     #[test]
-    fn cidrs_parse_and_match() {
-        let net: Cidr = "10.1.2.3/8".parse().unwrap();
-        assert_eq!(format!("{net:?}"), "10.0.0.0/8");
-        assert!(net.contains("10.200.0.1".parse().unwrap()));
-        assert!(!net.contains("11.0.0.1".parse().unwrap()));
-        assert!(net.contains("::ffff:10.0.0.1".parse().unwrap()), "mapped");
-        let one: Cidr = "127.0.0.1".parse().unwrap();
-        assert!(one.contains("127.0.0.1".parse().unwrap()));
-        assert!(!one.contains("127.0.0.2".parse().unwrap()));
-        let v6: Cidr = "fd00::/8".parse().unwrap();
-        assert!(v6.contains("fd12::1".parse().unwrap()));
-        assert!(!v6.contains("10.0.0.1".parse().unwrap()));
-        let all: Cidr = "0.0.0.0/0".parse().unwrap();
-        assert!(all.contains("8.8.8.8".parse().unwrap()));
-        assert!(!all.contains("::1".parse().unwrap()), "v4 never matches v6");
-        let all6: Cidr = "::/0".parse().unwrap();
-        assert!(all6.contains("2001:db8::1".parse().unwrap()));
-        assert!("10.0.0.0/33".parse::<Cidr>().is_err());
-        assert!("::/129".parse::<Cidr>().is_err());
-        assert!("caddy".parse::<Cidr>().is_err());
-        assert!("10.0.0.0/x".parse::<Cidr>().is_err());
+    fn mapped_ipv4_peers_match_ipv4_networks() {
+        let trusted = cidrs(&["10.0.0.0/8"]);
+        let c = Client::resolve(peer("::ffff:10.0.0.1"), &xff(&["198.51.100.1"]), &trusted);
+        assert_eq!(c.key, key("198.51.100.1"));
     }
 
     #[test]

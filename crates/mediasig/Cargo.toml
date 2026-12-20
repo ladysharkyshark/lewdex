@@ -14,6 +14,7 @@ realfft = "3.5.1"
 divan = "0.1.21"
 proptest = "1.12.0"
 tempfile = "3.27.0"
+testmedia = { path = "../testmedia" }
 
 [[bench]]
 name = "mediasig"
