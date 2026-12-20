@@ -1,5 +1,5 @@
 {
-  description = "pornvault development shells";
+  description = "pornvault server and development shells";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -77,6 +77,15 @@
         # `nix develop .#nightly`: fuzzing (fuzz/, `cargo fuzz run <target>`) and
         # `cargo llvm-cov --branch`.
         nightly = mkDevShell nightly [ pkgs.cargo-fuzz ];
+      };
+
+      # `nix build` / `nix run`: the server, see build.nix. Same stable release
+      # as the dev shell, but the minimal profile: with rust-src installed,
+      # rustc writes std's source paths into panic messages and the binary
+      # would keep the whole 2 GiB toolchain alive.
+      packages.${system} = rec {
+        pornvault = pkgs.callPackage ./build.nix { toolchain = pkgs.rust-bin.stable.latest.minimal; };
+        default = pornvault;
       };
 
       formatter.${system} = pkgs.nixfmt;
