@@ -36,6 +36,8 @@ Move the files, back them up or open them in another app, and nothing is lost.
   release date or size, with folders first, last or mixed in. Hover a video's
   card for an animated preview; on a phone, the card in the middle of the
   screen plays as you scroll. The grid scrolls endlessly, 60 cards at a time.
+  Switch between a grid of even 16:9 cards and a masonry layout, where every
+  card keeps its picture's shape; the choice is remembered on that device.
 * **Watch** in the browser, with seeking, a download button and previous/next.
   Lewdex remembers where you stopped and starts there next time, with a
   "Start over" button.
@@ -416,7 +418,7 @@ take a unit: `500ms`, `90s`, `15m`, `48h`, `30d`, `1h 30m`. Rates take bits
 | Variable     | Default          | Meaning                                  |
 |--------------|------------------|------------------------------------------|
 | `THUMB_SIZE` | `480`             | Still thumbnails, in pixels: photos and covers fit within a square this size (never upscaled), frames from videos are this wide. 16 to 4096 |
-| `PREVIEW_SIZE` | `480x300`       | Animated video previews, `WIDTHxHEIGHT` (both even, 16 to 4096); a bare width gives the grid's 16:10. Frames are scaled to fill and centre-cropped. A preview embedded in a file is served as it is |
+| `PREVIEW_SIZE` | `480`           | Width of animated video previews in pixels (even, 16 to 4096). Frames keep the video's aspect ratio; nothing is cropped (the page crops to the card). A preview embedded in a file is served as it is |
 | `THUMB_JOBS` | number of CPUs  | Still thumbnails ffmpeg makes at once |
 | `PREVIEW_JOBS` | half the CPUs  | Animated previews ffmpeg makes at once (at least 1) |
 | `GUEST_THUMB_JOBS` | `1`         | Thumbnails and previews made at once for guests and signed-link holders. They only ever use these slots, never the `THUMB_JOBS`/`PREVIEW_JOBS` ones, so they can't hold up signed-in users |

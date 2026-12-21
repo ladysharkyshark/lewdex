@@ -213,7 +213,7 @@ h2 {
 .card:has(> a:focus-visible) { outline: .125rem solid var(--primary); outline-offset: .125rem; }
 .card.gone { opacity: .6; box-shadow: none; }
 .thumb {
-  position: relative; aspect-ratio: 16 / 10;
+  position: relative; aspect-ratio: 16 / 9;
   background: repeating-linear-gradient(45deg, var(--surface-container), var(--surface-container) 10px, var(--surface-container-highest) 10px, var(--surface-container-highest) 20px);
 }
 .thumb img, .thumb canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
@@ -223,6 +223,19 @@ h2 {
   background: rgb(0 0 0 / .72); color: #fff; padding: 0 .4rem; border-radius: .25rem;
   font-size: .6875rem; font-weight: 500; line-height: 1.25rem; letter-spacing: .06em;
 }
+/* Masonry (#189, body.masonry from the `layout` cookie): each card keeps
+   its picture's shape. The still sizes the thumb, 16:9 until it loads
+   (`auto 16 / 9`); the preview and badge still sit over it. Beer has no
+   masonry, so static/masonry.js spans each card over enough of these 2px
+   rows to hold it, the row gap moving into the span; without JS the cards
+   keep their shapes in plain rows. Phones get two columns, not one. */
+.masonry .grid { grid-auto-rows: 2px; row-gap: 0; align-items: start; }
+.masonry .thumb { aspect-ratio: auto; }
+.masonry .thumb:not(:has(img)) { aspect-ratio: 16 / 9; }
+.masonry .thumb > img:first-of-type, .masonry .thumb > noscript > img {
+  position: relative; display: block; height: auto; aspect-ratio: auto 16 / 9;
+}
+@media (max-width: 600px) { .masonry .grid > .card { grid-area: auto / span 6; } }
 .card .meta { padding: .5rem .75rem .75rem; }
 .card .title { font-weight: 500; font-size: .9375rem; }
 .card .sub { color: var(--on-surface-variant); font-size: .8125rem; line-height: 1.25rem; }

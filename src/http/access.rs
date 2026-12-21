@@ -15,7 +15,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::{FromRequestParts, Path, RawQuery, Request, State},
-    http::{StatusCode, Uri, request::Parts},
+    http::{StatusCode, Uri, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
 };
@@ -143,7 +143,8 @@ impl Access {
 
 /// For the whole router, inside `vaultauth`'s layers (it reads the
 /// [`Identity`] they set): attaches the [`Principal`] to the request and
-/// renders every page for it ([`views::VIEWER`]).
+/// renders every page for it ([`views::VIEWER`]), in the card layout its
+/// `layout` cookie asks for ([`views::MASONRY`]).
 pub async fn principal(State(access): State<Access>, mut req: Request, next: Next) -> Response {
     let identity = req
         .extensions()
@@ -152,7 +153,16 @@ pub async fn principal(State(access): State<Access>, mut req: Request, next: Nex
         .unwrap_or_default();
     let who = access.principal(identity);
     req.extensions_mut().insert(who.clone());
-    views::VIEWER.scope(who, next.run(req)).await
+    // Set by `set_layout` in main.rs.
+    let masonry = req
+        .headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .any(|c| c.trim() == "layout=masonry");
+    let page = views::MASONRY.scope(masonry, next.run(req));
+    views::VIEWER.scope(who, page).await
 }
 
 // ---------------------------------------------------------------- groups

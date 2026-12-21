@@ -419,6 +419,46 @@ async fn bad_cursors_are_rejected_and_bad_settings_ignored() {
 }
 
 #[tokio::test]
+async fn layout_switch_keeps_the_choice_in_a_cookie() {
+    let app = app(&studio(2));
+    let Resp { body, .. } = app.get("/pro/S").send().await;
+    assert!(body.contains(r#"<body>"#), "grid by default");
+    assert!(body.contains(r#"action="/layout""#));
+    assert!(!body.contains("masonry.js"));
+
+    let Resp {
+        status,
+        headers,
+        location,
+        ..
+    } = app
+        .req(Method::POST, "/layout")
+        .form("layout=masonry&back=%2Fpro%2FS%3Fsort%3Dsize")
+        .send()
+        .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/pro/S?sort=size"));
+    let cookie = headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(cookie.starts_with("layout=masonry;"), "{cookie}");
+
+    let Resp { body, .. } = app.get("/pro/S").cookie("a=1; layout=masonry").send().await;
+    assert!(body.contains(r#"<body class="masonry">"#));
+    assert!(body.contains("/static/masonry.js"));
+
+    // Back to the grid forgets it; a foreign `back` goes home.
+    let Resp {
+        headers, location, ..
+    } = app
+        .req(Method::POST, "/layout")
+        .form("layout=grid&back=%2F%2Fevil.example")
+        .send()
+        .await;
+    assert_eq!(location.as_deref(), Some("/"));
+    let cookie = headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(cookie.contains("Max-Age=0"), "{cookie}");
+}
+
+#[tokio::test]
 async fn empty_folder_and_scripts() {
     let app = app(&[]);
     let Resp { status, body, .. } = app.get("/amateur").send().await;
@@ -432,6 +472,7 @@ async fn empty_folder_and_scripts() {
         "/static/browse.js",
         "/static/scroll.js",
         "/static/preview.js",
+        "/static/masonry.js",
     ] {
         let Resp {
             status,
