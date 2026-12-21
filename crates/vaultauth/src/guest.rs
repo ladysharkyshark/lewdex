@@ -1,5 +1,10 @@
-//! Guest passes on the web: `/pass/{id}/{secret}` turns a pass link into a
-//! cookie, and `/admin/passes` is where admins make and revoke passes.
+//! Guest passes on the web: a pass link, `/pass#<id>.<secret>`, turns into
+//! a cookie, and `/admin/passes` is where admins make and revoke passes.
+//!
+//! The secret is in the fragment, which browsers never send, so it can't
+//! end up in a request log here or at a proxy. `GET /pass` is a page whose
+//! script (`/pass.js`) takes the fragment out of the address bar and POSTs
+//! it back to `/pass`, which sets the cookie.
 //!
 //! The guest cookie holds the pass's ID and secret, so it keeps working
 //! across restarts (sessions don't yet, #50) and no per-guest state is kept.
@@ -25,7 +30,8 @@ use crate::{
 
 pub(crate) fn router(auth: Auth) -> Router {
     Router::new()
-        .route("/pass/{id}/{secret}", get(redeem))
+        .route("/pass", get(opening).post(redeem))
+        .route("/pass.js", get(script))
         .route("/admin/passes", get(admin_page).post(admin_create))
         .route("/admin/passes/{id}/revoke", post(admin_revoke))
         .with_state(auth)
@@ -65,10 +71,49 @@ fn sealed(mut resp: Response) -> Response {
     resp
 }
 
+/// The page a pass link opens: its script POSTs the fragment to `/pass`.
+/// Not [`sealed`]: with no `Referer` at all, the script's form would go
+/// out with `Origin: null`.
+async fn opening(State(auth): State<Auth>) -> Response {
+    auth.page(
+        StatusCode::OK,
+        "Guest pass",
+        maud::html! {
+            noscript {
+                (pages::message(
+                    "Opening a guest pass needs JavaScript",
+                    "Turn JavaScript on for this site and open the link again.",
+                ))
+            }
+            script type="module" src="/pass.js" {}
+        },
+    )
+}
+
+async fn script() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("pass.js"),
+    )
+}
+
+/// What `/pass.js` posts; a missing field is an incomplete link, so it
+/// gets the same answer as a wrong secret instead of a 422.
+#[derive(Deserialize)]
+struct RedeemForm {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    secret: String,
+}
+
 async fn redeem(
     State(auth): State<Auth>,
     session: Session,
-    Path((id, secret)): Path<(String, String)>,
+    Form(RedeemForm { id, secret }): Form<RedeemForm>,
 ) -> Response {
     // Someone logged in already sees more than a guest: leave them be.
     if session.user().is_some() {
@@ -328,9 +373,16 @@ mod http_tests {
     async fn make_pass(t: &T, admin: &str, form: &str) -> String {
         let Resp { status, body, .. } = t.post("/admin/passes", Some(admin), form).send().await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let start = body.find("href=\"/pass/").expect("the link is shown") + 6;
+        let start = body.find("href=\"/pass#").expect("the link is shown") + 6;
         let end = start + body[start..].find('"').unwrap();
         body[start..end].to_owned()
+    }
+
+    /// What `/pass.js` does with `link`: POSTs its fragment's ID and secret.
+    fn open(t: &T, link: &str, cookie: Option<&str>) -> Req {
+        let pass = link.strip_prefix("/pass#").expect("a pass link");
+        let (id, secret) = pass.split_once('.').unwrap();
+        t.post("/pass", cookie, &format!("id={id}&secret={secret}"))
     }
 
     async fn whoami(t: &T, cookie: Option<&str>) -> String {
@@ -346,7 +398,7 @@ mod http_tests {
         assert_eq!(pass.label, "Sam");
         assert_eq!(pass.expires - pass.created, 14 * 86_400);
 
-        let r = t.get(&link, None).send().await;
+        let r = open(&t, &link, None).send().await;
         let status = r.status;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(
@@ -380,7 +432,7 @@ mod http_tests {
         let cleared = r.set_cookie(GUEST_COOKIE).expect("the cookie is removed");
         assert!(cleared.contains("Max-Age=0"), "{cleared}");
         // And the link no longer works.
-        let r = t.get(&link, None).send().await;
+        let r = open(&t, &link, None).send().await;
         let status = r.status;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(r.set_cookie(GUEST_COOKIE).is_none());
@@ -391,14 +443,14 @@ mod http_tests {
         let t = setup();
         let admin = admin_cookie(&t).await;
         let link = make_pass(&t, &admin, "label=&amount=2&unit=hours").await;
-        let r = t.get(&link, None).send().await;
+        let r = open(&t, &link, None).send().await;
         let guest = r.cookie(GUEST_COOKIE).unwrap();
         t.t.advance(std::time::Duration::from_secs(7199));
         assert!(whoami(&t, Some(&guest)).await.starts_with("guest "));
         t.t.advance(std::time::Duration::from_secs(1));
         assert_eq!(whoami(&t, Some(&guest)).await, "stranger");
         assert_eq!(
-            t.get(&link, None).send().await.status,
+            open(&t, &link, None).send().await.status,
             StatusCode::NOT_FOUND
         );
     }
@@ -433,7 +485,7 @@ mod http_tests {
         let t = setup();
         let admin = admin_cookie(&t).await;
         let link = make_pass(&t, &admin, "label=a&amount=1&unit=days").await;
-        let r = t.get(&link, None).send().await;
+        let r = open(&t, &link, None).send().await;
         let guest = r.cookie(GUEST_COOKIE).unwrap();
         let (id, secret) = guest
             .strip_prefix(&format!("{GUEST_COOKIE}="))
@@ -450,8 +502,8 @@ mod http_tests {
             assert_eq!(whoami(&t, Some(&bad)).await, "stranger", "{bad}");
         }
         // A wrong secret in the link sets nothing.
-        let wrong = format!("/pass/{id}/{}", "A".repeat(43));
-        let r = t.get(&wrong, None).send().await;
+        let wrong = format!("/pass#{id}.{}", "A".repeat(43));
+        let r = open(&t, &wrong, None).send().await;
         let status = r.status;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(r.set_cookie(GUEST_COOKIE).is_none());
@@ -463,11 +515,11 @@ mod http_tests {
         let admin = admin_cookie(&t).await;
         let link = make_pass(&t, &admin, "label=a&amount=1&unit=days").await;
         // Opening a pass while logged in changes nothing.
-        let r = t.get(&link, Some(&admin)).send().await;
+        let r = open(&t, &link, Some(&admin)).send().await;
         let status = r.status;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert!(r.set_cookie(GUEST_COOKIE).is_none());
-        let r = t.get(&link, None).send().await;
+        let r = open(&t, &link, None).send().await;
         let guest = r.cookie(GUEST_COOKIE).unwrap();
         let both = format!("{admin}; {guest}");
         assert_eq!(whoami(&t, Some(&both)).await, "user admin=true");
@@ -478,7 +530,7 @@ mod http_tests {
         let t = setup();
         let admin = admin_cookie(&t).await;
         let link = make_pass(&t, &admin, "label=a&amount=1&unit=days").await;
-        let r = t.get(&link, None).send().await;
+        let r = open(&t, &link, None).send().await;
         let guest = r.cookie(GUEST_COOKIE).unwrap();
         let id = t.auth.passes().live()[0].id.clone();
         for who in [None, Some(guest.as_str())] {
@@ -505,7 +557,68 @@ mod http_tests {
         let Resp { status, body, .. } = t.get("/admin/passes", Some(&admin)).send().await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Revoke"), "{body}");
-        assert!(!body.contains("/pass/"), "the secret is never shown again");
+        assert!(!body.contains("/pass#"), "the secret is never shown again");
+    }
+
+    #[tokio::test]
+    async fn the_link_opens_a_page_whose_script_posts_the_fragment() {
+        let t = setup();
+        let r = t.get("/pass", None).send().await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.headers[header::CACHE_CONTROL], "no-store");
+        assert!(
+            r.headers.get(header::REFERRER_POLICY).is_none(),
+            "a no-referrer page would post with Origin: null"
+        );
+        assert!(r.body.contains(r#"src="/pass.js""#), "{}", r.body);
+        assert!(r.body.contains("<noscript>"), "{}", r.body);
+        assert!(r.set_cookie(GUEST_COOKIE).is_none());
+        let r = t.get("/pass.js", None).send().await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(
+            r.headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/javascript")
+        );
+        for needle in [
+            "location.hash",
+            "history.replaceState",
+            r#"form.action = "/pass""#,
+        ] {
+            assert!(r.body.contains(needle), "{needle}");
+        }
+    }
+
+    #[tokio::test]
+    async fn secrets_in_the_path_or_an_incomplete_post_open_nothing() {
+        let t = setup();
+        let admin = admin_cookie(&t).await;
+        let link = make_pass(&t, &admin, "label=a&amount=1&unit=days").await;
+        let (id, secret) = link
+            .strip_prefix("/pass#")
+            .unwrap()
+            .split_once('.')
+            .unwrap();
+        // The old path form is gone, so no secret is ever in a request line.
+        let r = t.get(&format!("/pass/{id}/{secret}"), None).send().await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        assert!(r.set_cookie(GUEST_COOKIE).is_none());
+        // A link cut short posts missing or empty fields: the pass's page,
+        // not a 422.
+        for form in ["", &format!("id={id}"), &format!("id={id}&secret=")] {
+            let r = t.post("/pass", None, form).send().await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{form}");
+            assert!(r.body.contains("doesn't work"), "{form}");
+            assert!(r.set_cookie(GUEST_COOKIE).is_none());
+        }
+        // From another site, even the right secret sets nothing.
+        let r = open(&t, &link, None)
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert!(r.set_cookie(GUEST_COOKIE).is_none());
     }
 
     #[tokio::test]

@@ -535,7 +535,7 @@ fn router(
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(|req: &Request| {
-                    tracing::info_span!("request", method = %req.method(), path = %req.uri().path())
+                    tracing::info_span!("request", method = %req.method(), path = %logged_path(req.uri().path()))
                 })
                 .on_request(())
                 .on_response(
@@ -552,6 +552,16 @@ fn router(
                 .on_eos(())
                 .on_failure(())
         )
+}
+
+/// `path` as the request span logs it: everything after `/pass/` or
+/// `/setup/` is a secret (a setup token, or a guest pass in the old link
+/// form), so it becomes `…`.
+fn logged_path(path: &str) -> &str {
+    [("/pass/", "/pass/…"), ("/setup/", "/setup/…")]
+        .into_iter()
+        .find(|(prefix, _)| path.starts_with(prefix))
+        .map_or(path, |(_, redacted)| redacted)
 }
 
 /// Every background task, in the order the status panel lists them.

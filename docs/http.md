@@ -66,7 +66,7 @@ refuses its admin pages to non-admins itself.
 
 | Group | Routes |
 |---|---|
-| `public` | `/robots.txt`, static assets, and every vaultauth route: `/login`, `/logout`, `/setup/{token}`, `/pass/{id}/{secret}`, `/account/…`, `/admin/users/…`, `/admin/passes/…` (vaultauth checks those itself) |
+| `public` | `/robots.txt`, static assets, and every vaultauth route: `/login`, `/logout`, `/setup/{token}`, `/pass`, `/pass.js`, `/account/…`, `/admin/users/…`, `/admin/passes/…` (vaultauth checks those itself) |
 | `pages` | `/` (For you), `/for-you/videos`, `/for-you/photos`, `/{section}`, `/{section}/{*path}`, `/view/{*path}`, `/download/{*path}`, `/share/{*path}`, `/cover/{*path}`, `/cover-preview/{*path}`, `/search`, `/liked`, `/me/log`, `/me/history`, `/account/preferences` |
 | `media` | `/file/{*path}`, `/thumb/{*path}`, `/preview/{*path}` |
 | `api` | `/api/meta/{*path}`, `/api/cover-stage…`, `/api/cover-generate/…`, `/api/performers`, `/search/facets`, `/api/rating`, `/api/came…`, `/api/watch`, `/api/history/…` |
@@ -83,6 +83,11 @@ existence doesn't leak. Symlinks inside the library are followed on purpose.
 `/api/came`, `/api/watch`, …) take the file in the request body, never the
 URL, so the request log, which records method and path, can't say who rated or
 logged what.
+
+**No secrets in the request log.** The request span logs `/setup/…` and
+`/pass/…` without what follows (a setup token, or a guest pass secret in a
+link from before SEC-8). Guest pass links keep the secret in the fragment
+(`/pass#<id>.<secret>`), which never reaches the server's request line.
 
 ## Errors
 

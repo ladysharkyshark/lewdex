@@ -11,7 +11,7 @@ admin pages to non-admins.
 ## What the app sees
 
 * `Auth::routes()`: `/login`, `/logout`, `/setup/{token}`, `/account`,
-  `/admin/users`, `/pass/{id}/{secret}` and `/admin/passes`.
+  `/admin/users`, `/pass` and `/admin/passes`.
 * `Auth::wrap()`: the layers that refuse cross-site writes (CSRF) and put an
   `Identity` into every request.
 * `Identity`, also an extractor: `Stranger`, `Guest { pass }` or
@@ -82,9 +82,12 @@ username takes the same path as a wrong password.
 ## Guest passes
 
 A pass is an ID, a label, its creation and expiry times, and the SHA-256 of a
-256-bit random secret, in `auth/passes.json`. The link `/pass/<id>/<secret>`
+256-bit random secret, in `auth/passes.json`. The link `/pass#<id>.<secret>`
 is shown once and never stored, so a leaked `passes.json` can't be turned into
-working links. Opening it sets a guest cookie holding the ID and secret,
+working links. The secret is in the URL fragment, which browsers never send,
+so it stays out of request logs here and at any proxy: `GET /pass` is a page
+whose script (`/pass.js`) clears the fragment with `history.replaceState` and
+POSTs the ID and secret to `/pass`, which sets a guest cookie holding them,
 checked against the store on every request, so revoking a pass ends it for
 every browser at once. Nothing about who uses a pass is kept.
 

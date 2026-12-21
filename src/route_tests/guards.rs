@@ -311,3 +311,18 @@ async fn robots_txt_disallows_everything() {
     assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
     assert_eq!(body, b"User-agent: *\nDisallow: /\n");
 }
+
+#[test]
+fn the_request_span_leaves_secrets_out_of_paths() {
+    for (path, logged) in [
+        ("/setup/AbC-dEf_123", "/setup/…"),
+        ("/setup/", "/setup/…"),
+        ("/pass/ID/SECRET", "/pass/…"),
+        ("/pass", "/pass"),
+        ("/setup", "/setup"),
+        ("/pro/S/a.mp4", "/pro/S/a.mp4"),
+        ("/passages/x", "/passages/x"),
+    ] {
+        assert_eq!(crate::logged_path(path), logged, "{path}");
+    }
+}
