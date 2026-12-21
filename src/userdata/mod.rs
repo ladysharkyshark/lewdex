@@ -16,11 +16,10 @@ pub mod prefs;
 pub mod ratings;
 
 use parking_lot::Mutex;
-use std::{collections::HashMap, fmt, fs, io};
+use std::{collections::HashMap, fmt, fs, io, time::SystemTime};
 
 use statedir::StateDir;
 
-#[cfg(test)]
 use crate::mediaid::MediaId;
 
 /// Name of the directory under `STATE_DIR` that holds one directory per user.
@@ -106,6 +105,17 @@ pub fn forget_user(data: &http::UserData, user: &UserKey) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Deletes every user's like or dislike of `id` and their watch history
+/// entry for it, for a file deleted for good (#214). Orgasm log entries
+/// stay: the log shows the file as deleted. Blocking.
+pub fn forget_media(data: &http::UserData, id: MediaId) -> io::Result<()> {
+    for user in users_on_disk(data.ratings.users())? {
+        data.ratings.vote(&user, id, None, SystemTime::UNIX_EPOCH)?;
+        data.history.delete(&user, id)?;
+    }
+    Ok(())
 }
 
 /// Every store over `STATE_DIR/users`, with the default bounds, for tests.

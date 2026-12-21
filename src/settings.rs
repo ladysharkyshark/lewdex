@@ -227,6 +227,8 @@ pub struct Settings {
     pub cache_dir: PathBuf,
     /// `STATE_DIR`.
     pub state_dir: PathBuf,
+    /// `TRASH_DIR`: `MEDIA_ROOT/.trash` unless set.
+    pub trash_dir: PathBuf,
     /// `BIND`: `host:port`.
     pub bind: String,
     /// `ALLOWED_HOSTS`.
@@ -269,8 +271,12 @@ impl Settings {
     pub fn from_vars(vars: &Vars<'_>) -> Result<Settings, BadSetting> {
         let (stills, previews) = thumbs::default_jobs();
         let sizes = thumbs::Sizes::default();
+        let media_root = vars.path("MEDIA_ROOT", "media");
         Ok(Settings {
-            media_root: vars.path("MEDIA_ROOT", "media"),
+            trash_dir: vars
+                .raw("TRASH_DIR")
+                .map_or_else(|| media_root.join(crate::trash::DEFAULT_DIR), PathBuf::from),
+            media_root,
             cache_dir: vars.path("CACHE_DIR", "cache"),
             state_dir: vars.path("STATE_DIR", "state"),
             // Checked here, so a typo fails before anything else starts.

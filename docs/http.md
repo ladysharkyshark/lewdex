@@ -57,7 +57,7 @@ A route can't be added without choosing who may reach it.
 | `admin_api` | Admins | 404 (strangers: 401) | JSON |
 
 Modules hand their routes over as a `Routes` value (`meta::api::routes`,
-`userdata::http::routes`, `search::http::routes`, `sections::routes`,
+`userdata::http::routes`, `search::http::routes`, `sections::routes`, `trash::routes`,
 `tasks::api::routes`) and `main.rs` merges them, then calls `Routes::build`.
 `vaultauth` serves its own pages (login, setup, account, users, passes) and
 refuses its admin pages to non-admins itself.
@@ -70,7 +70,7 @@ refuses its admin pages to non-admins itself.
 | `pages` | `/` (For you), `/for-you/videos`, `/for-you/photos`, `/{section}`, `/{section}/{*path}`, `/view/{*path}`, `/download/{*path}`, `/share/{*path}`, `/cover/{*path}`, `/cover-preview/{*path}`, `/search`, `/liked`, `/me/log`, `/me/history`, `/account/preferences` |
 | `media` | `/file/{*path}`, `/thumb/{*path}`, `/preview/{*path}` |
 | `api` | `/api/meta/{*path}`, `/api/cover-stage…`, `/api/cover-generate/…`, `/api/performers`, `/search/facets`, `/api/rating`, `/api/came…`, `/api/watch`, `/api/history/…` |
-| `admin_pages` | `/admin/sections` |
+| `admin_pages` | `/admin/sections`, `/admin/delete`, `/admin/trash`, `/admin/trash/restore`, `/admin/trash/purge`, `/admin/trash/empty` |
 | `admin_api` | `/api/status`, `/api/status/events`, `/api/tasks/{id}/run` |
 
 **Library paths.** A path in a URL (`/view/films/Studio/clip.mp4`) is read

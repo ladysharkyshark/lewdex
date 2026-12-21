@@ -187,6 +187,7 @@ fn account_menu(who: &Principal) -> Html {
                 li { a href="/admin/sections" { (beer::icon("view_list")) span { "Sections" } } }
                 li { a href="/admin/users" { (beer::icon("group")) span { "Accounts" } } }
                 li { a href="/admin/passes" { (beer::icon("confirmation_number")) span { "Guest passes" } } }
+                li { a href="/admin/trash" { (beer::icon("delete")) span { "Trash" } } }
             }
             li.divider-item { hr; }
             li {
@@ -751,6 +752,9 @@ pub struct Item<'a> {
     /// Whether the editor controls are rendered (otherwise a read-only
     /// summary). Only honoured when the metadata is ready.
     pub editable: bool,
+    /// Whether the delete button is rendered (admins, while there is a
+    /// trash).
+    pub deletable: bool,
     /// Whether the video has a sidecar still the editor can offer as its cover.
     pub sidecar: bool,
     /// Ratings and the orgasm log button (empty for photos).
@@ -829,6 +833,7 @@ pub fn item(i: &Item<'_>) -> Html {
                                     (beer::icon("share"))
                                 }
                             }
+                            @if i.deletable { (delete_button(i.rel, i.name)) }
                         }
                     }
                     @if !matches!(i.meta, ItemMeta::Unsupported) { (details_panel(i)) }
@@ -844,6 +849,26 @@ pub fn item(i: &Item<'_>) -> Html {
             }
         },
     )
+}
+
+/// Moves the file to the trash (#214), after asking in a dialog.
+fn delete_button(rel: &str, name: &str) -> Html {
+    html! {
+        button.circle.fill type="button" popovertarget="delete-dialog" title="Delete" aria-label="Delete" {
+            (beer::icon("delete"))
+        }
+        dialog #delete-dialog popover {
+            h2.auth-dialog-title { "Move to the trash?" }
+            p { (name) " goes to the trash, where an admin can restore it or delete it for good." }
+            div.row.right-align {
+                button.transparent type="button" popovertarget="delete-dialog" popovertargetaction="hide" { "Cancel" }
+                form method="post" action="/admin/delete" {
+                    input type="hidden" name="path" value=(rel);
+                    button.error type="submit" { (beer::icon("delete")) span { "Move to the trash" } }
+                }
+            }
+        }
+    }
 }
 
 fn size_or(snap_size: u64, fallback: u64) -> u64 {
@@ -1482,6 +1507,7 @@ mod tests {
                 etag: "1\"2<x>-3",
             }),
             editable,
+            deletable: false,
             user_bar: html! {},
         })
         .into_string()
@@ -1738,6 +1764,7 @@ mod tests {
             reasons: None,
             meta,
             editable: true,
+            deletable: false,
             sidecar: false,
             user_bar: html! {},
         })

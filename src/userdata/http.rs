@@ -482,7 +482,7 @@ fn title_of(lib: &Library, rel: &str) -> (String, Option<(u32, u32)>) {
 
 /// `YYYY-MM-DDTHH:MM:SSZ`, in UTC; the script shows it in the viewer's
 /// local time.
-fn when(t: SystemTime) -> String {
+pub fn when(t: SystemTime) -> String {
     let secs = i64::try_from(crate::clock::unix_secs(t)).unwrap_or(i64::MAX);
     time::OffsetDateTime::from_unix_timestamp(secs)
         .ok()
@@ -494,25 +494,37 @@ fn when(t: SystemTime) -> String {
 }
 
 /// A file on one of the lists, as `who` may see it: where it is and its
-/// title and shape, or nothing if it is gone or hidden.
-type Named = Option<(String, String, Option<(u32, u32)>)>;
+/// title and shape, or else what to show instead ([`DELETED`] or
+/// [`NOT_AVAILABLE`]).
+type Named = Result<(String, String, Option<(u32, u32)>), &'static str>;
+
+/// What a list shows for a file no longer in the library (#214).
+const DELETED: &str = "Deleted";
+/// What a list shows for a file `who` may no longer see.
+const NOT_AVAILABLE: &str = "Not available";
 
 fn named(s: &UserState, who: &Principal, id: MediaId) -> Named {
-    let rel = where_is(&s.ids, who, id)?;
+    let Some(rel) = where_is(&s.ids, who, id) else {
+        return Err(if s.ids.pass().store().contains_id(id) {
+            NOT_AVAILABLE
+        } else {
+            DELETED
+        });
+    };
     let (title, shape) = title_of(&s.lib, &rel);
-    Some((rel, title, shape))
+    Ok((rel, title, shape))
 }
 
 /// A list item that `who` may see, with its rel, title and shape.
 type Shown<T> = (T, String, String, Option<(u32, u32)>);
 
 /// List items split by what they are now. An item that is gone or hidden
-/// goes to `gone`: its kind would say something about a file `who` may not
-/// see.
+/// goes to `gone`, with what to show for it: its kind would say something
+/// about a file `who` may not see.
 struct ByKind<T> {
     videos: Vec<Shown<T>>,
     photos: Vec<Shown<T>>,
-    gone: Vec<T>,
+    gone: Vec<(T, &'static str)>,
 }
 
 impl<T> FromIterator<(T, Named)> for ByKind<T> {
@@ -524,12 +536,12 @@ impl<T> FromIterator<(T, Named)> for ByKind<T> {
         };
         for (item, named) in items {
             match named {
-                Some((rel, title, shape)) => match Kind::from_path(Path::new(&rel)) {
+                Ok((rel, title, shape)) => match Kind::from_path(Path::new(&rel)) {
                     Some(Kind::Video) => out.videos.push((item, rel, title, shape)),
                     Some(Kind::Photo) => out.photos.push((item, rel, title, shape)),
-                    None => out.gone.push(item),
+                    None => out.gone.push((item, NOT_AVAILABLE)),
                 },
-                None => out.gone.push(item),
+                Err(label) => out.gone.push((item, label)),
             }
         }
         out
@@ -565,8 +577,8 @@ impl<T> ByKind<T> {
                 section id=(format!("{prefix}-gone")) {
                     h2 { "Not available" }
                     div.grid {
-                        @for item in &self.gone {
-                            (views::card_placeholder("Not available", sub(item)))
+                        @for (item, label) in &self.gone {
+                            (views::card_placeholder(label, sub(item)))
                         }
                     }
                 }
@@ -639,10 +651,11 @@ async fn log_page(State(state): State<UserState>, who: Principal) -> Result<Html
                                 div.max {
                                     // Not a lone child: Beer drops the row padding
                                     // of a list item holding an `a:only-child`.
-                                    @if let Some((rel, title, _)) = named {
-                                        a.truncate href=(views::url("/view", rel)) title=(title) { (title) }
-                                    } @else {
-                                        span.gone { "Not available" }
+                                    @match named {
+                                        Ok((rel, title, _)) => {
+                                            a.truncate href=(views::url("/view", rel)) title=(title) { (title) }
+                                        }
+                                        Err(label) => { span.gone { (label) } }
                                     }
                                     time.small-text datetime=(when(e.at)) { (when(e.at)) }
                                 }
@@ -698,10 +711,11 @@ async fn history_page(State(state): State<UserState>, who: Principal) -> Result<
                         li {
                             (beer::icon(if w.watched { "check_circle" } else { "play_circle" }))
                             div.max {
-                                @if let Some((rel, title, _)) = named {
-                                    a.truncate href=(views::url("/view", rel)) title=(title) { (title) }
-                                } @else {
-                                    span.gone { "Not available" }
+                                @match named {
+                                    Ok((rel, title, _)) => {
+                                        a.truncate href=(views::url("/view", rel)) title=(title) { (title) }
+                                    }
+                                    Err(label) => { span.gone { (label) } }
                                 }
                                 div.small-text {
                                     time datetime=(when(w.at)) { (when(w.at)) }

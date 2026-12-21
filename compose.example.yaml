@@ -22,7 +22,10 @@ services:
       ALLOWED_HOSTS: lewdex.example.org   # CHANGE: the name Caddy serves
       TRUSTED_PROXIES: 172.30.0.2         # Caddy's fixed address, below
     volumes:
-      - /srv/media:/media   # CHANGE: the library; metadata edits write into it
+      - /srv/media:/media   # CHANGE: the library; metadata edits write into it,
+                            # and deleted files move to /media/.trash. A TRASH_DIR
+                            # elsewhere must be in this same volume: a rename
+                            # between two volumes fails, even on one disk
       - ./cache:/cache      # thumbnails and metadata snapshots, rebuilt if lost
       - ./state:/state      # accounts, passes, ratings: back this up
     # Nothing outside the volumes needs writing but temporary files.

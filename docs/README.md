@@ -67,6 +67,7 @@ Matroska elements written independently of `tagpatch`.
 | `recommend` | More like this and For you |
 | `search` | The search index, query language and `/search` |
 | `userdata` | Likes, the orgasm log, watch history and preferences |
+| `trash` | Deleting files into the trash, the trash page, restoring and deleting for good |
 | `thumbs`, `thumb_jobs` | The thumbnail cache and how a file becomes a thumbnail |
 | `ffmpeg`, `slots` | Running ffmpeg and ffprobe, and the two-priority semaphore for them |
 | `tasks` | The background task registry and the status panel API |

@@ -31,6 +31,7 @@ mod media;
 mod media_ids;
 mod recommend;
 mod sidecars;
+mod trash;
 mod user_data;
 use crate::{
     clock::{Clock, SystemClock},

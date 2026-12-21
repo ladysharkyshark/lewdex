@@ -4,7 +4,7 @@ Lewdex keeps three kinds of data, each in its own directory:
 
 | Directory | Holds | If it is lost |
 |---|---|---|
-| `MEDIA_ROOT` | The library. Lewdex writes here only when an admin saves a metadata edit | It's your library: back it up |
+| `MEDIA_ROOT` | The library. Lewdex writes here only when an admin saves a metadata edit or deletes a file (a rename into `TRASH_DIR`, by default `MEDIA_ROOT/.trash`; see [`trash`](../src/trash.rs)) | It's your library: back it up |
 | `CACHE_DIR` | Everything derived from the media: thumbnails, metadata, content IDs, similarity signatures, staged cover uploads | Rebuilt in the background |
 | `STATE_DIR` | What can't be derived: accounts, sessions, guest passes, section visibility, each user's likes, log, history and preferences | Gone: back it up |
 
