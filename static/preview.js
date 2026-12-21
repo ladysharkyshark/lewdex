@@ -18,6 +18,13 @@
 // Without ImageDecoder (or if the preview fails) an <img> of the WebP is
 // shown over the still while hovered.
 //
+// Touch screens have no hover: a finger only "hovers" while it is held down.
+// So where the main pointer can't hover (`hover: none`), the card nearest
+// the middle of the screen plays instead, one at a time, as the page
+// scrolls, and pointer and focus are ignored. A tap still just opens the
+// card. Nothing plays there with data saver on, and nowhere under reduced
+// motion; in both cases the preview isn't downloaded either.
+//
 // Cards may be added or removed later (infinite scroll, re-sorting): a
 // MutationObserver picks new ones up and forgets removed ones, and hover and
 // focus are handled by delegation on the document, so nothing is bound per
@@ -26,6 +33,10 @@
 const FRAME_US = 83_333; // 12 fps, the server's preview rate; used if a frame has no duration
 const SELECTOR = ".thumb[data-preview]";
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const noHover = matchMedia("(hover: none)");
+const saveData = navigator.connection?.saveData === true;
+// Whether a preview could ever play on this device, so is worth downloading.
+const playable = () => !reducedMotion.matches && !(noHover.matches && saveData);
 const supported =
   "ImageDecoder" in globalThis &&
   ImageDecoder.isTypeSupported("image/webp").catch(() => false);
@@ -63,6 +74,7 @@ class Preview {
     this.still = still;
     this.mount(still);
 
+    if (!playable()) return;
     if (!(await supported)) return this.useFallback(gen);
     const abort = (this.abort = new AbortController());
     let decoder = null;
@@ -102,7 +114,7 @@ class Preview {
 
   async start() {
     this.hovered = true;
-    if (reducedMotion.matches) return;
+    if (!playable()) return;
     const run = ++this.run;
     if (this.fallback) return this.startImg();
     const { decoder, ctx, canvas } = this;
@@ -198,11 +210,70 @@ const far = new IntersectionObserver(
   { rootMargin: "3000px 0px" },
 );
 
+// Without hover: the thumbs crossing the middle fifth of the viewport. Of
+// those, the one whose centre is nearest the viewport's plays; it stops once
+// it leaves the band, or another is nearer.
+const inBand = new Set();
+let centred = null;
+
+const band = new IntersectionObserver(
+  (entries) => {
+    for (const e of entries) {
+      if (e.isIntersecting) inBand.add(e.target);
+      else inBand.delete(e.target);
+    }
+    pickCentre();
+  },
+  { rootMargin: "-40% 0px -40% 0px" },
+);
+
+function pickCentre() {
+  let best = null;
+  if (noHover.matches) {
+    const cx = innerWidth / 2;
+    const cy = innerHeight / 2;
+    let bestDist = Infinity;
+    for (const thumb of inBand) {
+      const r = thumb.getBoundingClientRect();
+      const dist = Math.hypot(r.x + r.width / 2 - cx, r.y + r.height / 2 - cy);
+      if (dist < bestDist) [best, bestDist] = [thumb, dist];
+    }
+  }
+  if (best === centred) return;
+  previews.get(centred)?.stop();
+  centred = best;
+  previews.get(centred)?.start();
+}
+
+// Two rows can sit in the band at once, and which is nearer changes as the
+// page scrolls without either crossing the band's edge.
+let pickQueued = false;
+addEventListener(
+  "scroll",
+  () => {
+    if (pickQueued || inBand.size < 2) return;
+    pickQueued = true;
+    requestAnimationFrame(() => {
+      pickQueued = false;
+      pickCentre();
+    });
+  },
+  { passive: true },
+);
+
+// A tablet that gains or loses a mouse switches between the two modes.
+noHover.addEventListener("change", () => {
+  for (const p of previews.values()) if (p.hovered) p.stop();
+  centred = null;
+  pickCentre();
+});
+
 function track(thumb) {
   if (previews.has(thumb)) return;
   previews.set(thumb, new Preview(thumb));
   near.observe(thumb);
   far.observe(thumb);
+  band.observe(thumb);
 }
 
 function forget(thumb) {
@@ -210,6 +281,9 @@ function forget(thumb) {
   previews.delete(thumb);
   near.unobserve(thumb);
   far.unobserve(thumb);
+  band.unobserve(thumb);
+  inBand.delete(thumb);
+  if (thumb === centred) centred = null;
 }
 
 for (const thumb of document.querySelectorAll(SELECTOR)) track(thumb);
@@ -245,6 +319,7 @@ function lookup(target) {
 // across the card's edge (relatedTarget outside it) counts as enter/leave.
 function delegate(type, action) {
   document.addEventListener(type, (e) => {
+    if (noHover.matches) return; // the centre card plays instead
     const hit = lookup(e.target);
     if (!hit) return;
     if (e.relatedTarget instanceof Node && hit.host.contains(e.relatedTarget)) return;
