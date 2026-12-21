@@ -229,6 +229,37 @@ async fn the_session_cookie_is_locked_down() {
     for attr in ["HttpOnly", "SameSite=Lax", "Secure", "Path=/", "Max-Age="] {
         assert!(set.contains(attr), "{attr} missing: {set}");
     }
+    // `__Host-`: only this host, over HTTPS, so no subdomain can plant one.
+    assert!(set.starts_with("__Host-lewdex_session="), "{set}");
+    assert!(!set.contains("Domain"), "{set}");
+    // Not past the absolute lifetime, even for a short one.
+    assert!(set.contains("Max-Age=2592000"), "SESSION_TTL: {set}");
+}
+
+#[tokio::test]
+async fn sessions_end_at_the_absolute_lifetime_however_used() {
+    let clock = Arc::new(vaultauth::ManualClock::at_secs(1_000_000));
+    let hour = std::time::Duration::from_secs(3600);
+    let t = setup_with(Config {
+        clock: Arc::<vaultauth::ManualClock>::clone(&clock),
+        session_ttl: hour,
+        absolute_session_ttl: 3 * hour,
+        ..Config::default()
+    });
+    let cookie = first_admin(&t).await;
+    for _ in 0..5 {
+        clock.advance(hour / 2);
+        assert!(whoami(&t, &cookie).await.contains("User"), "in use");
+    }
+    // 2.5 h in: renewed only up to the absolute end, half an hour away.
+    clock.advance(std::time::Duration::from_secs(120));
+    let resp = req(&t, Method::GET, "/whoami").cookie(&cookie).send().await;
+    let set = resp.set_cookie(vaultauth::COOKIE).expect("renewed");
+    assert!(set.contains("Max-Age=1680"), "{set}");
+    clock.advance(hour / 2);
+    assert_eq!(whoami(&t, &cookie).await, "Stranger");
+    // A fresh login starts the count again.
+    assert!(login(&t, "aya", PW).await.1.is_some());
 }
 
 #[tokio::test]
@@ -350,6 +381,94 @@ async fn failures_slow_down_further_attempts() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert!(cookie.is_none());
     assert!(body.contains("Try again in"));
+}
+
+/// A login attempt on `user` from `peer`, with `cookie` if any.
+async fn login_from(t: &T, peer: &str, cookie: Option<&str>, user: &str, pw: &str) -> StatusCode {
+    let mut r = req(t, Method::POST, "/login").peer(peer);
+    if let Some(c) = cookie {
+        r = r.cookie(c);
+    }
+    r.fields(&[("username", user), ("password", pw)])
+        .send()
+        .await
+        .status
+}
+
+#[tokio::test]
+async fn failures_from_elsewhere_never_block_the_right_password() {
+    let t = setup();
+    first_admin(&t).await;
+    // The audit's reproduction: eight addresses fail, a ninth logs in.
+    for i in 1..=8 {
+        let peer = format!("198.51.100.{i}:5555");
+        let status = login_from(&t, &peer, None, "aya", "wrong password").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{peer}");
+    }
+    let status = login_from(&t, "198.51.100.9:5555", None, "aya", PW).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    // So does a flood from one address: it only slows that address.
+    for _ in 0..8 {
+        login_from(&t, "198.51.100.10:5555", None, "aya", "wrong password").await;
+    }
+    let status = login_from(&t, "198.51.100.10:5555", None, "aya", PW).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(login(&t, "aya", PW).await.0, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn past_the_account_ceiling_only_known_devices_log_in() {
+    let t = setup_with(Config {
+        login_failures_per_hour: 5,
+        ..Config::default()
+    });
+    let admin = first_admin(&t).await;
+    let _ = user(&t, &admin, "bea", "user").await;
+    // A browser that logged in before has a known device cookie.
+    let resp = req(&t, Method::POST, "/login")
+        .fields(&[("username", "aya"), ("password", PW)])
+        .send()
+        .await;
+    let device = resp
+        .cookie(vaultauth::DEVICE_COOKIE)
+        .expect("a device cookie");
+    let bea_device = req(&t, Method::POST, "/login")
+        .fields(&[("username", "bea"), ("password", PW)])
+        .send()
+        .await
+        .cookie(vaultauth::DEVICE_COOKIE)
+        .unwrap();
+    for i in 1..=5 {
+        let peer = format!("198.51.100.{i}:5555");
+        login_from(&t, &peer, None, "aya", "wrong password").await;
+    }
+    let fresh = "198.51.100.20:5555";
+    assert_eq!(
+        login_from(&t, fresh, None, "aya", PW).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "over the ceiling"
+    );
+    assert_eq!(
+        login_from(&t, fresh, Some(&bea_device), "aya", PW).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "another account's device cookie doesn't count"
+    );
+    let forged = format!("{}x", device);
+    assert_eq!(
+        login_from(&t, fresh, Some(&forged), "aya", PW).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a forged one doesn't either"
+    );
+    assert_eq!(
+        login_from(&t, fresh, Some(&device), "aya", PW).await,
+        StatusCode::SEE_OTHER,
+        "the known device gets in, from anywhere"
+    );
+    assert_eq!(
+        login_from(&t, fresh, None, "bea", PW).await,
+        StatusCode::SEE_OTHER,
+        "other accounts are untouched"
+    );
 }
 
 #[tokio::test]
@@ -550,6 +669,47 @@ async fn changing_the_password_ends_the_other_sessions() {
     assert_eq!(whoami(&t, &second.unwrap()).await, "Stranger");
     assert!(login(&t, "aya", PW).await.1.is_none());
     assert!(login(&t, "aya", new).await.1.is_some());
+}
+
+#[tokio::test]
+async fn shared_links_end_with_revoke_logout_everywhere_and_a_new_password() {
+    let t = setup();
+    let mut cookie = first_admin(&t).await;
+    let id = t.auth.users().by_name("aya").unwrap().id;
+    let links = t.auth.media_links();
+    assert_eq!(
+        links.ttl(),
+        std::time::Duration::from_secs(24 * 60 * 60),
+        "MEDIA_LINK_TTL defaults to a day"
+    );
+    let new = "a brand new one";
+    for (path, fields) in [
+        ("/account/links/revoke", vec![]),
+        (
+            "/account/password",
+            vec![("current", PW), ("password", new), ("confirm", new)],
+        ),
+        ("/account/sessions/end-all", vec![]),
+    ] {
+        let q = links.mint("a.mp4", &id).query;
+        assert_eq!(links.verify("a.mp4", &q), Some(id.clone()));
+        let resp = req(&t, Method::POST, path)
+            .cookie(&cookie)
+            .fields(&fields)
+            .send()
+            .await;
+        assert!(
+            resp.status.is_success() || resp.status.is_redirection(),
+            "{path}"
+        );
+        assert_eq!(links.verify("a.mp4", &q), None, "{path}");
+        cookie = session_cookie(&resp).unwrap_or(cookie);
+    }
+    let Resp { body, .. } = req(&t, Method::GET, "/account")
+        .cookie(&login(&t, "aya", new).await.1.unwrap())
+        .send()
+        .await;
+    assert!(body.contains("Revoke my shared links"), "{body}");
 }
 
 #[tokio::test]

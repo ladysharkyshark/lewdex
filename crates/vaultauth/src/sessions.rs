@@ -1,7 +1,8 @@
 //! Sessions, the same way guests have them: the session cookie holds a
 //! random login token, minted at login, and [`Logins`] is the table of live
-//! tokens. A request is logged in only while its token is in the table and
-//! has been used within the session lifetime, so a session ends by dropping
+//! tokens. A request is logged in only while its token is in the table, has
+//! been used within the idle lifetime (`SESSION_TTL`) and was minted within
+//! the absolute one (`ABSOLUTE_SESSION_TTL`), so a session ends by dropping
 //! its token, and all of an account's by dropping theirs. A cookie a
 //! browser had before logging in never becomes a session: the token is
 //! always new.
@@ -170,6 +171,10 @@ type Map = Arc<Mutex<HashMap<Key, Login>>>;
 /// `Logins` waits for the writer to finish what is queued.
 pub struct Logins {
     map: Map,
+    /// `SESSION_TTL`: the longest a session may go unused.
+    idle: Duration,
+    /// `ABSOLUTE_SESSION_TTL`: the longest a session lasts, however used.
+    absolute: Duration,
     /// Queues changes for the writer. Sent while `map` is locked, so the
     /// log has them in the order they were made.
     queue: Option<mpsc::Sender<Entry>>,
@@ -189,11 +194,16 @@ impl fmt::Debug for Logins {
 const TOUCH_EVERY: Duration = Duration::from_secs(60);
 
 impl Logins {
-    /// Loads the sessions kept in `dir` that were used within `ttl` before
-    /// `now`, and starts the writer. Files that can't be read (damaged, or
-    /// from another version) are ignored with a warning: their sessions
-    /// have to log in again. Blocking.
-    pub(crate) fn open(dir: &StateDir, ttl: Duration, now: SystemTime) -> io::Result<Logins> {
+    /// Loads the sessions kept in `dir` that are still live at `now` (see
+    /// [`Logins::touch`]), and starts the writer. Files that can't be read
+    /// (damaged, or from another version) are ignored with a warning: their
+    /// sessions have to log in again. Blocking.
+    pub(crate) fn open(
+        dir: &StateDir,
+        idle: Duration,
+        absolute: Duration,
+        now: SystemTime,
+    ) -> io::Result<Logins> {
         let journal::Opened {
             mut journal,
             entries,
@@ -216,7 +226,7 @@ impl Logins {
         let mut map = HashMap::new();
         entries.into_iter().for_each(|e| e.apply(&mut map));
         let before = map.len();
-        map.retain(|_, l| live(l, ttl, now));
+        map.retain(|_, l| live(l, idle, absolute, now));
         if logged > 0 || before != map.len() || journal.should_fold() {
             journal.fold(&snapshot(&map)).map_err(io::Error::other)?;
         }
@@ -229,6 +239,8 @@ impl Logins {
         })?;
         Ok(Logins {
             map,
+            idle,
+            absolute,
             queue: Some(queue),
             writer: Some(writer),
         })
@@ -263,19 +275,15 @@ impl Logins {
         token
     }
 
-    /// The account whose live session `login` is, and whether its
-    /// `last_seen` moved on (so the cookie's lifetime should too). A
-    /// session idle for longer than `ttl` is ended instead.
-    pub(crate) fn touch(
-        &self,
-        login: &str,
-        now: SystemTime,
-        ttl: Duration,
-    ) -> Option<(UserId, bool)> {
+    /// The account whose live session `login` is, and, when its
+    /// `last_seen` moved on, the cookie's new lifetime. A session idle for
+    /// longer than the idle lifetime, or older than the absolute one, is
+    /// ended instead.
+    pub(crate) fn touch(&self, login: &str, now: SystemTime) -> Option<(UserId, Option<Duration>)> {
         let key = key(login);
         let mut map = self.map();
         let l = map.get_mut(&key)?;
-        if !live(l, ttl, now) {
+        if !live(l, self.idle, self.absolute, now) {
             map.remove(&key);
             self.queue(Entry::Ended { key });
             return None;
@@ -288,7 +296,16 @@ impl Logins {
                 at: unix_secs(now),
             });
         }
-        Some((l.user.clone(), moved))
+        let renew = moved.then(|| {
+            let age = now.duration_since(l.created).unwrap_or_default();
+            self.idle.min(self.absolute.saturating_sub(age))
+        });
+        Some((l.user.clone(), renew))
+    }
+
+    /// The cookie lifetime of a session starting now.
+    pub(crate) fn first_max_age(&self) -> Duration {
+        self.idle.min(self.absolute)
     }
 
     /// Whether `login` is still a live session.
@@ -325,10 +342,10 @@ impl Logins {
         out
     }
 
-    /// Ends sessions idle for longer than `ttl`: their cookies have
-    /// expired too.
-    pub(crate) fn prune(&self, ttl: Duration, now: SystemTime) {
-        self.end_where(|l| !live(l, ttl, now));
+    /// Ends sessions that are no longer live: their cookies have expired
+    /// too.
+    pub(crate) fn prune(&self, now: SystemTime) {
+        self.end_where(|l| !live(l, self.idle, self.absolute, now));
     }
 
     fn end_where(&self, end: impl Fn(&Login) -> bool) {
@@ -354,9 +371,11 @@ impl Drop for Logins {
     }
 }
 
-/// Whether `l` was used within `ttl` before `now`.
-fn live(l: &Login, ttl: Duration, now: SystemTime) -> bool {
-    now.duration_since(l.last_seen).unwrap_or_default() <= ttl
+/// Whether `l` was used within `idle` before `now` and started within
+/// `absolute` before it.
+fn live(l: &Login, idle: Duration, absolute: Duration, now: SystemTime) -> bool {
+    now.duration_since(l.last_seen).unwrap_or_default() <= idle
+        && now.duration_since(l.created).unwrap_or_default() <= absolute
 }
 
 fn snapshot(map: &HashMap<Key, Login>) -> Vec<Entry> {
@@ -444,8 +463,11 @@ mod tests {
         assert_eq!(device_label(None), "Unknown browser");
     }
 
+    /// Long enough never to matter.
+    const FOREVER: Duration = Duration::from_secs(1 << 32);
+
     fn open(dir: &tempfile::TempDir, ttl: Duration, now: SystemTime) -> Logins {
-        Logins::open(&StateDir::open(dir.path()).unwrap(), ttl, now).unwrap()
+        Logins::open(&StateDir::open(dir.path()).unwrap(), ttl, FOREVER, now).unwrap()
     }
 
     #[test]
@@ -458,32 +480,76 @@ mod tests {
         let a1 = l.start(a.clone(), "x".into(), t);
         let a2 = l.start(a.clone(), "y".into(), t);
         let b1 = l.start(b.clone(), "z".into(), t);
-        assert_eq!(l.touch(&a1, t, ttl), Some((a.clone(), false)));
+        assert_eq!(l.touch(&a1, t), Some((a.clone(), None)));
         assert!(
             !l.end(&key(&b1), &a),
             "nobody ends another account's session"
         );
         assert!(l.end(&key(&a1), &a));
-        assert_eq!(l.touch(&a1, t, ttl), None);
+        assert_eq!(l.touch(&a1, t), None);
         assert_eq!(l.of(&a).len(), 1);
         l.end_all(&a);
-        assert_eq!(l.touch(&a2, t, ttl), None);
-        assert_eq!(l.touch(&b1, t, ttl), Some((b.clone(), false)));
-        assert_eq!(l.touch("made up", t, ttl), None);
+        assert_eq!(l.touch(&a2, t), None);
+        assert_eq!(l.touch(&b1, t), Some((b.clone(), None)));
+        assert_eq!(l.touch("made up", t), None);
 
         let later = t + Duration::from_secs(120);
-        assert_eq!(l.touch(&b1, later, ttl), Some((b.clone(), true)));
+        assert_eq!(
+            l.touch(&b1, later),
+            Some((b.clone(), Some(ttl))),
+            "renewed for another idle lifetime"
+        );
         assert_eq!(l.of(&b)[0].1.last_seen, later);
         assert_eq!(
-            l.touch(&b1, later + ttl + Duration::from_secs(1), ttl),
+            l.touch(&b1, later + ttl + Duration::from_secs(1)),
             None,
             "idle too long"
         );
         assert!(l.of(&b).is_empty());
 
         let c1 = l.start(b.clone(), "z".into(), t);
-        l.prune(Duration::from_secs(60), t + Duration::from_secs(61));
+        l.prune(t + ttl + Duration::from_secs(1));
         assert!(!l.contains(&c1));
+    }
+
+    #[test]
+    fn sessions_end_at_the_absolute_lifetime_however_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = vaultclock::from_unix_secs(1_000_000);
+        let (idle, absolute) = (Duration::from_secs(3600), Duration::from_secs(4 * 3600));
+        let l = Logins::open(&StateDir::open(dir.path()).unwrap(), idle, absolute, t).unwrap();
+        let a = UserId::random();
+        let s = l.start(a.clone(), "x".into(), t);
+        assert_eq!(l.first_max_age(), idle);
+        let mut now = t;
+        for _ in 0..4 {
+            now += Duration::from_secs(3000);
+            assert!(l.touch(&s, now).is_some(), "used, so not idle");
+        }
+        // Less than the idle lifetime left: the cookie may only last until
+        // the absolute end.
+        let left = absolute - now.duration_since(t).unwrap();
+        now += Duration::from_secs(60);
+        assert_eq!(
+            l.touch(&s, now),
+            Some((a, Some(left - Duration::from_secs(60))))
+        );
+        assert_eq!(l.touch(&s, t + absolute + Duration::from_secs(1)), None);
+        assert!(!l.contains(&s));
+        drop(l);
+        // Nor does a restart bring it back.
+        let s2 = {
+            let l = Logins::open(&StateDir::open(dir.path()).unwrap(), idle, absolute, t).unwrap();
+            l.start(UserId::random(), "y".into(), t)
+        };
+        let l = Logins::open(
+            &StateDir::open(dir.path()).unwrap(),
+            FOREVER,
+            absolute,
+            t + absolute + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(!l.contains(&s2));
     }
 
     #[test]
@@ -501,8 +567,8 @@ mod tests {
         l.end_all(&b);
         let b2 = l.start(b.clone(), "y".into(), t);
         let seen = t + Duration::from_secs(1800);
-        assert_eq!(l.touch(&kept, seen, ttl), Some((a.clone(), true)));
-        assert_eq!(l.touch(&b2, seen, ttl), Some((b.clone(), true)));
+        assert_eq!(l.touch(&kept, seen), Some((a.clone(), Some(ttl))));
+        assert_eq!(l.touch(&b2, seen), Some((b.clone(), Some(ttl))));
         drop(l);
 
         // Only hashes are stored, never a token. (No snapshot yet: the
@@ -517,7 +583,7 @@ mod tests {
         }
 
         let l = open(&dir, ttl, seen);
-        assert_eq!(l.touch(&kept, seen, ttl), Some((a.clone(), false)));
+        assert_eq!(l.touch(&kept, seen), Some((a.clone(), None)));
         let mine = l.of(&a);
         assert_eq!(mine.len(), 1);
         assert_eq!(mine[0].1.device, "Firefox on Linux");
@@ -531,7 +597,7 @@ mod tests {
         // Opened after the lifetime: nothing is live, and nothing comes back.
         let late = seen + ttl + Duration::from_secs(1);
         drop(open(&dir, ttl, late));
-        let l = open(&dir, Duration::from_secs(u64::from(u32::MAX)), late);
+        let l = open(&dir, FOREVER, late);
         assert!(!l.contains(&kept) && !l.contains(&b2));
     }
 

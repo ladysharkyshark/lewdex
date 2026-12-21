@@ -243,6 +243,11 @@ pub(crate) fn account(
             form method="post" action="/account/sessions/end-all" {
                 button.border type="submit" { (icon("logout")) span { "Log out everywhere" } }
             }
+            h2 { "Shared links" }
+            p.auth-sub { "Links you made with \"Share link\" work without a login until they expire. Logging out everywhere or changing your password ends them too." }
+            form method="post" action="/account/links/revoke" {
+                button.border type="submit" { (icon("link_off")) span { "Revoke my shared links" } }
+            }
             h2 { "Change password" }
             form.auth-form method="post" action="/account/password" {
                 input type="hidden" name="username" value=(account.username) autocomplete="username";

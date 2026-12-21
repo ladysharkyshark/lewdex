@@ -259,7 +259,9 @@ Lewdex keeps nothing about who used a pass.
 
 **Share links**: on a file's page, "Share link" makes a signed link to that
 one file that works without a login until `MEDIA_LINK_TTL` runs out. It stops
-early if its user is removed or can no longer see the file.
+early if its user presses "Revoke my shared links" on the account page, logs
+out everywhere, changes their password, is removed, or can no longer see the
+file.
 
 **Sections** are each visible to `guests` (guests and accounts), `users`
 (accounts only) or `admins`, set at `/admin/sections`. Anything in a section
@@ -437,11 +439,13 @@ until then.
 | Variable     | Default          | Meaning                                  |
 |--------------|------------------|------------------------------------------|
 | `SESSION_TTL` | `30d`           | A login ends after this long without a request (`90m`, `48h`, `30d`; a bare number is refused) |
+| `ABSOLUTE_SESSION_TTL` | `90d`  | A login ends this long after it began, however much it is used |
 | `SETUP_LINK_TTL` | `48h`        | How long a one-time setup link (new account or password reset) works |
 | `PASSWORD_LOGIN` | `all`        | Who may log in with a password: `all`, `admins` or `off` |
+| `LOGIN_FAILURES_PER_HOUR` | `100` | Wrong passwords for one account, from anywhere, before only browsers that logged into it before may try again that hour |
 | `GUEST_PASS_DEFAULT` | `14d`    | Lifetime pre-filled when an admin makes a guest pass |
 | `GUEST_PASS_MIN` / `GUEST_PASS_MAX` | `1h` / `90d` | Bounds on a guest pass's lifetime; anything outside is brought within |
-| `MEDIA_LINK_TTL` | `7d`         | How long a signed media link (the "Share link" button) works |
+| `MEDIA_LINK_TTL` | `24h`        | How long a signed media link (the "Share link" button) works |
 | `NEW_SECTION_VISIBILITY` | `admins` | Who may see a section the first time the server sees it: `guests`, `users` or `admins` |
 
 ### Likes and watch history
