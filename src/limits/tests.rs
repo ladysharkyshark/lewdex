@@ -45,10 +45,26 @@ impl Harness {
                     format!("local={} paced={paced}", client.is_some_and(|c| c.local))
                 }),
             )
+            // Every other path (the sign-in pages, static assets) answers
+            // too, by any method.
+            .fallback(|| async { "ok" })
             .layer(middleware::from_fn_with_state(
                 Arc::clone(&self.limiter),
                 guard,
             ))
+    }
+
+    /// The status of a `GET` (or, with `post`, a `POST`) to `path` from `peer`.
+    async fn at(&self, post: bool, path: &str, peer: &str) -> StatusCode {
+        let req = if post {
+            Req::post(self.app(), path).form("username=a&password=b")
+        } else {
+            Req::get(self.app(), path)
+        };
+        req.extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+            .send()
+            .await
+            .status
     }
 
     /// A request from `peer` with `headers`; returns the status and body.
@@ -161,6 +177,88 @@ async fn a_client_over_its_own_limit_spends_none_of_the_global_one() {
     }
     assert_eq!(h.status(OTHER).await, StatusCode::OK);
     assert_eq!(h.status("198.51.100.3:1").await, StatusCode::OK);
+}
+
+/// Strangers spend the whole global quota on `/`, from many addresses.
+async fn saturate_global(h: &Harness) {
+    for i in 1..=4 {
+        assert_eq!(h.status(&format!("192.0.2.{i}:1")).await, StatusCode::OK);
+    }
+    assert_eq!(h.status("192.0.2.5:1").await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+fn tight_global() -> Config {
+    Config {
+        guest_rps: 1.0,
+        guest_burst: 3,
+        global_rps: 1.0,
+        global_burst: 4,
+        ..Config::default()
+    }
+}
+
+#[tokio::test]
+async fn a_saturated_global_quota_still_lets_a_fresh_client_sign_in() {
+    let h = harness(tight_global());
+    saturate_global(&h).await;
+    assert_eq!(h.at(false, "/login", OTHER).await, StatusCode::OK);
+    assert_eq!(h.at(true, "/login", OTHER).await, StatusCode::OK);
+    assert_eq!(
+        h.at(false, "/static/style.css", OTHER).await,
+        StatusCode::OK,
+        "the login page's assets load too"
+    );
+    // Everything else is still behind the global quota.
+    assert_eq!(
+        h.status("198.51.100.9:1").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn guest_passes_and_setup_links_skip_the_global_quota() {
+    let h = harness(tight_global());
+    saturate_global(&h).await;
+    for (i, path) in [
+        "/pass",
+        "/pass.js",
+        "/pass/id/secret",
+        "/setup/token",
+        "/static/logo.svg",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let peer = format!("203.0.113.{}:1", i + 1);
+        assert_eq!(h.at(false, path, &peer).await, StatusCode::OK, "{path}");
+    }
+    // A path that only starts like one of them is not exempt.
+    assert_eq!(
+        h.at(false, "/loginx", OTHER).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        h.at(false, "/passes", OTHER).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn sign_in_pages_keep_the_per_client_limit() {
+    let h = harness(tight_global());
+    for _ in 0..3 {
+        assert_eq!(h.at(true, "/login", GUEST).await, StatusCode::OK);
+    }
+    assert_eq!(
+        h.at(true, "/login", GUEST).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        h.at(false, "/static/style.css", GUEST).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // ...and spend none of the global quota.
+    saturate_global(&h).await;
 }
 
 #[tokio::test]

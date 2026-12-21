@@ -2,7 +2,7 @@
 //! hands out that let someone browse read-only without an account.
 //!
 //! A pass is an ID, a label, its creation and expiry times, and the SHA-256
-//! of a 256-bit random secret. The link is `/pass/<id>/<secret>`. The secret
+//! of a 256-bit random secret. The link is `/pass#<id>.<secret>`. The secret
 //! is shown once, when the pass is made, and never stored, so a leaked
 //! `passes.json` can't be turned into working links. Nothing about who uses
 //! a pass is kept.
@@ -46,9 +46,10 @@ pub struct Issued {
 }
 
 impl Issued {
-    /// The path that redeems it: `/pass/<id>/<secret>`.
+    /// The link that redeems it: `/pass#<id>.<secret>`. The secret is in
+    /// the fragment, so the browser never sends it in a request line.
     pub fn link(&self) -> String {
-        format!("/pass/{}/{}", self.pass.id, self.secret)
+        format!("/pass#{}.{}", self.pass.id, self.secret)
     }
 }
 
@@ -190,7 +191,7 @@ mod tests {
         let id = issued.pass.id.as_str().to_owned();
         assert_eq!(issued.pass.label, "friend");
         assert_eq!(issued.pass.expires - issued.pass.created, 3600);
-        assert_eq!(issued.link(), format!("/pass/{id}/{}", issued.secret));
+        assert_eq!(issued.link(), format!("/pass#{id}.{}", issued.secret));
         assert_eq!(p.check(&id, &issued.secret), Some(issued.pass.clone()));
         assert_eq!(p.check(&id, "wrong"), None);
         assert_eq!(p.check(&id, ""), None);

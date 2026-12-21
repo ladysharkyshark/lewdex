@@ -48,7 +48,7 @@ Move the files, back them up or open them in another app, and nothing is lost.
   Nothing is sent anywhere and nothing is collaborative: your taste only
   shapes your own pages.
 * **Like or dislike** videos and photos, and keep a private log of what you
-  came to (only you can see it, not even admins).
+  came to (no other user sees it; see [what admins can see](#what-admins-can-see)).
 * **Watch history** with resume spots, private to you; turn it off or clear
   it from your account page.
 * **Edit metadata** (title, performers, release date, tags, description,
@@ -119,6 +119,20 @@ If you already run a reverse proxy, see
 
 The image tags are `X.Y.Z` for every release and `latest` for the newest
 release that isn't a pre-release.
+
+Every release image is signed with [cosign](https://github.com/sigstore/cosign)
+(keyless, by the release workflow) and has a build provenance attestation.
+To check one before you run it, and to pin it so a moved tag can't swap it:
+
+```sh
+cosign verify ghcr.io/ladysharkyshark/lewdex:X.Y.Z \
+  --certificate-identity-regexp '^https://github.com/ladysharkyshark/lewdex/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://ghcr.io/ladysharkyshark/lewdex:X.Y.Z --repo ladysharkyshark/lewdex
+```
+
+Both print the image digest; use it in `compose.yaml` as
+`image: ghcr.io/ladysharkyshark/lewdex:X.Y.Z@sha256:<digest>`.
 
 ### Nix
 
@@ -230,6 +244,14 @@ gives you a one-time setup link to send to the person, who chooses their own
 password. "New setup link" does the same for a forgotten password. The last
 admin can't be removed or demoted.
 
+### What admins can see
+
+Likes, the log and watch history are private from other users, not from the
+server's admins. An admin can give any account a new setup link, use it, and
+log in as that person, and anyone with access to the server can read
+`STATE_DIR`, where these files are stored unencrypted (readable only by
+Lewdex's own user). Give the admin role only to people you'd trust with that.
+
 **Guest passes** (`/admin/passes`): give a pass a label and a lifetime and
 you get a link, shown only once. Anyone who opens it can browse until the
 pass expires, and revoking it ends it at once for everyone who used it.
@@ -237,7 +259,9 @@ Lewdex keeps nothing about who used a pass.
 
 **Share links**: on a file's page, "Share link" makes a signed link to that
 one file that works without a login until `MEDIA_LINK_TTL` runs out. It stops
-early if its user is removed or can no longer see the file.
+early if its user presses "Revoke my shared links" on the account page, logs
+out everywhere, changes their password, is removed, or can no longer see the
+file.
 
 **Sections** are each visible to `guests` (guests and accounts), `users`
 (accounts only) or `admins`, set at `/admin/sections`. Anything in a section
@@ -394,6 +418,7 @@ take a unit: `500ms`, `90s`, `15m`, `48h`, `30d`, `1h 30m`. Rates take bits
 | `PREVIEW_SIZE` | `480x300`       | Animated video previews, `WIDTHxHEIGHT` (both even, 16 to 4096); a bare width gives the grid's 16:10. Frames are scaled to fill and centre-cropped. A preview embedded in a file is served as it is |
 | `THUMB_JOBS` | number of CPUs  | Still thumbnails ffmpeg makes at once |
 | `PREVIEW_JOBS` | half the CPUs  | Animated previews ffmpeg makes at once (at least 1) |
+| `GUEST_THUMB_JOBS` | `1`         | Thumbnails and previews made at once for guests and signed-link holders. They only ever use these slots, never the `THUMB_JOBS`/`PREVIEW_JOBS` ones, so they can't hold up signed-in users |
 | `SIMFEAT_JOBS` | `1`             | How many files the "Similarity features" pass decodes at once. It shares the still-thumbnail ffmpeg slots at background priority, so thumbnails someone is looking at always go first |
 | `EMBEDDED_THUMBS` | `1`         | Use cover art embedded in videos as the thumbnail; `0`/`false`/`no`/`off` always generates a frame |
 | `SIDECAR_STILLS` | `1`          | Treat an image with a video's file name (`clip.jpg` beside `clip.mp4`) as that video's still, hidden from the library; `0`/`false`/`no`/`off` lists it as a photo |
@@ -414,11 +439,13 @@ until then.
 | Variable     | Default          | Meaning                                  |
 |--------------|------------------|------------------------------------------|
 | `SESSION_TTL` | `30d`           | A login ends after this long without a request (`90m`, `48h`, `30d`; a bare number is refused) |
+| `ABSOLUTE_SESSION_TTL` | `90d`  | A login ends this long after it began, however much it is used |
 | `SETUP_LINK_TTL` | `48h`        | How long a one-time setup link (new account or password reset) works |
 | `PASSWORD_LOGIN` | `all`        | Who may log in with a password: `all`, `admins` or `off` |
+| `LOGIN_FAILURES_PER_HOUR` | `100` | Wrong passwords for one account, from anywhere, before only browsers that logged into it before may try again that hour |
 | `GUEST_PASS_DEFAULT` | `14d`    | Lifetime pre-filled when an admin makes a guest pass |
 | `GUEST_PASS_MIN` / `GUEST_PASS_MAX` | `1h` / `90d` | Bounds on a guest pass's lifetime; anything outside is brought within |
-| `MEDIA_LINK_TTL` | `7d`         | How long a signed media link (the "Share link" button) works |
+| `MEDIA_LINK_TTL` | `24h`        | How long a signed media link (the "Share link" button) works |
 | `NEW_SECTION_VISIBILITY` | `admins` | Who may see a section the first time the server sees it: `guests`, `users` or `admins` |
 
 ### Likes and watch history

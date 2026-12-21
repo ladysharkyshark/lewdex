@@ -1,6 +1,6 @@
 //! Accounts, stored in `STATE_DIR/auth/users.json`: an ID, a username, a
-//! role, a password hash and a linked single sign-on subject. Nothing else
-//! about a person is kept.
+//! role, a password hash, a linked single sign-on subject and a link epoch.
+//! Nothing else about a person is kept.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -36,6 +36,10 @@ pub struct Account {
     /// The single sign-on subject linked to this account (#46).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oidc_sub: Option<String>,
+    /// Part of every signed media link the account mints (see
+    /// [`crate::links`]); raising it ends them all.
+    #[serde(default)]
+    pub link_epoch: u32,
 }
 
 impl Account {
@@ -202,6 +206,7 @@ impl Users {
                 role,
                 password_hash: None,
                 oidc_sub: None,
+                link_epoch: 0,
             });
             let token = secret::token();
             d.setup_links.push(SetupLink {
@@ -232,6 +237,7 @@ impl Users {
                 role: Role::Admin,
                 password_hash: Some(password_hash),
                 oidc_sub: None,
+                link_epoch: 0,
             });
             Ok(id)
         })
@@ -269,8 +275,8 @@ impl Users {
         d.users.iter().find(|a| a.id == link.user).cloned()
     }
 
-    /// Uses up a setup link and sets the password. The caller ends the
-    /// account's sessions.
+    /// Uses up a setup link and sets the password, ending the account's
+    /// signed links. The caller ends its sessions.
     pub fn redeem(&self, token: &str, password_hash: String) -> Result<Account, Refused> {
         let digest = secret::digest(token);
         let now = unix_secs(self.clock.now());
@@ -287,11 +293,13 @@ impl Users {
                 .find(|a| a.id == link.user)
                 .ok_or(Refused::NoSuchUser)?;
             account.password_hash = Some(password_hash);
+            account.link_epoch = account.link_epoch.wrapping_add(1);
             Ok(account.clone())
         })
     }
 
-    /// Sets a new password. The caller ends the account's sessions.
+    /// Sets a new password, ending the account's signed links. The caller
+    /// ends its sessions.
     pub fn set_password(&self, id: &UserId, password_hash: String) -> Result<Account, Refused> {
         self.change(|d| {
             let a = d
@@ -300,7 +308,21 @@ impl Users {
                 .find(|a| a.id == *id)
                 .ok_or(Refused::NoSuchUser)?;
             a.password_hash = Some(password_hash);
+            a.link_epoch = a.link_epoch.wrapping_add(1);
             Ok(a.clone())
+        })
+    }
+
+    /// Ends every signed media link the account has minted.
+    pub fn revoke_links(&self, id: &UserId) -> Result<(), Refused> {
+        self.change(|d| {
+            let a = d
+                .users
+                .iter_mut()
+                .find(|a| a.id == *id)
+                .ok_or(Refused::NoSuchUser)?;
+            a.link_epoch = a.link_epoch.wrapping_add(1);
+            Ok(())
         })
     }
 

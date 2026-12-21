@@ -11,7 +11,7 @@ admin pages to non-admins.
 ## What the app sees
 
 * `Auth::routes()`: `/login`, `/logout`, `/setup/{token}`, `/account`,
-  `/admin/users`, `/pass/{id}/{secret}` and `/admin/passes`.
+  `/admin/users`, `/pass` and `/admin/passes`.
 * `Auth::wrap()`: the layers that refuse cross-site writes (CSRF) and put an
   `Identity` into every request.
 * `Identity`, also an extractor: `Stranger`, `Guest { pass }` or
@@ -51,6 +51,13 @@ stopped.
 `PASSWORD_LOGIN` (`all`, `admins` or `off`) says who may log in with a
 password at all, which is there for when sign-on arrives.
 
+**Admins are trusted with users' private data.** A password reset hands the
+admin a setup link for that account, so an admin can log in as any user and
+read their log and watch history. Those files (`STATE_DIR/users/<id>/`) are
+not encrypted at rest; they rely on file modes (0600 in 0700 folders). This
+is a deliberate choice (security audit SEC-5, #199), not an oversight: keep
+it in mind before adding anything that promises privacy from admins.
+
 ## Sessions
 
 The session cookie holds a random login token minted at login (never one the
@@ -59,25 +66,42 @@ logins is kept by the token's SHA-256, with the account ID, a rough device
 label from the User-Agent ("Firefox on Linux"), and when it started and was
 last used, in `auth/sessions.bin` + `sessions.log` (a `vaultfile` journal), so
 a restart logs nobody out. A session ends after `SESSION_TTL` without a
-request, or when its token is dropped: "Log out", "Log out everywhere", a
+request, `ABSOLUTE_SESSION_TTL` (90 days) after its login however much it is
+used (the renewed cookie never outlives that), or when its token is dropped: "Log out", "Log out everywhere", a
 password change (which drops the account's other sessions) or a removed
 account.
 
-The cookie is `HttpOnly`, `SameSite=Lax` and `Secure` (browsers still accept
-`Secure` cookies on `http://localhost`).
+The cookies (`__Host-lewdex_session`, `__Host-lewdex_guest` and
+`__Host-lewdex_device`) are `HttpOnly`, `SameSite=Lax`, `Secure`, `Path=/`
+and have no `Domain`. The `__Host-` prefix makes browsers hold them to that,
+so another host under the same domain can't plant or overwrite one. Browsers
+still accept `Secure` cookies, prefixed ones included, on `http://localhost`.
 
 **Throttling** ([`throttle.rs`](../crates/vaultauth/src/throttle.rs)): failed
-logins are delayed per account and per client address, in memory only. The
-first three are free; then 1 s, doubling, up to 15 minutes. A delay always
-runs out (no lockout), a success clears the account's count, and an unknown
-username takes the same path as a wrong password.
+logins (and wrong current passwords on the account page) are delayed per
+account from one client address, and per address, in memory only. The first
+three are free; then 1 s, doubling, up to 15 minutes. A delay always runs
+out, a success clears that account's count from that address, and an unknown
+username takes the same path as a wrong password. Failures from one address
+never delay another's attempts on the same account.
+
+Each account also has a loose ceiling, `LOGIN_FAILURES_PER_HOUR` (100),
+counted from anywhere in an hour-long window that starts at its first failure
+and that nothing extends. Past it, only a **known device** may try until the
+window ends: a browser holding the `__Host-lewdex_device` cookie for that
+account, set at every login, holding the user ID, an expiry a year out and an
+HMAC tag under `link.key` with its own domain label. The cookie does nothing
+else.
 
 ## Guest passes
 
 A pass is an ID, a label, its creation and expiry times, and the SHA-256 of a
-256-bit random secret, in `auth/passes.json`. The link `/pass/<id>/<secret>`
+256-bit random secret, in `auth/passes.json`. The link `/pass#<id>.<secret>`
 is shown once and never stored, so a leaked `passes.json` can't be turned into
-working links. Opening it sets a guest cookie holding the ID and secret,
+working links. The secret is in the URL fragment, which browsers never send,
+so it stays out of request logs here and at any proxy: `GET /pass` is a page
+whose script (`/pass.js`) clears the fragment with `history.replaceState` and
+POSTs the ID and secret to `/pass`, which sets a guest cookie holding them,
 checked against the store on every request, so revoking a pass ends it for
 every browser at once. Nothing about who uses a pass is kept.
 
@@ -87,7 +111,11 @@ every browser at once. Nothing about who uses a pass is kept.
 `?exp=<unix seconds>&u=<user id>&sig=<tag>`
 ([`links.rs`](../crates/vaultauth/src/links.rs)). The tag is HMAC-SHA256
 under a random key in `auth/link.key`, over a domain label, the library path,
-the expiry and the user ID, each length-prefixed. Minting stores nothing.
+the expiry, the user ID and the user's **link epoch**, each length-prefixed.
+Minting stores nothing. The epoch is a counter on the account, not in the
+link: "Revoke my shared links", "Log out everywhere" and a new password
+(changed or set through a setup link) raise it, which ends every link the
+user minted before.
 
 On use, the app's `media` gate verifies the tag and that the user still
 exists, then answers as that user, so `LibPath` checks the user can still see
