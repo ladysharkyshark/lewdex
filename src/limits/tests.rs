@@ -221,6 +221,7 @@ async fn guest_passes_and_setup_links_skip_the_global_quota() {
     saturate_global(&h).await;
     for (i, path) in [
         "/pass",
+        "/pass.js",
         "/pass/id/secret",
         "/setup/token",
         "/static/logo.svg",

@@ -271,11 +271,12 @@ pub async fn guard(State(limiter): State<Arc<Limiter>>, mut req: Request, next: 
 
 /// Whether a path skips the global limit (but not the per-client one): the
 /// pages that let someone in (`/login`, `/pass…`, `/setup/…`) and the static
-/// assets they load, so strangers saturating the global quota can't keep
+/// assets they load (`/static/…`, and `/pass.js`, which vaultauth serves), so strangers saturating the global quota can't keep
 /// anyone from signing in (SEC-2, #196).
 fn skips_global(path: &str) -> bool {
     path == "/login"
         || path == "/pass"
+        || path == "/pass.js"
         || ["/pass/", "/setup/", "/static/"]
             .iter()
             .any(|prefix| path.starts_with(prefix))
