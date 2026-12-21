@@ -641,6 +641,47 @@ async fn changing_the_password_ends_the_other_sessions() {
 }
 
 #[tokio::test]
+async fn shared_links_end_with_revoke_logout_everywhere_and_a_new_password() {
+    let t = setup();
+    let mut cookie = first_admin(&t).await;
+    let id = t.auth.users().by_name("aya").unwrap().id;
+    let links = t.auth.media_links();
+    assert_eq!(
+        links.ttl(),
+        std::time::Duration::from_secs(24 * 60 * 60),
+        "MEDIA_LINK_TTL defaults to a day"
+    );
+    let new = "a brand new one";
+    for (path, fields) in [
+        ("/account/links/revoke", vec![]),
+        (
+            "/account/password",
+            vec![("current", PW), ("password", new), ("confirm", new)],
+        ),
+        ("/account/sessions/end-all", vec![]),
+    ] {
+        let q = links.mint("a.mp4", &id).query;
+        assert_eq!(links.verify("a.mp4", &q), Some(id.clone()));
+        let resp = req(&t, Method::POST, path)
+            .cookie(&cookie)
+            .fields(&fields)
+            .send()
+            .await;
+        assert!(
+            resp.status.is_success() || resp.status.is_redirection(),
+            "{path}"
+        );
+        assert_eq!(links.verify("a.mp4", &q), None, "{path}");
+        cookie = session_cookie(&resp).unwrap_or(cookie);
+    }
+    let Resp { body, .. } = req(&t, Method::GET, "/account")
+        .cookie(&login(&t, "aya", new).await.1.unwrap())
+        .send()
+        .await;
+    assert!(body.contains("Revoke my shared links"), "{body}");
+}
+
+#[tokio::test]
 async fn password_login_can_be_limited_to_admins() {
     let t = setup_with(Config {
         password_login: PasswordLogin::Admins,

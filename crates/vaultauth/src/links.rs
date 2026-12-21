@@ -4,12 +4,14 @@
 //! A link is the file's ordinary URL plus `?exp=<unix seconds>&u=<user
 //! id>&sig=<tag>`. The tag is HMAC-SHA256 (`hmac` + `sha2`), under a random
 //! key kept in `STATE_DIR/auth/link.key`, over a domain label, the file's
-//! library path, the expiry and the minting user's ID, each length-prefixed.
-//! Changing any of them, or the key, breaks the tag, and `hmac` checks it in
-//! constant time.
+//! library path, the expiry, the minting user's ID and that user's link
+//! epoch, each length-prefixed. Changing any of them, or the key, breaks the
+//! tag, and `hmac` checks it in constant time.
 //!
-//! A link also dies when its user is removed: [`MediaLinks::verify`] asks
-//! the account store. Whether the user may still see the file (section
+//! The epoch is not in the link: [`MediaLinks::verify`] takes the user's
+//! current one from the account store, so raising it (log out everywhere, a
+//! new password, "Revoke my shared links") ends every link the user minted
+//! before, and removing the user ends them too. Whether the user may still see the file (section
 //! visibility) is the app's to check, on every use.
 
 use std::{
@@ -32,7 +34,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub const KEY_FILE: &str = "link.key";
 
 /// Keeps this use of the key apart from any other added later.
-const DOMAIN: &[u8] = b"lewdex media link v1";
+const DOMAIN: &[u8] = b"lewdex media link v2";
 
 /// Mints and checks signed links. Cheap to clone.
 #[derive(Clone)]
@@ -112,22 +114,25 @@ impl MediaLinks {
         mac
     }
 
-    fn link_mac(&self, rel: &str, expires: u64, user: &str) -> HmacSha256 {
+    fn link_mac(&self, rel: &str, expires: u64, user: &str, epoch: u32) -> HmacSha256 {
         self.mac(&[
             DOMAIN,
             rel.as_bytes(),
             expires.to_string().as_bytes(),
             user.as_bytes(),
+            &epoch.to_be_bytes(),
         ])
     }
 
     /// A link to `rel` (a library path; slashes at either end don't count)
-    /// for `user`, lasting [`MediaLinks::ttl`].
+    /// for `user`, lasting [`MediaLinks::ttl`]. One for an account that
+    /// doesn't exist never works.
     pub fn mint(&self, rel: &str, user: &UserId) -> Minted {
         let now = self.clock.now();
         let expires = unix_secs(now).saturating_add(self.ttl.as_secs());
+        let epoch = self.users.get(user).map_or(0, |a| a.link_epoch);
         let tag = self
-            .link_mac(rel.trim_matches('/'), expires, user.as_str())
+            .link_mac(rel.trim_matches('/'), expires, user.as_str(), epoch)
             .finalize()
             .into_bytes();
         Minted {
@@ -137,7 +142,8 @@ impl MediaLinks {
     }
 
     /// The user whose link a request for `rel` carries in `query`, if the
-    /// signature is genuine, it hasn't expired and the user still exists.
+    /// signature is genuine (under the user's current epoch), it hasn't
+    /// expired and the user still exists.
     /// A repeated `exp`, `u` or `sig` is refused as ambiguous; other
     /// parameters are ignored.
     pub fn verify(&self, rel: &str, query: &str) -> Option<UserId> {
@@ -159,10 +165,11 @@ impl MediaLinks {
         if unix_secs(self.clock.now()) >= expires {
             return None;
         }
-        self.link_mac(rel.trim_matches('/'), expires, user.as_str())
+        let epoch = self.users.get(&user)?.link_epoch;
+        self.link_mac(rel.trim_matches('/'), expires, user.as_str(), epoch)
             .verify_slice(&sig)
             .ok()?;
-        self.users.exists(&user).then_some(user)
+        Some(user)
     }
 }
 
@@ -258,6 +265,26 @@ mod tests {
         let q = f.links.mint("a.mp4", &f.user).query;
         f.users.remove(&f.user).unwrap();
         assert_eq!(f.links.verify("a.mp4", &q), None);
+    }
+
+    #[test]
+    fn raising_the_epoch_ends_older_links_only() {
+        let f = fixture();
+        let old = f.links.mint("a.mp4", &f.user).query;
+        f.users.revoke_links(&f.user).unwrap();
+        assert_eq!(f.links.verify("a.mp4", &old), None, "revoked");
+        let new = f.links.mint("a.mp4", &f.user).query;
+        assert_eq!(f.links.verify("a.mp4", &new), Some(f.user.clone()));
+        f.users.set_password(&f.user, "h".into()).unwrap();
+        assert_eq!(f.links.verify("a.mp4", &new), None, "a new password");
+        let admin = f.users.by_name("admin").unwrap().id;
+        let theirs = f.links.mint("a.mp4", &admin).query;
+        f.users.revoke_links(&f.user).unwrap();
+        assert_eq!(
+            f.links.verify("a.mp4", &theirs),
+            Some(admin),
+            "other users' links go on"
+        );
     }
 
     #[test]

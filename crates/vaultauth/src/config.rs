@@ -71,8 +71,8 @@ impl std::fmt::Debug for Config {
 pub const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// `SETUP_LINK_TTL` default: 48 hours.
 pub const SETUP_LINK_TTL: Duration = Duration::from_secs(48 * 60 * 60);
-/// `MEDIA_LINK_TTL` default: 7 days.
-pub const MEDIA_LINK_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// `MEDIA_LINK_TTL` default: 24 hours.
+pub const MEDIA_LINK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long a guest pass may last. The admin picks a lifetime per pass,
 /// pre-filled with `default` and clamped between `min` and `max`.

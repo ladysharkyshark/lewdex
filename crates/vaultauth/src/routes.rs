@@ -36,6 +36,7 @@ pub(crate) fn router(auth: Auth) -> Router {
         .route("/account", get(account_page))
         .route("/account/sessions/end", post(end_session))
         .route("/account/sessions/end-all", post(end_all_sessions))
+        .route("/account/links/revoke", post(revoke_links))
         .route("/account/password", post(change_password))
         .route("/admin/users", get(admin_page).post(admin_create))
         .route("/admin/users/{id}/reset", post(admin_reset))
@@ -541,15 +542,46 @@ async fn end_session(
     Redirect::to("/account").into_response()
 }
 
+/// Logs out everywhere, which ends the account's signed links too.
 async fn end_all_sessions(State(auth): State<Auth>, session: Session) -> Response {
     let Some(user) = session.user() else {
         return to_login("/account");
     };
+    let (users, id) = (auth.users().clone(), user.account.id.clone());
+    if let Err(e) = blocking(move || users.revoke_links(&id)).await {
+        return auth.account_view(
+            &user,
+            Some(&e.to_string()),
+            None,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        );
+    }
     auth.inner.logins.end_all(&user.account.id);
     with_cookies(
         Redirect::to("/login").into_response(),
         [auth.cookie_removal(COOKIE)],
     )
+}
+
+async fn revoke_links(State(auth): State<Auth>, session: Session) -> Response {
+    let Some(user) = session.user() else {
+        return to_login("/account");
+    };
+    let (users, id) = (auth.users().clone(), user.account.id.clone());
+    match blocking(move || users.revoke_links(&id)).await {
+        Ok(()) => auth.account_view(
+            &user,
+            None,
+            Some("Every link you shared has stopped working."),
+            StatusCode::OK,
+        ),
+        Err(e) => auth.account_view(
+            &user,
+            Some(&e.to_string()),
+            None,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -615,7 +647,7 @@ async fn change_password(
     let page = auth.account_view(
         &user,
         None,
-        Some("Password changed. Your other sessions were logged out."),
+        Some("Password changed. Your other sessions were logged out and your shared links stopped working."),
         StatusCode::OK,
     );
     with_cookies(page, cookies)

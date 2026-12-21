@@ -248,7 +248,7 @@ pub fn share(rel: &str, name: &str, link: &str, days: u64) -> Html {
                 p {
                     "Anyone with this link can watch or view this file without logging in, for "
                     (days) @if days == 1 { " day" } @else { " days" }
-                    ". It stops working sooner if your account is removed or the file's section is hidden from you. It doesn't allow downloading the rest of the library."
+                    ". It stops working sooner if you revoke your shared links, log out everywhere or change your password, if your account is removed, or if the file's section is hidden from you. It doesn't allow downloading the rest of the library."
                 }
                 p.wrapany { a.link href=(link) rel="noreferrer" { (link) } }
                 nav.share-actions {

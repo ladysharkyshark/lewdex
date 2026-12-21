@@ -97,7 +97,11 @@ every browser at once. Nothing about who uses a pass is kept.
 `?exp=<unix seconds>&u=<user id>&sig=<tag>`
 ([`links.rs`](../crates/vaultauth/src/links.rs)). The tag is HMAC-SHA256
 under a random key in `auth/link.key`, over a domain label, the library path,
-the expiry and the user ID, each length-prefixed. Minting stores nothing.
+the expiry, the user ID and the user's **link epoch**, each length-prefixed.
+Minting stores nothing. The epoch is a counter on the account, not in the
+link: "Revoke my shared links", "Log out everywhere" and a new password
+(changed or set through a setup link) raise it, which ends every link the
+user minted before.
 
 On use, the app's `media` gate verifies the tag and that the user still
 exists, then answers as that user, so `LibPath` checks the user can still see
