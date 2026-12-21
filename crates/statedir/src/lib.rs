@@ -58,7 +58,21 @@ impl StateDir {
             .write(true)
             .open(dir.join(LOCK_FILE))?;
         lock.set_permissions(Permissions::from_mode(vaultfile::PRIVATE))?;
-        lock.try_lock().map_err(|e| match e {
+        // A lock just released can still be held for a moment: a child that
+        // another thread is starting shares the lock's open file until it
+        // execs (close-on-exec only closes it then). So a busy lock is tried
+        // again for up to 200 ms before it means another server.
+        let mut tries = 20;
+        let locked = loop {
+            match lock.try_lock() {
+                Err(fs::TryLockError::WouldBlock) if tries > 0 => {
+                    tries -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => break other,
+            }
+        };
+        locked.map_err(|e| match e {
             fs::TryLockError::WouldBlock => io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 format!(
