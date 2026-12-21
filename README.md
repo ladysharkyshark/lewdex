@@ -34,7 +34,8 @@ Move the files, back them up or open them in another app, and nothing is lost.
 
 * **Browse** your folders as a grid of cards, sorted by name, date added,
   release date or size, with folders first, last or mixed in. Hover a video's
-  card for an animated preview. The grid scrolls endlessly, 60 cards at a time.
+  card for an animated preview; on a phone, the card in the middle of the
+  screen plays as you scroll. The grid scrolls endlessly, 60 cards at a time.
 * **Watch** in the browser, with seeking, a download button and previous/next.
   Lewdex remembers where you stopped and starts there next time, with a
   "Start over" button.
