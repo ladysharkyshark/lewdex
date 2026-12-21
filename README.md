@@ -48,7 +48,7 @@ Move the files, back them up or open them in another app, and nothing is lost.
   Nothing is sent anywhere and nothing is collaborative: your taste only
   shapes your own pages.
 * **Like or dislike** videos and photos, and keep a private log of what you
-  came to (only you can see it, not even admins).
+  came to (no other user sees it; see [what admins can see](#what-admins-can-see)).
 * **Watch history** with resume spots, private to you; turn it off or clear
   it from your account page.
 * **Edit metadata** (title, performers, release date, tags, description,
@@ -119,6 +119,20 @@ If you already run a reverse proxy, see
 
 The image tags are `X.Y.Z` for every release and `latest` for the newest
 release that isn't a pre-release.
+
+Every release image is signed with [cosign](https://github.com/sigstore/cosign)
+(keyless, by the release workflow) and has a build provenance attestation.
+To check one before you run it, and to pin it so a moved tag can't swap it:
+
+```sh
+cosign verify ghcr.io/ladysharkyshark/lewdex:X.Y.Z \
+  --certificate-identity-regexp '^https://github.com/ladysharkyshark/lewdex/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify oci://ghcr.io/ladysharkyshark/lewdex:X.Y.Z --repo ladysharkyshark/lewdex
+```
+
+Both print the image digest; use it in `compose.yaml` as
+`image: ghcr.io/ladysharkyshark/lewdex:X.Y.Z@sha256:<digest>`.
 
 ### Nix
 
@@ -229,6 +243,14 @@ admin makes every account.
 gives you a one-time setup link to send to the person, who chooses their own
 password. "New setup link" does the same for a forgotten password. The last
 admin can't be removed or demoted.
+
+### What admins can see
+
+Likes, the log and watch history are private from other users, not from the
+server's admins. An admin can give any account a new setup link, use it, and
+log in as that person, and anyone with access to the server can read
+`STATE_DIR`, where these files are stored unencrypted (readable only by
+Lewdex's own user). Give the admin role only to people you'd trust with that.
 
 **Guest passes** (`/admin/passes`): give a pass a label and a lifetime and
 you get a link, shown only once. Anyone who opens it can browse until the

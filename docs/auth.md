@@ -51,6 +51,13 @@ stopped.
 `PASSWORD_LOGIN` (`all`, `admins` or `off`) says who may log in with a
 password at all, which is there for when sign-on arrives.
 
+**Admins are trusted with users' private data.** A password reset hands the
+admin a setup link for that account, so an admin can log in as any user and
+read their log and watch history. Those files (`STATE_DIR/users/<id>/`) are
+not encrypted at rest; they rely on file modes (0600 in 0700 folders). This
+is a deliberate choice (security audit SEC-5, #199), not an oversight: keep
+it in mind before adding anything that promises privacy from admins.
+
 ## Sessions
 
 The session cookie holds a random login token minted at login (never one the
