@@ -1,0 +1,72 @@
+# Lewdex behind Caddy, with Docker Compose.
+#
+# Copy this file to compose.yaml, change the lines marked CHANGE, then:
+#
+#   docker login ghcr.io       # once: a token with read:packages (the image is private)
+#   docker compose run --rm -it lewdex create-admin <username>
+#   docker compose up -d
+#
+# Make the host folders below first, owned by the user in `user:`; Docker
+# would otherwise create them owned by root and Lewdex couldn't write them.
+# Every setting is in the README; `docker compose run --rm lewdex settings`
+# lists them.
+
+name: lewdex
+
+services:
+  lewdex:
+    image: ghcr.io/ladysharkyshark/lewdex:latest   # or pin a release, e.g. :0.1.0
+    restart: unless-stopped
+    user: "1000:1000"   # CHANGE: the owner of the three folders below
+    environment:
+      ALLOWED_HOSTS: lewdex.example.org   # CHANGE: the name Caddy serves
+      TRUSTED_PROXIES: 172.30.0.2         # Caddy's fixed address, below
+    volumes:
+      - /srv/media:/media   # CHANGE: the library; metadata edits write into it
+      - ./cache:/cache      # thumbnails and metadata snapshots, rebuilt if lost
+      - ./state:/state      # accounts, passes, ratings: back this up
+    # Nothing outside the volumes needs writing but temporary files.
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # No `ports:`: only Caddy reaches it, over the network below.
+    networks: [proxy]
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"   # HTTP/3
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - caddy-data:/data   # certificates
+      - caddy-config:/config
+    networks:
+      proxy:
+        # Fixed, so TRUSTED_PROXIES can name exactly this container.
+        ipv4_address: 172.30.0.2
+
+configs:
+  caddyfile:
+    content: |
+      # CHANGE: the same name as ALLOWED_HOSTS
+      lewdex.example.org {
+        reverse_proxy lewdex:3000
+      }
+
+networks:
+  proxy:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+          # Others get addresses from here, so none takes Caddy's.
+          ip_range: 172.30.0.128/25
+
+volumes:
+  caddy-data:
+  caddy-config:

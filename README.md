@@ -106,26 +106,12 @@ The process needs to read and write all three (metadata edits write into
 the media files), so mount host folders owned by the user it runs as, and
 set `user:` if that isn't 1000.
 
-```yaml
-# compose.yaml
-services:
-  lewdex:
-    image: ghcr.io/ladysharkyshark/lewdex:latest
-    restart: unless-stopped
-    user: "1000:1000"
-    environment:
-      ALLOWED_HOSTS: vault.example.org  # the name the proxy passes through
-      TRUSTED_PROXIES: 172.16.0.0/12    # the proxy's Docker network
-    volumes:
-      - /srv/media:/media
-      - ./cache:/cache
-      - ./state:/state                  # back this up
-    networks: [proxy]
-
-networks:
-  proxy:
-    external: true
-```
+[`compose.example.yaml`](compose.example.yaml) runs it behind Caddy, which
+gets the certificate; copy it to `compose.yaml` and change the lines marked
+`CHANGE`. Lewdex publishes no port: Caddy reaches it over their own network,
+at a fixed address that `TRUSTED_PROXIES` names. With a proxy you already
+run, drop the `caddy` service, put `lewdex` on the proxy's network (`external:
+true`) and list the proxy's address in `TRUSTED_PROXIES`.
 
 Behind a reverse proxy the first-admin `/setup` link can't be used (it only
 works from loopback), so make the first admin before the first start:
