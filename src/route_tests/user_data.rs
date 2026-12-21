@@ -514,3 +514,113 @@ async fn hidden_photos_and_sidecars_cannot_be_rated_or_logged() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_shared_log_shows_titles_and_times_to_anyone_with_the_link() {
+    let app = videos();
+    let users = app.state.auth.users();
+    users.create_first_admin("admin", "unused".into()).unwrap();
+    let (id, _) = users
+        .create(
+            "friend",
+            vaultauth::Role::User,
+            std::time::Duration::from_secs(3600),
+        )
+        .unwrap();
+    let friend = Identity::User {
+        id: id.clone(),
+        admin: false,
+    };
+    app.req(Method::POST, "/api/came")
+        .as_(&friend)
+        .json(&serde_json::json!({ "path": "pro/S/a.mp4" }))
+        .send()
+        .await;
+    let Resp { body: mine, .. } = app.get("/me/log").as_(&friend).send().await;
+    assert!(mine.contains(r#"href="/me/log/share""#), "{mine}");
+    let Resp {
+        status,
+        headers,
+        body: page,
+        ..
+    } = app.get("/me/log/share").as_(&friend).send().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let start = page
+        .find(r#"href="/log/shared?"#)
+        .expect("the link is shown")
+        + 6;
+    let link = page[start..start + page[start..].find('"').unwrap()].replace("&amp;", "&");
+
+    let open = |uri: String| {
+        let app = &app;
+        async move { app.get(&uri).as_(&Identity::Stranger).send().await }
+    };
+    let Resp {
+        status,
+        headers,
+        body: shared,
+        ..
+    } = open(link.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert!(shared.contains("friend\u{2019}s log"), "{shared}");
+    assert!(
+        shared.contains(">a.mp4<") && shared.contains("<time"),
+        "{shared}"
+    );
+    for leak in [
+        "/view/",
+        "/file/",
+        "/thumb/",
+        "data-delete-id",
+        "data-clear-log",
+    ] {
+        assert!(!shared.contains(leak), "{leak}: {shared}");
+    }
+    // Signed-in visitors see the same page.
+    assert_eq!(open(link.clone()).await.status, StatusCode::OK);
+    assert!(
+        app.get(&link)
+            .as_(&user(2))
+            .send()
+            .await
+            .body
+            .contains(">a.mp4<")
+    );
+
+    // Anything but the genuine link is a 404.
+    let query = link.split_once('?').unwrap().1;
+    let file_link = format!(
+        "/log/shared?{}",
+        app.state.auth.media_links().mint("pro/S/a.mp4", &id).query
+    );
+    let admin_id = users.by_name("admin").unwrap().id;
+    for bad in [
+        "/log/shared".to_owned(),
+        format!(
+            "/log/shared?{}",
+            query.replace(id.as_str(), admin_id.as_str())
+        ),
+        format!("{link}&sig=AAAA"),
+        file_link,
+    ] {
+        assert_eq!(
+            open(bad.clone()).await.status,
+            StatusCode::NOT_FOUND,
+            "{bad}"
+        );
+    }
+
+    // Titles follow what the owner may see now.
+    app.state.sections.set("pro", Visibility::Admins).unwrap();
+    let shared = open(link.clone()).await.body;
+    assert!(
+        shared.contains("Not available") && !shared.contains("a.mp4"),
+        "{shared}"
+    );
+
+    // "Revoke my shared links" ends it.
+    users.revoke_links(&id).unwrap();
+    assert_eq!(open(link).await.status, StatusCode::NOT_FOUND);
+}

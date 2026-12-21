@@ -122,6 +122,13 @@ exists, then answers as that user, so `LibPath` checks the user can still see
 the file. The request's `Identity` stays `Stranger`, so rate limits still
 apply. Deleting `link.key` and restarting ends every link.
 
+"Share my log" on `/me/log` mints `/log/shared?exp=…&u=…&sig=…` the same
+way, under its own domain label and without a path, so a file link never
+opens a log or the other way round. `/log/shared` is a `public` route that
+checks the link itself (404 otherwise) and renders the user's log as that
+user sees the library: each entry's time and, for files the user can still
+see, the title. It never links to the files, so it shares no media.
+
 ## Client addresses
 
 [`client.rs`](../crates/vaultauth/src/client.rs): the client is the TCP peer,
