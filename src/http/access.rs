@@ -20,7 +20,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 
-use vaultauth::{Identity, MediaLinks, Users};
+use vaultauth::{Identity, MediaLinks, UserId, Users};
 
 use super::reply::{self, AppError};
 use crate::{
@@ -138,6 +138,16 @@ impl Access {
             .and_then(|id| self.users.get(id))
             .map(|a| a.username);
         Principal::new(identity, name, &self.sections)
+    }
+
+    /// What the account `id` may see, for someone holding a link it signed;
+    /// `None` once the account is gone.
+    pub fn as_user(&self, id: UserId) -> Option<Principal> {
+        let account = self.users.get(&id)?;
+        Some(self.principal(Identity::User {
+            admin: account.is_admin(),
+            id,
+        }))
     }
 }
 
@@ -285,17 +295,11 @@ async fn media(
     if who.identity.is_stranger() {
         let minter = query
             .and_then(|q| access.links.verify(&rel, &q))
-            .and_then(|user| {
-                let account = access.users.get(&user)?;
-                Some(Identity::User {
-                    admin: account.is_admin(),
-                    id: user,
-                })
-            });
+            .and_then(|user| access.as_user(user));
         let Some(minter) = minter else {
             return login_redirect(req.uri());
         };
-        req.extensions_mut().insert(access.principal(minter));
+        req.extensions_mut().insert(minter);
     }
     next.run(req).await
 }

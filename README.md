@@ -61,7 +61,7 @@ Move the files, back them up or open them in another app, and nothing is lost.
 * **Delete** files as an admin: they go to a trash bin, where they can be
   restored or deleted for good.
 * **Share** with accounts (admins and users), time-limited **guest passes**
-  for read-only browsing, and **signed links** to a single file. Each section
+  for read-only browsing, and **signed links** to a single file or to your orgasm log. Each section
   of the library can be opened to guests, to users or to admins only.
 * **Light and dark** themes, and a layout that works on a phone.
 * **Private by design**: no email addresses or other personal data, no
@@ -281,7 +281,9 @@ Lewdex keeps nothing about who used a pass.
 one file that works without a login until `MEDIA_LINK_TTL` runs out. It stops
 early if its user presses "Revoke my shared links" on the account page, logs
 out everywhere, changes their password, is removed, or can no longer see the
-file.
+file. "Share my log" on your log page does the same for your orgasm log:
+whoever opens the link sees the time of each entry and the title of each
+file, but can't open or play the files.
 
 **Sections** are each visible to `guests` (guests and accounts), `users`
 (accounts only) or `admins`, set at `/admin/sections`. Anything in a section
@@ -491,7 +493,7 @@ until then.
 | `LOGIN_FAILURES_PER_HOUR` | `100` | Wrong passwords for one account, from anywhere, before only browsers that logged into it before may try again that hour |
 | `GUEST_PASS_DEFAULT` | `14d`    | Lifetime pre-filled when an admin makes a guest pass |
 | `GUEST_PASS_MIN` / `GUEST_PASS_MAX` | `1h` / `90d` | Bounds on a guest pass's lifetime; anything outside is brought within |
-| `MEDIA_LINK_TTL` | `24h`        | How long a signed media link (the "Share link" button) works |
+| `MEDIA_LINK_TTL` | `24h`        | How long a signed link ("Share link" and "Share my log") works |
 | `NEW_SECTION_VISIBILITY` | `admins` | Who may see a section the first time the server sees it: `guests`, `users` or `admins` |
 
 ### Likes and watch history

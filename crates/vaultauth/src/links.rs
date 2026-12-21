@@ -1,12 +1,13 @@
-//! Signed media links: a user mints one for a file, and anyone holding it
-//! can fetch that file without logging in until it expires.
+//! Signed links: a user mints one for a file, or for their own orgasm log,
+//! and anyone holding it can open that without logging in until it expires.
 //!
-//! A link is the file's ordinary URL plus `?exp=<unix seconds>&u=<user
+//! A link is the page's ordinary URL plus `?exp=<unix seconds>&u=<user
 //! id>&sig=<tag>`. The tag is HMAC-SHA256 (`hmac` + `sha2`), under a random
-//! key kept in `STATE_DIR/auth/link.key`, over a domain label, the file's
-//! library path, the expiry, the minting user's ID and that user's link
-//! epoch, each length-prefixed. Changing any of them, or the key, breaks the
-//! tag, and `hmac` checks it in constant time.
+//! key kept in `STATE_DIR/auth/link.key`, over a domain label (one for
+//! files, one for logs), the file's library path (files only), the expiry,
+//! the minting user's ID and that user's link epoch, each length-prefixed.
+//! Changing any of them, or the key, breaks the tag, and `hmac` checks it in
+//! constant time. A file link never opens a log, nor the other way round.
 //!
 //! The epoch is not in the link: [`MediaLinks::verify`] takes the user's
 //! current one from the account store, so raising it (log out everywhere, a
@@ -33,8 +34,18 @@ type HmacSha256 = Hmac<Sha256>;
 /// File name of the key in `STATE_DIR/auth`.
 pub const KEY_FILE: &str = "link.key";
 
-/// Keeps this use of the key apart from any other added later.
+/// Keep these uses of the key apart from each other and from any other.
 const DOMAIN: &[u8] = b"lewdex media link v2";
+const LOG_DOMAIN: &[u8] = b"lewdex orgasm log link v1";
+
+/// What a link opens.
+#[derive(Clone, Copy, Debug)]
+enum Target<'a> {
+    /// The file at this library path (slashes at either end don't count).
+    File(&'a str),
+    /// The minting user's orgasm log.
+    Log,
+}
 
 /// Mints and checks signed links. Cheap to clone.
 #[derive(Clone)]
@@ -114,25 +125,38 @@ impl MediaLinks {
         mac
     }
 
-    fn link_mac(&self, rel: &str, expires: u64, user: &str, epoch: u32) -> HmacSha256 {
-        self.mac(&[
-            DOMAIN,
-            rel.as_bytes(),
-            expires.to_string().as_bytes(),
-            user.as_bytes(),
-            &epoch.to_be_bytes(),
-        ])
+    fn link_mac(&self, target: Target<'_>, expires: u64, user: &str, epoch: u32) -> HmacSha256 {
+        let (expires, user, epoch) = (expires.to_string(), user.as_bytes(), epoch.to_be_bytes());
+        match target {
+            Target::File(rel) => self.mac(&[
+                DOMAIN,
+                rel.trim_matches('/').as_bytes(),
+                expires.as_bytes(),
+                user,
+                &epoch,
+            ]),
+            Target::Log => self.mac(&[LOG_DOMAIN, expires.as_bytes(), user, &epoch]),
+        }
     }
 
     /// A link to `rel` (a library path; slashes at either end don't count)
     /// for `user`, lasting [`MediaLinks::ttl`]. One for an account that
     /// doesn't exist never works.
     pub fn mint(&self, rel: &str, user: &UserId) -> Minted {
+        self.mint_for(Target::File(rel), user)
+    }
+
+    /// A link to `user`'s orgasm log, like [`MediaLinks::mint`].
+    pub fn mint_log(&self, user: &UserId) -> Minted {
+        self.mint_for(Target::Log, user)
+    }
+
+    fn mint_for(&self, target: Target<'_>, user: &UserId) -> Minted {
         let now = self.clock.now();
         let expires = unix_secs(now).saturating_add(self.ttl.as_secs());
         let epoch = self.users.get(user).map_or(0, |a| a.link_epoch);
         let tag = self
-            .link_mac(rel.trim_matches('/'), expires, user.as_str(), epoch)
+            .link_mac(target, expires, user.as_str(), epoch)
             .finalize()
             .into_bytes();
         Minted {
@@ -147,6 +171,16 @@ impl MediaLinks {
     /// A repeated `exp`, `u` or `sig` is refused as ambiguous; other
     /// parameters are ignored.
     pub fn verify(&self, rel: &str, query: &str) -> Option<UserId> {
+        self.verify_for(Target::File(rel), query)
+    }
+
+    /// The user whose orgasm log the link in `query` opens, checked like
+    /// [`MediaLinks::verify`].
+    pub fn verify_log(&self, query: &str) -> Option<UserId> {
+        self.verify_for(Target::Log, query)
+    }
+
+    fn verify_for(&self, target: Target<'_>, query: &str) -> Option<UserId> {
         let (mut exp, mut user, mut sig) = (None, None, None);
         for (k, v) in form_urlencoded::parse(query.as_bytes()) {
             let slot = match &*k {
@@ -166,7 +200,7 @@ impl MediaLinks {
             return None;
         }
         let epoch = self.users.get(&user)?.link_epoch;
-        self.link_mac(rel.trim_matches('/'), expires, user.as_str(), epoch)
+        self.link_mac(target, expires, user.as_str(), epoch)
             .verify_slice(&sig)
             .ok()?;
         Some(user)
@@ -246,6 +280,25 @@ mod tests {
         assert_eq!(f.links.verify("pro/a.mp4", &flipped), None);
         let short = q.replace(sig, &sig[..20]);
         assert_eq!(f.links.verify("pro/a.mp4", &short), None, "truncated tag");
+    }
+
+    #[test]
+    fn a_log_link_opens_only_its_users_log() {
+        let f = fixture();
+        let log = f.links.mint_log(&f.user);
+        assert_eq!(log.expires, f.t.now() + 7 * DAY);
+        assert_eq!(f.links.verify_log(&log.query), Some(f.user.clone()));
+        assert_eq!(f.links.verify("", &log.query), None, "not a file link");
+        let file = f.links.mint("", &f.user).query;
+        assert_eq!(f.links.verify_log(&file), None, "not a log link");
+        let admin = f.users.by_name("admin").unwrap().id;
+        let other = log.query.replace(f.user.as_str(), admin.as_str());
+        assert_eq!(f.links.verify_log(&other), None, "another user's log");
+        f.users.revoke_links(&f.user).unwrap();
+        assert_eq!(f.links.verify_log(&log.query), None, "revoked");
+        let fresh = f.links.mint_log(&f.user).query;
+        f.t.advance(7 * DAY);
+        assert_eq!(f.links.verify_log(&fresh), None, "expired");
     }
 
     #[test]
