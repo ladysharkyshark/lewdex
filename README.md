@@ -13,7 +13,13 @@ There are no uploads and no database: **your folder layout is the
 catalogue**, and anything you edit is written into the files themselves.
 Move the files, back them up or open them in another app, and nothing is lost.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/home-dark.webp">
+  <img src="docs/screenshots/home-light.webp" alt="The For you home page: a grid of video cards">
+</picture>
+
 * [Features](#features)
+* [Screenshots](#screenshots)
 * [Quick start](#quick-start)
 * [Organising your library](#organising-your-library)
 * [Accounts and sharing](#accounts-and-sharing)
@@ -54,6 +60,39 @@ Move the files, back them up or open them in another app, and nothing is lost.
 * **Light and dark** themes, and a layout that works on a phone.
 * **Private by design**: no email addresses or other personal data, no
   analytics, nothing loaded from another site, `noindex` on every page.
+
+## Screenshots
+
+The video page, with its details and More like this:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/video-dark.webp">
+  <img src="docs/screenshots/video-light.webp" alt="A video page with the player, like and log buttons, details and More like this">
+</picture>
+
+A photo:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/photo-dark.webp">
+  <img src="docs/screenshots/photo-light.webp" alt="A photo page with More like this">
+</picture>
+
+Search, with typo tolerance and highlighted matches:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/search-dark.webp">
+  <img src="docs/screenshots/search-light.webp" alt="Search results for "spacewalk"">
+</picture>
+
+On a phone:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/phone-dark.webp">
+  <img src="docs/screenshots/phone-light.webp" alt="The home page, a video, a section and search on a phone">
+</picture>
+
+The demo library is public domain media from NASA; see
+[docs/screenshots](docs/screenshots/README.md) for the sources.
 
 ## Quick start
 
