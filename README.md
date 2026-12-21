@@ -25,6 +25,7 @@ Move the files, back them up or open them in another app, and nothing is lost.
 * [Accounts and sharing](#accounts-and-sharing)
 * [Recommendations](#recommendations)
 * [Editing metadata](#editing-metadata)
+* [Deleting files](#deleting-files)
 * [Running behind a reverse proxy](#running-behind-a-reverse-proxy)
 * [Configuration](#configuration)
 * [What Lewdex keeps, and where](#what-lewdex-keeps-and-where)
@@ -57,6 +58,8 @@ Move the files, back them up or open them in another app, and nothing is lost.
 * **Edit metadata** (title, performers, release date, tags, description,
   source URL, cover and animated preview) of MP4, MKV, JPEG and PNG files,
   written into the file in standard tags that other players read too.
+* **Delete** files as an admin: they go to a trash bin, where they can be
+  restored or deleted for good.
 * **Share** with accounts (admins and users), time-limited **guest passes**
   for read-only browsing, and **signed links** to a single file or to your orgasm log. Each section
   of the library can be opened to guests, to users or to admins only.
@@ -355,6 +358,31 @@ bcachefs, ZFS with block cloning) the copy is free and an edit writes only a
 few kilobytes; elsewhere every edit writes a full copy, after checking there is
 room for it.
 
+## Deleting files
+
+While editing is on, admins have a delete button on every file's page. A
+deleted file isn't removed: it moves to the trash, along with a video's
+same-name still. The trash page (account menu, "Trash") lists what's there,
+with when each file was deleted, and can put a file back where it was or
+delete it for good, one at a time or all at once. Lewdex asks before anything
+is deleted for good. A file is never restored over another one that has since
+taken its place.
+
+Deleting a file for good also deletes every user's like or dislike of it and
+its watch history entries, unless a copy of it is still in the library or the
+trash. Orgasm log entries are kept; the log says the file was deleted. While a
+file is in the trash, all of these are kept and the lists say it was deleted;
+restoring it brings it back as it was.
+
+The trash is the folder `.trash` inside `MEDIA_ROOT` unless `TRASH_DIR` says
+otherwise. Moving a file there is a rename, so `TRASH_DIR` must be on the same
+mount as `MEDIA_ROOT`: Lewdex checks at startup by moving a test file, and
+refuses to start if it can't. In Docker, two volumes count as different mounts
+even when they are folders of one disk, so a `TRASH_DIR` outside `MEDIA_ROOT`
+must be inside the same volume (mount a folder that holds both). Inside
+`MEDIA_ROOT`, its name (or a folder above it) must start with `.`, so the
+library doesn't list it.
+
 ## Running behind a reverse proxy
 
 Lewdex listens on `127.0.0.1:3000` by default (`BIND`). To reach it from other
@@ -452,6 +480,7 @@ until then.
 |--------------|------------------|------------------------------------------|
 | `EDITING`    | `on`             | `off` turns metadata editing off for everyone; when on, only admins edit |
 | `REFLINK`    | `1`              | Try a reflink (instant copy-on-write clone) when staging an edit; `0`/`false`/`no`/`off` always copies |
+| `TRASH_DIR`  | `MEDIA_ROOT/.trash` | Where deleted files go (see [Deleting files](#deleting-files)). Must be on the same mount as `MEDIA_ROOT`, and hidden (a name starting with `.`) if inside it. Not used while `EDITING` is off |
 
 ### Accounts and sharing
 
@@ -535,7 +564,8 @@ addresses.
 
 ## What Lewdex keeps, and where
 
-**Your media files** are only ever changed by a metadata edit you make.
+**Your media files** are only ever changed by a metadata edit you make, or
+moved to the trash (and from there deleted for good) by an admin.
 
 **`CACHE_DIR`** holds what Lewdex works out from your files: thumbnails,
 metadata, content IDs and similarity signatures. You can delete it at any time

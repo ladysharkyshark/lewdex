@@ -1,5 +1,5 @@
 //! What each user keeps for themselves: likes and dislikes (#48), the
-//! orgasm log (#49), watch history and preferences (#52). Both are keyed by content ([`MediaId`](crate::mediaid::MediaId)), never by path,
+//! orgasm log (#49), watch history and preferences (#52). Both are keyed by content ([`MediaId`]), never by path,
 //! so they stay with a video or photo through renames, moves and tag edits.
 //!
 //! Everything lives under `STATE_DIR/users/<user>/`, one directory per
@@ -16,11 +16,10 @@ pub mod prefs;
 pub mod ratings;
 
 use parking_lot::Mutex;
-use std::{collections::HashMap, fmt, fs, io};
+use std::{collections::HashMap, fmt, fs, io, time::SystemTime};
 
 use statedir::StateDir;
 
-#[cfg(test)]
 use crate::mediaid::MediaId;
 
 /// Name of the directory under `STATE_DIR` that holds one directory per user.
@@ -106,6 +105,17 @@ pub fn forget_user(data: &http::UserData, user: &UserKey) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Deletes every user's like or dislike of `id` and their watch history
+/// entry for it, for a file deleted for good (#214). Orgasm log entries
+/// stay: the log shows the file as deleted. Blocking.
+pub fn forget_media(data: &http::UserData, id: MediaId) -> io::Result<()> {
+    for user in users_on_disk(data.ratings.users())? {
+        data.ratings.vote(&user, id, None, SystemTime::UNIX_EPOCH)?;
+        data.history.delete(&user, id)?;
+    }
+    Ok(())
 }
 
 /// Every store over `STATE_DIR/users`, with the default bounds, for tests.

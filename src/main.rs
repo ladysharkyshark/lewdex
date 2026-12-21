@@ -35,6 +35,7 @@ mod tasks;
 mod text;
 mod thumb_jobs;
 mod thumbs;
+mod trash;
 mod userdata;
 mod views;
 
@@ -125,6 +126,8 @@ struct AppState {
     sections: Arc<sections::Sections>,
     /// More like this and For you.
     recommend: Arc<recommend::Recommender>,
+    /// Where admins' deletions go (#214); `None` while `EDITING` is off.
+    trash: Option<Arc<trash::Trash>>,
 }
 
 /// The whole app, built from its settings: what `main` serves and what the
@@ -181,6 +184,16 @@ impl App {
                 video_stills: settings.sidecar_stills,
             },
         )?);
+        // Deleting writes to the media like editing does, so it follows
+        // `EDITING`; a read-only library needs no trash.
+        let trash = if settings.editing {
+            Some(Arc::new(trash::Trash::open(
+                lib.root(),
+                &settings.trash_dir,
+            )?))
+        } else {
+            None
+        };
         // Opened once the cache and media directories exist, so the overlap
         // check sees them.
         let state_dir = open_state_dir(state_path, &[cache_dir, media_root])?;
@@ -275,6 +288,7 @@ impl App {
                 Arc::new(clock::TokioTicker::new()),
             )),
             sections,
+            trash,
         };
         state.limiter.log();
         let search = Arc::new(search::live::SearchService::new(clock));
@@ -469,6 +483,16 @@ fn router(
         },
         access.clone(),
     );
+    let trash_routes = match &state.trash {
+        Some(trash) => trash::routes(trash::TrashState {
+            trash: Arc::clone(trash),
+            lib: Arc::clone(&state.lib),
+            ids: Arc::clone(&state.media_ids),
+            data: Arc::clone(&state.user_data),
+            clock: Arc::clone(&state.clock),
+        }),
+        None => trash::routes_off(),
+    };
     let own = Routes {
         public: Router::new()
             .route("/robots.txt", get(robots_txt))
@@ -512,6 +536,7 @@ fn router(
         .merge(user_routes)
         .merge(search::http::routes(search))
         .merge(section_admin)
+        .merge(trash_routes)
         .build(access.clone())
         .fallback(|| async { (StatusCode::NOT_FOUND, views::not_found()) })
         // Every request gets its principal, the login pages' included; it
@@ -1042,6 +1067,7 @@ async fn view(
         related: &related,
         reasons: reasons.as_ref(),
         editable: who.can_edit(&app.policy) && matches!(state, MetaState::Ready(_)),
+        deletable: app.trash.is_some() && who.identity().is_admin(),
         sidecar: kind == Kind::Video && app.lib.index().still_of(&rel).is_some(),
         meta: item_meta,
         user_bar,
