@@ -310,6 +310,7 @@ fn result_card(rel: &str, doc: &SearchDoc<'_>, hl: &Highlighter) -> Html {
     views::card_marked(
         &views::url("/view", rel),
         Some(rel),
+        doc.shape,
         name,
         title,
         sub,

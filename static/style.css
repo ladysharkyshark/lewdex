@@ -224,15 +224,16 @@ h2 {
   font-size: .6875rem; font-weight: 500; line-height: 1.25rem; letter-spacing: .06em;
 }
 /* Masonry (#189, body.masonry from the `layout` cookie): each card keeps
-   its picture's shape. The still sizes the thumb, 16:9 until it loads
-   (`auto 16 / 9`); the preview and badge still sit over it. Beer has no
-   masonry, so static/masonry.js spans each card over enough of these 2px
-   rows to hold it, the row gap moving into the span; without JS the cards
-   keep their shapes in plain rows. Phones get two columns, not one. */
+   its picture's shape. Beer has no masonry, so static/masonry.js spans each
+   card over enough of these 2px rows to hold it, the row gap moving into
+   the span, and gives a thumb with a `data-shape` that aspect ratio, so it
+   has its size before the picture loads. A thumb without one is sized by
+   its still, 16:9 until it loads (`auto 16 / 9`). Without JS the cards
+   sit in plain rows. Phones get two columns, not one. */
 .masonry .grid { grid-auto-rows: 2px; row-gap: 0; align-items: start; }
-.masonry .thumb { aspect-ratio: auto; }
-.masonry .thumb:not(:has(img)) { aspect-ratio: 16 / 9; }
-.masonry .thumb > img:first-of-type, .masonry .thumb > noscript > img {
+.masonry .thumb:not([data-shape]):has(img) { aspect-ratio: auto; }
+.masonry .thumb:not([data-shape]) > img:first-of-type,
+.masonry .thumb:not([data-shape]) > noscript > img {
   position: relative; display: block; height: auto; aspect-ratio: auto 16 / 9;
 }
 @media (max-width: 600px) { .masonry .grid > .card { grid-area: auto / span 6; } }

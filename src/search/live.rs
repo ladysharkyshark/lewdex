@@ -62,6 +62,7 @@ pub fn doc_of(r: &FileRecord) -> SearchDoc<'_> {
         section: crate::sections::section_of(&r.rel).unwrap_or(""),
         filename: r.name(),
         title: meta.and_then(|m| m.title.as_deref()),
+        shape: r.shape(),
         performers: match meta {
             Some(m) => attrs.performers(m),
             None => attrs.performer.into_iter().collect(),

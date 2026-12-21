@@ -244,6 +244,9 @@ pub struct Probe {
 pub struct VideoStream {
     /// ffmpeg stream index.
     pub index: u32,
+    /// The size as the picture shows, which is how ffmpeg decodes it: a
+    /// stream turned a quarter (a phone video stored sideways) has its
+    /// stored width and height swapped.
     pub width: u32,
     pub height: u32,
     /// Average frame rate; 0 if unknown.
@@ -257,7 +260,7 @@ pub async fn probe(path: &Path, timeout: Duration) -> Result<Probe, RunError> {
         "-v",
         "error",
         "-show_entries",
-        "format=duration:stream=index,codec_type,width,height,avg_frame_rate:stream_disposition=attached_pic",
+        "format=duration:stream=index,codec_type,width,height,avg_frame_rate:stream_disposition=attached_pic:stream_side_data=rotation",
         "-of",
         "flat=s=_",
         "-i",
@@ -285,6 +288,8 @@ fn parse_probe(out: &str) -> Probe {
         width: u32,
         height: u32,
         fps: f64,
+        /// Degrees, from the display matrix side data.
+        rotation: i64,
     }
     let mut duration = None;
     let mut streams: BTreeMap<u32, Stream> = BTreeMap::new();
@@ -310,6 +315,9 @@ fn parse_probe(out: &str) -> Probe {
                 "width" => st.width = val.parse().unwrap_or(0),
                 "height" => st.height = val.parse().unwrap_or(0),
                 "avg_frame_rate" => st.fps = parse_rate(val),
+                f if f.starts_with("side_data_list_") && f.ends_with("_rotation") => {
+                    st.rotation = val.parse::<f64>().map_or(0, |d| d.round() as i64);
+                }
                 _ => {}
             }
         }
@@ -321,11 +329,19 @@ fn parse_probe(out: &str) -> Probe {
     let video = streams
         .iter()
         .find(|(_, s)| s.kind == "video" && !s.cover && s.width > 0 && s.height > 0)
-        .map(|(n, s)| VideoStream {
-            index: s.index.unwrap_or(*n),
-            width: s.width,
-            height: s.height,
-            fps: s.fps,
+        .map(|(n, s)| {
+            let quarter = s.rotation.rem_euclid(180) == 90;
+            let (width, height) = if quarter {
+                (s.height, s.width)
+            } else {
+                (s.width, s.height)
+            };
+            VideoStream {
+                index: s.index.unwrap_or(*n),
+                width,
+                height,
+                fps: s.fps,
+            }
         });
     Probe {
         duration,
@@ -383,6 +399,23 @@ format_duration="12.5"
         let v = p.video.unwrap();
         assert_eq!((v.index, v.width, v.height), (2, 1920, 1080));
         assert!((v.fps - 29.97).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_quarter_turn_swaps_the_size() {
+        for (rotation, size) in [
+            ("90", (1080, 1920)),
+            ("-90", (1080, 1920)),
+            ("180", (1920, 1080)),
+        ] {
+            let out = format!(
+                "streams_stream_0_index=0\nstreams_stream_0_codec_type=\"video\"\n\
+                 streams_stream_0_width=1920\nstreams_stream_0_height=1080\n\
+                 streams_stream_0_side_data_list_side_data_0_rotation={rotation}\n"
+            );
+            let v = parse_probe(&out).video.unwrap();
+            assert_eq!((v.width, v.height), size, "{rotation}");
+        }
     }
 
     #[test]

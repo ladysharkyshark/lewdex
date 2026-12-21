@@ -162,6 +162,10 @@ pub struct FileEntry {
     /// mtime and size when the index last saw it; `None` if the filesystem
     /// gives no usable mtime.
     pub stamp: Option<Stamp>,
+    /// Width and height as it shows (rotation applied), from the metadata
+    /// pass; `None` until that has read it. Masonry cards take this shape
+    /// before their picture loads.
+    pub shape: Option<(u32, u32)>,
 }
 
 impl FileEntry {
@@ -179,6 +183,8 @@ pub struct DirEntry {
     pub count: usize,
     /// What the card shows.
     pub cover: Option<CardThumb>,
+    /// The shape of `cover` when it is a media file ([`FileEntry::shape`]).
+    pub shape: Option<(u32, u32)>,
     /// Total size of the media inside, recursively.
     pub total: u64,
 }
@@ -442,6 +448,7 @@ impl Library {
                     kind: Kind::Photo,
                     size: c.stamp.map_or(0, |s| s.size),
                     stamp: c.stamp,
+                    shape: None,
                 };
                 Some((path, entry))
             })

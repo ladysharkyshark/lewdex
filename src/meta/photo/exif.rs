@@ -21,6 +21,9 @@ pub struct ExifRead {
     pub extra: BTreeMap<String, String>,
     /// Pixels per inch from the EXIF resolution tags.
     pub dpi: Option<(f64, f64)>,
+    /// The orientation turns the picture a quarter (5 to 8), so it shows
+    /// with width and height swapped.
+    pub quarter_turn: bool,
 }
 
 /// Never fails: a file without (or with broken) EXIF just yields `present: false`.
@@ -103,12 +106,9 @@ pub fn read(path: &Path) -> ExifRead {
     fact("Aperture", shown(Tag::FNumber));
     fact("ISO", shown(Tag::PhotographicSensitivity));
     fact("Focal length", shown(Tag::FocalLength));
-    fact(
-        "Orientation",
-        get(Tag::Orientation)
-            .and_then(|v| v.get_uint(0))
-            .map(orientation),
-    );
+    let turn = get(Tag::Orientation).and_then(|v| v.get_uint(0));
+    out.quarter_turn = matches!(turn, Some(5..=8));
+    fact("Orientation", turn.map(orientation));
 
     let unit_inch = !matches!(
         get(Tag::ResolutionUnit).and_then(|v| v.get_uint(0)),

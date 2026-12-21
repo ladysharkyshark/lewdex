@@ -362,6 +362,7 @@ fn rec_card(f: &FileEntry, reasons: Option<&Reasons>) -> Html {
     card_marked(
         &url("/view", &f.rel),
         Some(&f.rel),
+        f.shape,
         f.display_name(),
         html! { (f.display_name()) },
         sub,
@@ -502,10 +503,18 @@ fn crumbs(rel: &str, tail: Option<&str>) -> Html {
     }
 }
 
-fn card(href: &str, thumb_rel: Option<&str>, title: &str, sub: &str, video: bool) -> Html {
+fn card(
+    href: &str,
+    thumb_rel: Option<&str>,
+    shape: Option<(u32, u32)>,
+    title: &str,
+    sub: &str,
+    video: bool,
+) -> Html {
     card_marked(
         href,
         thumb_rel,
+        shape,
         title,
         html! { (title) },
         html! { (sub) },
@@ -521,27 +530,31 @@ fn card(href: &str, thumb_rel: Option<&str>, title: &str, sub: &str, video: bool
 /// in masonry, [`MASONRY`]), then a one-line title and a sub-line. Its Beer
 /// grid spans, `s12 m4 l3`, give one column on phones, three on tablets and
 /// four on laptops (two on phones and six on very wide screens in
-/// `static/style.css`); outside a `.grid` they do nothing.
+/// `static/style.css`); outside a `.grid` they do nothing. `shape`, the
+/// picture's width and height when known, goes in `data-shape`, which
+/// `static/masonry.js` makes the picture's box before it loads.
 pub fn card_marked(
     href: &str,
     thumb_rel: Option<&str>,
+    shape: Option<(u32, u32)>,
     title_attr: &str,
     title: Html,
     sub: Html,
     video: bool,
 ) -> Html {
+    let shape = shape.map(|(w, h)| format!("{w} / {h}"));
     html! {
         article.card.no-padding.s12.m4.l3 {
             a href=(href) {
                 @match thumb_rel {
                     // Video: static/preview.js shows the still at once and plays
                     // the animated preview over it on hover, once it is in.
-                    Some(rel) if video => div.thumb data-preview=(url("/preview", rel)) data-thumb=(url("/thumb", rel)) {
+                    Some(rel) if video => div.thumb data-shape=[&shape] data-preview=(url("/preview", rel)) data-thumb=(url("/thumb", rel)) {
                         noscript { img src=(url("/thumb", rel)) loading="lazy" alt=""; }
                         span.kind-badge { "VIDEO" }
                     },
                     // A failed thumbnail just leaves the striped placeholder showing.
-                    Some(rel) => div.thumb { img src=(url("/thumb", rel)) loading="lazy" alt=""; },
+                    Some(rel) => div.thumb data-shape=[&shape] { img src=(url("/thumb", rel)) loading="lazy" alt=""; },
                     None => div.thumb { @if video { span.kind-badge { "VIDEO" } } },
                 }
                 div.meta {
@@ -607,6 +620,7 @@ fn item_card(item: &index::Item) -> Html {
         index::Item::Dir(d) => card(
             &url("", &d.rel),
             d.cover.as_ref().map(CardThumb::rel),
+            d.shape,
             &d.name,
             &format!("{} items · {}", d.count, fmt::bytes(d.total)),
             false,
@@ -614,6 +628,7 @@ fn item_card(item: &index::Item) -> Html {
         index::Item::File(f) => card(
             &url("/view", &f.rel),
             Some(&f.rel),
+            f.shape,
             f.display_name(),
             &format!("{} · {}", f.kind.label(), fmt::bytes(f.size)),
             f.kind == Kind::Video,
@@ -1452,6 +1467,7 @@ mod tests {
             kind,
             size: 1,
             stamp: None,
+            shape: None,
         }];
         item(&Item {
             rel: &rel,
@@ -1798,17 +1814,27 @@ mod tests {
 
     #[test]
     fn only_video_cards_get_a_preview() {
-        let video = card("/view/a", Some("pro/S/a b.mp4"), "a", "", true).into_string();
+        let video = card(
+            "/view/a",
+            Some("pro/S/a b.mp4"),
+            Some((1080, 1920)),
+            "a",
+            "",
+            true,
+        )
+        .into_string();
+        assert!(video.contains(r#"data-shape="1080 / 1920""#), "{video}");
         assert!(
             video.contains(r#"data-preview="/preview/pro/S/a%20b.mp4""#),
             "{video}"
         );
         assert!(video.contains(r#"data-thumb="/thumb/pro/S/a%20b.mp4""#));
         assert!(video.contains("<noscript>"), "JPEG without JavaScript");
-        let photo = card("/view/p", Some("pro/S/p.jpg"), "p", "", false).into_string();
+        let photo = card("/view/p", Some("pro/S/p.jpg"), None, "p", "", false).into_string();
+        assert!(!photo.contains("data-shape"), "{photo}");
         assert!(!photo.contains("data-preview"), "{photo}");
         assert!(photo.contains(r#"src="/thumb/pro/S/p.jpg""#), "{photo}");
-        let empty = card("/view/v", None, "v", "", true).into_string();
+        let empty = card("/view/v", None, None, "v", "", true).into_string();
         assert!(!empty.contains("data-preview"), "{empty}");
     }
 

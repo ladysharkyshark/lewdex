@@ -49,6 +49,12 @@ pub fn load(kind: Kind, schema: &'static Schema, path: &Path) -> Result<Loaded, 
 
     // 2. Read-only fallbacks and facts.
     let ex = exif::read(path);
+    // As it shows, which is how its thumbnail is made.
+    let (width, height) = if ex.quarter_turn {
+        (height, width)
+    } else {
+        (width, height)
+    };
     for (k, v) in ex.raw {
         raw.entry(k).or_insert(v);
     }

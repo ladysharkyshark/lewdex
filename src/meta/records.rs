@@ -43,7 +43,7 @@ use super::model::{Snapshot, Stamp};
 
 /// Bump the version whenever `Snapshot`, a schema or the records change
 /// meaning; an older store is then dropped and rebuilt by the next pass.
-const STORE: Store = Store::new(*b"PVMETA\0\0", 7);
+const STORE: Store = Store::new(*b"PVMETA\0\0", 8);
 
 /// Name of the store's snapshot inside `CACHE_DIR`; the log is beside it,
 /// with the extension `log`.

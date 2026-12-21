@@ -109,6 +109,7 @@ impl TestDoc {
             section: &self.section,
             filename: &self.filename,
             title: self.title.as_deref(),
+            shape: None,
             performers: v(&self.performers),
             studios: v(&self.studios),
             collections: v(&self.collections),

@@ -469,11 +469,15 @@ fn where_is(ids: &MediaIds, who: &Principal, id: MediaId) -> Option<String> {
         .find(|rel| who.can_view(rel))
 }
 
-fn title_of(lib: &Library, rel: &str) -> String {
-    lib.index()
-        .with_files(|t| t.get(t.id_of(rel)?).map(|r| r.entry().title))
-        .flatten()
-        .unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(rel).to_owned())
+/// The title of the file at `rel` (else its name) and its shape
+/// ([`crate::library::FileEntry::shape`]).
+fn title_of(lib: &Library, rel: &str) -> (String, Option<(u32, u32)>) {
+    let (title, shape) = lib
+        .index()
+        .with_files(|t| t.get(t.id_of(rel)?).map(|r| (r.entry().title, r.shape())))
+        .unwrap_or_default();
+    let title = title.unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(rel).to_owned());
+    (title, shape)
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ`, in UTC; the script shows it in the viewer's
@@ -490,21 +494,24 @@ fn when(t: SystemTime) -> String {
 }
 
 /// A file on one of the lists, as `who` may see it: where it is and its
-/// title, or nothing if it is gone or hidden.
-type Named = Option<(String, String)>;
+/// title and shape, or nothing if it is gone or hidden.
+type Named = Option<(String, String, Option<(u32, u32)>)>;
 
 fn named(s: &UserState, who: &Principal, id: MediaId) -> Named {
     let rel = where_is(&s.ids, who, id)?;
-    let title = title_of(&s.lib, &rel);
-    Some((rel, title))
+    let (title, shape) = title_of(&s.lib, &rel);
+    Some((rel, title, shape))
 }
+
+/// A list item that `who` may see, with its rel, title and shape.
+type Shown<T> = (T, String, String, Option<(u32, u32)>);
 
 /// List items split by what they are now. An item that is gone or hidden
 /// goes to `gone`: its kind would say something about a file `who` may not
 /// see.
 struct ByKind<T> {
-    videos: Vec<(T, String, String)>,
-    photos: Vec<(T, String, String)>,
+    videos: Vec<Shown<T>>,
+    photos: Vec<Shown<T>>,
     gone: Vec<T>,
 }
 
@@ -517,9 +524,9 @@ impl<T> FromIterator<(T, Named)> for ByKind<T> {
         };
         for (item, named) in items {
             match named {
-                Some((rel, title)) => match Kind::from_path(Path::new(&rel)) {
-                    Some(Kind::Video) => out.videos.push((item, rel, title)),
-                    Some(Kind::Photo) => out.photos.push((item, rel, title)),
+                Some((rel, title, shape)) => match Kind::from_path(Path::new(&rel)) {
+                    Some(Kind::Video) => out.videos.push((item, rel, title, shape)),
+                    Some(Kind::Photo) => out.photos.push((item, rel, title, shape)),
                     None => out.gone.push(item),
                 },
                 None => out.gone.push(item),
@@ -537,14 +544,14 @@ impl<T> ByKind<T> {
     /// One `<section id="{prefix}-videos|photos|gone">` per non-empty group,
     /// each a grid of cards; `sub` is the line under a card's title.
     fn sections(&self, prefix: &str, sub: impl Fn(&T) -> Html) -> Html {
-        let group = |key: &str, heading: &str, items: &[(T, String, String)], video: bool| {
+        let group = |key: &str, heading: &str, items: &[Shown<T>], video: bool| {
             html! {
                 @if !items.is_empty() {
                     section id=(format!("{prefix}-{key}")) {
                         h2 { (heading) }
                         div.grid {
-                            @for (item, rel, title) in items {
-                                (views::card_marked(&views::url("/view", rel), Some(rel), title, html! { (title) }, sub(item), video))
+                            @for (item, rel, title, shape) in items {
+                                (views::card_marked(&views::url("/view", rel), Some(rel), *shape, title, html! { (title) }, sub(item), video))
                             }
                         }
                     }
@@ -632,7 +639,7 @@ async fn log_page(State(state): State<UserState>, who: Principal) -> Result<Html
                                 div.max {
                                     // Not a lone child: Beer drops the row padding
                                     // of a list item holding an `a:only-child`.
-                                    @if let Some((rel, title)) = named {
+                                    @if let Some((rel, title, _)) = named {
                                         a.truncate href=(views::url("/view", rel)) title=(title) { (title) }
                                     } @else {
                                         span.gone { "Not available" }
@@ -691,7 +698,7 @@ async fn history_page(State(state): State<UserState>, who: Principal) -> Result<
                         li {
                             (beer::icon(if w.watched { "check_circle" } else { "play_circle" }))
                             div.max {
-                                @if let Some((rel, title)) = named {
+                                @if let Some((rel, title, _)) = named {
                                     a.truncate href=(views::url("/view", rel)) title=(title) { (title) }
                                 } @else {
                                     span.gone { "Not available" }
