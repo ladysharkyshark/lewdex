@@ -66,6 +66,20 @@ Move the files, back them up or open them in another app, and nothing is lost.
 
 ## Screenshots
 
+The masonry layout, where every card keeps its picture's shape (the grid and
+masonry buttons on any folder page switch it, and the choice is remembered on
+that device):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/masonry-dark.webp">
+  <img src="docs/screenshots/masonry-light.webp" alt="Photos in the masonry layout: portraits and landscapes stacked in columns">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/masonry-phone-dark.webp">
+  <img src="docs/screenshots/masonry-phone-light.webp" alt="The masonry layout on a phone: two columns of photos, and the home page">
+</picture>
+
 The video page, with its details and More like this:
 
 <picture>

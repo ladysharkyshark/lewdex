@@ -1,6 +1,6 @@
 # Screenshots
 
-The screenshots in the README show Lewdex 0.1.0 with a demo library of public
+The screenshots in the README show Lewdex 0.2.0 with a demo library of public
 domain media from the [NASA Image and Video Library](https://images.nasa.gov)
 (19 videos, 40 photos). NASA material is not copyrighted in the United States;
 its use here doesn't imply NASA's endorsement. The titles, dates, tags and
