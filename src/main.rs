@@ -49,13 +49,13 @@ use std::{
 };
 
 use axum::{
-    Router,
+    Form, Router,
     body::Body,
     extract::{RawQuery, Request, State},
     http::{HeaderValue, StatusCode, header},
     middleware,
-    response::{IntoResponse, Response},
-    routing::get,
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
 };
 use percent_encoding::utf8_percent_encode;
 use tower::ServiceExt;
@@ -486,6 +486,7 @@ fn router(
             .route("/view/{*path}", get(view))
             .route("/download/{*path}", get(download))
             .route("/share/{*path}", get(share))
+            .route("/layout", post(set_layout))
             .with_state(state.clone()),
         media: Router::new()
             .route("/file/{*path}", get(file))
@@ -859,6 +860,29 @@ async fn for_you_kind(
     } else {
         views::for_you_page(&page).into_response()
     })
+}
+
+#[derive(serde::Deserialize)]
+struct LayoutForm {
+    layout: String,
+    back: Option<String>,
+}
+
+/// The grid/masonry switch (#189, `views::layout_toggle`): keeps the choice
+/// in a cookie for a year (the grid, the default, by dropping it) and goes
+/// back to the page. `http::access::principal` reads it.
+async fn set_layout(Form(form): Form<LayoutForm>) -> Response {
+    let cookie = if form.layout == "masonry" {
+        "layout=masonry; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly"
+    } else {
+        "layout=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly"
+    };
+    let back = vaultauth::safe_next(form.back.as_deref());
+    (
+        [(header::SET_COOKIE, HeaderValue::from_static(cookie))],
+        Redirect::to(&back),
+    )
+        .into_response()
 }
 
 async fn robots_txt() -> impl IntoResponse {

@@ -12,8 +12,8 @@
 //!   `attached_pic` stream) unless embedded thumbnails are switched off, a
 //!   frame from the middle, or a frame from the very start.
 //! - [`Picture::Animated`], videos only: the grid's hover preview, an
-//!   animated WebP cropped to the grid's 16:9 cards, made of evenly spaced
-//!   clips. The grid shows the still first and plays this over it once it
+//!   animated WebP of evenly spaced clips at the video's own aspect ratio
+//!   (the page crops it to the card, as it does the still). The grid shows the still first and plays this over it once it
 //!   has arrived, so it carries no cover of its own: stills and covers never
 //!   change it. An animated preview stored in the file (embedded through the
 //!   editor) is the preview: it is copied out of the file as it is.
@@ -75,10 +75,9 @@ const ANIM_TIMEOUT: Duration = Duration::from_secs(120);
 /// from each end to skip intros, logos and credits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Preview {
-    /// Every frame is scaled to fill and centre-cropped to this size. 16:9,
-    /// the aspect ratio of `.thumb` in `static/style.css`.
+    /// Every frame is scaled to this width, keeping the video's aspect
+    /// ratio ([`preview_height`]); nothing is cropped.
     width: u32,
-    height: u32,
     clips: u32,
     clip_secs: f64,
     fps: u32,
@@ -90,7 +89,6 @@ struct Preview {
 
 const PREVIEW: Preview = Preview {
     width: 480,
-    height: 270,
     clips: 12,
     clip_secs: 0.75,
     fps: 12,
@@ -99,25 +97,24 @@ const PREVIEW: Preview = Preview {
 };
 
 /// How large generated thumbnails are made, from `THUMB_SIZE` and
-/// `PREVIEW_SIZE`. A size other than the default is part of the cache key, so
-/// changing it regenerates thumbnails as they are next wanted (and the
-/// janitor prunes the old ones), while the defaults keep the keys they always
-/// had.
+/// `PREVIEW_SIZE`. The size is part of the cache key, so changing it
+/// regenerates thumbnails as they are next wanted (and the janitor prunes
+/// the old ones).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sizes {
     /// Stills: photos and covers fit within `still` x `still`, without
     /// upscaling; frames taken from a video are scaled to `still` wide.
     pub still: u32,
-    /// Animated previews: every frame is scaled to fill and centre-cropped
-    /// to `(width, height)`. Both even, as the preview is encoded as 4:2:0.
-    pub preview: (u32, u32),
+    /// Animated previews: every frame is scaled to this width, keeping the
+    /// video's aspect ratio. Even, as the preview is encoded as 4:2:0.
+    pub preview: u32,
 }
 
 impl Default for Sizes {
     fn default() -> Self {
         Sizes {
             still: THUMB_PX,
-            preview: (PREVIEW.width, PREVIEW.height),
+            preview: PREVIEW.width,
         }
     }
 }
@@ -128,10 +125,8 @@ pub(crate) const MAX_EDGE: u32 = 4096;
 
 impl Sizes {
     fn preview(self) -> Preview {
-        let (width, height) = self.preview;
         Preview {
-            width,
-            height,
+            width: self.preview,
             ..PREVIEW
         }
     }
@@ -145,20 +140,9 @@ pub(crate) fn parse_edge(s: &str) -> Option<u32> {
         .filter(|n| (MIN_EDGE..=MAX_EDGE).contains(n))
 }
 
-/// `WIDTHxHEIGHT`, or a bare `WIDTH` for the grid's 16:9 (height rounded to
-/// even). Both must be even.
-pub(crate) fn parse_preview(s: &str) -> Option<(u32, u32)> {
-    let s = s.trim().to_ascii_lowercase();
-    let (w, h) = match s.split_once('x') {
-        Some((w, h)) => (parse_edge(w)?, parse_edge(h)?),
-        None => {
-            let w = parse_edge(&s)?;
-            // Nearest even height to w * 9 / 16.
-            let h = (w * 9 + 16) / 32 * 2;
-            (w, parse_edge(&h.to_string())?)
-        }
-    };
-    (w % 2 == 0 && h % 2 == 0).then_some((w, h))
+/// A preview width: an even [`parse_edge`].
+pub(crate) fn parse_preview(s: &str) -> Option<u32> {
+    parse_edge(s).filter(|w| w % 2 == 0)
 }
 
 /// Encoder options of JPEG stills.
@@ -344,7 +328,7 @@ impl Thumbs {
             previews,
             guests,
             still_size = sizes.still,
-            preview_size = %format_args!("{}x{}", sizes.preview.0, sizes.preview.1),
+            preview_size = sizes.preview,
             "thumbnail cache initialized"
         );
         Ok(Self {
@@ -1063,9 +1047,8 @@ pub fn file_name(
     let key = match variant {
         Picture::Still => key.str("still-px").u64(sizes.still.into()),
         Picture::Animated => key
-            .str("preview-px")
-            .u64(sizes.preview.0.into())
-            .u64(sizes.preview.1.into()),
+            .str("preview-width")
+            .u64(sizes.preview.into()),
     };
     let (key, ext) = match (variant, cover) {
         (Picture::Still, true) => (key.str(COVER_KEY_TAG), "jpg"),
@@ -1297,17 +1280,33 @@ fn plan_clips(duration: Option<f64>, p: Preview) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// The even height of a `width`-wide preview of `video`, keeping its aspect
+/// ratio; 16:9 if its size is unknown. Fixed up front rather than left to
+/// ffmpeg (`-2`) so every clip comes out the same size, which `concat`
+/// needs, even if the stream changes size midway.
+fn preview_height(width: u32, video: Option<&ffmpeg::VideoStream>) -> u32 {
+    let (vw, vh) = video
+        .filter(|v| v.width > 0 && v.height > 0)
+        .map_or((16, 9), |v| (u64::from(v.width), u64::from(v.height)));
+    let h = (u64::from(width) * vh + vw) / (2 * vw) * 2;
+    u32::try_from(h).unwrap_or(MAX_EDGE).clamp(2, MAX_EDGE)
+}
+
 /// ffmpeg arguments (minus the output path) for `plan`. Each clip is its own
 /// input, seeked with `-ss` before `-i` so only the clip is decoded; every
-/// input is scaled to fill `p.width`x`p.height`, centre-cropped, resampled to
-/// `p.fps` and concatenated into a looping lossy WebP.
-fn preview_args(src: &Path, stream: Option<u32>, plan: &Plan, p: Preview) -> Vec<OsString> {
+/// input is scaled to `p.width`x`height`, resampled to `p.fps` and
+/// concatenated into a looping lossy WebP.
+fn preview_args(
+    src: &Path,
+    stream: Option<u32>,
+    height: u32,
+    plan: &Plan,
+    p: Preview,
+) -> Vec<OsString> {
     let video = stream.map_or_else(|| "v:0".to_owned(), |i| i.to_string());
-    let (w, h, fps) = (p.width, p.height, p.fps);
-    let fill = format!(
-        "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,format=yuv420p"
-    );
-    let clip_tail = format!("{fill},fps={fps},setpts=PTS-STARTPTS");
+    let (w, fps) = (p.width, p.fps);
+    let clip_tail =
+        format!("scale={w}:{height},setsar=1,format=yuv420p,fps={fps},setpts=PTS-STARTPTS");
 
     // (input options, file, stream, filter) per concat segment.
     let mut inputs: Vec<(Vec<String>, &Path, String, &str)> = Vec::new();
@@ -1387,7 +1386,9 @@ async fn animated(src: &Path, dst: &Path, cover: Option<&[u8]>, p: Preview) -> O
     ];
     let mut outcome = Outcome::Failed;
     for plan in &plans {
-        let args = preview_args(src, probe.video.as_ref().map(|v| v.index), plan, p);
+        let video = probe.video.as_ref();
+        let height = preview_height(p.width, video);
+        let args = preview_args(src, video.map(|v| v.index), height, plan, p);
         match run_ffmpeg(&args, src, dst, ANIM_TIMEOUT).await {
             Run::Done => {
                 outcome = Outcome::Done;
@@ -1436,7 +1437,7 @@ mod tests {
         let plan = Plan {
             clips: plan_clips(Some(100.0), PREVIEW),
         };
-        let a: Vec<String> = preview_args(Path::new("a.mp4"), Some(1), &plan, PREVIEW)
+        let a: Vec<String> = preview_args(Path::new("a.mp4"), Some(1), 270, &plan, PREVIEW)
             .into_iter()
             .map(|a| a.into_string().unwrap())
             .collect();
@@ -1445,8 +1446,8 @@ mod tests {
         assert_eq!(a.iter().filter(|a| *a == "-t").count(), 12);
         // Every input decodes on one thread.
         assert_eq!(a.iter().filter(|a| *a == "-threads").count(), 12);
-        assert!(graph.starts_with("[0:1]scale=480:270:"), "{graph}");
-        assert!(graph.contains("[11:1]scale=480:270:"), "{graph}");
+        assert!(graph.starts_with("[0:1]scale=480:270,"), "{graph}");
+        assert!(graph.contains("[11:1]scale=480:270,"), "{graph}");
         assert!(graph.ends_with("concat=n=12:v=1:a=0[out]"), "{graph}");
     }
 
@@ -1532,23 +1533,31 @@ mod tests {
         for bad in ["", "0", "15", "4097", "-480", "4.5", "big"] {
             assert_eq!(parse_edge(bad), None, "{bad}");
         }
-        assert_eq!(parse_preview("640x400"), Some((640, 400)));
-        assert_eq!(parse_preview(" 1280X720 "), Some((1280, 720)));
-        // A bare width is 16:9, the height rounded to even.
+        assert_eq!(parse_preview(" 640 "), Some(640));
         assert_eq!(parse_preview("480"), Some(Sizes::default().preview));
-        assert_eq!(parse_preview("640"), Some((640, 360)));
-        assert_eq!(parse_preview("500"), Some((500, 282)));
-        for bad in [
-            "641x400",
-            "640x401",
-            "640x",
-            "x400",
-            "640x400x2",
-            "8x8",
-            "16",
-        ] {
+        for bad in ["641", "640x360", "14", "4098"] {
             assert_eq!(parse_preview(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn preview_keeps_the_videos_aspect_ratio() {
+        let video = |width, height| ffmpeg::VideoStream {
+            width,
+            height,
+            ..Default::default()
+        };
+        assert_eq!(preview_height(480, Some(&video(1920, 1080))), 270);
+        assert_eq!(preview_height(480, Some(&video(1080, 1920))), 854);
+        assert_eq!(preview_height(480, Some(&video(640, 480))), 360);
+        // Rounded to even.
+        assert_eq!(preview_height(500, Some(&video(1920, 1080))), 282);
+        // Unknown size: 16:9.
+        assert_eq!(preview_height(480, None), 270);
+        assert_eq!(preview_height(480, Some(&video(0, 0))), 270);
+        // Absurd shapes stay within bounds.
+        assert_eq!(preview_height(480, Some(&video(1, 100))), MAX_EDGE);
+        assert_eq!(preview_height(480, Some(&video(10_000, 1))), 2);
     }
 
     #[test]
@@ -1565,7 +1574,7 @@ mod tests {
             ..default
         };
         let big_preview = Sizes {
-            preview: (640, 400),
+            preview: 640,
             ..default
         };
         assert_ne!(
@@ -1597,7 +1606,7 @@ mod tests {
         let clip = make_clip(dir);
         let sizes = Sizes {
             still: 200,
-            preview: (320, 180),
+            preview: 320,
         };
         let thumbs = Thumbs::with_jobs(dir.join("cache"), true, 2, 1, 1, sizes).unwrap();
 

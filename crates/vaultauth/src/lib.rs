@@ -57,6 +57,7 @@ pub use config::{Config, PassLifetimes, PasswordLogin};
 pub use identity::{Identity, PassId, UserId};
 pub use links::{MediaLinks, Minted};
 pub use passes::{Pass, Passes};
+pub use routes::safe_next;
 pub use users::{Account, Role, Users};
 pub use vaultclock::{Clock, ManualClock, SystemClock};
 

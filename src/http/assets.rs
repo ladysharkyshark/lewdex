@@ -52,6 +52,7 @@ assets! {
     "/static/editor.js", JS, REVALIDATE, "editor.js";
     "/static/foryou.js", JS, REVALIDATE, "foryou.js";
     "/static/header.js", JS, REVALIDATE, "header.js";
+    "/static/masonry.js", JS, REVALIDATE, "masonry.js";
     "/static/preview.js", JS, REVALIDATE, "preview.js";
     "/static/share.js", JS, REVALIDATE, "share.js";
     "/static/status.js", JS, REVALIDATE, "status.js";

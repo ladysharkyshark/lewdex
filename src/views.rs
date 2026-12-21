@@ -53,6 +53,37 @@ fn viewer() -> Principal {
     VIEWER.try_with(Clone::clone).unwrap_or_default()
 }
 
+tokio::task_local! {
+    /// Whether card grids are laid out as masonry (#189): each card keeps
+    /// its picture's shape. From the `layout` cookie, set for the whole
+    /// request by [`crate::http::access::principal`]; otherwise the grid of
+    /// 16:9 cards.
+    pub static MASONRY: bool;
+}
+
+/// The grid/masonry switch (#189): a form that sets the `layout` cookie and
+/// comes back to `back`, so it needs no JS.
+fn layout_toggle(back: &str) -> Html {
+    let masonry = MASONRY.try_with(|m| *m).unwrap_or(false);
+    let choices = [
+        ("grid", "grid_view", "Grid", !masonry, "left-round"),
+        ("masonry", "dashboard", "Masonry", masonry, "right-round"),
+    ];
+    html! {
+        form.layout method="post" action="/layout" {
+            input type="hidden" name="back" value=(back);
+            nav.group.connected {
+                @for (value, icon, label, on, round) in choices {
+                    button.border.small.(round).active[on] type="submit" name="layout" value=(value)
+                        title=(label) aria-label=(label) aria-pressed=(on) {
+                        (beer::icon(icon))
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The menu bar's icon for a section, from its `section.toml`.
 fn section_icon(dir: &str) -> &str {
     defs::defs().get(dir).map_or("folder", |s| &s.icon)
@@ -183,6 +214,7 @@ pub fn search_page(title: &str, head: Html, body: Html, query: &str) -> Html {
 
 fn page_full(title: &str, head: Html, body: Html, query: Option<&str>) -> Html {
     let who = viewer();
+    let masonry = MASONRY.try_with(|m| *m).unwrap_or(false);
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -196,10 +228,11 @@ fn page_full(title: &str, head: Html, body: Html, query: Option<&str>) -> Html {
                 link rel="stylesheet" href=(beer::CSS_URL);
                 link rel="stylesheet" href="/static/style.css";
                 script type="module" src="/static/preview.js" {}
+                @if masonry { script type="module" src="/static/masonry.js" {} }
                 @if !who.identity().is_stranger() { script type="module" src="/static/header.js" {} }
                 (head)
             }
-            body {
+            body class=[masonry.then_some("masonry")] {
                 (top_bar(&who, query))
                 main { (body) }
                 (footer())
@@ -484,9 +517,10 @@ fn card(href: &str, thumb_rel: Option<&str>, title: &str, sub: &str, video: bool
 /// wrap matches in `<mark>`). `title_attr` is the plain-text tooltip.
 ///
 /// The card convention (#87): a Beer `article` in a Beer `div.grid`, the
-/// whole card one link, the 16:9 picture on top, then a one-line title
-/// and a sub-line. Its Beer grid spans, `s12 m4 l3`, give one column on
-/// phones, three on tablets and four on laptops (six on very wide screens,
+/// whole card one link, the 16:9 picture on top (the picture's own shape
+/// in masonry, [`MASONRY`]), then a one-line title and a sub-line. Its Beer
+/// grid spans, `s12 m4 l3`, give one column on phones, three on tablets and
+/// four on laptops (two on phones and six on very wide screens in
 /// `static/style.css`); outside a `.grid` they do nothing.
 pub fn card_marked(
     href: &str,
@@ -663,6 +697,7 @@ pub fn browse(b: &Browse<'_>) -> Html {
                             (kind_chip(q, Some(Kind::Photo), "Photos", p.photos))
                         }
                     }
+                    (layout_toggle(&(url("", b.rel) + &q.href(q.kind, None))))
                 }
                 div.grid id="items" {
                     @for item in &p.items { (item_card(item)) }

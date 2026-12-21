@@ -304,7 +304,7 @@ impl Settings {
                 preview: vars.get("PREVIEW_SIZE", sizes.preview, |v| {
                     thumbs::parse_preview(v).ok_or_else(|| {
                         format!(
-                            "want WIDTHxHEIGHT (or WIDTH for 16:9), even, from {} to {}",
+                            "want an even width in pixels from {} to {}",
                             thumbs::MIN_EDGE,
                             thumbs::MAX_EDGE
                         )
@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(s.new_sections, Visibility::Users);
         assert_eq!(s.rating_min_votes, 0);
         assert_eq!(s.thumb_sizes.still, 320);
-        assert_eq!(s.thumb_sizes.preview, (640, 360));
+        assert_eq!(s.thumb_sizes.preview, 640);
         assert_eq!(s.thumb_jobs, 3);
         assert_eq!(s.guest_thumb_jobs, 2);
         const H: u64 = 3600;
@@ -456,7 +456,7 @@ mod tests {
             ("NEW_SECTION_VISIBILITY", "everyone"),
             ("RATING_MIN_VOTES", "-1"),
             ("THUMB_SIZE", "8"),
-            ("PREVIEW_SIZE", "641x400"),
+            ("PREVIEW_SIZE", "641"),
             ("THUMB_JOBS", "0"),
             ("GUEST_THUMB_JOBS", "0"),
             ("SIMFEAT_JOBS", "two"),
