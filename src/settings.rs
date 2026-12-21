@@ -241,6 +241,9 @@ pub struct Settings {
     /// for previews.
     pub thumb_jobs: usize,
     pub preview_jobs: usize,
+    /// `GUEST_THUMB_JOBS`: thumbnails and previews made at once for guests
+    /// and signed-link holders, apart from the slots above.
+    pub guest_thumb_jobs: usize,
     /// `SIMFEAT_JOBS`.
     pub simfeat_jobs: usize,
     /// `EMBEDDED_THUMBS`.
@@ -310,6 +313,7 @@ impl Settings {
             },
             thumb_jobs: vars.count("THUMB_JOBS", stills)?,
             preview_jobs: vars.count("PREVIEW_JOBS", previews)?,
+            guest_thumb_jobs: vars.count("GUEST_THUMB_JOBS", 1)?,
             simfeat_jobs: vars.count("SIMFEAT_JOBS", 1)?,
             embedded_thumbs: vars.switch("EMBEDDED_THUMBS", true)?,
             sidecar_stills: vars.switch("SIDECAR_STILLS", true)?,
@@ -394,6 +398,7 @@ mod tests {
             ("THUMB_SIZE", "320"),
             ("PREVIEW_SIZE", "640"),
             ("THUMB_JOBS", "3"),
+            ("GUEST_THUMB_JOBS", "2"),
             ("SESSION_TTL", "90m"),
             ("SETUP_LINK_TTL", "1h 30m"),
             ("GUEST_PASS_MIN", "2h"),
@@ -409,6 +414,7 @@ mod tests {
         assert_eq!(s.thumb_sizes.still, 320);
         assert_eq!(s.thumb_sizes.preview, (640, 400));
         assert_eq!(s.thumb_jobs, 3);
+        assert_eq!(s.guest_thumb_jobs, 2);
         const H: u64 = 3600;
         assert_eq!(s.auth.session_ttl, Duration::from_secs(H * 3 / 2));
         assert_eq!(s.auth.setup_link_ttl, Duration::from_secs(H * 3 / 2));
@@ -443,6 +449,7 @@ mod tests {
             ("THUMB_SIZE", "8"),
             ("PREVIEW_SIZE", "641x400"),
             ("THUMB_JOBS", "0"),
+            ("GUEST_THUMB_JOBS", "0"),
             ("SIMFEAT_JOBS", "two"),
             ("GUEST_STREAM_BURST", "20"),
             ("REC_DEBUG", "maybe"),

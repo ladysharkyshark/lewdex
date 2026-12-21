@@ -193,13 +193,47 @@ pub enum Lookup {
     Miss { latest: Option<PathBuf> },
 }
 
+/// Who asks for a thumbnail, which decides the slots its job may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Requester {
+    /// Work nobody is looking at yet, such as the full-library backfill: the
+    /// still or preview slots, behind anyone viewing.
+    Background,
+    /// A guest or a stranger with a signed media link, viewing it: only the
+    /// guest slots (`GUEST_THUMB_JOBS`), so guests can't crowd out accounts.
+    Guest,
+    /// A signed-in account viewing it: the still or preview slots, ahead of
+    /// background work.
+    User,
+}
+
+/// Everyone waiting for one job, by kind. Only ever grows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Wanted {
+    background: bool,
+    guest: bool,
+    user: bool,
+}
+
+impl Wanted {
+    /// Adds `by`; true if it is new.
+    fn add(&mut self, by: Requester) -> bool {
+        let flag = match by {
+            Requester::Background => &mut self.background,
+            Requester::Guest => &mut self.guest,
+            Requester::User => &mut self.user,
+        };
+        !std::mem::replace(flag, true)
+    }
+}
+
 /// One generation job, shared by everyone waiting for it.
 struct Job {
     /// `None` until the job ends.
     result: watch::Sender<Option<Option<PathBuf>>>,
-    /// Whether anyone waiting for it is viewing it. Rises when someone
-    /// viewing joins a background job, which then queues as viewed.
-    viewing: watch::Sender<bool>,
+    /// Who is waiting for it. When someone new joins, the job queues again
+    /// for the slots that now fit; see [`slot`].
+    wanted: watch::Sender<Wanted>,
 }
 
 pub struct Thumbs {
@@ -217,7 +251,10 @@ struct Shared {
     /// viewing goes before background work.
     stills: Arc<Slots>,
     previews: Slots,
-    /// How many permits each of them has.
+    /// The only slots guests and signed-link holders make thumbnails with,
+    /// stills and previews alike, so they never hold up signed-in users.
+    guests: Slots,
+    /// How many permits `stills` and `previews` have.
     slots: (usize, usize),
     /// Prefer a cover image embedded in a video over a generated frame.
     embedded: bool,
@@ -284,25 +321,28 @@ impl Thumbs {
     #[cfg(test)]
     pub fn new(dir: PathBuf, embedded: bool) -> std::io::Result<Self> {
         let (stills, previews) = default_jobs();
-        Self::with_jobs(dir, embedded, stills, previews, Sizes::default())
+        Self::with_jobs(dir, embedded, stills, previews, 1, Sizes::default())
     }
 
-    /// `Thumbs::new` with explicit limits on concurrent still and animated
-    /// preview jobs (at least one each), making thumbnails at `sizes`.
+    /// `Thumbs::new` with explicit limits on concurrent still, animated
+    /// preview and guest jobs (at least one each), making thumbnails at
+    /// `sizes`.
     pub fn with_jobs(
         dir: PathBuf,
         embedded: bool,
         stills: usize,
         previews: usize,
+        guests: usize,
         sizes: Sizes,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        let (stills, previews) = (stills.max(1), previews.max(1));
+        let (stills, previews, guests) = (stills.max(1), previews.max(1), guests.max(1));
         tracing::info!(
             path = %dir.display(),
             embedded,
             stills,
             previews,
+            guests,
             still_size = sizes.still,
             preview_size = %format_args!("{}x{}", sizes.preview.0, sizes.preview.1),
             "thumbnail cache initialized"
@@ -312,6 +352,7 @@ impl Thumbs {
                 dir,
                 stills: Arc::new(Slots::new(stills)),
                 previews: Slots::new(previews),
+                guests: Slots::new(guests),
                 slots: (stills, previews),
                 embedded,
                 sizes,
@@ -520,7 +561,7 @@ impl Thumbs {
             variant,
             has_cover,
             loader,
-            Priority::Viewing,
+            Requester::User,
         )
         .await
     }
@@ -538,7 +579,7 @@ impl Thumbs {
     /// it goes away before it starts, it is dropped; once started, it
     /// finishes and is cached, so a request cancelled mid-way (a card
     /// scrolled out of view) does not throw the work away. A job waits for a
-    /// slot at the highest `priority` of those waiting for it.
+    /// slot that fits everyone waiting for it; see [`Requester`].
     pub async fn make(
         &self,
         src: &Path,
@@ -547,7 +588,7 @@ impl Thumbs {
         variant: Picture,
         has_cover: bool,
         load_cover: CoverLoader,
-        priority: Priority,
+        by: Requester,
     ) -> Option<PathBuf> {
         if variant == Picture::Animated && kind != Kind::Video {
             return None;
@@ -561,7 +602,7 @@ impl Thumbs {
             has_cover,
         };
         Arc::clone(&self.shared)
-            .join(spec, load_cover, priority)
+            .join(spec, load_cover, by)
             .await
     }
 
@@ -585,7 +626,7 @@ impl Thumbs {
                     has_cover: false,
                 };
                 Arc::clone(&self.shared)
-                    .join(spec, no_cover(), Priority::Viewing)
+                    .join(spec, no_cover(), Requester::User)
                     .await?
             }
             Picture::Still => {
@@ -668,23 +709,21 @@ impl Shared {
         self: Arc<Self>,
         spec: Spec,
         load_cover: CoverLoader,
-        priority: Priority,
+        by: Requester,
     ) -> Option<PathBuf> {
         let out = spec.out(&self.dir, self.sizes);
-        let viewing = priority == Priority::Viewing;
         let mut rx = {
             let mut jobs = lock(&self.jobs);
             if let Some(job) = jobs.get(&out) {
-                if viewing {
-                    job.viewing
-                        .send_if_modified(|v| !std::mem::replace(v, true));
-                }
+                job.wanted.send_if_modified(|w| w.add(by));
                 job.result.subscribe()
             } else {
                 let (result, rx) = watch::channel(None);
+                let mut wanted = Wanted::default();
+                wanted.add(by);
                 let job = Arc::new(Job {
                     result,
-                    viewing: watch::Sender::new(viewing),
+                    wanted: watch::Sender::new(wanted),
                 });
                 jobs.insert(out.clone(), Arc::clone(&job));
                 drop(jobs);
@@ -745,7 +784,7 @@ impl Shared {
             Picture::Animated => &self.previews,
         };
         let _permit = tokio::select! {
-            permit = slot(slots, job.viewing.subscribe()) => permit,
+            permit = slot(slots, &self.guests, job.wanted.subscribe()) => permit,
             () = job.result.closed() => return None,
         };
         let mut working = waiting.start();
@@ -829,16 +868,42 @@ impl Shared {
     }
 }
 
-/// A slot from `slots`, queued as viewed once `viewing` is (or becomes) true.
-async fn slot(slots: &Slots, mut viewing: watch::Receiver<bool>) -> Permit<'_> {
-    if !*viewing.borrow_and_update() {
+/// A slot for a job that `wanted` says who waits for. Once a signed-in user
+/// does, one of its own `slots`, queued as viewed. Until then, whichever
+/// comes first of its own `slots` in the background queue (if background
+/// work waits for it) and the `guests` slots (if a guest does). Queues again
+/// when someone new joins.
+async fn slot<'a>(
+    slots: &'a Slots,
+    guests: &'a Slots,
+    mut wanted: watch::Receiver<Wanted>,
+) -> Permit<'a> {
+    loop {
+        let w = *wanted.borrow_and_update();
+        if w.user {
+            return slots.acquire(Priority::Viewing).await;
+        }
+        let background = async {
+            if w.background {
+                slots.acquire(Priority::Background).await
+            } else {
+                std::future::pending().await
+            }
+        };
+        let guest = async {
+            if w.guest {
+                guests.acquire(Priority::Viewing).await
+            } else {
+                std::future::pending().await
+            }
+        };
         tokio::select! {
-            permit = slots.acquire(Priority::Background) => return permit,
-            // Gives up the place in the background queue.
-            _ = viewing.wait_for(|v| *v) => {}
+            permit = background => return permit,
+            permit = guest => return permit,
+            // Gives up both places and queues again for what fits now.
+            Ok(()) = wanted.changed() => {}
         }
     }
-    slots.acquire(Priority::Viewing).await
 }
 
 /// Moves a finished thumbnail into place and records it as the file's latest,
@@ -1534,7 +1599,7 @@ mod tests {
             still: 200,
             preview: (320, 180),
         };
-        let thumbs = Thumbs::with_jobs(dir.join("cache"), true, 2, 1, sizes).unwrap();
+        let thumbs = Thumbs::with_jobs(dir.join("cache"), true, 2, 1, 1, sizes).unwrap();
 
         let still = thumbs
             .get(&clip, Kind::Video, Picture::Still, None)
@@ -1996,7 +2061,7 @@ mod tests {
             .save(&photo)
             .unwrap();
         let thumbs =
-            Arc::new(Thumbs::with_jobs(dir.join("cache"), true, 1, 1, Sizes::default()).unwrap());
+            Arc::new(Thumbs::with_jobs(dir.join("cache"), true, 1, 1, 1, Sizes::default()).unwrap());
         // Every still slot is taken, so the request queues...
         let busy = thumbs.shared.stills.acquire(Priority::Viewing).await;
         let waiting = {
@@ -2041,7 +2106,7 @@ mod tests {
             })
             .collect();
         let thumbs =
-            Arc::new(Thumbs::with_jobs(dir.join("cache"), true, 1, 1, Sizes::default()).unwrap());
+            Arc::new(Thumbs::with_jobs(dir.join("cache"), true, 1, 1, 1, Sizes::default()).unwrap());
         let busy = thumbs.shared.stills.acquire(Priority::Viewing).await;
         let request = |photo: &PathBuf, priority| {
             let (thumbs, photo) = (Arc::clone(&thumbs), photo.clone());
@@ -2068,14 +2133,14 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
-        let a = request(&photos[0], Priority::Background);
+        let a = request(&photos[0], Requester::Background);
         queued((0, 1)).await;
-        let b = request(&photos[1], Priority::Background);
+        let b = request(&photos[1], Requester::Background);
         queued((0, 2)).await;
-        let c = request(&photos[2], Priority::Viewing);
+        let c = request(&photos[2], Requester::User);
         queued((1, 2)).await;
         // Someone views `b`, which the backfill had queued: it moves up.
-        let b_viewed = request(&photos[1], Priority::Viewing);
+        let b_viewed = request(&photos[1], Requester::User);
         queued((2, 1)).await;
 
         // The slots' own tests cover the order slots are handed out in.
@@ -2084,6 +2149,117 @@ mod tests {
             job.await.unwrap();
         }
         assert_eq!(thumbs.shared.stills.queued(), (0, 0));
+    }
+
+    /// Small PNGs named `names` in `dir`.
+    fn pngs(dir: &Path, names: &[&str]) -> Vec<PathBuf> {
+        names
+            .iter()
+            .map(|n| {
+                let p = dir.join(format!("{n}.png"));
+                image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]))
+                    .save(&p)
+                    .unwrap();
+                p
+            })
+            .collect()
+    }
+
+    /// Asks for `photo`'s still as `by`, in a task of its own.
+    fn ask(
+        thumbs: &Arc<Thumbs>,
+        photo: &Path,
+        by: Requester,
+    ) -> tokio::task::JoinHandle<Option<PathBuf>> {
+        let (thumbs, photo) = (Arc::clone(thumbs), photo.to_owned());
+        tokio::spawn(async move {
+            let stamp = stamp_of(&photo).await.unwrap();
+            thumbs
+                .make(&photo, stamp, Kind::Photo, Picture::Still, false, no_cover(), by)
+                .await
+        })
+    }
+
+    /// Waits until `slots` has `want` live waiters (viewing, background).
+    async fn until_queued(slots: &Slots, want: (usize, usize)) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while slots.queued() != want {
+            assert!(Instant::now() < deadline, "never queued as {want:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_guest_slot_does_not_delay_signed_in_users() {
+        let tmp = scratch();
+        let dir = tmp.path();
+        let photos = pngs(dir, &["a", "b"]);
+        let thumbs = Arc::new(
+            Thumbs::with_jobs(dir.join("cache"), true, 1, 1, 1, Sizes::default()).unwrap(),
+        );
+        // Guests have their one slot taken...
+        let busy = thumbs.shared.guests.acquire(Priority::Viewing).await;
+        let guest = ask(&thumbs, &photos[0], Requester::Guest);
+        until_queued(&thumbs.shared.guests, (1, 0)).await;
+        // ...and wait for it alone, not for the free still slot.
+        assert_eq!(thumbs.shared.stills.queued(), (0, 0));
+
+        // A signed-in user's thumbnail is made straight away all the same.
+        let user = ask(&thumbs, &photos[1], Requester::User);
+        let made = tokio::time::timeout(Duration::from_secs(10), user)
+            .await
+            .expect("a signed-in user waited behind a guest")
+            .unwrap();
+        assert!(made.is_some());
+        assert!(!guest.is_finished());
+        assert_eq!(thumbs.shared.guests.queued(), (1, 0));
+
+        // A signed-in user asking for the guest's thumbnail takes it out of
+        // the guest queue: both get it without the guest slot coming free.
+        let joined = ask(&thumbs, &photos[0], Requester::User);
+        let made = tokio::time::timeout(Duration::from_secs(10), joined)
+            .await
+            .expect("a signed-in user waited for the guest slot")
+            .unwrap();
+        assert!(made.is_some());
+        assert_eq!(guest.await.unwrap(), made);
+        assert_eq!(thumbs.shared.guests.queued(), (0, 0));
+        drop(busy);
+    }
+
+    #[tokio::test]
+    async fn guests_use_their_slot_and_join_background_work_in_either() {
+        let tmp = scratch();
+        let dir = tmp.path();
+        let photos = pngs(dir, &["a", "b"]);
+        let thumbs = Arc::new(
+            Thumbs::with_jobs(dir.join("cache"), true, 1, 1, 1, Sizes::default()).unwrap(),
+        );
+        let still_busy = thumbs.shared.stills.acquire(Priority::Viewing).await;
+
+        // With every still slot taken, a guest's thumbnail is still made, in
+        // the guest slot.
+        let guest = ask(&thumbs, &photos[0], Requester::Guest);
+        let made = tokio::time::timeout(Duration::from_secs(10), guest)
+            .await
+            .expect("the guest slot was not used")
+            .unwrap();
+        assert!(made.is_some());
+
+        // A guest joining queued background work waits in both queues...
+        let guest_busy = thumbs.shared.guests.acquire(Priority::Viewing).await;
+        let background = ask(&thumbs, &photos[1], Requester::Background);
+        until_queued(&thumbs.shared.stills, (0, 1)).await;
+        let guest = ask(&thumbs, &photos[1], Requester::Guest);
+        until_queued(&thumbs.shared.guests, (1, 0)).await;
+        until_queued(&thumbs.shared.stills, (0, 1)).await;
+        // ...and takes whichever frees first.
+        drop(guest_busy);
+        let made = guest.await.unwrap();
+        assert!(made.is_some());
+        assert_eq!(background.await.unwrap(), made);
+        assert_eq!(thumbs.shared.stills.queued(), (0, 0));
+        drop(still_busy);
     }
 
     #[tokio::test]
