@@ -460,12 +460,15 @@ fn router(
     };
     let limiter = Arc::clone(&state.limiter);
     let section_admin = sections::routes(Arc::clone(&state.sections));
-    let user_routes = userdata::http::routes(userdata::http::UserState {
-        lib: Arc::clone(&state.lib),
-        ids: Arc::clone(&state.media_ids),
-        data: Arc::clone(&state.user_data),
-        clock: Arc::clone(&state.clock),
-    });
+    let user_routes = userdata::http::routes(
+        userdata::http::UserState {
+            lib: Arc::clone(&state.lib),
+            ids: Arc::clone(&state.media_ids),
+            data: Arc::clone(&state.user_data),
+            clock: Arc::clone(&state.clock),
+        },
+        access.clone(),
+    );
     let own = Routes {
         public: Router::new()
             .route("/robots.txt", get(robots_txt))

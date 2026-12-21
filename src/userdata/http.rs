@@ -16,8 +16,9 @@ use std::{
 
 use axum::{
     Form, Json, Router,
-    extract::State,
+    extract::{RawQuery, State},
     http::StatusCode,
+    middleware,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -28,9 +29,9 @@ use crate::{
     beer,
     clock::Clock,
     http::{
-        access::{Principal, Routes},
+        access::{Access, Principal, Routes},
         assets,
-        reply::{AppError, blocking, no_store},
+        reply::{self, AppError, blocking, no_store},
     },
     library::{Kind, Library},
     mediaid::{MediaId, worker::MediaIds},
@@ -124,9 +125,26 @@ pub struct UserState {
     pub clock: Arc<dyn Clock>,
 }
 
+/// For the shared log: who signed a link and what they may see.
+#[derive(Clone)]
+struct SharedLog {
+    state: UserState,
+    access: Access,
+}
+
 /// Nothing here is kept by any cache: it is one user's own.
-pub fn routes(state: UserState) -> Routes {
+pub fn routes(state: UserState, access: Access) -> Routes {
+    let shared = SharedLog {
+        state: state.clone(),
+        access,
+    };
     Routes {
+        // Anyone holding a link: the handler checks it.
+        public: Router::new()
+            .route("/log/shared", get(shared_log_page))
+            .route_layer(no_store())
+            .route_layer(middleware::map_response(reply::html_errors))
+            .with_state(shared.clone()),
         api: Router::new()
             .route("/api/rating", post(rate))
             .route("/api/came", post(came))
@@ -140,6 +158,7 @@ pub fn routes(state: UserState) -> Routes {
         pages: Router::new()
             .route("/liked", get(liked_page))
             .route("/me/log", get(log_page))
+            .route("/me/log/share", get(share_log).with_state(shared))
             .route("/me/history", get(history_page))
             .route("/account/preferences", post(set_prefs))
             .route_layer(no_store())
@@ -625,7 +644,12 @@ async fn log_page(State(state): State<UserState>, who: Principal) -> Result<Html
         html! { script type="module" src=(assets::url("userdata.js")) {} },
         html! {
             h1 { "My log" }
-            p.row.private-note { (beer::icon("lock")) "Only you can see this page." }
+            p.row.private-note {
+                (beer::icon("lock")) "Only you can see this page, unless you share it."
+            }
+            nav.share-log {
+                a.button.border href="/me/log/share" rel="nofollow" { (beer::icon("share")) span { "Share my log" } }
+            }
             @if entries.is_empty() {
                 p.empty { "Nothing logged yet." }
             } @else {
@@ -655,6 +679,96 @@ async fn log_page(State(state): State<UserState>, who: Principal) -> Result<Html
                     nav.clear-log {
                         button.border.error-border.error-text type="button" data-clear-log {
                             (beer::icon("delete_sweep")) span { "Delete the whole log" }
+                        }
+                    }
+                }
+            }
+        },
+    ))
+}
+
+/// Mints a signed link to the user's own log. Like `/share`, minting
+/// stores nothing, so a plain `GET` is safe.
+async fn share_log(State(shared): State<SharedLog>, who: Principal) -> Result<Html, AppError> {
+    let Some(user) = who.identity().user_id() else {
+        return Err(AppError::not_found());
+    };
+    let links = &shared.access.links;
+    let link = format!("/log/shared?{}", links.mint_log(user).query);
+    tracing::debug!(user = %user, "signed log link minted");
+    let days = links.ttl().as_secs().div_ceil(86_400);
+    Ok(views::page_with(
+        "Share my log",
+        html! { script type="module" src=(assets::url("share.js")) {} },
+        html! {
+            section.share {
+                h1 { "Share my log" }
+                p {
+                    "Anyone with this link can see your log, the time of each entry and the title of each file, without logging in, for "
+                    (days) @if days == 1 { " day" } @else { " days" }
+                    ". It doesn't let them open or play the files. It stops working sooner if you revoke your shared links, log out everywhere or change your password, or if your account is removed."
+                }
+                p.wrapany { a.link href=(link) rel="noreferrer" { (link) } }
+                nav.share-actions {
+                    button type="button" data-copy=(link) hidden { (beer::icon("content_copy")) span { "Copy link" } }
+                    a.button.border href="/me/log" { (beer::icon("arrow_back")) span { "Back" } }
+                }
+            }
+        },
+    ))
+}
+
+/// A log opened with a signed link: each entry's time and, where the
+/// link's user may still see the file, its title. Nothing links to the
+/// files. Anything but a genuine, unexpired link is answered 404.
+async fn shared_log_page(
+    State(shared): State<SharedLog>,
+    RawQuery(query): RawQuery,
+) -> Result<Html, AppError> {
+    let owner = query
+        .and_then(|q| shared.access.links.verify_log(&q))
+        .and_then(|id| shared.access.as_user(id))
+        .ok_or_else(AppError::not_found)?;
+    let user = user_of(&owner)?;
+    let name = owner.name().unwrap_or("Someone").to_owned();
+    let entries = blocking(move || {
+        let s = &shared.state;
+        let mut entries = s.data.log.entries(&user)?;
+        entries.reverse(); // newest first
+        Ok::<_, std::io::Error>(
+            entries
+                .into_iter()
+                .map(|e| (e.at, named(s, &owner, e.id).map(|(_, title, _)| title)))
+                .collect::<Vec<_>>(),
+        )
+    })
+    .await??;
+    let title = format!("{name}\u{2019}s log");
+    Ok(views::page_with(
+        &title,
+        html! {
+            script type="module" src=(assets::url("userdata.js")) {}
+            meta name="robots" content="noindex";
+        },
+        html! {
+            h1 { (title) }
+            @if entries.is_empty() {
+                p.empty { "Nothing logged yet." }
+            } @else {
+                section id="log-entries" {
+                    ul.list.border.orgasmlog {
+                        @for (at, title) in &entries {
+                            li {
+                                (beer::icon("water_drop"))
+                                div.max {
+                                    @if let Some(title) = title {
+                                        div.truncate title=(title) { (title) }
+                                    } @else {
+                                        span.gone { "Not available" }
+                                    }
+                                    time.small-text datetime=(when(*at)) { (when(*at)) }
+                                }
+                            }
                         }
                     }
                 }
