@@ -34,7 +34,17 @@ async fn guest_cookie(app: &TestApp) -> String {
         .passes()
         .issue("test", std::time::Duration::from_secs(3600))
         .unwrap();
-    let r = app.get(&issued.link()).send().await;
+    let pass = issued.link();
+    let (id, secret) = pass
+        .strip_prefix("/pass#")
+        .unwrap()
+        .split_once('.')
+        .unwrap();
+    let r = app
+        .req(Method::POST, "/pass")
+        .form(&format!("id={id}&secret={secret}"))
+        .send()
+        .await;
     assert_eq!(r.status, StatusCode::SEE_OTHER);
     assert_eq!(r.location.as_deref(), Some("/"));
     r.cookie(vaultauth::GUEST_COOKIE).expect("a guest cookie")
@@ -123,12 +133,20 @@ async fn revoking_a_pass_shuts_its_guests_out() {
 async fn strangers_reach_pass_links_and_robots_txt_but_no_media() {
     let mut app = library();
     app.identity = None;
-    let resp = app.get("/pass/nope/nope").send().await;
+    let resp = app.get("/pass").send().await;
     assert_eq!(
         resp.status,
-        StatusCode::NOT_FOUND,
+        StatusCode::OK,
         "the page, not a login redirect"
     );
+    let resp = app.get("/pass.js").send().await;
+    assert_eq!(resp.status, StatusCode::OK);
+    let resp = app
+        .req(Method::POST, "/pass")
+        .form("id=nope&secret=nope")
+        .send()
+        .await;
+    assert_eq!(resp.status, StatusCode::NOT_FOUND);
     let resp = app.get("/robots.txt").send().await;
     assert_eq!(resp.status, StatusCode::OK);
     for uri in [
