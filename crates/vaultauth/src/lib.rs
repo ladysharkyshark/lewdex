@@ -38,7 +38,7 @@ mod throttle;
 pub mod users;
 
 use parking_lot::Mutex;
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -90,12 +90,15 @@ pub fn create_first_admin(
         .ok_or_else(|| users::Refused::NoSuchUser.to_string())
 }
 
-/// Name of the session cookie.
-pub const COOKIE: &str = "lewdex_session";
+/// Name of the session cookie. Like every cookie of this crate it carries
+/// the `__Host-` prefix, so browsers only take it from this exact host,
+/// over HTTPS, with `Path=/` and no `Domain`: a sibling subdomain can't
+/// plant or overwrite it.
+pub const COOKIE: &str = "__Host-lewdex_session";
 
 /// Name of the guest pass cookie: `<pass id>.<secret>`, set by the pass
 /// link and lasting until the pass expires.
-pub const GUEST_COOKIE: &str = "lewdex_guest";
+pub const GUEST_COOKIE: &str = "__Host-lewdex_guest";
 
 /// Name of the known device cookie: `<user id>.<expiry>.<tag>`, signed
 /// like a media link and set at every login. It lets that browser past the
@@ -160,13 +163,19 @@ impl Auth {
             config.media_link_ttl,
             Arc::clone(&config.clock),
         )?;
-        let logins = sessions::Logins::open(&dir, config.session_ttl, config.clock.now())?;
+        let logins = sessions::Logins::open(
+            &dir,
+            config.session_ttl,
+            config.absolute_session_ttl,
+            config.clock.now(),
+        )?;
         // The caller shows the link ([`Auth::bootstrap_token`]): it knows
         // the address and where its logs go.
         let bootstrap = users.is_empty().then(secret::token);
         tracing::info!(
             password_login = ?config.password_login,
             session_ttl_s = config.session_ttl.as_secs(),
+            absolute_session_ttl_s = config.absolute_session_ttl.as_secs(),
             setup_link_ttl_s = config.setup_link_ttl.as_secs(),
             accounts = users.list().len(),
             "authentication ready"
@@ -269,8 +278,9 @@ impl Auth {
         self.inner.config.clock.now()
     }
 
-    /// A cookie of this crate: `HttpOnly`, `SameSite=Lax`, the whole site,
-    /// and `Secure` unless the config says otherwise.
+    /// A cookie of this crate: `HttpOnly`, `SameSite=Lax`, the whole site
+    /// with no `Domain` (as `__Host-` needs), and `Secure` unless the config
+    /// says otherwise.
     fn cookie(&self, name: &'static str, value: String) -> Cookie<'static> {
         Cookie::build((name, value))
             .http_only(true)
@@ -280,14 +290,11 @@ impl Auth {
             .build()
     }
 
-    /// `Set-Cookie` for the session cookie holding `login`, lasting one
-    /// session lifetime from now.
-    pub(crate) fn session_cookie(&self, login: &str) -> HeaderValue {
+    /// `Set-Cookie` for the session cookie holding `login`, lasting
+    /// `max_age`.
+    pub(crate) fn session_cookie(&self, login: &str, max_age: Duration) -> HeaderValue {
         let mut cookie = self.cookie(COOKIE, login.to_owned());
-        cookie.set_max_age(
-            time::Duration::try_from(self.inner.config.session_ttl)
-                .unwrap_or(time::Duration::days(30)),
-        );
+        cookie.set_max_age(time::Duration::try_from(max_age).unwrap_or(time::Duration::days(30)));
         header_value(&cookie)
     }
 
@@ -379,12 +386,9 @@ async fn identify(State(auth): State<Auth>, mut req: Request, next: Next) -> Res
     }
     let mut renew = None;
     let user = read_cookie(req.headers(), COOKIE).and_then(|login| {
-        let ttl = auth.inner.config.session_ttl;
-        let (id, moved) = auth.inner.logins.touch(&login, auth.now(), ttl)?;
+        let (id, max_age) = auth.inner.logins.touch(&login, auth.now())?;
         let account = auth.users().get(&id)?;
-        if moved {
-            renew = Some(login.clone());
-        }
+        renew = max_age.map(|m| (login.clone(), m));
         Some(sessions::SessionUser { account, login })
     });
     req.extensions_mut().insert(sessions::Session(user.clone()));
@@ -408,9 +412,9 @@ async fn identify(State(auth): State<Auth>, mut req: Request, next: Next) -> Res
     req.extensions_mut().insert(identity);
     let mut resp = next.run(req).await;
     // Not if the request itself ended the session (a logout).
-    if let Some(login) = renew.filter(|l| auth.inner.logins.contains(l)) {
+    if let Some((login, max_age)) = renew.filter(|(l, _)| auth.inner.logins.contains(l)) {
         resp.headers_mut()
-            .append(header::SET_COOKIE, auth.session_cookie(&login));
+            .append(header::SET_COOKIE, auth.session_cookie(&login, max_age));
     }
     if stale_guest {
         resp.headers_mut()

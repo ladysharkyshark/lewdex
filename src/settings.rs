@@ -253,7 +253,7 @@ pub struct Settings {
     pub editing: bool,
     /// `NEW_SECTION_VISIBILITY`.
     pub new_sections: Visibility,
-    /// `SESSION_TTL`, `SETUP_LINK_TTL`, `PASSWORD_LOGIN`, `GUEST_PASS_*`,
+    /// `SESSION_TTL`, `ABSOLUTE_SESSION_TTL`, `SETUP_LINK_TTL`, `PASSWORD_LOGIN`, `GUEST_PASS_*`,
     /// `MEDIA_LINK_TTL` and `LOGIN_FAILURES_PER_HOUR`.
     pub auth: vaultauth::Config,
     /// `TRUSTED_PROXIES`, `RATE_LIMIT_LOCAL`, `GUEST_*` and `GLOBAL_*`.
@@ -350,6 +350,7 @@ fn auth(vars: &Vars<'_>) -> Result<vaultauth::Config, BadSetting> {
     )?;
     Ok(vaultauth::Config {
         session_ttl: ttl("SESSION_TTL", d.session_ttl)?,
+        absolute_session_ttl: ttl("ABSOLUTE_SESSION_TTL", d.absolute_session_ttl)?,
         setup_link_ttl: ttl("SETUP_LINK_TTL", d.setup_link_ttl)?,
         media_link_ttl: ttl("MEDIA_LINK_TTL", d.media_link_ttl)?,
         login_failures_per_hour: vars
@@ -397,6 +398,7 @@ mod tests {
             ("PREVIEW_SIZE", "640"),
             ("THUMB_JOBS", "3"),
             ("SESSION_TTL", "90m"),
+            ("ABSOLUTE_SESSION_TTL", "7d"),
             ("SETUP_LINK_TTL", "1h 30m"),
             ("GUEST_PASS_MIN", "2h"),
             ("GUEST_PASS_MAX", "30d"),
@@ -414,6 +416,7 @@ mod tests {
         assert_eq!(s.thumb_jobs, 3);
         const H: u64 = 3600;
         assert_eq!(s.auth.session_ttl, Duration::from_secs(H * 3 / 2));
+        assert_eq!(s.auth.absolute_session_ttl, Duration::from_secs(7 * 24 * H));
         assert_eq!(s.auth.setup_link_ttl, Duration::from_secs(H * 3 / 2));
         assert_eq!(s.auth.guest_pass.min, Duration::from_secs(2 * H));
         assert_eq!(s.auth.guest_pass.max, Duration::from_secs(30 * 24 * H));
@@ -438,6 +441,7 @@ mod tests {
             ("SESSION_TTL", "30"),
             ("SESSION_TTL", "30s"),
             ("SESSION_TTL", "100y"),
+            ("ABSOLUTE_SESSION_TTL", "90"),
             ("MEDIA_LINK_TTL", "soon"),
             ("PASSWORD_LOGIN", "some"),
             ("LOGIN_FAILURES_PER_HOUR", "0"),

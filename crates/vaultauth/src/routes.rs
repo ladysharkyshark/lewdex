@@ -99,9 +99,12 @@ impl Auth {
                 .and_then(|v| v.to_str().ok()),
         );
         let now = self.now();
-        self.inner.logins.prune(self.inner.config.session_ttl, now);
+        self.inner.logins.prune(now);
         let login = self.inner.logins.start(account.id.clone(), device, now);
-        let cookies = [self.session_cookie(&login), self.device_cookie(&account.id)];
+        let cookies = [
+            self.session_cookie(&login, self.inner.logins.first_max_age()),
+            self.device_cookie(&account.id),
+        ];
         (SessionUser { account, login }, cookies)
     }
 

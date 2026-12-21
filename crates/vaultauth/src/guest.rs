@@ -210,17 +210,20 @@ mod tests {
         let mut h = HeaderMap::new();
         h.append(
             header::COOKIE,
-            HeaderValue::from_static("a=1; lewdex_guest=ID.SECRET"),
+            HeaderValue::from_static("a=1; __Host-lewdex_guest=ID.SECRET"),
         );
         assert_eq!(presented(&h), Some(("ID".into(), "SECRET".into())));
         let mut h = HeaderMap::new();
         h.append(header::COOKIE, HeaderValue::from_static("a=1"));
-        h.append(header::COOKIE, HeaderValue::from_static("lewdex_guest=X.Y"));
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_static("__Host-lewdex_guest=X.Y"),
+        );
         assert_eq!(presented(&h), Some(("X".into(), "Y".into())));
         let mut h = HeaderMap::new();
         h.append(
             header::COOKIE,
-            HeaderValue::from_static("lewdex_guest=nodot"),
+            HeaderValue::from_static("__Host-lewdex_guest=nodot"),
         );
         assert_eq!(presented(&h), None);
         assert_eq!(presented(&HeaderMap::new()), None);

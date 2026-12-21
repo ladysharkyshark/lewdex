@@ -59,12 +59,16 @@ logins is kept by the token's SHA-256, with the account ID, a rough device
 label from the User-Agent ("Firefox on Linux"), and when it started and was
 last used, in `auth/sessions.bin` + `sessions.log` (a `vaultfile` journal), so
 a restart logs nobody out. A session ends after `SESSION_TTL` without a
-request, or when its token is dropped: "Log out", "Log out everywhere", a
+request, `ABSOLUTE_SESSION_TTL` (90 days) after its login however much it is
+used (the renewed cookie never outlives that), or when its token is dropped: "Log out", "Log out everywhere", a
 password change (which drops the account's other sessions) or a removed
 account.
 
-The cookie is `HttpOnly`, `SameSite=Lax` and `Secure` (browsers still accept
-`Secure` cookies on `http://localhost`).
+The cookies (`__Host-lewdex_session`, `__Host-lewdex_guest` and
+`__Host-lewdex_device`) are `HttpOnly`, `SameSite=Lax`, `Secure`, `Path=/`
+and have no `Domain`. The `__Host-` prefix makes browsers hold them to that,
+so another host under the same domain can't plant or overwrite one. Browsers
+still accept `Secure` cookies, prefixed ones included, on `http://localhost`.
 
 **Throttling** ([`throttle.rs`](../crates/vaultauth/src/throttle.rs)): failed
 logins (and wrong current passwords on the account page) are delayed per

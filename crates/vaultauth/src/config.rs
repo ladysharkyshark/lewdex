@@ -34,6 +34,9 @@ impl PasswordLogin {
 pub struct Config {
     /// `SESSION_TTL`: a session ends after this long without a request.
     pub session_ttl: Duration,
+    /// `ABSOLUTE_SESSION_TTL`: a session ends this long after its login,
+    /// however much it is used.
+    pub absolute_session_ttl: Duration,
     /// `SETUP_LINK_TTL`: how long a one-time setup link works.
     pub setup_link_ttl: Duration,
     /// `PASSWORD_LOGIN`.
@@ -46,8 +49,9 @@ pub struct Config {
     /// from anywhere, before only browsers it logged in from before may try
     /// for the rest of the hour.
     pub login_failures_per_hour: u32,
-    /// Mark the session cookie `Secure`. Browsers still send such a cookie
-    /// to `http://localhost`, so this is on everywhere; tests turn it off.
+    /// Mark the cookies `Secure`. Browsers still send such a cookie to
+    /// `http://localhost`, so this is on everywhere; tests turn it off.
+    /// Browsers refuse a `__Host-` cookie that isn't `Secure`.
     pub secure_cookie: bool,
     /// The clock.
     pub clock: Arc<dyn Clock>,
@@ -57,6 +61,7 @@ impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
             .field("session_ttl", &self.session_ttl)
+            .field("absolute_session_ttl", &self.absolute_session_ttl)
             .field("setup_link_ttl", &self.setup_link_ttl)
             .field("password_login", &self.password_login)
             .field("guest_pass", &self.guest_pass)
@@ -69,6 +74,8 @@ impl std::fmt::Debug for Config {
 
 /// `SESSION_TTL` default: 30 days.
 pub const SESSION_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// `ABSOLUTE_SESSION_TTL` default: 90 days.
+pub const ABSOLUTE_SESSION_TTL: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 /// `SETUP_LINK_TTL` default: 48 hours.
 pub const SETUP_LINK_TTL: Duration = Duration::from_secs(48 * 60 * 60);
 /// `MEDIA_LINK_TTL` default: 24 hours.
@@ -107,6 +114,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             session_ttl: SESSION_TTL,
+            absolute_session_ttl: ABSOLUTE_SESSION_TTL,
             setup_link_ttl: SETUP_LINK_TTL,
             password_login: PasswordLogin::All,
             guest_pass: PassLifetimes::default(),

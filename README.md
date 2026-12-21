@@ -416,6 +416,7 @@ until then.
 | Variable     | Default          | Meaning                                  |
 |--------------|------------------|------------------------------------------|
 | `SESSION_TTL` | `30d`           | A login ends after this long without a request (`90m`, `48h`, `30d`; a bare number is refused) |
+| `ABSOLUTE_SESSION_TTL` | `90d`  | A login ends this long after it began, however much it is used |
 | `SETUP_LINK_TTL` | `48h`        | How long a one-time setup link (new account or password reset) works |
 | `PASSWORD_LOGIN` | `all`        | Who may log in with a password: `all`, `admins` or `off` |
 | `LOGIN_FAILURES_PER_HOUR` | `100` | Wrong passwords for one account, from anywhere, before only browsers that logged into it before may try again that hour |

@@ -229,6 +229,37 @@ async fn the_session_cookie_is_locked_down() {
     for attr in ["HttpOnly", "SameSite=Lax", "Secure", "Path=/", "Max-Age="] {
         assert!(set.contains(attr), "{attr} missing: {set}");
     }
+    // `__Host-`: only this host, over HTTPS, so no subdomain can plant one.
+    assert!(set.starts_with("__Host-lewdex_session="), "{set}");
+    assert!(!set.contains("Domain"), "{set}");
+    // Not past the absolute lifetime, even for a short one.
+    assert!(set.contains("Max-Age=2592000"), "SESSION_TTL: {set}");
+}
+
+#[tokio::test]
+async fn sessions_end_at_the_absolute_lifetime_however_used() {
+    let clock = Arc::new(vaultauth::ManualClock::at_secs(1_000_000));
+    let hour = std::time::Duration::from_secs(3600);
+    let t = setup_with(Config {
+        clock: Arc::<vaultauth::ManualClock>::clone(&clock),
+        session_ttl: hour,
+        absolute_session_ttl: 3 * hour,
+        ..Config::default()
+    });
+    let cookie = first_admin(&t).await;
+    for _ in 0..5 {
+        clock.advance(hour / 2);
+        assert!(whoami(&t, &cookie).await.contains("User"), "in use");
+    }
+    // 2.5 h in: renewed only up to the absolute end, half an hour away.
+    clock.advance(std::time::Duration::from_secs(120));
+    let resp = req(&t, Method::GET, "/whoami").cookie(&cookie).send().await;
+    let set = resp.set_cookie(vaultauth::COOKIE).expect("renewed");
+    assert!(set.contains("Max-Age=1680"), "{set}");
+    clock.advance(hour / 2);
+    assert_eq!(whoami(&t, &cookie).await, "Stranger");
+    // A fresh login starts the count again.
+    assert!(login(&t, "aya", PW).await.1.is_some());
 }
 
 #[tokio::test]
