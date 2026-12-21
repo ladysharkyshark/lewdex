@@ -56,7 +56,7 @@ or_fun_call = "deny"
 
 [package]
 name = "lewdex"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 license.workspace = true
 
