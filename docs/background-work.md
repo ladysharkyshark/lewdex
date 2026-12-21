@@ -121,6 +121,7 @@ to `Background` waiters only when nobody is waiting to view.
 |---|---|---|
 | still | `THUMB_JOBS` | Stills at `Viewing`; the backfill and similarity features (at most `SIMFEAT_JOBS` of them) at `Background` |
 | preview | `PREVIEW_JOBS` | Animated previews |
+| guest | `GUEST_THUMB_JOBS` | Stills and previews only guests and signed-link holders wait for. A signed-in viewer joining such a job moves it to the still or preview slots; background work joining it races both |
 
 So a thumbnail someone is waiting for always takes the next free slot, however
 much background work is queued.

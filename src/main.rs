@@ -205,6 +205,7 @@ impl App {
             settings.embedded_thumbs,
             settings.thumb_jobs,
             settings.preview_jobs,
+            settings.guest_thumb_jobs,
             settings.thumb_sizes,
         )?);
         let id_store = Arc::new(IdStore::open(cache_dir)?);
@@ -428,8 +429,12 @@ fn logging_then(previous: PanicHook) -> PanicHook {
     })
 }
 
-async fn make_thumbnail(app: &AppState, src: thumb_jobs::Source) -> Option<PathBuf> {
-    thumb_jobs::make(&app.thumbs, &app.meta, src, slots::Priority::Viewing).await
+async fn make_thumbnail(
+    app: &AppState,
+    src: thumb_jobs::Source,
+    by: thumbs::Requester,
+) -> Option<PathBuf> {
+    thumb_jobs::make(&app.thumbs, &app.meta, src, by).await
 }
 
 /// Every route, with the security layers.
@@ -1189,6 +1194,12 @@ async fn thumbnail(
     variant: Picture,
 ) -> Result<Response, AppError> {
     let app = &app;
+    // Guests and signed-link holders make thumbnails in their own slots.
+    let by = if limits::signed_in(&req) {
+        thumbs::Requester::User
+    } else {
+        thumbs::Requester::Guest
+    };
     let (lib, thumbs, meta) = (
         Arc::clone(&app.lib),
         Arc::clone(&app.thumbs),
@@ -1214,7 +1225,7 @@ async fn thumbnail(
                 let app = app.clone();
                 tokio::spawn(async move {
                     let _claim = claim;
-                    make_thumbnail(&app, source).await;
+                    make_thumbnail(&app, source, by).await;
                 });
             }
             let mut resp = serve_path(&stale, req).await;
@@ -1222,7 +1233,7 @@ async fn thumbnail(
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             return Ok(resp);
         }
-        thumbs::Lookup::Miss { latest: None } => make_thumbnail(app, source).await,
+        thumbs::Lookup::Miss { latest: None } => make_thumbnail(app, source, by).await,
         // A stored cover that can't be made into one shouldn't leave the
         // card empty: the cover-less thumbnail may still work.
         thumbs::Lookup::Failed if has_cover => {
@@ -1232,6 +1243,7 @@ async fn thumbnail(
                     has_cover: false,
                     ..source
                 },
+                by,
             )
             .await
         }
