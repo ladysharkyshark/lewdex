@@ -100,15 +100,25 @@ impl MediaLinks {
         self.ttl
     }
 
-    fn mac(&self, rel: &str, expires: u64, user: &str) -> HmacSha256 {
+    /// HMAC-SHA256 under the key over `fields`, each length-prefixed. The
+    /// first is a domain label, which keeps each use of the key apart.
+    pub(crate) fn mac(&self, fields: &[&[u8]]) -> HmacSha256 {
         let mut mac =
             HmacSha256::new_from_slice(&self.key).expect("HMAC takes a key of any length");
-        let expires = expires.to_string();
-        for field in [DOMAIN, rel.as_bytes(), expires.as_bytes(), user.as_bytes()] {
+        for field in fields {
             mac.update(&(field.len() as u64).to_be_bytes());
             mac.update(field);
         }
         mac
+    }
+
+    fn link_mac(&self, rel: &str, expires: u64, user: &str) -> HmacSha256 {
+        self.mac(&[
+            DOMAIN,
+            rel.as_bytes(),
+            expires.to_string().as_bytes(),
+            user.as_bytes(),
+        ])
     }
 
     /// A link to `rel` (a library path; slashes at either end don't count)
@@ -117,7 +127,7 @@ impl MediaLinks {
         let now = self.clock.now();
         let expires = unix_secs(now).saturating_add(self.ttl.as_secs());
         let tag = self
-            .mac(rel.trim_matches('/'), expires, user.as_str())
+            .link_mac(rel.trim_matches('/'), expires, user.as_str())
             .finalize()
             .into_bytes();
         Minted {
@@ -149,7 +159,7 @@ impl MediaLinks {
         if unix_secs(self.clock.now()) >= expires {
             return None;
         }
-        self.mac(rel.trim_matches('/'), expires, user.as_str())
+        self.link_mac(rel.trim_matches('/'), expires, user.as_str())
             .verify_slice(&sig)
             .ok()?;
         self.users.exists(&user).then_some(user)

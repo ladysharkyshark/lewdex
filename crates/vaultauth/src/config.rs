@@ -42,6 +42,10 @@ pub struct Config {
     pub guest_pass: PassLifetimes,
     /// `MEDIA_LINK_TTL`: how long a signed media link works.
     pub media_link_ttl: Duration,
+    /// `LOGIN_FAILURES_PER_HOUR`: failed password attempts on one account,
+    /// from anywhere, before only browsers it logged in from before may try
+    /// for the rest of the hour.
+    pub login_failures_per_hour: u32,
     /// Mark the session cookie `Secure`. Browsers still send such a cookie
     /// to `http://localhost`, so this is on everywhere; tests turn it off.
     pub secure_cookie: bool,
@@ -57,6 +61,7 @@ impl std::fmt::Debug for Config {
             .field("password_login", &self.password_login)
             .field("guest_pass", &self.guest_pass)
             .field("media_link_ttl", &self.media_link_ttl)
+            .field("login_failures_per_hour", &self.login_failures_per_hour)
             .field("secure_cookie", &self.secure_cookie)
             .finish_non_exhaustive()
     }
@@ -106,6 +111,7 @@ impl Default for Config {
             password_login: PasswordLogin::All,
             guest_pass: PassLifetimes::default(),
             media_link_ttl: MEDIA_LINK_TTL,
+            login_failures_per_hour: crate::throttle::CEILING,
             secure_cookie: true,
             clock: Arc::new(SystemClock),
         }

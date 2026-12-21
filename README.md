@@ -416,6 +416,7 @@ until then.
 | `SESSION_TTL` | `30d`           | A login ends after this long without a request (`90m`, `48h`, `30d`; a bare number is refused) |
 | `SETUP_LINK_TTL` | `48h`        | How long a one-time setup link (new account or password reset) works |
 | `PASSWORD_LOGIN` | `all`        | Who may log in with a password: `all`, `admins` or `off` |
+| `LOGIN_FAILURES_PER_HOUR` | `100` | Wrong passwords for one account, from anywhere, before only browsers that logged into it before may try again that hour |
 | `GUEST_PASS_DEFAULT` | `14d`    | Lifetime pre-filled when an admin makes a guest pass |
 | `GUEST_PASS_MIN` / `GUEST_PASS_MAX` | `1h` / `90d` | Bounds on a guest pass's lifetime; anything outside is brought within |
 | `MEDIA_LINK_TTL` | `7d`         | How long a signed media link (the "Share link" button) works |

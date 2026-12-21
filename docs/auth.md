@@ -67,10 +67,20 @@ The cookie is `HttpOnly`, `SameSite=Lax` and `Secure` (browsers still accept
 `Secure` cookies on `http://localhost`).
 
 **Throttling** ([`throttle.rs`](../crates/vaultauth/src/throttle.rs)): failed
-logins are delayed per account and per client address, in memory only. The
-first three are free; then 1 s, doubling, up to 15 minutes. A delay always
-runs out (no lockout), a success clears the account's count, and an unknown
-username takes the same path as a wrong password.
+logins (and wrong current passwords on the account page) are delayed per
+account from one client address, and per address, in memory only. The first
+three are free; then 1 s, doubling, up to 15 minutes. A delay always runs
+out, a success clears that account's count from that address, and an unknown
+username takes the same path as a wrong password. Failures from one address
+never delay another's attempts on the same account.
+
+Each account also has a loose ceiling, `LOGIN_FAILURES_PER_HOUR` (100),
+counted from anywhere in an hour-long window that starts at its first failure
+and that nothing extends. Past it, only a **known device** may try until the
+window ends: a browser holding the `__Host-lewdex_device` cookie for that
+account, set at every login, holding the user ID, an expiry a year out and an
+HMAC tag under `link.key` with its own domain label. The cookie does nothing
+else.
 
 ## Guest passes
 

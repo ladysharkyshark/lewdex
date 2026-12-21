@@ -97,6 +97,12 @@ pub const COOKIE: &str = "lewdex_session";
 /// link and lasting until the pass expires.
 pub const GUEST_COOKIE: &str = "lewdex_guest";
 
+/// Name of the known device cookie: `<user id>.<expiry>.<tag>`, signed
+/// like a media link and set at every login. It lets that browser past the
+/// per-account ceiling on failed logins (see `throttle`), and does nothing
+/// else.
+pub const DEVICE_COOKIE: &str = "__Host-lewdex_device";
+
 /// Renders a page: a title and the body. The app passes its own, so these
 /// pages share its header and stylesheet.
 pub type PageFn = Arc<dyn Fn(&str, Html) -> Html + Send + Sync>;
@@ -171,7 +177,7 @@ impl Auth {
                 passes,
                 links,
                 logins,
-                throttle: throttle::Throttle::default(),
+                throttle: throttle::Throttle::new(config.login_failures_per_hour),
                 bootstrap: Mutex::new(bootstrap),
                 page,
                 dummy_hash: password_auth::generate_hash(secret::token()),

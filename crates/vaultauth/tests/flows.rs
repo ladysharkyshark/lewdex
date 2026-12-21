@@ -352,6 +352,94 @@ async fn failures_slow_down_further_attempts() {
     assert!(body.contains("Try again in"));
 }
 
+/// A login attempt on `user` from `peer`, with `cookie` if any.
+async fn login_from(t: &T, peer: &str, cookie: Option<&str>, user: &str, pw: &str) -> StatusCode {
+    let mut r = req(t, Method::POST, "/login").peer(peer);
+    if let Some(c) = cookie {
+        r = r.cookie(c);
+    }
+    r.fields(&[("username", user), ("password", pw)])
+        .send()
+        .await
+        .status
+}
+
+#[tokio::test]
+async fn failures_from_elsewhere_never_block_the_right_password() {
+    let t = setup();
+    first_admin(&t).await;
+    // The audit's reproduction: eight addresses fail, a ninth logs in.
+    for i in 1..=8 {
+        let peer = format!("198.51.100.{i}:5555");
+        let status = login_from(&t, &peer, None, "aya", "wrong password").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{peer}");
+    }
+    let status = login_from(&t, "198.51.100.9:5555", None, "aya", PW).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    // So does a flood from one address: it only slows that address.
+    for _ in 0..8 {
+        login_from(&t, "198.51.100.10:5555", None, "aya", "wrong password").await;
+    }
+    let status = login_from(&t, "198.51.100.10:5555", None, "aya", PW).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(login(&t, "aya", PW).await.0, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn past_the_account_ceiling_only_known_devices_log_in() {
+    let t = setup_with(Config {
+        login_failures_per_hour: 5,
+        ..Config::default()
+    });
+    let admin = first_admin(&t).await;
+    let _ = user(&t, &admin, "bea", "user").await;
+    // A browser that logged in before has a known device cookie.
+    let resp = req(&t, Method::POST, "/login")
+        .fields(&[("username", "aya"), ("password", PW)])
+        .send()
+        .await;
+    let device = resp
+        .cookie(vaultauth::DEVICE_COOKIE)
+        .expect("a device cookie");
+    let bea_device = req(&t, Method::POST, "/login")
+        .fields(&[("username", "bea"), ("password", PW)])
+        .send()
+        .await
+        .cookie(vaultauth::DEVICE_COOKIE)
+        .unwrap();
+    for i in 1..=5 {
+        let peer = format!("198.51.100.{i}:5555");
+        login_from(&t, &peer, None, "aya", "wrong password").await;
+    }
+    let fresh = "198.51.100.20:5555";
+    assert_eq!(
+        login_from(&t, fresh, None, "aya", PW).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "over the ceiling"
+    );
+    assert_eq!(
+        login_from(&t, fresh, Some(&bea_device), "aya", PW).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "another account's device cookie doesn't count"
+    );
+    let forged = format!("{}x", device);
+    assert_eq!(
+        login_from(&t, fresh, Some(&forged), "aya", PW).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a forged one doesn't either"
+    );
+    assert_eq!(
+        login_from(&t, fresh, Some(&device), "aya", PW).await,
+        StatusCode::SEE_OTHER,
+        "the known device gets in, from anywhere"
+    );
+    assert_eq!(
+        login_from(&t, fresh, None, "bea", PW).await,
+        StatusCode::SEE_OTHER,
+        "other accounts are untouched"
+    );
+}
+
 #[tokio::test]
 async fn admins_make_accounts_with_one_time_links() {
     let t = setup();

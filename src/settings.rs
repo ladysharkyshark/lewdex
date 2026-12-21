@@ -253,8 +253,8 @@ pub struct Settings {
     pub editing: bool,
     /// `NEW_SECTION_VISIBILITY`.
     pub new_sections: Visibility,
-    /// `SESSION_TTL`, `SETUP_LINK_TTL`, `PASSWORD_LOGIN`, `GUEST_PASS_*` and
-    /// `MEDIA_LINK_TTL`.
+    /// `SESSION_TTL`, `SETUP_LINK_TTL`, `PASSWORD_LOGIN`, `GUEST_PASS_*`,
+    /// `MEDIA_LINK_TTL` and `LOGIN_FAILURES_PER_HOUR`.
     pub auth: vaultauth::Config,
     /// `TRUSTED_PROXIES`, `RATE_LIMIT_LOCAL`, `GUEST_*` and `GLOBAL_*`.
     pub limits: limits::Config,
@@ -352,6 +352,8 @@ fn auth(vars: &Vars<'_>) -> Result<vaultauth::Config, BadSetting> {
         session_ttl: ttl("SESSION_TTL", d.session_ttl)?,
         setup_link_ttl: ttl("SETUP_LINK_TTL", d.setup_link_ttl)?,
         media_link_ttl: ttl("MEDIA_LINK_TTL", d.media_link_ttl)?,
+        login_failures_per_hour: vars
+            .count("LOGIN_FAILURES_PER_HOUR", d.login_failures_per_hour)?,
         guest_pass: vaultauth::PassLifetimes { default, min, max },
         password_login: vars.get("PASSWORD_LOGIN", d.password_login, |v| {
             v.trim()
@@ -400,6 +402,7 @@ mod tests {
             ("GUEST_PASS_MAX", "30d"),
             ("GUEST_PASS_DEFAULT", "7d"),
             ("PASSWORD_LOGIN", "admins"),
+            ("LOGIN_FAILURES_PER_HOUR", "20"),
         ])
         .unwrap();
         assert_eq!(s.bind, "0.0.0.0:8080");
@@ -416,6 +419,7 @@ mod tests {
         assert_eq!(s.auth.guest_pass.max, Duration::from_secs(30 * 24 * H));
         assert_eq!(s.auth.guest_pass.default, Duration::from_secs(7 * 24 * H));
         assert_eq!(s.auth.password_login, vaultauth::PasswordLogin::Admins);
+        assert_eq!(s.auth.login_failures_per_hour, 20);
     }
 
     #[test]
@@ -436,6 +440,7 @@ mod tests {
             ("SESSION_TTL", "100y"),
             ("MEDIA_LINK_TTL", "soon"),
             ("PASSWORD_LOGIN", "some"),
+            ("LOGIN_FAILURES_PER_HOUR", "0"),
             ("GUEST_PASS_MIN", "100d"),
             ("GUEST_PASS_DEFAULT", "1y"),
             ("NEW_SECTION_VISIBILITY", "everyone"),

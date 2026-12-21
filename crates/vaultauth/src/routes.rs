@@ -4,7 +4,7 @@
 //! refuses them. Every page is `Cache-Control: no-store`: some show one-time links, and none should be
 //! kept by anything.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::{
     Extension, Form, Router,
@@ -13,11 +13,14 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::Mac;
 use maud::Html;
 use serde::Deserialize;
+use vaultclock::unix_secs;
 
 use crate::{
-    Account, Auth, COOKIE, Client, Role, UserId,
+    Account, Auth, COOKIE, Client, DEVICE_COOKIE, Role, UserId,
     pages::{self, MAX_PASSWORD, MIN_PASSWORD},
     secret,
     sessions::{self, Session, SessionUser, device_label},
@@ -74,15 +77,16 @@ impl Auth {
     }
 
     /// Starts a new session for `account`, ending `current` (whatever
-    /// session the browser had), and returns it with the `Set-Cookie` that
-    /// hands it over. The login token is always new, so no cookie from
-    /// before the login, planted or not, is ever a session.
+    /// session the browser had), and returns it with the `Set-Cookie`s that
+    /// hand it over and mark the browser as a known device. The login token
+    /// is always new, so no cookie from before the login, planted or not,
+    /// is ever a session.
     fn log_in(
         &self,
         current: Option<SessionUser>,
         account: Account,
         headers: &HeaderMap,
-    ) -> (SessionUser, HeaderValue) {
+    ) -> (SessionUser, [HeaderValue; 2]) {
         if let Some(old) = current {
             self.inner
                 .logins
@@ -96,14 +100,87 @@ impl Auth {
         let now = self.now();
         self.inner.logins.prune(self.inner.config.session_ttl, now);
         let login = self.inner.logins.start(account.id.clone(), device, now);
-        let cookie = self.session_cookie(&login);
-        (SessionUser { account, login }, cookie)
+        let cookies = [self.session_cookie(&login), self.device_cookie(&account.id)];
+        (SessionUser { account, login }, cookies)
+    }
+
+    /// `Set-Cookie` for the known device cookie of `user`.
+    fn device_cookie(&self, user: &UserId) -> HeaderValue {
+        let expires = unix_secs(self.now()).saturating_add(DEVICE_TTL.as_secs());
+        let tag = self.device_mac(user, expires).finalize().into_bytes();
+        let value = format!("{user}.{expires}.{}", URL_SAFE_NO_PAD.encode(tag));
+        let mut cookie = self.cookie(DEVICE_COOKIE, value);
+        cookie
+            .set_max_age(time::Duration::try_from(DEVICE_TTL).unwrap_or(time::Duration::days(365)));
+        crate::header_value(&cookie)
+    }
+
+    fn device_mac(&self, user: &UserId, expires: u64) -> hmac::Hmac<sha2::Sha256> {
+        let expires = expires.to_string();
+        self.inner
+            .links
+            .mac(&[DEVICE_DOMAIN, user.as_str().as_bytes(), expires.as_bytes()])
+    }
+
+    /// Whether the request carries a genuine, unexpired known device cookie
+    /// for `user`.
+    fn known_device(&self, headers: &HeaderMap, user: &UserId) -> bool {
+        let Some(value) = crate::read_cookie(headers, DEVICE_COOKIE) else {
+            return false;
+        };
+        let mut parts = value.splitn(3, '.');
+        let (Some(id), Some(expires), Some(tag)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let (Ok(expires), Ok(tag)) = (expires.parse::<u64>(), URL_SAFE_NO_PAD.decode(tag)) else {
+            return false;
+        };
+        id == user.as_str()
+            && unix_secs(self.now()) < expires
+            && self.device_mac(user, expires).verify_slice(&tag).is_ok()
+    }
+
+    /// How long until a password attempt on the account `name` (`id`, when
+    /// it exists) may be made by `client`: the growing delay for that
+    /// account from that address and for that address, and the account's
+    /// hourly ceiling unless this browser is a known device for it.
+    fn attempt_wait(
+        &self,
+        name: &str,
+        id: Option<&UserId>,
+        client: Client,
+        headers: &HeaderMap,
+    ) -> Duration {
+        let now = Instant::now();
+        let wait = self.inner.throttle.wait(&attempt_keys(name, client), now);
+        if id.is_some_and(|id| self.known_device(headers, id)) {
+            return wait;
+        }
+        wait.max(self.inner.throttle.ceiling_wait(name, now))
     }
 }
 
-/// `resp` with `cookie` set.
-fn with_cookie(mut resp: Response, cookie: HeaderValue) -> Response {
-    resp.headers_mut().append(header::SET_COOKIE, cookie);
+/// Keeps the known device tag apart from media links under the same key.
+const DEVICE_DOMAIN: &[u8] = b"lewdex known device v1";
+
+/// How long a known device cookie lasts; every login renews it.
+const DEVICE_TTL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// What a password attempt on `name` by `client` counts against.
+fn attempt_keys(name: &str, client: Client) -> Vec<Key> {
+    let mut keys = vec![Key::AccountClient(name.to_owned(), client.key)];
+    if client.ip.is_some() {
+        keys.push(Key::Client(client.key));
+    }
+    keys
+}
+
+/// `resp` with `cookies` set.
+fn with_cookies(mut resp: Response, cookies: impl IntoIterator<Item = HeaderValue>) -> Response {
+    for cookie in cookies {
+        resp.headers_mut().append(header::SET_COOKIE, cookie);
+    }
     resp
 }
 
@@ -179,19 +256,21 @@ async fn login(
 ) -> Response {
     let next = safe_next(form.next.as_deref());
     let name = valid_username(&form.username);
+    let account = name.as_deref().and_then(|n| auth.users().by_name(n));
     // Unknown names are throttled too, so guessing names costs the same.
-    let account_key = Key::Account(name.clone().unwrap_or_else(|| {
+    let throttled = name.unwrap_or_else(|| {
         form.username
             .chars()
             .take(64)
             .collect::<String>()
             .to_lowercase()
-    }));
-    let mut keys = vec![account_key.clone()];
-    if client.ip.is_some() {
-        keys.push(Key::Client(client.key));
-    }
-    let wait = auth.inner.throttle.wait(&keys, Instant::now());
+    });
+    let wait = auth.attempt_wait(
+        &throttled,
+        account.as_ref().map(|a| &a.id),
+        client,
+        &headers,
+    );
     if !wait.is_zero() {
         let secs = wait.as_secs().max(1);
         let mut resp = auth.page(
@@ -209,7 +288,6 @@ async fn login(
             .insert(header::RETRY_AFTER, HeaderValue::from(secs));
         return resp;
     }
-    let account = name.as_deref().and_then(|n| auth.users().by_name(n));
     let stored = account.as_ref().and_then(|a| a.password_hash.clone());
     let (hash, real) = match stored {
         Some(h) => (h, true),
@@ -217,7 +295,11 @@ async fn login(
     };
     let right = verify(form.password, hash).await && real;
     let Some(account) = account.filter(|_| right) else {
-        auth.inner.throttle.failed(&keys, Instant::now());
+        auth.inner.throttle.failed(
+            &throttled,
+            &attempt_keys(&throttled, client),
+            Instant::now(),
+        );
         tracing::debug!(client = ?client.ip, "failed login");
         return auth.page(
             StatusCode::UNAUTHORIZED,
@@ -225,7 +307,9 @@ async fn login(
             pages::login(&next, Some(WRONG), false),
         );
     };
-    auth.inner.throttle.succeeded(&account_key);
+    auth.inner
+        .throttle
+        .succeeded(&Key::AccountClient(throttled, client.key));
     if !auth.inner.config.password_login.allows(account.is_admin()) {
         return auth.page(
             StatusCode::FORBIDDEN,
@@ -237,8 +321,8 @@ async fn login(
             ),
         );
     }
-    let (_, cookie) = auth.log_in(session.user(), account, &headers);
-    with_cookie(Redirect::to(&next).into_response(), cookie)
+    let (_, cookies) = auth.log_in(session.user(), account, &headers);
+    with_cookies(Redirect::to(&next).into_response(), cookies)
 }
 
 async fn logout(State(auth): State<Auth>, session: Session) -> Response {
@@ -247,9 +331,9 @@ async fn logout(State(auth): State<Auth>, session: Session) -> Response {
             .logins
             .end(&sessions::key(&user.login), &user.account.id);
     }
-    with_cookie(
+    with_cookies(
         Redirect::to("/login").into_response(),
-        auth.cookie_removal(COOKIE),
+        [auth.cookie_removal(COOKIE)],
     )
 }
 
@@ -368,8 +452,8 @@ async fn setup(
         tracing::info!(user = %account.id, "first admin created");
     }
     auth.inner.logins.end_all(&account.id);
-    let (_, cookie) = auth.log_in(session.user(), account, &headers);
-    with_cookie(Redirect::to("/").into_response(), cookie)
+    let (_, cookies) = auth.log_in(session.user(), account, &headers);
+    with_cookies(Redirect::to("/").into_response(), cookies)
 }
 
 // ---------------------------------------------------------------- account
@@ -448,9 +532,9 @@ async fn end_session(
     if let Some((key, _)) = target {
         auth.inner.logins.end(&key, &user.account.id);
         if key == sessions::key(&user.login) {
-            return with_cookie(
+            return with_cookies(
                 Redirect::to("/login").into_response(),
-                auth.cookie_removal(COOKIE),
+                [auth.cookie_removal(COOKIE)],
             );
         }
     }
@@ -462,9 +546,9 @@ async fn end_all_sessions(State(auth): State<Auth>, session: Session) -> Respons
         return to_login("/account");
     };
     auth.inner.logins.end_all(&user.account.id);
-    with_cookie(
+    with_cookies(
         Redirect::to("/login").into_response(),
-        auth.cookie_removal(COOKIE),
+        [auth.cookie_removal(COOKIE)],
     )
 }
 
@@ -478,17 +562,15 @@ struct PasswordForm {
 async fn change_password(
     State(auth): State<Auth>,
     session: Session,
+    Extension(client): Extension<Client>,
     headers: HeaderMap,
     Form(form): Form<PasswordForm>,
 ) -> Response {
     let Some(user) = session.user() else {
         return to_login("/account");
     };
-    let key = Key::Account(user.account.username.clone());
-    let wait = auth
-        .inner
-        .throttle
-        .wait(std::slice::from_ref(&key), Instant::now());
+    let name = &user.account.username;
+    let wait = auth.attempt_wait(name, Some(&user.account.id), client, &headers);
     if !wait.is_zero() {
         let message = format!(
             "Too many wrong passwords. Try again in {} seconds.",
@@ -503,7 +585,7 @@ async fn change_password(
     if !right {
         auth.inner
             .throttle
-            .failed(std::slice::from_ref(&key), Instant::now());
+            .failed(name, &attempt_keys(name, client), Instant::now());
         return auth.account_view(
             &user,
             Some("The current password is wrong."),
@@ -529,14 +611,14 @@ async fn change_password(
     };
     // Every session ends; this browser gets a new one.
     auth.inner.logins.end_all(&account.id);
-    let (user, cookie) = auth.log_in(None, account, &headers);
+    let (user, cookies) = auth.log_in(None, account, &headers);
     let page = auth.account_view(
         &user,
         None,
         Some("Password changed. Your other sessions were logged out."),
         StatusCode::OK,
     );
-    with_cookie(page, cookie)
+    with_cookies(page, cookies)
 }
 
 // ---------------------------------------------------------------- admin
