@@ -1,5 +1,5 @@
 //! What each user keeps for themselves: likes and dislikes (#48), the
-//! orgasm log (#49), watch history and preferences (#52). Both are keyed by content ([`MediaId`](crate::mediaid::MediaId)), never by path,
+//! orgasm log (#49), watch history and preferences (#52). Both are keyed by content ([`MediaId`]), never by path,
 //! so they stay with a video or photo through renames, moves and tag edits.
 //!
 //! Everything lives under `STATE_DIR/users/<user>/`, one directory per
