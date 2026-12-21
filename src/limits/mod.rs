@@ -7,7 +7,10 @@
 //! exempt requests straight through (signed-in users, and local unforwarded
 //! requests unless `RATE_LIMIT_LOCAL=limit`), and counts
 //! the rest against a per-client limit and then a global one, answering
-//! `429` with `Retry-After` when either is spent. A request it limited
+//! `429` with `Retry-After` when either is spent. The sign-in pages and
+//! static assets only count against the per-client limit (see
+//! [`skips_global`]), so a flood of strangers can't lock everyone out of
+//! `/login`. A request it limited
 //! carries a [`Paced`] extension, which the file handlers use to pace the
 //! body they send (see [`pacing`]).
 //!
@@ -142,14 +145,18 @@ impl Limiter {
         );
     }
 
-    /// Counts one request from `client`: `Err` holds how long until it would
-    /// be allowed. The global limit is only spent by requests the client's
-    /// own limit let through, so one greedy client can't use it up alone.
-    fn admit(&self, client: ClientKey) -> Result<(), Duration> {
+    /// Counts one request from `client`, against the global limit too when
+    /// `global`: `Err` holds how long until it would be allowed. The global
+    /// limit is only spent by requests the client's own limit let through,
+    /// so one greedy client can't use it up alone.
+    fn admit(&self, client: ClientKey, global: bool) -> Result<(), Duration> {
         let now = self.ticker.elapsed();
         self.per_client
             .check_key(&client)
             .map_err(|n| n.wait_time_from(now))?;
+        if !global {
+            return Ok(());
+        }
         self.global.check().map_err(|n| n.wait_time_from(now))
     }
 
@@ -251,7 +258,7 @@ pub async fn guard(State(limiter): State<Arc<Limiter>>, mut req: Request, next: 
     if local_exempt || (limiter.exempt)(&req) {
         return next.run(req).await;
     }
-    if let Err(wait) = limiter.admit(client.key) {
+    if let Err(wait) = limiter.admit(client.key, !skips_global(req.uri().path())) {
         tracing::debug!(retry_after_ms = wait.as_millis(), "request limit reached");
         return too_many(wait);
     }
@@ -260,6 +267,18 @@ pub async fn guard(State(limiter): State<Arc<Limiter>>, mut req: Request, next: 
         limiter,
     });
     next.run(req).await
+}
+
+/// Whether a path skips the global limit (but not the per-client one): the
+/// pages that let someone in (`/login`, `/pass…`, `/setup/…`) and the static
+/// assets they load, so strangers saturating the global quota can't keep
+/// anyone from signing in (SEC-2, #196).
+fn skips_global(path: &str) -> bool {
+    path == "/login"
+        || path == "/pass"
+        || ["/pass/", "/setup/", "/static/"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
 }
 
 /// `429` with `Retry-After` in whole seconds, rounded up (at least 1).
