@@ -14,8 +14,13 @@
 // can't loop. Cards added later (infinite scroll, re-sorting) are picked up
 // by a MutationObserver, as in preview.js, and removed ones let go.
 //
-// Without JS the grid stays a grid of rows, the cards just keep their
-// shapes.
+// A card whose picture's shape the server knows carries it in the thumb's
+// `data-shape` ("1920 / 1080"). It becomes the thumb's aspect ratio here
+// (the CSP allows no inline styles), so the card has its final height
+// before its picture loads and nothing moves while scrolling. Other cards
+// take the shape of their still once it loads.
+//
+// Without JS the grid stays a grid of rows.
 
 const ROW_PX = 2; // `grid-auto-rows` under `.masonry .grid` in style.css
 const SELECTOR = ".grid > .card";
@@ -29,7 +34,13 @@ const sized = new ResizeObserver((entries) => {
   }
 });
 
-for (const card of document.querySelectorAll(SELECTOR)) sized.observe(card);
+function track(card) {
+  const thumb = card.querySelector(".thumb[data-shape]");
+  if (thumb) thumb.style.aspectRatio = thumb.dataset.shape;
+  sized.observe(card);
+}
+
+for (const card of document.querySelectorAll(SELECTOR)) track(card);
 
 /** Calls `f` on `node` and on every card under it that it is or holds. */
 function eachCard(node, f) {
@@ -41,6 +52,6 @@ function eachCard(node, f) {
 new MutationObserver((records) => {
   for (const r of records) {
     for (const node of r.removedNodes) eachCard(node, (c) => sized.unobserve(c));
-    for (const node of r.addedNodes) eachCard(node, (c) => sized.observe(c));
+    for (const node of r.addedNodes) eachCard(node, track);
   }
 }).observe(document.body, { childList: true, subtree: true });

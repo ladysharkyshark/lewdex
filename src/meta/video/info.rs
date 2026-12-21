@@ -110,6 +110,9 @@ struct Walked<'a> {
     timing: Option<(u64, u64)>,
     /// Total sample bytes, from `stsz`.
     bytes: Option<u64>,
+    /// `tkhd`'s matrix turns the picture a quarter (a phone video stored
+    /// sideways), so it shows with width and height swapped.
+    quarter_turn: bool,
 }
 
 fn walk_moov(moov_box: &[u8]) -> Vec<Walked<'_>> {
@@ -126,6 +129,18 @@ fn walk_moov(moov_box: &[u8]) -> Vec<Walked<'_>> {
 
 fn walk_trak(trak: &[u8]) -> Walked<'_> {
     let mut w = Walked::default();
+    if let Some(tkhd) = child(trak, b"tkhd") {
+        // The matrix (a b u / c d v / x y w, 32-bit each) follows the
+        // version/flags, the times, track ID and duration (20 bytes, 32 in
+        // version 1), then 16 bytes of layer, volume and reserved fields.
+        let at = if tkhd.first() == Some(&1) { 52 } else { 40 };
+        let cell = |i: usize| {
+            tkhd.get(at + 4 * i..)
+                .and_then(|mut b| b.try_get_i32().ok())
+        };
+        w.quarter_turn =
+            cell(0) == Some(0) && cell(4) == Some(0) && cell(1).is_some_and(|b| b != 0);
+    }
     let Some(mdia) = child(trak, b"mdia") else {
         return w;
     };
@@ -233,8 +248,11 @@ fn stream_info(w: &Walked<'_>) -> Stream {
         };
         match kind {
             StreamKind::Video => {
-                s.width = be16(24);
-                s.height = be16(26);
+                (s.width, s.height) = if w.quarter_turn {
+                    (be16(26), be16(24))
+                } else {
+                    (be16(24), be16(26))
+                };
                 // Visual sample entry header is 78 bytes, then config boxes.
                 let cfg = payload.get(78..).unwrap_or_default();
                 s.profile = match &name {
@@ -572,6 +590,43 @@ mod tests {
 
     const V: &str = "testsrc2=size=320x180:rate=25:duration=2";
     const A: &str = "sine=frequency=440:sample_rate=48000:duration=2";
+
+    #[test]
+    fn a_quarter_turn_swaps_the_size() {
+        if !have_ffmpeg() || !have_encoder("libx264") {
+            return;
+        }
+        let tmp = scratch();
+        let dir = tmp.path();
+        let flat = dir.join("flat.mp4");
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            V,
+            "-c:v",
+            "libx264",
+            flat.to_str().unwrap(),
+        ]);
+        for (turn, shape) in [("90", (180, 320)), ("-90", (180, 320)), ("180", (320, 180))] {
+            let out = dir.join(format!("turned{turn}.mp4"));
+            ff(&[
+                "-display_rotation",
+                turn,
+                "-i",
+                flat.to_str().unwrap(),
+                "-c",
+                "copy",
+                out.to_str().unwrap(),
+            ]);
+            let i = info_of(&out);
+            assert_eq!(
+                (i.width, i.height),
+                (Some(shape.0), Some(shape.1)),
+                "{turn}"
+            );
+        }
+    }
 
     #[test]
     fn h264_and_aac() {

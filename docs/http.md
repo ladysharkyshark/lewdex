@@ -101,10 +101,14 @@ it off the async runtime.
 
 App files (`static/*.js`, `*.css`, the logo) are compiled into the binary and
 served from one table ([`src/http/assets.rs`](../src/http/assets.rs)). Each
-has an ETag worked out once at startup; app files are `no-cache` (the browser
-asks each time, so a new build shows at once). Vendored Beer CSS and its icon
-font ([`src/beer.rs`](../src/beer.rs)) have the version in their URL and are
-`immutable`.
+is served at `/static/<version>/<file>` (`assets::url`), where the version
+is a hash of all app files, so every build moves every URL and all of them are
+`immutable`: a browser or a proxy in front (Cloudflare rewrites browser cache
+headers) can never mix the stylesheet of one build with the scripts of
+another. Modules import each other relatively (`./scroll.js`) to stay in the
+same version. Vendored Beer CSS and its icon font
+([`src/beer.rs`](../src/beer.rs)) have their own version in their URL and are
+`immutable` too. Every file also has an ETag.
 
 ## Serving media
 

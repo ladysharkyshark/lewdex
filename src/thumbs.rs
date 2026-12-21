@@ -1901,6 +1901,7 @@ mod tests {
             kind: Kind::Video,
             size: stamp.size,
             stamp: Some(stamp),
+            shape: None,
         };
         let name = |variant, cover, embedded| {
             file_name(

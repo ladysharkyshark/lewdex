@@ -84,9 +84,10 @@ fn jpeg_fallbacks_and_provenance() {
     assert_eq!(s.write_targets[&Field::Title], "dc:title");
 
     let i = &s.info;
+    // 48x32 stored, shown turned a quarter (orientation 6).
     assert_eq!(
         (i.container.as_str(), i.width, i.height),
-        ("JPEG", Some(48), Some(32))
+        ("JPEG", Some(32), Some(48))
     );
     assert!(i.streams.is_empty());
     assert_eq!(i.size, std::fs::metadata(&p).unwrap().len());

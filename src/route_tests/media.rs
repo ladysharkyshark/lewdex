@@ -334,7 +334,10 @@ async fn the_share_page_is_not_cached() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CACHE_CONTROL], "no-store");
     assert_eq!(
-        app.get("/static/share.js").send().await.status,
+        app.get(&crate::http::assets::url("share.js"))
+            .send()
+            .await
+            .status,
         StatusCode::OK
     );
 }

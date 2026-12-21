@@ -37,6 +37,8 @@ pub struct SearchDoc<'a> {
     /// The file name with its extension, as on disk.
     pub filename: &'a str,
     pub title: Option<&'a str>,
+    /// Width and height as it shows ([`crate::library::FileEntry::shape`]).
+    pub shape: Option<(u32, u32)>,
     /// Folder performer first (`amateur/<Person>`), then metadata performers.
     pub performers: Vec<&'a str>,
     /// Parent studios, outermost first (`pro/<Studio>/<Sub>/...`).

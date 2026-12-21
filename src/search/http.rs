@@ -26,6 +26,7 @@ use crate::{
     beer,
     http::{
         access::{Principal, Routes},
+        assets,
         reply::{AppError, blocking},
     },
     index::{Cursor, Direction, SortBy},
@@ -309,6 +310,7 @@ fn result_card(rel: &str, doc: &SearchDoc<'_>, hl: &Highlighter) -> Html {
     views::card_marked(
         &views::url("/view", rel),
         Some(rel),
+        doc.shape,
         name,
         title,
         sub,
@@ -334,10 +336,10 @@ fn fragment(results: Option<&Results>) -> Html {
 
 fn head() -> Html {
     html! {
-        link rel="stylesheet" href="/static/vendor/air-datepicker/air-datepicker.css";
-        link rel="stylesheet" href="/static/search.css";
-        script defer src="/static/vendor/air-datepicker/air-datepicker.js" {}
-        script type="module" src="/static/search.js" {}
+        link rel="stylesheet" href=(assets::url("vendor/air-datepicker/air-datepicker.css"));
+        link rel="stylesheet" href=(assets::url("search.css"));
+        script defer src=(assets::url("vendor/air-datepicker/air-datepicker.js")) {}
+        script type="module" src=(assets::url("search.js")) {}
     }
 }
 

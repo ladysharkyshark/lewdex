@@ -5,7 +5,7 @@
 // typed date inputs, the hidden inputs of picked facets and the "More
 // results" link are plain form fields and links.
 
-import { infiniteScroll } from "/static/scroll.js";
+import { infiniteScroll } from "./scroll.js";
 
 const form = document.getElementById("search");
 

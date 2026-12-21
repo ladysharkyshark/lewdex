@@ -97,6 +97,13 @@ impl FileRecord {
             .filter(|d| !d.is_empty())
     }
 
+    /// Width and height as the file shows, once the metadata pass has read
+    /// it ([`FileEntry::shape`]).
+    pub fn shape(&self) -> Option<(u32, u32)> {
+        let info = &self.meta.snapshot()?.info;
+        Some((info.width?, info.height?)).filter(|&(w, h)| w > 0 && h > 0)
+    }
+
     /// An owned summary, for callers outside the index lock.
     pub fn entry(&self) -> FileEntry {
         FileEntry {
@@ -110,6 +117,7 @@ impl FileRecord {
             kind: self.kind,
             size: self.size,
             stamp: self.stamp,
+            shape: self.shape(),
         }
     }
 }

@@ -168,17 +168,19 @@ impl Node {
 impl Catalogue {
     fn dir_entry(&self, rel: &str) -> Option<DirEntry> {
         let node = self.nodes.get(rel)?;
+        let file = match node.cover {
+            Some(Cover::File(id)) => self.files.get(id),
+            _ => None,
+        };
         (node.count > 0).then(|| DirEntry {
             name: last_segment(rel).to_owned(),
             rel: rel.to_owned(),
             count: node.count,
             cover: node.cover.as_ref().and_then(|c| match c {
-                Cover::File(id) => self
-                    .files
-                    .get(*id)
-                    .map(|r| CardThumb::File(r.rel.to_string())),
+                Cover::File(_) => file.map(|r| CardThumb::File(r.rel.to_string())),
                 Cover::Folder(rel) => Some(CardThumb::Folder(rel.to_string())),
             }),
+            shape: file.and_then(FileRecord::shape),
             total: node.total,
         })
     }

@@ -10,7 +10,7 @@ use self::fmt::{bit_rate, channels, duration_hms, trim_num};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::beer;
-use crate::http::access::Principal;
+use crate::http::{access::Principal, assets};
 use crate::index::{self, FolderPlacement, Order, Page, SortBy};
 use crate::library::{CardThumb, FileEntry, Kind};
 use crate::meta::{
@@ -105,7 +105,7 @@ fn status_panel() -> Html {
             h2 #status-title .h6 { "Background tasks" }
             ul #status-list .list.border { li.status-empty { "Loading…" } }
         }
-        script type="module" src="/static/status.js" {}
+        script type="module" src=(assets::url("status.js")) {}
     }
 }
 
@@ -121,7 +121,7 @@ fn top_bar(who: &Principal, query: Option<&str>) -> Html {
         header.fixed.surface-container.searching[query.is_some()] #top {
             nav.topbar {
                 div.top-start {
-                    a.brand href="/" { img src="/static/logo.svg" alt="" width="32" height="32"; "Lewdex" }
+                    a.brand href="/" { img src=(assets::url("logo.svg")) alt="" width="32" height="32"; "Lewdex" }
                     @if browses {
                         @for section in who.sections() {
                             @let label = section_label(section);
@@ -224,12 +224,12 @@ fn page_full(title: &str, head: Html, body: Html, query: Option<&str>) -> Html {
                 // Standard adult-content label so parental-control software can filter the site.
                 meta name="rating" content="RTA-5042-1996-1400-1577-RTA";
                 title { (title) " · Lewdex" }
-                link rel="icon" type="image/svg+xml" href="/static/logo.svg";
+                link rel="icon" type="image/svg+xml" href=(assets::url("logo.svg"));
                 link rel="stylesheet" href=(beer::CSS_URL);
-                link rel="stylesheet" href="/static/style.css";
-                script type="module" src="/static/preview.js" {}
-                @if masonry { script type="module" src="/static/masonry.js" {} }
-                @if !who.identity().is_stranger() { script type="module" src="/static/header.js" {} }
+                link rel="stylesheet" href=(assets::url("style.css"));
+                script type="module" src=(assets::url("preview.js")) {}
+                @if masonry { script type="module" src=(assets::url("masonry.js")) {} }
+                @if !who.identity().is_stranger() { script type="module" src=(assets::url("header.js")) {} }
                 (head)
             }
             body class=[masonry.then_some("masonry")] {
@@ -273,7 +273,7 @@ pub fn share(rel: &str, name: &str, link: &str, days: u64) -> Html {
     let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
     page_with(
         &format!("Share {name}"),
-        html! { script type="module" src="/static/share.js" {} },
+        html! { script type="module" src=(assets::url("share.js")) {} },
         html! {
             (crumbs(parent, Some(name)))
             section.share {
@@ -362,6 +362,7 @@ fn rec_card(f: &FileEntry, reasons: Option<&Reasons>) -> Html {
     card_marked(
         &url("/view", &f.rel),
         Some(&f.rel),
+        f.shape,
         f.display_name(),
         html! { (f.display_name()) },
         sub,
@@ -456,7 +457,7 @@ pub fn for_you_page(p: &ForYouPage<'_>) -> Html {
     let heading = kind_heading(p.section.kind);
     page_with(
         &format!("For you: {heading}"),
-        html! { script type="module" src="/static/foryou.js" {} },
+        html! { script type="module" src=(assets::url("foryou.js")) {} },
         html! {
             nav.crumbs id="crumbs" {
                 a href="/" { "For you" }
@@ -502,10 +503,18 @@ fn crumbs(rel: &str, tail: Option<&str>) -> Html {
     }
 }
 
-fn card(href: &str, thumb_rel: Option<&str>, title: &str, sub: &str, video: bool) -> Html {
+fn card(
+    href: &str,
+    thumb_rel: Option<&str>,
+    shape: Option<(u32, u32)>,
+    title: &str,
+    sub: &str,
+    video: bool,
+) -> Html {
     card_marked(
         href,
         thumb_rel,
+        shape,
         title,
         html! { (title) },
         html! { (sub) },
@@ -521,27 +530,31 @@ fn card(href: &str, thumb_rel: Option<&str>, title: &str, sub: &str, video: bool
 /// in masonry, [`MASONRY`]), then a one-line title and a sub-line. Its Beer
 /// grid spans, `s12 m4 l3`, give one column on phones, three on tablets and
 /// four on laptops (two on phones and six on very wide screens in
-/// `static/style.css`); outside a `.grid` they do nothing.
+/// `static/style.css`); outside a `.grid` they do nothing. `shape`, the
+/// picture's width and height when known, goes in `data-shape`, which
+/// `static/masonry.js` makes the picture's box before it loads.
 pub fn card_marked(
     href: &str,
     thumb_rel: Option<&str>,
+    shape: Option<(u32, u32)>,
     title_attr: &str,
     title: Html,
     sub: Html,
     video: bool,
 ) -> Html {
+    let shape = shape.map(|(w, h)| format!("{w} / {h}"));
     html! {
         article.card.no-padding.s12.m4.l3 {
             a href=(href) {
                 @match thumb_rel {
                     // Video: static/preview.js shows the still at once and plays
                     // the animated preview over it on hover, once it is in.
-                    Some(rel) if video => div.thumb data-preview=(url("/preview", rel)) data-thumb=(url("/thumb", rel)) {
+                    Some(rel) if video => div.thumb data-shape=[&shape] data-preview=(url("/preview", rel)) data-thumb=(url("/thumb", rel)) {
                         noscript { img src=(url("/thumb", rel)) loading="lazy" alt=""; }
                         span.kind-badge { "VIDEO" }
                     },
                     // A failed thumbnail just leaves the striped placeholder showing.
-                    Some(rel) => div.thumb { img src=(url("/thumb", rel)) loading="lazy" alt=""; },
+                    Some(rel) => div.thumb data-shape=[&shape] { img src=(url("/thumb", rel)) loading="lazy" alt=""; },
                     None => div.thumb { @if video { span.kind-badge { "VIDEO" } } },
                 }
                 div.meta {
@@ -607,6 +620,7 @@ fn item_card(item: &index::Item) -> Html {
         index::Item::Dir(d) => card(
             &url("", &d.rel),
             d.cover.as_ref().map(CardThumb::rel),
+            d.shape,
             &d.name,
             &format!("{} items · {}", d.count, fmt::bytes(d.total)),
             false,
@@ -614,6 +628,7 @@ fn item_card(item: &index::Item) -> Html {
         index::Item::File(f) => card(
             &url("/view", &f.rel),
             Some(&f.rel),
+            f.shape,
             f.display_name(),
             &format!("{} · {}", f.kind.label(), fmt::bytes(f.size)),
             f.kind == Kind::Video,
@@ -660,7 +675,7 @@ pub fn browse(b: &Browse<'_>) -> Html {
 
     page_with(
         title,
-        html! { script type="module" src="/static/browse.js" {} },
+        html! { script type="module" src=(assets::url("browse.js")) {} },
         html! {
             (crumbs(b.rel, None))
             h1 { (title) }
@@ -1309,7 +1324,7 @@ fn editor_panel(i: &Item<'_>, s: &Snapshot) -> Html {
                 }
             }
             div.toasts id="toasts" role="status" aria-live="polite" aria-atomic="false" {}
-            script type="module" src="/static/editor.js" defer {}
+            script type="module" src=(assets::url("editor.js")) defer {}
         }
     }
 }
@@ -1452,6 +1467,7 @@ mod tests {
             kind,
             size: 1,
             stamp: None,
+            shape: None,
         }];
         item(&Item {
             rel: &rel,
@@ -1562,7 +1578,7 @@ mod tests {
         let html = status_panel().into_string();
         assert!(html.contains(r#"popovertarget="status-panel""#));
         assert!(html.contains(r#"id="status-panel""#));
-        assert!(html.contains(r#"src="/static/status.js""#));
+        assert!(html.contains(&format!(r#"src="{}""#, assets::url("status.js"))));
         // Beer conventions (#91): an icon button and a popover dialog.
         assert!(
             html.contains(r#"class="circle transparent status-button""#),
@@ -1601,7 +1617,7 @@ mod tests {
                 );
             }
             assert!(out.contains("id=\"meta-form\""));
-            assert!(out.contains("src=\"/static/editor.js\""));
+            assert!(out.contains(&format!(r#"src="{}""#, assets::url("editor.js"))));
             assert!(out.contains("data-etag="));
             assert!(out.contains("Remove P "));
             // Performers complete from the server's list; tags don't.
@@ -1707,7 +1723,7 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("for 7 days"));
-        assert!(out.contains("/static/share.js"));
+        assert!(out.contains(&assets::url("share.js")));
         let one = share("a.mp4", "a.mp4", "/file/a", 1).into_string();
         assert!(one.contains("for 1 day."), "{one}");
     }
@@ -1798,17 +1814,27 @@ mod tests {
 
     #[test]
     fn only_video_cards_get_a_preview() {
-        let video = card("/view/a", Some("pro/S/a b.mp4"), "a", "", true).into_string();
+        let video = card(
+            "/view/a",
+            Some("pro/S/a b.mp4"),
+            Some((1080, 1920)),
+            "a",
+            "",
+            true,
+        )
+        .into_string();
+        assert!(video.contains(r#"data-shape="1080 / 1920""#), "{video}");
         assert!(
             video.contains(r#"data-preview="/preview/pro/S/a%20b.mp4""#),
             "{video}"
         );
         assert!(video.contains(r#"data-thumb="/thumb/pro/S/a%20b.mp4""#));
         assert!(video.contains("<noscript>"), "JPEG without JavaScript");
-        let photo = card("/view/p", Some("pro/S/p.jpg"), "p", "", false).into_string();
+        let photo = card("/view/p", Some("pro/S/p.jpg"), None, "p", "", false).into_string();
+        assert!(!photo.contains("data-shape"), "{photo}");
         assert!(!photo.contains("data-preview"), "{photo}");
         assert!(photo.contains(r#"src="/thumb/pro/S/p.jpg""#), "{photo}");
-        let empty = card("/view/v", None, "v", "", true).into_string();
+        let empty = card("/view/v", None, None, "v", "", true).into_string();
         assert!(!empty.contains("data-preview"), "{empty}");
     }
 

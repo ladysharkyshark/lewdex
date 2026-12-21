@@ -148,7 +148,10 @@ async fn a_kind_s_page_scrolls_through_its_whole_list() {
         status, body: page, ..
     } = app.get("/for-you/videos").send().await;
     assert_eq!(status, StatusCode::OK);
-    assert!(page.contains(r#"src="/static/foryou.js""#));
+    assert!(page.contains(&format!(
+        r#"src="{}""#,
+        crate::http::assets::url("foryou.js")
+    )));
     let first = cards(&page);
     assert_eq!(first.len(), 24);
     let more = next_page(&page).expect("a Load more link");
