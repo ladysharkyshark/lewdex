@@ -149,11 +149,12 @@ async fn every_response_carries_the_security_headers() {
             "{what}"
         );
     };
+    let css = crate::http::assets::url("style.css");
     for uri in [
         "/",
         "/pro/S",
         "/file/pro/S/a.mp4",
-        "/static/style.css",
+        &css,
         "/robots.txt",
         "/no/such/page",
         "/api/meta/pro/S/missing.mp4",

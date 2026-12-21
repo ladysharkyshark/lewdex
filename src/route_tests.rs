@@ -11,6 +11,7 @@ use axum::http::{Method, StatusCode, header};
 use vaultauth::{AssumeIdentity, Identity};
 use vaulttest::{Req, Resp};
 
+use crate::http::assets::url;
 use crate::testutil::{cards, have_ffmpeg, next_page};
 
 use super::{App, AppState, Library, Policy, router, views};
@@ -368,7 +369,7 @@ async fn full_page_has_controls_and_a_no_js_next_link() {
     assert!(body.contains(r#"<option value="desc" selected>"#));
     assert!(body.contains(r#"<input type="hidden" name="kind" value="video">"#));
     assert!(body.contains(r#"id="items""#));
-    assert!(body.contains(r#"src="/static/browse.js""#));
+    assert!(body.contains(&format!(r#"src="{}""#, url("browse.js"))));
     // Chips keep the order and swap the kind.
     assert!(body.contains(
         r#"data-kind="photo" href="?kind=photo&amp;sort=added&amp;dir=desc&amp;folders=first""#
@@ -443,7 +444,7 @@ async fn layout_switch_keeps_the_choice_in_a_cookie() {
 
     let Resp { body, .. } = app.get("/pro/S").cookie("a=1; layout=masonry").send().await;
     assert!(body.contains(r#"<body class="masonry">"#));
-    assert!(body.contains("/static/masonry.js"));
+    assert!(body.contains(&url("masonry.js")));
 
     // Back to the grid forgets it; a foreign `back` goes home.
     let Resp {
@@ -468,17 +469,12 @@ async fn empty_folder_and_scripts() {
     let Resp { status, body, .. } = app.get("/amateur?partial=1").send().await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.is_empty());
-    for js in [
-        "/static/browse.js",
-        "/static/scroll.js",
-        "/static/preview.js",
-        "/static/masonry.js",
-    ] {
+    for js in ["browse.js", "scroll.js", "preview.js", "masonry.js"] {
         let Resp {
             status,
             content_type: ctype,
             ..
-        } = app.get(js).send().await;
+        } = app.get(&url(js)).send().await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(ctype.as_deref(), Some("text/javascript; charset=utf-8"));
     }

@@ -10,7 +10,7 @@ use self::fmt::{bit_rate, channels, duration_hms, trim_num};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::beer;
-use crate::http::access::Principal;
+use crate::http::{access::Principal, assets};
 use crate::index::{self, FolderPlacement, Order, Page, SortBy};
 use crate::library::{CardThumb, FileEntry, Kind};
 use crate::meta::{
@@ -105,7 +105,7 @@ fn status_panel() -> Html {
             h2 #status-title .h6 { "Background tasks" }
             ul #status-list .list.border { li.status-empty { "Loading…" } }
         }
-        script type="module" src="/static/status.js" {}
+        script type="module" src=(assets::url("status.js")) {}
     }
 }
 
@@ -121,7 +121,7 @@ fn top_bar(who: &Principal, query: Option<&str>) -> Html {
         header.fixed.surface-container.searching[query.is_some()] #top {
             nav.topbar {
                 div.top-start {
-                    a.brand href="/" { img src="/static/logo.svg" alt="" width="32" height="32"; "Lewdex" }
+                    a.brand href="/" { img src=(assets::url("logo.svg")) alt="" width="32" height="32"; "Lewdex" }
                     @if browses {
                         @for section in who.sections() {
                             @let label = section_label(section);
@@ -224,12 +224,12 @@ fn page_full(title: &str, head: Html, body: Html, query: Option<&str>) -> Html {
                 // Standard adult-content label so parental-control software can filter the site.
                 meta name="rating" content="RTA-5042-1996-1400-1577-RTA";
                 title { (title) " · Lewdex" }
-                link rel="icon" type="image/svg+xml" href="/static/logo.svg";
+                link rel="icon" type="image/svg+xml" href=(assets::url("logo.svg"));
                 link rel="stylesheet" href=(beer::CSS_URL);
-                link rel="stylesheet" href="/static/style.css";
-                script type="module" src="/static/preview.js" {}
-                @if masonry { script type="module" src="/static/masonry.js" {} }
-                @if !who.identity().is_stranger() { script type="module" src="/static/header.js" {} }
+                link rel="stylesheet" href=(assets::url("style.css"));
+                script type="module" src=(assets::url("preview.js")) {}
+                @if masonry { script type="module" src=(assets::url("masonry.js")) {} }
+                @if !who.identity().is_stranger() { script type="module" src=(assets::url("header.js")) {} }
                 (head)
             }
             body class=[masonry.then_some("masonry")] {
@@ -273,7 +273,7 @@ pub fn share(rel: &str, name: &str, link: &str, days: u64) -> Html {
     let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
     page_with(
         &format!("Share {name}"),
-        html! { script type="module" src="/static/share.js" {} },
+        html! { script type="module" src=(assets::url("share.js")) {} },
         html! {
             (crumbs(parent, Some(name)))
             section.share {
@@ -456,7 +456,7 @@ pub fn for_you_page(p: &ForYouPage<'_>) -> Html {
     let heading = kind_heading(p.section.kind);
     page_with(
         &format!("For you: {heading}"),
-        html! { script type="module" src="/static/foryou.js" {} },
+        html! { script type="module" src=(assets::url("foryou.js")) {} },
         html! {
             nav.crumbs id="crumbs" {
                 a href="/" { "For you" }
@@ -660,7 +660,7 @@ pub fn browse(b: &Browse<'_>) -> Html {
 
     page_with(
         title,
-        html! { script type="module" src="/static/browse.js" {} },
+        html! { script type="module" src=(assets::url("browse.js")) {} },
         html! {
             (crumbs(b.rel, None))
             h1 { (title) }
@@ -1309,7 +1309,7 @@ fn editor_panel(i: &Item<'_>, s: &Snapshot) -> Html {
                 }
             }
             div.toasts id="toasts" role="status" aria-live="polite" aria-atomic="false" {}
-            script type="module" src="/static/editor.js" defer {}
+            script type="module" src=(assets::url("editor.js")) defer {}
         }
     }
 }
@@ -1562,7 +1562,7 @@ mod tests {
         let html = status_panel().into_string();
         assert!(html.contains(r#"popovertarget="status-panel""#));
         assert!(html.contains(r#"id="status-panel""#));
-        assert!(html.contains(r#"src="/static/status.js""#));
+        assert!(html.contains(&format!(r#"src="{}""#, assets::url("status.js"))));
         // Beer conventions (#91): an icon button and a popover dialog.
         assert!(
             html.contains(r#"class="circle transparent status-button""#),
@@ -1601,7 +1601,7 @@ mod tests {
                 );
             }
             assert!(out.contains("id=\"meta-form\""));
-            assert!(out.contains("src=\"/static/editor.js\""));
+            assert!(out.contains(&format!(r#"src="{}""#, assets::url("editor.js"))));
             assert!(out.contains("data-etag="));
             assert!(out.contains("Remove P "));
             // Performers complete from the server's list; tags don't.
@@ -1707,7 +1707,7 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("for 7 days"));
-        assert!(out.contains("/static/share.js"));
+        assert!(out.contains(&assets::url("share.js")));
         let one = share("a.mp4", "a.mp4", "/file/a", 1).into_string();
         assert!(one.contains("for 1 day."), "{one}");
     }

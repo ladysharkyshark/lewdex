@@ -200,43 +200,27 @@ async fn assets_have_their_types() {
     assert_eq!(ctype.as_deref(), Some("text/html; charset=utf-8"));
 
     for (uri, ctype, needle) in [
-        ("/static/style.css", "text/css; charset=utf-8", "{"),
+        ("style.css", "text/css; charset=utf-8", "{"),
+        ("editor.js", "text/javascript; charset=utf-8", "function"),
+        ("status.js", "text/javascript; charset=utf-8", "function"),
+        ("browse.js", "text/javascript; charset=utf-8", "function"),
         (
-            "/static/editor.js",
-            "text/javascript; charset=utf-8",
-            "function",
-        ),
-        (
-            "/static/status.js",
-            "text/javascript; charset=utf-8",
-            "function",
-        ),
-        (
-            "/static/browse.js",
-            "text/javascript; charset=utf-8",
-            "function",
-        ),
-        (
-            "/static/foryou.js",
+            "foryou.js",
             "text/javascript; charset=utf-8",
             "infiniteScroll",
         ),
+        ("preview.js", "text/javascript; charset=utf-8", "function"),
+        ("search.js", "text/javascript; charset=utf-8", ""),
+        ("scroll.js", "text/javascript; charset=utf-8", ""),
+        ("userdata.js", "text/javascript; charset=utf-8", ""),
+        ("search.css", "text/css; charset=utf-8", "{"),
         (
-            "/static/preview.js",
-            "text/javascript; charset=utf-8",
-            "function",
-        ),
-        ("/static/search.js", "text/javascript; charset=utf-8", ""),
-        ("/static/scroll.js", "text/javascript; charset=utf-8", ""),
-        ("/static/userdata.js", "text/javascript; charset=utf-8", ""),
-        ("/static/search.css", "text/css; charset=utf-8", "{"),
-        (
-            "/static/vendor/air-datepicker/air-datepicker.js",
+            "vendor/air-datepicker/air-datepicker.js",
             "text/javascript; charset=utf-8",
             "",
         ),
         (
-            "/static/vendor/air-datepicker/air-datepicker.css",
+            "vendor/air-datepicker/air-datepicker.css",
             "text/css; charset=utf-8",
             "{",
         ),
@@ -246,7 +230,7 @@ async fn assets_have_their_types() {
             body,
             content_type: got,
             ..
-        } = app.get(uri).send().await;
+        } = app.get(&crate::http::assets::url(uri)).send().await;
         assert_eq!(status, StatusCode::OK, "{uri}");
         assert_eq!(got.as_deref(), Some(ctype), "{uri}");
         assert!(!body.is_empty() && body.contains(needle), "{uri}");

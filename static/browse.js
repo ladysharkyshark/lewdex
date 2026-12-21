@@ -6,7 +6,7 @@
 // chips and the address bar follow. Without JS the form's Apply button and
 // the plain "Load more" link do the same with full page loads.
 
-import { infiniteScroll } from "/static/scroll.js";
+import { infiniteScroll } from "./scroll.js";
 
 const grid = document.getElementById("items");
 const form = document.querySelector("form[data-browse]");

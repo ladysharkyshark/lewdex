@@ -99,7 +99,10 @@ async fn strangers_see_the_login_page_and_its_stylesheet_and_nothing_else() {
     assert!(!html.contains("status-button"));
     assert!(!html.contains("Search"));
     assert_eq!(
-        app.get("/static/style.css").send().await.status,
+        app.get(&crate::http::assets::url("style.css"))
+            .send()
+            .await
+            .status,
         StatusCode::OK
     );
     // The login page is styled by Beer CSS too, and its icon font loads.

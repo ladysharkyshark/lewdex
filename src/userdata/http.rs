@@ -29,6 +29,7 @@ use crate::{
     clock::Clock,
     http::{
         access::{Principal, Routes},
+        assets,
         reply::{AppError, blocking, no_store},
     },
     library::{Kind, Library},
@@ -614,7 +615,7 @@ async fn log_page(State(state): State<UserState>, who: Principal) -> Result<Html
     .await??;
     Ok(views::page_with(
         "My log",
-        html! { script type="module" src="/static/userdata.js" {} },
+        html! { script type="module" src=(assets::url("userdata.js")) {} },
         html! {
             h1 { "My log" }
             p.row.private-note { (beer::icon("lock")) "Only you can see this page." }
@@ -672,7 +673,7 @@ async fn history_page(State(state): State<UserState>, who: Principal) -> Result<
     .await??;
     Ok(views::page_with(
         "History",
-        html! { script type="module" src="/static/userdata.js" {} },
+        html! { script type="module" src=(assets::url("userdata.js")) {} },
         html! {
             h1 { "History" }
             p.row.private-note { (beer::icon("lock")) "Only you can see this page." }
@@ -792,7 +793,7 @@ pub fn bar(
                 }
             }
         }
-        @if user.is_some() { script type="module" src="/static/userdata.js" {} }
+        @if user.is_some() { script type="module" src=(assets::url("userdata.js")) {} }
     }
 }
 
