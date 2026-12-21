@@ -1,4 +1,5 @@
-#![forbid(unsafe_code)]
+// Denied, not forbidden: ffmpeg::run needs one `unsafe` for `pre_exec`.
+#![deny(unsafe_code)]
 
 mod beer;
 mod cachekey;

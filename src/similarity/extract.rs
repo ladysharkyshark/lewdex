@@ -224,9 +224,11 @@ const SCALE: &str = "scale=64:40:flags=area";
 /// Runs ffprobe and returns its stdout.
 async fn ffprobe(args: Vec<OsString>) -> Result<String, ExtractError> {
     let mut out = Vec::new();
-    ffmpeg::run(&FFPROBE, args, PROBE_TIMEOUT, |b| out.extend_from_slice(b))
-        .await
-        .map_err(|e| failed("ffprobe", e))?;
+    ffmpeg::run(&FFPROBE, args, None, PROBE_TIMEOUT, |b| {
+        out.extend_from_slice(b)
+    })
+    .await
+    .map_err(|e| failed("ffprobe", e))?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
@@ -266,9 +268,11 @@ async fn decode(
             .map(OsStr::new),
         );
     }
-    ffmpeg::run(&FFMPEG, args, DECODE_TIMEOUT, |b| pcm.push_le_bytes(b))
-        .await
-        .map_err(|e| failed("ffmpeg", e))
+    ffmpeg::run(&FFMPEG, args, frames.parent(), DECODE_TIMEOUT, |b| {
+        pcm.push_le_bytes(b)
+    })
+    .await
+    .map_err(|e| failed("ffmpeg", e))
 }
 
 /// Parses `ffprobe -show_entries packet=pts_time,size,flags -of csv=p=0`

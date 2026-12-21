@@ -1105,7 +1105,7 @@ async fn run_ffmpeg(args: &[OsString], src: &Path, dst: &Path, timeout: Duration
         .into_iter()
         .chain(args.iter().map(OsString::as_os_str))
         .chain([dst.as_os_str()]);
-    let result = ffmpeg::run(&FFMPEG, args, timeout, |_| {}).await;
+    let result = ffmpeg::run(&FFMPEG, args, dst.parent(), timeout, |_| {}).await;
     let elapsed_ms = started.elapsed().as_millis();
     match result {
         Ok(()) if tokio::fs::metadata(dst).await.is_ok_and(|m| m.len() > 0) => {
