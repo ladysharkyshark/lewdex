@@ -484,7 +484,7 @@ fn card(href: &str, thumb_rel: Option<&str>, title: &str, sub: &str, video: bool
 /// wrap matches in `<mark>`). `title_attr` is the plain-text tooltip.
 ///
 /// The card convention (#87): a Beer `article` in a Beer `div.grid`, the
-/// whole card one link, the 16:10 picture on top, then a one-line title
+/// whole card one link, the 16:9 picture on top, then a one-line title
 /// and a sub-line. Its Beer grid spans, `s12 m4 l3`, give one column on
 /// phones, three on tablets and four on laptops (six on very wide screens,
 /// `static/style.css`); outside a `.grid` they do nothing.

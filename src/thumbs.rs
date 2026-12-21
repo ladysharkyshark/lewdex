@@ -12,7 +12,7 @@
 //!   `attached_pic` stream) unless embedded thumbnails are switched off, a
 //!   frame from the middle, or a frame from the very start.
 //! - [`Picture::Animated`], videos only: the grid's hover preview, an
-//!   animated WebP cropped to the grid's 16:10 cards, made of evenly spaced
+//!   animated WebP cropped to the grid's 16:9 cards, made of evenly spaced
 //!   clips. The grid shows the still first and plays this over it once it
 //!   has arrived, so it carries no cover of its own: stills and covers never
 //!   change it. An animated preview stored in the file (embedded through the
@@ -75,7 +75,7 @@ const ANIM_TIMEOUT: Duration = Duration::from_secs(120);
 /// from each end to skip intros, logos and credits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Preview {
-    /// Every frame is scaled to fill and centre-cropped to this size. 16:10,
+    /// Every frame is scaled to fill and centre-cropped to this size. 16:9,
     /// the aspect ratio of `.thumb` in `static/style.css`.
     width: u32,
     height: u32,
@@ -90,7 +90,7 @@ struct Preview {
 
 const PREVIEW: Preview = Preview {
     width: 480,
-    height: 300,
+    height: 270,
     clips: 12,
     clip_secs: 0.75,
     fps: 12,
@@ -145,7 +145,7 @@ pub(crate) fn parse_edge(s: &str) -> Option<u32> {
         .filter(|n| (MIN_EDGE..=MAX_EDGE).contains(n))
 }
 
-/// `WIDTHxHEIGHT`, or a bare `WIDTH` for the grid's 16:10 (height rounded to
+/// `WIDTHxHEIGHT`, or a bare `WIDTH` for the grid's 16:9 (height rounded to
 /// even). Both must be even.
 pub(crate) fn parse_preview(s: &str) -> Option<(u32, u32)> {
     let s = s.trim().to_ascii_lowercase();
@@ -153,8 +153,8 @@ pub(crate) fn parse_preview(s: &str) -> Option<(u32, u32)> {
         Some((w, h)) => (parse_edge(w)?, parse_edge(h)?),
         None => {
             let w = parse_edge(&s)?;
-            // Nearest even height to w * 10 / 16.
-            let h = (w * 5 + 8) / 16 * 2;
+            // Nearest even height to w * 9 / 16.
+            let h = (w * 9 + 16) / 32 * 2;
             (w, parse_edge(&h.to_string())?)
         }
     };
@@ -1445,8 +1445,8 @@ mod tests {
         assert_eq!(a.iter().filter(|a| *a == "-t").count(), 12);
         // Every input decodes on one thread.
         assert_eq!(a.iter().filter(|a| *a == "-threads").count(), 12);
-        assert!(graph.starts_with("[0:1]scale=480:300:"), "{graph}");
-        assert!(graph.contains("[11:1]scale=480:300:"), "{graph}");
+        assert!(graph.starts_with("[0:1]scale=480:270:"), "{graph}");
+        assert!(graph.contains("[11:1]scale=480:270:"), "{graph}");
         assert!(graph.ends_with("concat=n=12:v=1:a=0[out]"), "{graph}");
     }
 
@@ -1499,7 +1499,7 @@ mod tests {
         let total: f64 = frames.iter().map(|(_, ms)| ms).sum();
         assert!((8500.0..=11000.0).contains(&total), "{total} ms");
         let (first, _) = &frames[0];
-        assert_eq!((first.width(), first.height()), (480, 300));
+        assert_eq!((first.width(), first.height()), (480, 270));
         assert!(
             rgb_at_centre(first)[0] > 200,
             "the first clip, from the red start"
@@ -1534,10 +1534,10 @@ mod tests {
         }
         assert_eq!(parse_preview("640x400"), Some((640, 400)));
         assert_eq!(parse_preview(" 1280X720 "), Some((1280, 720)));
-        // A bare width is 16:10, the height rounded to even.
+        // A bare width is 16:9, the height rounded to even.
         assert_eq!(parse_preview("480"), Some(Sizes::default().preview));
-        assert_eq!(parse_preview("640"), Some((640, 400)));
-        assert_eq!(parse_preview("500"), Some((500, 312)));
+        assert_eq!(parse_preview("640"), Some((640, 360)));
+        assert_eq!(parse_preview("500"), Some((500, 282)));
         for bad in [
             "641x400",
             "640x401",
@@ -1656,7 +1656,7 @@ mod tests {
         std::fs::write(&path, &anim).unwrap();
         let frames = webp_frames(&path);
         assert!(frames.len() > 1);
-        assert_eq!((frames[0].0.width(), frames[0].0.height()), (480, 300));
+        assert_eq!((frames[0].0.width(), frames[0].0.height()), (480, 270));
         assert!(!is_magenta(rgb_at_centre(&frames[0].0)), "no cover");
         // ... which the stored-cover pipeline accepts untouched.
         assert_eq!(

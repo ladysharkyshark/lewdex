@@ -416,7 +416,7 @@ take a unit: `500ms`, `90s`, `15m`, `48h`, `30d`, `1h 30m`. Rates take bits
 | Variable     | Default          | Meaning                                  |
 |--------------|------------------|------------------------------------------|
 | `THUMB_SIZE` | `480`             | Still thumbnails, in pixels: photos and covers fit within a square this size (never upscaled), frames from videos are this wide. 16 to 4096 |
-| `PREVIEW_SIZE` | `480x300`       | Animated video previews, `WIDTHxHEIGHT` (both even, 16 to 4096); a bare width gives the grid's 16:10. Frames are scaled to fill and centre-cropped. A preview embedded in a file is served as it is |
+| `PREVIEW_SIZE` | `480x270`       | Animated video previews, `WIDTHxHEIGHT` (both even, 16 to 4096); a bare width gives the grid's 16:9. Frames are scaled to fill and centre-cropped. A preview embedded in a file is served as it is |
 | `THUMB_JOBS` | number of CPUs  | Still thumbnails ffmpeg makes at once |
 | `PREVIEW_JOBS` | half the CPUs  | Animated previews ffmpeg makes at once (at least 1) |
 | `GUEST_THUMB_JOBS` | `1`         | Thumbnails and previews made at once for guests and signed-link holders. They only ever use these slots, never the `THUMB_JOBS`/`PREVIEW_JOBS` ones, so they can't hold up signed-in users |

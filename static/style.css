@@ -213,7 +213,7 @@ h2 {
 .card:has(> a:focus-visible) { outline: .125rem solid var(--primary); outline-offset: .125rem; }
 .card.gone { opacity: .6; box-shadow: none; }
 .thumb {
-  position: relative; aspect-ratio: 16 / 10;
+  position: relative; aspect-ratio: 16 / 9;
   background: repeating-linear-gradient(45deg, var(--surface-container), var(--surface-container) 10px, var(--surface-container-highest) 10px, var(--surface-container-highest) 20px);
 }
 .thumb img, .thumb canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }

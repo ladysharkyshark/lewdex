@@ -149,7 +149,7 @@ flowchart TD
   cover art embedded in the file (unless `EMBEDDED_THUMBS=off`), a frame from
   the middle, the first frame.
 * A **preview** is an animated WebP of evenly spaced clips, cropped to the
-  grid's 16:10, or the preview stored in the file, copied out as it is.
+  grid's 16:9, or the preview stored in the file, copied out as it is.
 * An edit changes a file's stamp and so its keys. `Thumbs::carry_over` moves
   its thumbnails to the new keys (an edit here never changes the pictures
   inside a video, unless it changed the cover), and every thumbnail is also
