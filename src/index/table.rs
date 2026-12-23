@@ -118,6 +118,7 @@ impl FileRecord {
             size: self.size,
             stamp: self.stamp,
             shape: self.shape(),
+            content: self.content_id(),
         }
     }
 }

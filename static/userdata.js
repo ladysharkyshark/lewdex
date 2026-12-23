@@ -92,6 +92,12 @@ document.querySelector("[data-clear-log]")?.addEventListener("click", async (e) 
 // when it pauses, ends or the page goes away; the server decides what that
 // means. With a resume spot, the video starts there, and "Start over" goes
 // back to the beginning.
+//
+// `data-record` is the share (percent) past which the server counts the
+// video as watched. Past it, the video is also noted in this tab's
+// sessionStorage: Back shows a listing as the browser kept it, and
+// preview.js adds the check mark that the listing was rendered without.
+const WATCHED = "watched"; // also in preview.js
 const video = bar?.hasAttribute("data-record") ? document.querySelector(".viewer video") : null;
 if (video) {
   const path = bar.dataset.path;
@@ -101,6 +107,10 @@ if (video) {
     const duration = video.duration;
     if (!Number.isFinite(duration) || duration <= 0) return;
     last = Date.now();
+    if ((video.currentTime / duration) * 100 >= Number(bar.dataset.record)) {
+      const paths = JSON.parse(sessionStorage.getItem(WATCHED) ?? "[]");
+      if (!paths.includes(path)) sessionStorage.setItem(WATCHED, JSON.stringify([...paths, path]));
+    }
     const body = JSON.stringify({ path, position: video.currentTime, duration });
     if (beacon) {
       // Leaving the page: fetch may be cut off, a beacon isn't.
@@ -145,8 +155,10 @@ for (const b of document.querySelectorAll("[data-unwatch-id]")) {
   b.addEventListener("click", async () => {
     b.disabled = true;
     const r = await post("/api/history/delete", { id: b.dataset.unwatchId });
-    if (r.ok) b.closest("li").remove();
-    else b.disabled = false;
+    if (r.ok) {
+      sessionStorage.removeItem(WATCHED);
+      b.closest("li").remove();
+    } else b.disabled = false;
   });
 }
 
@@ -158,5 +170,8 @@ document.querySelector("[data-clear-history]")?.addEventListener("click", async 
     return;
   }
   const r = await post("/api/history/clear");
-  if (r.ok) location.reload();
+  if (r.ok) {
+    sessionStorage.removeItem(WATCHED);
+    location.reload();
+  }
 });

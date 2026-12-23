@@ -22,7 +22,7 @@
 
 use parking_lot::Mutex;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     time::{Duration, SystemTime},
 };
@@ -316,6 +316,20 @@ impl History {
         self.with(user, |h| Ok(h.entries.get(&id).and_then(|w| w.resume)))
     }
 
+    /// The videos `user` has watched to the end. Blocking.
+    pub fn watched(&self, user: &UserKey) -> io::Result<HashSet<MediaId>> {
+        if !self.has_dir(user) {
+            return Ok(HashSet::new());
+        }
+        self.with(user, |h| {
+            Ok(h.entries
+                .values()
+                .filter(|w| w.watched)
+                .map(|w| w.id)
+                .collect())
+        })
+    }
+
     /// Every entry, most recently played first. Blocking.
     pub fn entries(&self, user: &UserKey) -> io::Result<Vec<Watch>> {
         if !self.has_dir(user) {
@@ -420,6 +434,7 @@ mod tests {
         assert_eq!(e.len(), 1);
         assert!(e[0].watched);
         assert_eq!(e[0].resume, Some(long / 3));
+        assert_eq!(h.watched(&a).unwrap(), HashSet::from([id(1)]));
         assert_eq!(e[0].at, at(4));
         // Starting over (back under 5%) drops the spot, keeps the entry.
         h.report(&a, id(1), Duration::ZERO, long, at(5)).unwrap();

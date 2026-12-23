@@ -339,3 +339,22 @@ delegate("focusout", "stop");
 export function attachPreviews(root = document) {
   for (const thumb of root.querySelectorAll(SELECTOR)) track(thumb);
 }
+
+// Back shows a listing as it was before the video was watched, so its card
+// has no check mark yet. userdata.js notes in sessionStorage what this tab
+// has watched since; the mark is the one views::card_marked renders.
+addEventListener("pageshow", (e) => {
+  const back = performance.getEntriesByType("navigation")[0]?.type === "back_forward";
+  if (!e.persisted && !back) return;
+  const watched = new Set(JSON.parse(sessionStorage.getItem("watched") ?? "[]"));
+  for (const thumb of document.querySelectorAll(SELECTOR)) {
+    const path = decodeURIComponent(thumb.dataset.preview.slice("/preview/".length));
+    if (!watched.has(path) || thumb.querySelector(".watched-mark")) continue;
+    const mark = document.createElement("span");
+    mark.className = "watched-mark";
+    mark.role = "img";
+    mark.ariaLabel = mark.title = "Watched";
+    mark.innerHTML = '<i aria-hidden="true">check</i>';
+    thumb.append(mark);
+  }
+});

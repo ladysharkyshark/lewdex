@@ -166,6 +166,10 @@ pub struct FileEntry {
     /// pass; `None` until that has read it. Masonry cards take this shape
     /// before their picture loads.
     pub shape: Option<(u32, u32)>,
+    /// The content ID ([`crate::index::FileRecord::content_id`]), which a
+    /// user's watch history goes by; `None` until the hashing pass has read
+    /// the file.
+    pub content: Option<MediaId>,
 }
 
 impl FileEntry {
@@ -449,6 +453,7 @@ impl Library {
                     size: c.stamp.map_or(0, |s| s.size),
                     stamp: c.stamp,
                     shape: None,
+                    content: None,
                 };
                 Some((path, entry))
             })

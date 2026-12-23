@@ -333,3 +333,73 @@ async fn the_account_page_has_the_preferences() {
     assert!(html.contains(r#"name="history" checked"#), "{html}");
     assert!(!html.contains(r#"name="resume" checked"#), "{html}");
 }
+
+#[tokio::test]
+async fn watched_videos_are_marked_on_cards_for_their_viewer_only() {
+    let app = videos();
+    let me = user(1);
+    // The part of `html` that is the card of `rel`, if it has a check mark.
+    let marked = |html: &str, rel: &str| {
+        let card = html
+            .split("<article")
+            .find(|c| c.contains(&format!(r#"href="/view/{rel}""#)))
+            .unwrap_or_else(|| panic!("no card for {rel}: {html}"));
+        card.contains("watched-mark")
+    };
+    let long = "pro/S/long.mp4";
+    let short = "pro/S/short.mp4";
+
+    // Partway isn't watched.
+    report(&app, &me, long, 600.0, LONG).await;
+    assert!(!marked(&page(&app, &me, "/pro/S").await, long));
+
+    report(&app, &me, long, 1100.0, LONG).await;
+    app.req(Method::POST, "/api/rating")
+        .as_(&me)
+        .json(&serde_json::json!({ "path": long, "vote": "like" }))
+        .send()
+        .await;
+    app.req(Method::POST, "/api/came")
+        .as_(&me)
+        .json(&serde_json::json!({ "path": long }))
+        .send()
+        .await;
+    for uri in [
+        "/",
+        "/for-you/videos",
+        "/for-you/videos?partial=1",
+        "/pro/S",
+        "/pro/S?partial=1",
+        "/view/pro/S/short.mp4",
+        "/liked",
+        "/me/log",
+    ] {
+        assert!(marked(&page(&app, &me, uri).await, long), "{uri}");
+    }
+    let listing = page(&app, &me, "/pro/S").await;
+    assert!(!marked(&listing, short) && !marked(&listing, "pro/S/photo.jpg"));
+
+    // Search has it once its index catches up with the file's content ID.
+    let mut found = String::new();
+    for _ in 0..200 {
+        found = page(&app, &me, "/search?q=mp4").await;
+        if found.contains("watched-mark") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(marked(&found, long) && !marked(&found, short), "{found}");
+
+    // Nobody else sees it.
+    for other in [user(2), guest()] {
+        app.state.sections.set("pro", Visibility::Guests).unwrap();
+        assert!(!page(&app, &other, "/pro/S").await.contains("watched-mark"));
+    }
+
+    // Clearing the history clears the marks.
+    app.req(Method::POST, "/api/history/clear")
+        .as_(&me)
+        .send()
+        .await;
+    assert!(!page(&app, &me, "/pro/S").await.contains("watched-mark"));
+}

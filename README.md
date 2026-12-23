@@ -53,8 +53,8 @@ Move the files, back them up or open them in another app, and nothing is lost.
   shapes your own pages.
 * **Like or dislike** videos and photos, and keep a private log of what you
   came to (no other user sees it; see [what admins can see](#what-admins-can-see)).
-* **Watch history** with resume spots, private to you; turn it off or clear
-  it from your account page.
+* **Watch history** with resume spots and a check mark on the videos you've
+  watched, private to you; turn it off or clear it from your account page.
 * **Edit metadata** (title, performers, release date, tags, description,
   source URL, cover and animated preview) of MP4, MKV, JPEG and PNG files,
   written into the file in standard tags that other players read too.

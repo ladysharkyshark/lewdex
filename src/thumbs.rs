@@ -585,9 +585,7 @@ impl Thumbs {
             embedded: self.shared.embedded,
             has_cover,
         };
-        Arc::clone(&self.shared)
-            .join(spec, load_cover, by)
-            .await
+        Arc::clone(&self.shared).join(spec, load_cover, by).await
     }
 
     /// A WebP of `video` made from its own pictures alone, ignoring any stored
@@ -1046,9 +1044,7 @@ pub fn file_name(
         .u64(stamp.size);
     let key = match variant {
         Picture::Still => key.str("still-px").u64(sizes.still.into()),
-        Picture::Animated => key
-            .str("preview-width")
-            .u64(sizes.preview.into()),
+        Picture::Animated => key.str("preview-width").u64(sizes.preview.into()),
     };
     let (key, ext) = match (variant, cover) {
         (Picture::Still, true) => (key.str(COVER_KEY_TAG), "jpg"),
@@ -1902,6 +1898,7 @@ mod tests {
             size: stamp.size,
             stamp: Some(stamp),
             shape: None,
+            content: None,
         };
         let name = |variant, cover, embedded| {
             file_name(
@@ -2070,8 +2067,9 @@ mod tests {
         image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]))
             .save(&photo)
             .unwrap();
-        let thumbs =
-            Arc::new(Thumbs::with_jobs(dir.join("cache"), true, 1, 1, 1, Sizes::default()).unwrap());
+        let thumbs = Arc::new(
+            Thumbs::with_jobs(dir.join("cache"), true, 1, 1, 1, Sizes::default()).unwrap(),
+        );
         // Every still slot is taken, so the request queues...
         let busy = thumbs.shared.stills.acquire(Priority::Viewing).await;
         let waiting = {
@@ -2115,8 +2113,9 @@ mod tests {
                 p
             })
             .collect();
-        let thumbs =
-            Arc::new(Thumbs::with_jobs(dir.join("cache"), true, 1, 1, 1, Sizes::default()).unwrap());
+        let thumbs = Arc::new(
+            Thumbs::with_jobs(dir.join("cache"), true, 1, 1, 1, Sizes::default()).unwrap(),
+        );
         let busy = thumbs.shared.stills.acquire(Priority::Viewing).await;
         let request = |photo: &PathBuf, priority| {
             let (thumbs, photo) = (Arc::clone(&thumbs), photo.clone());
@@ -2185,7 +2184,15 @@ mod tests {
         tokio::spawn(async move {
             let stamp = stamp_of(&photo).await.unwrap();
             thumbs
-                .make(&photo, stamp, Kind::Photo, Picture::Still, false, no_cover(), by)
+                .make(
+                    &photo,
+                    stamp,
+                    Kind::Photo,
+                    Picture::Still,
+                    false,
+                    no_cover(),
+                    by,
+                )
                 .await
         })
     }

@@ -10,7 +10,7 @@
 //! "Load more" link pages; `static/search.js` adds the date picker,
 //! facet autocomplete and infinite scroll on top.
 
-use std::{ops::Range, sync::Arc, time::Instant};
+use std::{collections::HashSet, ops::Range, sync::Arc, time::Instant};
 
 use axum::{
     Json, Router,
@@ -31,7 +31,9 @@ use crate::{
     },
     index::{Cursor, Direction, SortBy},
     library::Kind,
-    views::{self, controls},
+    mediaid::MediaId,
+    userdata::http::UserData,
+    views::{self, Mark, controls},
 };
 
 use super::{
@@ -52,11 +54,11 @@ pub const FACET_SUGGESTIONS: usize = 20;
 /// Searches slower than this are logged as a warning.
 const SLOW_MS: u128 = 250;
 
-pub fn routes(search: Arc<SearchService>) -> Routes {
+pub fn routes(search: Arc<SearchService>, data: Arc<UserData>) -> Routes {
     Routes {
         pages: Router::new()
             .route("/search", get(search_page))
-            .with_state(Arc::clone(&search)),
+            .with_state((Arc::clone(&search), data)),
         api: Router::new()
             .route("/search/facets", get(facets))
             .route("/api/performers", get(performers))
@@ -178,7 +180,7 @@ struct Results {
 }
 
 async fn search_page(
-    State(search): State<Arc<SearchService>>,
+    State((search, data)): State<(Arc<SearchService>, Arc<UserData>)>,
     who: Principal,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, AppError> {
@@ -198,7 +200,7 @@ async fn search_page(
         let started = Instant::now();
         let (terms, chars) = (query.terms.len(), p.q.chars().count());
         let worker = Arc::clone(&search);
-        let r = blocking(move || run(&worker, &p, &query, sections)).await?;
+        let r = blocking(move || run(&worker, &p, &query, sections, &data.watched(&who))).await?;
         let elapsed_ms = started.elapsed().as_millis();
         if elapsed_ms >= SLOW_MS {
             tracing::warn!(chars, terms, hits = r.total, elapsed_ms, sort = ?params.sort, "slow search");
@@ -221,11 +223,13 @@ async fn search_page(
 }
 
 /// One page of results; only files in `sections` (`None`: all) are found.
+/// Videos in `watched` are marked.
 fn run(
     search: &SearchService,
     params: &Params,
     query: &Query,
     sections: Option<Vec<String>>,
+    watched: &HashSet<MediaId>,
 ) -> Results {
     let filters = Filters {
         sections,
@@ -252,7 +256,9 @@ fn run(
         .iter()
         .filter_map(|(id, _)| {
             let rel = guard.source.rel(*id)?;
-            Some(result_card(rel, &guard.source.doc(*id)?, &page.highlighter))
+            let doc = guard.source.doc(*id)?;
+            let mark = Mark::of(doc.kind, guard.source.content_id(*id), watched);
+            Some(result_card(rel, &doc, mark, &page.highlighter))
         })
         .collect();
     Results {
@@ -286,7 +292,7 @@ pub fn marked(text: &str, spans: &[Range<usize>]) -> Html {
     }
 }
 
-fn result_card(rel: &str, doc: &SearchDoc<'_>, hl: &Highlighter) -> Html {
+fn result_card(rel: &str, doc: &SearchDoc<'_>, mark: Mark, hl: &Highlighter) -> Html {
     let (field, name) = match doc.title.filter(|t| !t.trim().is_empty()) {
         Some(t) => (Field::Title, t),
         None => (Field::Filename, doc.filename),
@@ -314,7 +320,7 @@ fn result_card(rel: &str, doc: &SearchDoc<'_>, hl: &Highlighter) -> Html {
         name,
         title,
         sub,
-        doc.kind == Kind::Video,
+        mark,
     )
 }
 
