@@ -4,7 +4,7 @@
 pub mod controls;
 pub mod fmt;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use maud::{DOCTYPE, Html, html};
 
@@ -22,6 +22,7 @@ use crate::meta::{
 };
 use crate::recommend::Reasons;
 use crate::sections::defs::{self, Type};
+use crate::userdata::history::Watch;
 
 /// Characters left unescaped inside a URL path segment.
 pub const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -330,8 +331,8 @@ pub struct ForYou<'a> {
     pub more: bool,
     /// `REC_DEBUG` reasons, for admins only.
     pub reasons: Option<&'a Reasons>,
-    /// The videos the viewer has watched ([`Mark`]).
-    pub watched: &'a HashSet<MediaId>,
+    /// The viewer's watch history ([`Mark`]).
+    pub history: &'a HashMap<MediaId, Watch>,
 }
 
 /// `/for-you/videos` or `/for-you/photos`.
@@ -352,7 +353,7 @@ fn kind_heading(kind: Kind) -> &'static str {
 /// A recommended file's card. With `reasons` (`REC_DEBUG`, admins only)
 /// its sub-line also shows why it is there; a card with no reason is a
 /// newest pick or a same-folder top-up.
-fn rec_card(f: &FileEntry, reasons: Option<&Reasons>, watched: &HashSet<MediaId>) -> Html {
+fn rec_card(f: &FileEntry, reasons: Option<&Reasons>, history: &HashMap<MediaId, Watch>) -> Html {
     let origin = origin_name(&f.rel);
     let sub = html! {
         (origin)
@@ -372,7 +373,7 @@ fn rec_card(f: &FileEntry, reasons: Option<&Reasons>, watched: &HashSet<MediaId>
         f.display_name(),
         html! { (f.display_name()) },
         sub,
-        Mark::of(f.kind, f.content, watched),
+        Mark::of(f.kind, f.content, history),
     )
 }
 
@@ -404,7 +405,7 @@ pub fn home(sections: &[ForYou<'_>], open: bool) -> Html {
                     h2 { (kind_heading(s.kind)) }
                     (for_you_note(s.newest))
                     div.grid {
-                        @for f in s.files { (rec_card(f, s.reasons, s.watched)) }
+                        @for f in s.files { (rec_card(f, s.reasons, s.history)) }
                     }
                     @if s.more {
                         nav.right-align {
@@ -442,7 +443,7 @@ fn for_you_more(p: &ForYouPage<'_>) -> Html {
 /// to a `partial=1` request (static/scroll.js).
 pub fn for_you_items(p: &ForYouPage<'_>) -> Html {
     html! {
-        @for f in p.section.files { (rec_card(f, p.section.reasons, p.section.watched)) }
+        @for f in p.section.files { (rec_card(f, p.section.reasons, p.section.history)) }
         (for_you_more(p))
     }
 }
@@ -479,7 +480,7 @@ pub fn for_you_page(p: &ForYouPage<'_>) -> Html {
                 p.empty { "Nothing to show yet." }
             }
             div.grid id="items" {
-                @for f in p.section.files { (rec_card(f, p.section.reasons, p.section.watched)) }
+                @for f in p.section.files { (rec_card(f, p.section.reasons, p.section.history)) }
             }
             (for_you_more(p))
         },
@@ -534,18 +535,25 @@ pub enum Mark {
     /// Nothing: a photo or a folder.
     None,
     Video,
-    /// A video the viewer has watched to the end: also a check mark.
+    /// A video the viewer started and hasn't finished: also a part-filled
+    /// circle.
+    Started,
+    /// A video the viewer has watched to the end, even if they have started
+    /// it again since: also a check mark.
     Watched,
 }
 
 impl Mark {
-    /// The mark of the file with content ID `id`, for a viewer who has
-    /// watched `watched`.
-    pub fn of(kind: Kind, id: Option<MediaId>, watched: &HashSet<MediaId>) -> Mark {
-        match kind {
-            Kind::Photo => Mark::None,
-            Kind::Video if id.is_some_and(|id| watched.contains(&id)) => Mark::Watched,
-            Kind::Video => Mark::Video,
+    /// The mark of the file with content ID `id`, for a viewer with this
+    /// watch history.
+    pub fn of(kind: Kind, id: Option<MediaId>, history: &HashMap<MediaId, Watch>) -> Mark {
+        if kind == Kind::Photo {
+            return Mark::None;
+        }
+        match id.and_then(|id| history.get(&id)) {
+            Some(w) if w.watched => Mark::Watched,
+            Some(_) => Mark::Started,
+            None => Mark::Video,
         }
     }
 }
@@ -572,10 +580,12 @@ pub fn card_marked(
 ) -> Html {
     let badges = html! {
         @if mark != Mark::None { span.kind-badge { "VIDEO" } }
-        // static/preview.js adds the same element to a page shown again
+        // static/preview.js adds the same elements to a page shown again
         // with Back.
-        @if mark == Mark::Watched {
-            span.watched-mark role="img" aria-label="Watched" title="Watched" { (beer::icon("check")) }
+        @match mark {
+            Mark::Started => span.started-mark role="img" aria-label="In progress" title="In progress" { (beer::icon("clock_loader_40")) },
+            Mark::Watched => span.watched-mark role="img" aria-label="Watched" title="Watched" { (beer::icon("check")) },
+            Mark::None | Mark::Video => {}
         }
     };
     let shape = shape.map(|(w, h)| format!("{w} / {h}"));
@@ -649,11 +659,11 @@ pub struct Browse<'a> {
     pub rel: &'a str,
     pub page: &'a Page,
     pub query: BrowseQuery,
-    /// The videos the viewer has watched ([`Mark`]).
-    pub watched: &'a HashSet<MediaId>,
+    /// The viewer's watch history ([`Mark`]).
+    pub history: &'a HashMap<MediaId, Watch>,
 }
 
-fn item_card(item: &index::Item, watched: &HashSet<MediaId>) -> Html {
+fn item_card(item: &index::Item, history: &HashMap<MediaId, Watch>) -> Html {
     match item {
         index::Item::Dir(d) => card(
             &url("", &d.rel),
@@ -669,7 +679,7 @@ fn item_card(item: &index::Item, watched: &HashSet<MediaId>) -> Html {
             f.shape,
             f.display_name(),
             &format!("{} · {}", f.kind.label(), fmt::bytes(f.size)),
-            Mark::of(f.kind, f.content, watched),
+            Mark::of(f.kind, f.content, history),
         ),
     }
 }
@@ -678,7 +688,7 @@ fn item_card(item: &index::Item, watched: &HashSet<MediaId>) -> Html {
 /// the whole response to a `partial=1` request (static/scroll.js).
 pub fn browse_items(b: &Browse<'_>) -> Html {
     html! {
-        @for item in &b.page.items { (item_card(item, b.watched)) }
+        @for item in &b.page.items { (item_card(item, b.history)) }
         (more_link(b))
     }
 }
@@ -753,7 +763,7 @@ pub fn browse(b: &Browse<'_>) -> Html {
                     (layout_toggle(&(url("", b.rel) + &q.href(q.kind, None))))
                 }
                 div.grid id="items" {
-                    @for item in &p.items { (item_card(item, b.watched)) }
+                    @for item in &p.items { (item_card(item, b.history)) }
                 }
                 (more_link(b))
             }
@@ -785,8 +795,8 @@ pub struct Item<'a> {
     pub related: &'a [FileEntry],
     /// `REC_DEBUG` reasons for `related`, for admins only.
     pub reasons: Option<&'a Reasons>,
-    /// The videos the viewer has watched, for the marks in `related`.
-    pub watched: &'a HashSet<MediaId>,
+    /// The viewer's watch history, for the marks in `related`.
+    pub history: &'a HashMap<MediaId, Watch>,
     pub meta: ItemMeta<'a>,
     /// Whether the editor controls are rendered (otherwise a read-only
     /// summary). Only honoured when the metadata is ready.
@@ -881,7 +891,7 @@ pub fn item(i: &Item<'_>) -> Html {
                     aside.watch-side aria-labelledby="related-h" {
                         h2 #related-h { "More like this" }
                         div.related {
-                            @for f in i.related { (rec_card(f, i.reasons, i.watched)) }
+                            @for f in i.related { (rec_card(f, i.reasons, i.history)) }
                         }
                     }
                 }
@@ -1541,7 +1551,7 @@ mod tests {
             size: 10,
             related: &related,
             reasons: None,
-            watched: &HashSet::new(),
+            history: &HashMap::new(),
             sidecar: false,
             meta: snap.map_or(ItemMeta::Unsupported, |snapshot| ItemMeta::Ready {
                 snapshot,
@@ -1802,7 +1812,7 @@ mod tests {
             kind: Kind::Video,
             size: 10,
             related: &[],
-            watched: &HashSet::new(),
+            history: &HashMap::new(),
             reasons: None,
             meta,
             editable: true,

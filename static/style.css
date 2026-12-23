@@ -223,13 +223,14 @@ h2 {
   background: rgb(0 0 0 / .72); color: #fff; padding: 0 .4rem; border-radius: .25rem;
   font-size: .6875rem; font-weight: 500; line-height: 1.25rem; letter-spacing: .06em;
 }
-/* a video the viewer has watched; preview.js finds it by this class */
-.watched-mark {
+/* a video the viewer has started or watched; preview.js knows these classes */
+.started-mark, .watched-mark {
   position: absolute; right: .5rem; top: .5rem;
   display: grid; place-items: center; inline-size: 1.5rem; block-size: 1.5rem; border-radius: 50%;
-  background: var(--primary); color: var(--on-primary);
 }
-.watched-mark > i { --_size: 1.125rem; }
+.started-mark { background: rgb(0 0 0 / .72); color: #fff; }
+.watched-mark { background: var(--primary); color: var(--on-primary); }
+:is(.started-mark, .watched-mark) > i { --_size: 1.125rem; }
 /* Masonry (#189, body.masonry from the `layout` cookie): each card keeps
    its picture's shape. Beer has no masonry, so static/masonry.js spans each
    card over enough of these 2px rows to hold it, the row gap moving into

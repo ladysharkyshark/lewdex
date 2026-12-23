@@ -340,21 +340,27 @@ export function attachPreviews(root = document) {
   for (const thumb of root.querySelectorAll(SELECTOR)) track(thumb);
 }
 
-// Back shows a listing as it was before the video was watched, so its card
-// has no check mark yet. userdata.js notes in sessionStorage what this tab
-// has watched since; the mark is the one views::card_marked renders.
+// Back shows a listing as it was before the video was played, so its card
+// has the wrong mark, or none. userdata.js notes in sessionStorage what this
+// tab has started and watched since; the marks are the ones
+// views::card_marked renders. A watched video stays watched.
+const MARKS = {
+  started: { label: "In progress", icon: "clock_loader_40" },
+  watched: { label: "Watched", icon: "check" },
+};
 addEventListener("pageshow", (e) => {
   const back = performance.getEntriesByType("navigation")[0]?.type === "back_forward";
   if (!e.persisted && !back) return;
-  const watched = new Set(JSON.parse(sessionStorage.getItem("watched") ?? "[]"));
+  const seen = JSON.parse(sessionStorage.getItem("watched") ?? "{}");
   for (const thumb of document.querySelectorAll(SELECTOR)) {
-    const path = decodeURIComponent(thumb.dataset.preview.slice("/preview/".length));
-    if (!watched.has(path) || thumb.querySelector(".watched-mark")) continue;
+    const state = seen[decodeURIComponent(thumb.dataset.preview.slice("/preview/".length))];
+    if (!state || thumb.querySelector(".watched-mark")) continue;
+    thumb.querySelector(".started-mark")?.remove();
     const mark = document.createElement("span");
-    mark.className = "watched-mark";
+    mark.className = `${state}-mark`;
     mark.role = "img";
-    mark.ariaLabel = mark.title = "Watched";
-    mark.innerHTML = '<i aria-hidden="true">check</i>';
+    mark.ariaLabel = mark.title = MARKS[state].label;
+    mark.innerHTML = `<i aria-hidden="true">${MARKS[state].icon}</i>`;
     thumb.append(mark);
   }
 });

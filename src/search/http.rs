@@ -10,7 +10,7 @@
 //! "Load more" link pages; `static/search.js` adds the date picker,
 //! facet autocomplete and infinite scroll on top.
 
-use std::{collections::HashSet, ops::Range, sync::Arc, time::Instant};
+use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
 
 use axum::{
     Json, Router,
@@ -32,7 +32,7 @@ use crate::{
     index::{Cursor, Direction, SortBy},
     library::Kind,
     mediaid::MediaId,
-    userdata::http::UserData,
+    userdata::{history::Watch, http::UserData},
     views::{self, Mark, controls},
 };
 
@@ -200,7 +200,8 @@ async fn search_page(
         let started = Instant::now();
         let (terms, chars) = (query.terms.len(), p.q.chars().count());
         let worker = Arc::clone(&search);
-        let r = blocking(move || run(&worker, &p, &query, sections, &data.watched(&who))).await?;
+        let r =
+            blocking(move || run(&worker, &p, &query, sections, &data.history_of(&who))).await?;
         let elapsed_ms = started.elapsed().as_millis();
         if elapsed_ms >= SLOW_MS {
             tracing::warn!(chars, terms, hits = r.total, elapsed_ms, sort = ?params.sort, "slow search");
@@ -223,13 +224,13 @@ async fn search_page(
 }
 
 /// One page of results; only files in `sections` (`None`: all) are found.
-/// Videos in `watched` are marked.
+/// Videos in `history` are marked.
 fn run(
     search: &SearchService,
     params: &Params,
     query: &Query,
     sections: Option<Vec<String>>,
-    watched: &HashSet<MediaId>,
+    history: &HashMap<MediaId, Watch>,
 ) -> Results {
     let filters = Filters {
         sections,
@@ -257,7 +258,7 @@ fn run(
         .filter_map(|(id, _)| {
             let rel = guard.source.rel(*id)?;
             let doc = guard.source.doc(*id)?;
-            let mark = Mark::of(doc.kind, guard.source.content_id(*id), watched);
+            let mark = Mark::of(doc.kind, guard.source.content_id(*id), history);
             Some(result_card(rel, &doc, mark, &page.highlighter))
         })
         .collect();

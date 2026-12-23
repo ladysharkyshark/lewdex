@@ -9,7 +9,7 @@
 //! a file, a vote or an entry.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     path::Path,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -42,7 +42,7 @@ use crate::{
 
 use super::{
     UserKey,
-    history::{History, Watch},
+    history::{Bounds, History, Watch},
     orgasms::OrgasmLog,
     prefs::{PrefStore, Prefs},
     ratings::{Ratings, Tally, Vote},
@@ -108,16 +108,16 @@ impl UserData {
         out
     }
 
-    /// The videos `who` has watched to the end, to mark on cards; none for
+    /// What `who` has watched or started, to mark on cards; nothing for
     /// guests. A history that can't be read is reported (never its contents)
     /// and marks nothing. Blocking.
-    pub fn watched(&self, who: &Principal) -> HashSet<MediaId> {
+    pub fn history_of(&self, who: &Principal) -> HashMap<MediaId, Watch> {
         let Ok(user) = user_of(who) else {
-            return HashSet::new();
+            return HashMap::new();
         };
-        self.history.watched(&user).unwrap_or_else(|error| {
+        self.history.by_id(&user).unwrap_or_else(|error| {
             tracing::error!(%error, "cannot read a user's watch history for cards");
-            HashSet::new()
+            HashMap::new()
         })
     }
 
@@ -402,8 +402,8 @@ pub struct Playback {
     pub record: bool,
     /// Start here (the user resumes, and left off here).
     pub resume: Option<Duration>,
-    /// The share (percent) past which the video counts as watched.
-    pub watched_pct: f64,
+    /// Which positions count as started and as watched.
+    pub bounds: Bounds,
 }
 
 /// [`Playback`] for `who` on the video with `id`. Blocking (it may read the
@@ -423,7 +423,7 @@ pub fn playback(data: &UserData, who: &Principal, id: Option<MediaId>) -> Playba
     Playback {
         record: prefs.history,
         resume,
-        watched_pct: data.history.bounds().max_pct,
+        bounds: data.history.bounds(),
     }
 }
 
@@ -592,11 +592,11 @@ impl<T> ByKind<T> {
 
     /// One `<section id="{prefix}-videos|photos|gone">` per non-empty group,
     /// each a grid of cards; `sub` is the line under a card's title, and
-    /// `id` the item's file, marked when it is in `watched`.
+    /// `id` the item's file, marked by what `history` says.
     fn sections(
         &self,
         prefix: &str,
-        watched: &HashSet<MediaId>,
+        history: &HashMap<MediaId, Watch>,
         id: impl Fn(&T) -> MediaId,
         sub: impl Fn(&T) -> Html,
     ) -> Html {
@@ -607,7 +607,7 @@ impl<T> ByKind<T> {
                         h2 { (heading) }
                         div.grid {
                             @for (item, rel, title, shape) in items {
-                                (views::card_marked(&views::url("/view", rel), Some(rel), *shape, title, html! { (title) }, sub(item), Mark::of(kind, Some(id(item)), watched)))
+                                (views::card_marked(&views::url("/view", rel), Some(rel), *shape, title, html! { (title) }, sub(item), Mark::of(kind, Some(id(item)), history)))
                             }
                         }
                     }
@@ -633,7 +633,7 @@ impl<T> ByKind<T> {
 
 async fn liked_page(State(state): State<UserState>, who: Principal) -> Result<Html, AppError> {
     let user = user_of(&who)?;
-    let (items, watched) = blocking(move || {
+    let (items, history) = blocking(move || {
         let items: ByKind<MediaId> = state
             .data
             .ratings
@@ -641,7 +641,7 @@ async fn liked_page(State(state): State<UserState>, who: Principal) -> Result<Ht
             .into_iter()
             .map(|(id, _)| (id, named(&state, &who, id)))
             .collect();
-        (items, state.data.watched(&who))
+        (items, state.data.history_of(&who))
     })
     .await?;
     Ok(views::page(
@@ -651,7 +651,7 @@ async fn liked_page(State(state): State<UserState>, who: Principal) -> Result<Ht
             @if items.is_empty() {
                 p.empty { "Nothing yet. Like a video or a photo and it shows up here." }
             } @else {
-                (items.sections("liked", &watched, |id| *id, |_| html! {}))
+                (items.sections("liked", &history, |id| *id, |_| html! {}))
             }
         },
     ))
@@ -659,7 +659,7 @@ async fn liked_page(State(state): State<UserState>, who: Principal) -> Result<Ht
 
 async fn log_page(State(state): State<UserState>, who: Principal) -> Result<Html, AppError> {
     let user = user_of(&who)?;
-    let (playlist, entries, watched) = blocking(move || {
+    let (playlist, entries, history) = blocking(move || {
         let s = &state;
         let playlist: ByKind<_> = s
             .data
@@ -674,7 +674,7 @@ async fn log_page(State(state): State<UserState>, who: Principal) -> Result<Html
             .into_iter()
             .map(|e| (e, named(s, &who, e.id)))
             .collect();
-        Ok::<_, std::io::Error>((playlist, entries, s.data.watched(&who)))
+        Ok::<_, std::io::Error>((playlist, entries, s.data.history_of(&who)))
     })
     .await??;
     Ok(views::page_with(
@@ -691,7 +691,7 @@ async fn log_page(State(state): State<UserState>, who: Principal) -> Result<Html
             @if entries.is_empty() {
                 p.empty { "Nothing logged yet." }
             } @else {
-                (playlist.sections("log", &watched, |l| l.id, |l| html! { (l.count) "×" }))
+                (playlist.sections("log", &history, |l| l.id, |l| html! { (l.count) "×" }))
                 section id="log-entries" {
                     h2 { "Log" }
                     ul.list.border.orgasmlog {
@@ -930,7 +930,8 @@ pub fn bar(
     };
     html! {
         div.userbar data-path=(rel) data-kind=(noun) data-min-votes=(min)
-            data-record=[(kind == Kind::Video && playback.record).then_some(playback.watched_pct)]
+            data-record[kind == Kind::Video && playback.record]
+            data-started-pct=(playback.bounds.min_pct) data-watched-pct=(playback.bounds.max_pct)
             data-resume=[playback.resume.map(|d| d.as_secs_f64())] {
             // A Beer connected button group. The pressed vote is styled
             // from `aria-pressed` (`static/userdata.js` flips it).

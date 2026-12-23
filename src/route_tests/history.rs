@@ -335,25 +335,35 @@ async fn the_account_page_has_the_preferences() {
 }
 
 #[tokio::test]
-async fn watched_videos_are_marked_on_cards_for_their_viewer_only() {
+async fn started_and_watched_videos_are_marked_on_cards_for_their_viewer_only() {
     let app = videos();
     let me = user(1);
-    // The part of `html` that is the card of `rel`, if it has a check mark.
-    let marked = |html: &str, rel: &str| {
+    // Whether the card of `rel` in `html` has the `mark` element.
+    let has = |html: &str, rel: &str, mark: &str| {
         let card = html
             .split("<article")
             .find(|c| c.contains(&format!(r#"href="/view/{rel}""#)))
             .unwrap_or_else(|| panic!("no card for {rel}: {html}"));
-        card.contains("watched-mark")
+        card.contains(mark)
     };
+    let marked = |html: &str, rel: &str| has(html, rel, "watched-mark");
+    let started = |html: &str, rel: &str| has(html, rel, "started-mark");
     let long = "pro/S/long.mp4";
     let short = "pro/S/short.mp4";
 
-    // Partway isn't watched.
+    // Before 5%: no mark. Partway: in progress, whatever the length.
+    report(&app, &me, long, 30.0, LONG).await;
+    assert!(!started(&page(&app, &me, "/pro/S").await, long));
     report(&app, &me, long, 600.0, LONG).await;
-    assert!(!marked(&page(&app, &me, "/pro/S").await, long));
+    report(&app, &me, short, 120.0, 240.0).await;
+    let listing = page(&app, &me, "/pro/S").await;
+    for rel in [long, short] {
+        assert!(started(&listing, rel) && !marked(&listing, rel), "{rel}");
+    }
 
+    // Watched, and still so when started again.
     report(&app, &me, long, 1100.0, LONG).await;
+    report(&app, &me, long, 600.0, LONG).await;
     app.req(Method::POST, "/api/rating")
         .as_(&me)
         .json(&serde_json::json!({ "path": long, "vote": "like" }))
@@ -377,7 +387,7 @@ async fn watched_videos_are_marked_on_cards_for_their_viewer_only() {
         assert!(marked(&page(&app, &me, uri).await, long), "{uri}");
     }
     let listing = page(&app, &me, "/pro/S").await;
-    assert!(!marked(&listing, short) && !marked(&listing, "pro/S/photo.jpg"));
+    assert!(!marked(&listing, short) && !started(&listing, long));
 
     // Search has it once its index catches up with the file's content ID.
     let mut found = String::new();
@@ -393,7 +403,8 @@ async fn watched_videos_are_marked_on_cards_for_their_viewer_only() {
     // Nobody else sees it.
     for other in [user(2), guest()] {
         app.state.sections.set("pro", Visibility::Guests).unwrap();
-        assert!(!page(&app, &other, "/pro/S").await.contains("watched-mark"));
+        let listing = page(&app, &other, "/pro/S").await;
+        assert!(!listing.contains("watched-mark") && !listing.contains("started-mark"));
     }
 
     // Clearing the history clears the marks.
@@ -401,5 +412,6 @@ async fn watched_videos_are_marked_on_cards_for_their_viewer_only() {
         .as_(&me)
         .send()
         .await;
-    assert!(!page(&app, &me, "/pro/S").await.contains("watched-mark"));
+    let listing = page(&app, &me, "/pro/S").await;
+    assert!(!listing.contains("watched-mark") && !listing.contains("started-mark"));
 }

@@ -93,11 +93,11 @@ document.querySelector("[data-clear-log]")?.addEventListener("click", async (e) 
 // means. With a resume spot, the video starts there, and "Start over" goes
 // back to the beginning.
 //
-// `data-record` is the share (percent) past which the server counts the
-// video as watched. Past it, the video is also noted in this tab's
-// sessionStorage: Back shows a listing as the browser kept it, and
-// preview.js adds the check mark that the listing was rendered without.
-const WATCHED = "watched"; // also in preview.js
+// `data-started-pct` and `data-watched-pct` are the shares past which the
+// server counts the video as started and as watched. Past them, that is also
+// noted in this tab's sessionStorage: Back shows a listing as the browser
+// kept it, and preview.js adds the mark the listing was rendered without.
+const WATCHED = "watched"; // path -> "started" | "watched"; also in preview.js
 const video = bar?.hasAttribute("data-record") ? document.querySelector(".viewer video") : null;
 if (video) {
   const path = bar.dataset.path;
@@ -107,9 +107,12 @@ if (video) {
     const duration = video.duration;
     if (!Number.isFinite(duration) || duration <= 0) return;
     last = Date.now();
-    if ((video.currentTime / duration) * 100 >= Number(bar.dataset.record)) {
-      const paths = JSON.parse(sessionStorage.getItem(WATCHED) ?? "[]");
-      if (!paths.includes(path)) sessionStorage.setItem(WATCHED, JSON.stringify([...paths, path]));
+    const pct = (video.currentTime / duration) * 100;
+    if (pct >= Number(bar.dataset.startedPct)) {
+      const seen = JSON.parse(sessionStorage.getItem(WATCHED) ?? "{}");
+      if (pct >= Number(bar.dataset.watchedPct)) seen[path] = "watched";
+      else seen[path] ??= "started";
+      sessionStorage.setItem(WATCHED, JSON.stringify(seen));
     }
     const body = JSON.stringify({ path, position: video.currentTime, duration });
     if (beacon) {

@@ -786,7 +786,7 @@ async fn home(State(app): State<AppState>, who: Principal) -> Result<Response, A
     let visible = who.visible_sections();
     let open = !who.sections().is_empty();
     let identity = who.identity().clone();
-    let (lists, watched) = blocking(move || {
+    let (lists, history) = blocking(move || {
         let first_page = |_: &recommend::Ranked| 0..recommend::foryou::PAGE;
         let explain: Option<&PickRange<'_>> = debug_for(&app, &identity).then_some(&first_page);
         let lists = [Kind::Video, Kind::Photo].map(|kind| {
@@ -802,7 +802,7 @@ async fn home(State(app): State<AppState>, who: Principal) -> Result<Response, A
                 reasons,
             )
         });
-        (lists, app.user_data.watched(&who))
+        (lists, app.user_data.history_of(&who))
     })
     .await?;
     let sections: Vec<views::ForYou<'_>> = lists
@@ -814,7 +814,7 @@ async fn home(State(app): State<AppState>, who: Principal) -> Result<Response, A
             newest: *newest,
             more: *more,
             reasons: reasons.as_ref(),
-            watched: &watched,
+            history: &history,
         })
         .collect();
     Ok(views::home(&sections, open).into_response())
@@ -871,12 +871,12 @@ async fn for_you_kind(
         return Ok(views::for_you_restart(kind).into_response());
     }
     let end = (start + recommend::foryou::PAGE).min(ranked.files.len());
-    let (files, watched) = blocking({
+    let (files, history) = blocking({
         let ranked = Arc::clone(&ranked);
         move || {
             (
                 entries_of(&lib, &ranked.files[start..end]),
-                data.watched(&who),
+                data.history_of(&who),
             )
         }
     })
@@ -888,7 +888,7 @@ async fn for_you_kind(
             newest: ranked.newest,
             more: end < ranked.files.len(),
             reasons: reasons.as_ref(),
-            watched: &watched,
+            history: &history,
         },
         next: (end < ranked.files.len()).then(|| format!("{}.{end}", ranked.token)),
         restarted,
@@ -984,8 +984,8 @@ async fn browse(
         limit: views::PAGE_SIZE,
     };
     let data = Arc::clone(&app.user_data);
-    let found = blocking(move || Some((lib.page(&r, &request)?, data.watched(&who)))).await?;
-    let Some((page, watched)) = found else {
+    let found = blocking(move || Some((lib.page(&r, &request)?, data.history_of(&who)))).await?;
+    let Some((page, history)) = found else {
         tracing::debug!(path = %rel, "browse directory unavailable");
         return Err(AppError::not_found());
     };
@@ -994,7 +994,7 @@ async fn browse(
         rel: &rel,
         page: &page,
         query: browse,
-        watched: &watched,
+        history: &history,
     };
     Ok(if partial {
         views::browse_items(&view).into_response()
@@ -1018,7 +1018,7 @@ async fn view(
     let found = blocking(move || {
         let (path, kind, stamp) = lib.media_file(&r)?;
         let (related, reasons) = related(&lib, &rec, &r, kind, visible.as_deref(), debug);
-        let watched = data.watched(&viewer);
+        let history = data.history_of(&viewer);
         Some((
             path,
             kind,
@@ -1026,11 +1026,11 @@ async fn view(
             Some(stamp),
             related,
             reasons,
-            watched,
+            history,
         ))
     })
     .await?;
-    let Some((path, kind, size, stamp, related, reasons, watched)) = found else {
+    let Some((path, kind, size, stamp, related, reasons, history)) = found else {
         tracing::debug!(path = %rel, "media view unavailable");
         return Err(AppError::not_found());
     };
@@ -1091,7 +1091,7 @@ async fn view(
         size,
         related: &related,
         reasons: reasons.as_ref(),
-        watched: &watched,
+        history: &history,
         editable: who.can_edit(&app.policy) && matches!(state, MetaState::Ready(_)),
         deletable: app.trash.is_some() && who.identity().is_admin(),
         sidecar: kind == Kind::Video && app.lib.index().still_of(&rel).is_some(),
