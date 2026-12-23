@@ -120,7 +120,9 @@ fn app_as(who: vaultauth::Identity, pro: Visibility) -> (Router, Arc<SearchServi
     sections.set("pro", pro).unwrap();
     let principal = Principal::new(who, None, &sections);
     // Without the gates: these tests are about what each principal finds.
-    let routes = routes(Arc::clone(&search));
+    let state = statedir::StateDir::open(tmp.path().join("state")).unwrap();
+    let data = crate::open_user_data(&state, 1, crate::userdata::history::Bounds::default());
+    let routes = routes(Arc::clone(&search), data.unwrap());
     let router = routes.pages.merge(routes.api).merge(routes.public);
     (router.layer(axum::Extension(principal)), search)
 }

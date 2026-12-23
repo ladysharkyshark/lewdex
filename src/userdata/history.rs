@@ -316,6 +316,14 @@ impl History {
         self.with(user, |h| Ok(h.entries.get(&id).and_then(|w| w.resume)))
     }
 
+    /// Every entry, by its video. Blocking.
+    pub fn by_id(&self, user: &UserKey) -> io::Result<HashMap<MediaId, Watch>> {
+        if !self.has_dir(user) {
+            return Ok(HashMap::new());
+        }
+        self.with(user, |h| Ok(h.entries.clone()))
+    }
+
     /// Every entry, most recently played first. Blocking.
     pub fn entries(&self, user: &UserKey) -> io::Result<Vec<Watch>> {
         if !self.has_dir(user) {
@@ -420,6 +428,7 @@ mod tests {
         assert_eq!(e.len(), 1);
         assert!(e[0].watched);
         assert_eq!(e[0].resume, Some(long / 3));
+        assert_eq!(h.by_id(&a).unwrap(), HashMap::from([(id(1), e[0])]));
         assert_eq!(e[0].at, at(4));
         // Starting over (back under 5%) drops the spot, keeps the entry.
         h.report(&a, id(1), Duration::ZERO, long, at(5)).unwrap();

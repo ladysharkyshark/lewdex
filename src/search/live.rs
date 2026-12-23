@@ -22,6 +22,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use crate::{
     clock::{Clock, SystemClock},
     index::{FileId, FileRecord, Follower, Source, Update},
+    mediaid::MediaId,
     meta::derived::PathAttrs,
     tasks::{BackgroundTask, Outcome, StatusCell, TaskId, TaskStatus},
 };
@@ -96,6 +97,10 @@ impl LiveSource {
 
     pub fn rel(&self, id: FileId) -> Option<&str> {
         Some(&self.get(id)?.rel)
+    }
+
+    pub fn content_id(&self, id: FileId) -> Option<MediaId> {
+        self.get(id)?.content_id()
     }
 
     /// Stores or forgets one record; true if a file was added or removed.

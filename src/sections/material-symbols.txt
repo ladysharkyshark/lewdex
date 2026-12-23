@@ -400,6 +400,7 @@ clean_hands
 cleaning_services
 clear
 clear_all
+clock_loader_40
 close
 close_fullscreen
 closed_caption

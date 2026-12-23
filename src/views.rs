@@ -4,6 +4,8 @@
 pub mod controls;
 pub mod fmt;
 
+use std::collections::HashMap;
+
 use maud::{DOCTYPE, Html, html};
 
 use self::fmt::{bit_rate, channels, duration_hms, trim_num};
@@ -13,12 +15,14 @@ use crate::beer;
 use crate::http::{access::Principal, assets};
 use crate::index::{self, FolderPlacement, Order, Page, SortBy};
 use crate::library::{CardThumb, FileEntry, Kind};
+use crate::mediaid::MediaId;
 use crate::meta::{
     derived::PathAttrs,
     model::{CoverInfo, Field, FileInfo, Metadata, Picture, Snapshot, StreamInfo, StreamKind},
 };
 use crate::recommend::Reasons;
 use crate::sections::defs::{self, Type};
+use crate::userdata::history::Watch;
 
 /// Characters left unescaped inside a URL path segment.
 pub const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -327,6 +331,8 @@ pub struct ForYou<'a> {
     pub more: bool,
     /// `REC_DEBUG` reasons, for admins only.
     pub reasons: Option<&'a Reasons>,
+    /// The viewer's watch history ([`Mark`]).
+    pub history: &'a HashMap<MediaId, Watch>,
 }
 
 /// `/for-you/videos` or `/for-you/photos`.
@@ -347,7 +353,7 @@ fn kind_heading(kind: Kind) -> &'static str {
 /// A recommended file's card. With `reasons` (`REC_DEBUG`, admins only)
 /// its sub-line also shows why it is there; a card with no reason is a
 /// newest pick or a same-folder top-up.
-fn rec_card(f: &FileEntry, reasons: Option<&Reasons>) -> Html {
+fn rec_card(f: &FileEntry, reasons: Option<&Reasons>, history: &HashMap<MediaId, Watch>) -> Html {
     let origin = origin_name(&f.rel);
     let sub = html! {
         (origin)
@@ -367,7 +373,7 @@ fn rec_card(f: &FileEntry, reasons: Option<&Reasons>) -> Html {
         f.display_name(),
         html! { (f.display_name()) },
         sub,
-        f.kind == Kind::Video,
+        Mark::of(f.kind, f.content, history),
     )
 }
 
@@ -399,7 +405,7 @@ pub fn home(sections: &[ForYou<'_>], open: bool) -> Html {
                     h2 { (kind_heading(s.kind)) }
                     (for_you_note(s.newest))
                     div.grid {
-                        @for f in s.files { (rec_card(f, s.reasons)) }
+                        @for f in s.files { (rec_card(f, s.reasons, s.history)) }
                     }
                     @if s.more {
                         nav.right-align {
@@ -437,7 +443,7 @@ fn for_you_more(p: &ForYouPage<'_>) -> Html {
 /// to a `partial=1` request (static/scroll.js).
 pub fn for_you_items(p: &ForYouPage<'_>) -> Html {
     html! {
-        @for f in p.section.files { (rec_card(f, p.section.reasons)) }
+        @for f in p.section.files { (rec_card(f, p.section.reasons, p.section.history)) }
         (for_you_more(p))
     }
 }
@@ -474,7 +480,7 @@ pub fn for_you_page(p: &ForYouPage<'_>) -> Html {
                 p.empty { "Nothing to show yet." }
             }
             div.grid id="items" {
-                @for f in p.section.files { (rec_card(f, p.section.reasons)) }
+                @for f in p.section.files { (rec_card(f, p.section.reasons, p.section.history)) }
             }
             (for_you_more(p))
         },
@@ -510,7 +516,7 @@ fn card(
     shape: Option<(u32, u32)>,
     title: &str,
     sub: &str,
-    video: bool,
+    mark: Mark,
 ) -> Html {
     card_marked(
         href,
@@ -519,8 +525,37 @@ fn card(
         title,
         html! { (title) },
         html! { (sub) },
-        video,
+        mark,
     )
+}
+
+/// What a card's picture is marked with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// Nothing: a photo or a folder.
+    None,
+    Video,
+    /// A video the viewer started and hasn't finished: also a part-filled
+    /// circle.
+    Started,
+    /// A video the viewer has watched to the end, even if they have started
+    /// it again since: also a check mark.
+    Watched,
+}
+
+impl Mark {
+    /// The mark of the file with content ID `id`, for a viewer with this
+    /// watch history.
+    pub fn of(kind: Kind, id: Option<MediaId>, history: &HashMap<MediaId, Watch>) -> Mark {
+        if kind == Kind::Photo {
+            return Mark::None;
+        }
+        match id.and_then(|id| history.get(&id)) {
+            Some(w) if w.watched => Mark::Watched,
+            Some(_) => Mark::Started,
+            None => Mark::Video,
+        }
+    }
 }
 
 /// A card whose title and sub-line are already rendered (search results
@@ -541,8 +576,18 @@ pub fn card_marked(
     title_attr: &str,
     title: Html,
     sub: Html,
-    video: bool,
+    mark: Mark,
 ) -> Html {
+    let badges = html! {
+        @if mark != Mark::None { span.kind-badge { "VIDEO" } }
+        // static/preview.js adds the same elements to a page shown again
+        // with Back.
+        @match mark {
+            Mark::Started => span.started-mark role="img" aria-label="In progress" title="In progress" { (beer::icon("clock_loader_40")) },
+            Mark::Watched => span.watched-mark role="img" aria-label="Watched" title="Watched" { (beer::icon("check")) },
+            Mark::None | Mark::Video => {}
+        }
+    };
     let shape = shape.map(|(w, h)| format!("{w} / {h}"));
     html! {
         article.card.no-padding.s12.m4.l3 {
@@ -550,13 +595,13 @@ pub fn card_marked(
                 @match thumb_rel {
                     // Video: static/preview.js shows the still at once and plays
                     // the animated preview over it on hover, once it is in.
-                    Some(rel) if video => div.thumb data-shape=[&shape] data-preview=(url("/preview", rel)) data-thumb=(url("/thumb", rel)) {
+                    Some(rel) if mark != Mark::None => div.thumb data-shape=[&shape] data-preview=(url("/preview", rel)) data-thumb=(url("/thumb", rel)) {
                         noscript { img src=(url("/thumb", rel)) loading="lazy" alt=""; }
-                        span.kind-badge { "VIDEO" }
+                        (badges)
                     },
                     // A failed thumbnail just leaves the striped placeholder showing.
                     Some(rel) => div.thumb data-shape=[&shape] { img src=(url("/thumb", rel)) loading="lazy" alt=""; },
-                    None => div.thumb { @if video { span.kind-badge { "VIDEO" } } },
+                    None => div.thumb { (badges) },
                 }
                 div.meta {
                     div.title.truncate title=(title_attr) { (title) }
@@ -614,9 +659,11 @@ pub struct Browse<'a> {
     pub rel: &'a str,
     pub page: &'a Page,
     pub query: BrowseQuery,
+    /// The viewer's watch history ([`Mark`]).
+    pub history: &'a HashMap<MediaId, Watch>,
 }
 
-fn item_card(item: &index::Item) -> Html {
+fn item_card(item: &index::Item, history: &HashMap<MediaId, Watch>) -> Html {
     match item {
         index::Item::Dir(d) => card(
             &url("", &d.rel),
@@ -624,7 +671,7 @@ fn item_card(item: &index::Item) -> Html {
             d.shape,
             &d.name,
             &format!("{} items · {}", d.count, fmt::bytes(d.total)),
-            false,
+            Mark::None,
         ),
         index::Item::File(f) => card(
             &url("/view", &f.rel),
@@ -632,7 +679,7 @@ fn item_card(item: &index::Item) -> Html {
             f.shape,
             f.display_name(),
             &format!("{} · {}", f.kind.label(), fmt::bytes(f.size)),
-            f.kind == Kind::Video,
+            Mark::of(f.kind, f.content, history),
         ),
     }
 }
@@ -641,7 +688,7 @@ fn item_card(item: &index::Item) -> Html {
 /// the whole response to a `partial=1` request (static/scroll.js).
 pub fn browse_items(b: &Browse<'_>) -> Html {
     html! {
-        @for item in &b.page.items { (item_card(item)) }
+        @for item in &b.page.items { (item_card(item, b.history)) }
         (more_link(b))
     }
 }
@@ -716,7 +763,7 @@ pub fn browse(b: &Browse<'_>) -> Html {
                     (layout_toggle(&(url("", b.rel) + &q.href(q.kind, None))))
                 }
                 div.grid id="items" {
-                    @for item in &p.items { (item_card(item)) }
+                    @for item in &p.items { (item_card(item, b.history)) }
                 }
                 (more_link(b))
             }
@@ -748,6 +795,8 @@ pub struct Item<'a> {
     pub related: &'a [FileEntry],
     /// `REC_DEBUG` reasons for `related`, for admins only.
     pub reasons: Option<&'a Reasons>,
+    /// The viewer's watch history, for the marks in `related`.
+    pub history: &'a HashMap<MediaId, Watch>,
     pub meta: ItemMeta<'a>,
     /// Whether the editor controls are rendered (otherwise a read-only
     /// summary). Only honoured when the metadata is ready.
@@ -842,7 +891,7 @@ pub fn item(i: &Item<'_>) -> Html {
                     aside.watch-side aria-labelledby="related-h" {
                         h2 #related-h { "More like this" }
                         div.related {
-                            @for f in i.related { (rec_card(f, i.reasons)) }
+                            @for f in i.related { (rec_card(f, i.reasons, i.history)) }
                         }
                     }
                 }
@@ -1493,6 +1542,7 @@ mod tests {
             size: 1,
             stamp: None,
             shape: None,
+            content: None,
         }];
         item(&Item {
             rel: &rel,
@@ -1501,6 +1551,7 @@ mod tests {
             size: 10,
             related: &related,
             reasons: None,
+            history: &HashMap::new(),
             sidecar: false,
             meta: snap.map_or(ItemMeta::Unsupported, |snapshot| ItemMeta::Ready {
                 snapshot,
@@ -1761,6 +1812,7 @@ mod tests {
             kind: Kind::Video,
             size: 10,
             related: &[],
+            history: &HashMap::new(),
             reasons: None,
             meta,
             editable: true,
@@ -1847,7 +1899,7 @@ mod tests {
             Some((1080, 1920)),
             "a",
             "",
-            true,
+            Mark::Video,
         )
         .into_string();
         assert!(video.contains(r#"data-shape="1080 / 1920""#), "{video}");
@@ -1857,11 +1909,11 @@ mod tests {
         );
         assert!(video.contains(r#"data-thumb="/thumb/pro/S/a%20b.mp4""#));
         assert!(video.contains("<noscript>"), "JPEG without JavaScript");
-        let photo = card("/view/p", Some("pro/S/p.jpg"), None, "p", "", false).into_string();
+        let photo = card("/view/p", Some("pro/S/p.jpg"), None, "p", "", Mark::None).into_string();
         assert!(!photo.contains("data-shape"), "{photo}");
         assert!(!photo.contains("data-preview"), "{photo}");
         assert!(photo.contains(r#"src="/thumb/pro/S/p.jpg""#), "{photo}");
-        let empty = card("/view/v", None, None, "v", "", true).into_string();
+        let empty = card("/view/v", None, None, "v", "", Mark::Video).into_string();
         assert!(!empty.contains("data-preview"), "{empty}");
     }
 

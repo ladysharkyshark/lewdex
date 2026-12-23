@@ -473,6 +473,7 @@ fn router(
         sections: Arc::clone(&state.sections),
     };
     let limiter = Arc::clone(&state.limiter);
+    let user_data = Arc::clone(&state.user_data);
     let section_admin = sections::routes(Arc::clone(&state.sections));
     let user_routes = userdata::http::routes(
         userdata::http::UserState {
@@ -534,7 +535,7 @@ fn router(
         .merge(api)
         .merge(status_api)
         .merge(user_routes)
-        .merge(search::http::routes(search))
+        .merge(search::http::routes(search, user_data))
         .merge(section_admin)
         .merge(trash_routes)
         .build(access.clone())
@@ -785,10 +786,10 @@ async fn home(State(app): State<AppState>, who: Principal) -> Result<Response, A
     let visible = who.visible_sections();
     let open = !who.sections().is_empty();
     let identity = who.identity().clone();
-    let lists = blocking(move || {
+    let (lists, history) = blocking(move || {
         let first_page = |_: &recommend::Ranked| 0..recommend::foryou::PAGE;
         let explain: Option<&PickRange<'_>> = debug_for(&app, &identity).then_some(&first_page);
-        [Kind::Video, Kind::Photo].map(|kind| {
+        let lists = [Kind::Video, Kind::Photo].map(|kind| {
             let (ranked, reasons) =
                 for_you_list(&app, &identity, visible.as_deref(), kind, explain);
             let shown = ranked.files.len().min(recommend::foryou::PAGE);
@@ -800,7 +801,8 @@ async fn home(State(app): State<AppState>, who: Principal) -> Result<Response, A
                 ranked.files.len() > shown,
                 reasons,
             )
-        })
+        });
+        (lists, app.user_data.history_of(&who))
     })
     .await?;
     let sections: Vec<views::ForYou<'_>> = lists
@@ -812,6 +814,7 @@ async fn home(State(app): State<AppState>, who: Principal) -> Result<Response, A
             newest: *newest,
             more: *more,
             reasons: reasons.as_ref(),
+            history: &history,
         })
         .collect();
     Ok(views::home(&sections, open).into_response())
@@ -845,6 +848,7 @@ async fn for_you_kind(
     let visible = who.visible_sections();
     let identity = who.identity().clone();
     let lib = Arc::clone(&app.lib);
+    let data = Arc::clone(&app.user_data);
     let (ranked, start, restarted, reasons) = blocking(move || {
         let page_start = |ranked: &recommend::Ranked| match after {
             Some((token, offset)) if token == ranked.token => {
@@ -867,9 +871,14 @@ async fn for_you_kind(
         return Ok(views::for_you_restart(kind).into_response());
     }
     let end = (start + recommend::foryou::PAGE).min(ranked.files.len());
-    let files = blocking({
+    let (files, history) = blocking({
         let ranked = Arc::clone(&ranked);
-        move || entries_of(&lib, &ranked.files[start..end])
+        move || {
+            (
+                entries_of(&lib, &ranked.files[start..end]),
+                data.history_of(&who),
+            )
+        }
     })
     .await?;
     let page = views::ForYouPage {
@@ -879,6 +888,7 @@ async fn for_you_kind(
             newest: ranked.newest,
             more: end < ranked.files.len(),
             reasons: reasons.as_ref(),
+            history: &history,
         },
         next: (end < ranked.files.len()).then(|| format!("{}.{end}", ranked.token)),
         restarted,
@@ -957,6 +967,7 @@ fn parse_browse(
 /// A section (`/{section}`) or a folder in one (`/{section}/{*path}`).
 async fn browse(
     State(app): State<AppState>,
+    who: Principal,
     LibPath(rel): LibPath,
     RawQuery(query): RawQuery,
 ) -> Result<Response, AppError> {
@@ -972,7 +983,9 @@ async fn browse(
         after,
         limit: views::PAGE_SIZE,
     };
-    let Some(page) = blocking(move || lib.page(&r, &request)).await? else {
+    let data = Arc::clone(&app.user_data);
+    let found = blocking(move || Some((lib.page(&r, &request)?, data.history_of(&who)))).await?;
+    let Some((page, history)) = found else {
         tracing::debug!(path = %rel, "browse directory unavailable");
         return Err(AppError::not_found());
     };
@@ -981,6 +994,7 @@ async fn browse(
         rel: &rel,
         page: &page,
         query: browse,
+        history: &history,
     };
     Ok(if partial {
         views::browse_items(&view).into_response()
@@ -999,13 +1013,24 @@ async fn view(
     let visible = who.visible_sections();
     let r = rel.clone();
     let debug = debug_for(&app, who.identity());
+    let data = Arc::clone(&app.user_data);
+    let viewer = who.clone();
     let found = blocking(move || {
         let (path, kind, stamp) = lib.media_file(&r)?;
         let (related, reasons) = related(&lib, &rec, &r, kind, visible.as_deref(), debug);
-        Some((path, kind, stamp.size, Some(stamp), related, reasons))
+        let history = data.history_of(&viewer);
+        Some((
+            path,
+            kind,
+            stamp.size,
+            Some(stamp),
+            related,
+            reasons,
+            history,
+        ))
     })
     .await?;
-    let Some((path, kind, size, stamp, related, reasons)) = found else {
+    let Some((path, kind, size, stamp, related, reasons, history)) = found else {
         tracing::debug!(path = %rel, "media view unavailable");
         return Err(AppError::not_found());
     };
@@ -1066,6 +1091,7 @@ async fn view(
         size,
         related: &related,
         reasons: reasons.as_ref(),
+        history: &history,
         editable: who.can_edit(&app.policy) && matches!(state, MetaState::Ready(_)),
         deletable: app.trash.is_some() && who.identity().is_admin(),
         sidecar: kind == Kind::Video && app.lib.index().still_of(&rel).is_some(),
