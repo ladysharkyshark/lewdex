@@ -35,6 +35,7 @@ mod routes;
 mod secret;
 mod sessions;
 mod throttle;
+mod tokens;
 pub mod users;
 
 use parking_lot::Mutex;
@@ -122,6 +123,7 @@ struct Inner {
     users: Users,
     passes: Passes,
     links: MediaLinks,
+    tokens: tokens::Tokens,
     logins: sessions::Logins,
     throttle: throttle::Throttle,
     /// The first-admin link's secret, while there are no accounts.
@@ -158,6 +160,7 @@ impl Auth {
         let dir = state.subdir("auth")?;
         let users = Users::open(dir.clone(), Arc::clone(&config.clock))?;
         let passes = Passes::open(dir.clone(), Arc::clone(&config.clock))?;
+        let tokens = tokens::Tokens::open(dir.clone(), Arc::clone(&config.clock))?;
         let links = MediaLinks::open(
             &dir,
             users.clone(),
@@ -186,6 +189,7 @@ impl Auth {
                 users,
                 passes,
                 links,
+                tokens,
                 logins,
                 throttle: throttle::Throttle::new(config.login_failures_per_hour),
                 bootstrap: Mutex::new(bootstrap),
@@ -236,8 +240,13 @@ impl Auth {
         }
     }
 
-    /// Runs the removal hooks for `id`. Blocking.
+    /// Drops the tokens of the removed account `id` and runs the removal
+    /// hooks. Blocking.
     fn removed(&self, id: &UserId) {
+        // They stopped working with the account; this only tidies the file.
+        if let Err(error) = self.inner.tokens.revoke_all(id) {
+            tracing::error!(%error, "cannot delete a removed account's app tokens");
+        }
         let hooks = self.inner.on_removed.lock().clone();
         for hook in hooks {
             hook(id);
@@ -267,12 +276,15 @@ impl Auth {
     /// [`CsrfLayer`] refuses every cross-site write (any method but `GET`,
     /// `HEAD` and `OPTIONS`) to every route: from `Sec-Fetch-Site`, or else
     /// from `Origin` against `Host`; a request with neither is not from a
-    /// browser. The app's own access guard goes inside (it reads the
+    /// browser. A request with an app token skips that check, since no
+    /// other site can know the token, and is only ever the token's (see
+    /// `token_only`). The app's own access guard goes inside (it reads the
     /// identity); anything that sets [`Client`] from trusted proxies goes
     /// outside.
     pub fn wrap(&self, app: Router) -> Router {
         app.layer(middleware::from_fn_with_state(self.clone(), identify))
             .layer(CsrfLayer::new().with_rejection_response(cross_site))
+            .layer(middleware::from_fn(token_only))
     }
 
     fn now(&self) -> std::time::SystemTime {
@@ -367,8 +379,45 @@ pub(crate) fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|c| c.value().to_owned())
 }
 
-/// Fills in [`Client`] (unless an outer layer did) and [`Identity`]: a
-/// logged-in session wins, then a valid guest pass cookie. A session cookie
+/// The app token in `Authorization: Bearer <token>`, if there is one.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+}
+
+/// Makes a request with an app token stand on the token alone: without its
+/// cookies it can't be anyone else's, so the headers that would have
+/// [`CsrfLayer`] refuse a web app on another origin can go too.
+async fn token_only(mut req: Request, next: Next) -> Response {
+    if bearer(req.headers()).is_some() {
+        for name in ["cookie", "origin", "sec-fetch-site"] {
+            req.headers_mut().remove(name);
+        }
+    }
+    next.run(req).await
+}
+
+/// What a request with an unknown, expired or revoked app token gets, on
+/// every route: the shape of the app's own JSON errors.
+fn bad_token() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        axum::Json(serde_json::json!({
+            "error": "this token is wrong, expired or revoked",
+            "field": null,
+        })),
+    )
+        .into_response()
+}
+
+/// Fills in [`Client`] (unless an outer layer did) and [`Identity`]: the
+/// account of an app token (a bad one is refused, see [`bad_token`]), else
+/// a logged-in session, else a valid guest pass cookie. A session cookie
 /// that is in use has its lifetime renewed now and then; a guest cookie
 /// whose pass was revoked or has expired is cleared on the way out.
 async fn identify(State(auth): State<Auth>, mut req: Request, next: Next) -> Response {
@@ -383,6 +432,21 @@ async fn identify(State(auth): State<Auth>, mut req: Request, next: Next) -> Res
     #[cfg(feature = "test-support")]
     if let Some(AssumeIdentity(identity)) = req.extensions().get::<AssumeIdentity>().cloned() {
         req.extensions_mut().insert(identity);
+        return next.run(req).await;
+    }
+    if let Some(token) = bearer(req.headers()) {
+        let account = auth
+            .inner
+            .tokens
+            .check(token)
+            .and_then(|id| auth.users().get(&id));
+        let Some(account) = account else {
+            return bad_token();
+        };
+        req.extensions_mut().insert(Identity::User {
+            admin: account.is_admin(),
+            id: account.id,
+        });
         return next.run(req).await;
     }
     let mut renew = None;

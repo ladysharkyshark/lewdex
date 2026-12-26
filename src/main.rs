@@ -1,6 +1,7 @@
 // Denied, not forbidden: ffmpeg::run needs one `unsafe` for `pre_exec`.
 #![deny(unsafe_code)]
 
+mod api;
 mod beer;
 mod cachekey;
 mod cli;
@@ -494,6 +495,7 @@ fn router(
         }),
         None => trash::routes_off(),
     };
+    let json_api = api::routes(state.clone(), Arc::clone(&search));
     let own = Routes {
         public: Router::new()
             .route("/robots.txt", get(robots_txt))
@@ -533,6 +535,7 @@ fn router(
     };
     let app = own
         .merge(api)
+        .merge(json_api)
         .merge(status_api)
         .merge(user_routes)
         .merge(search::http::routes(search, user_data))
@@ -556,6 +559,7 @@ fn router(
         .wrap(app)
         // The real client, for the limits and for vaultauth.
         .layer(middleware::from_fn_with_state(limiter, limits::identify))
+        .layer(security::cors())
         .layer(middleware::from_fn_with_state(hosts, security::host_guard));
     security::RESPONSE_HEADERS
         .into_iter()

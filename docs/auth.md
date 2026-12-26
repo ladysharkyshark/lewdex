@@ -23,7 +23,10 @@ admin pages to non-admins.
 
 ```mermaid
 flowchart TD
-    req(["Request"]) --> cookie{"Which cookie?"}
+    req(["Request"]) --> bearer{"Authorization:<br/>Bearer?"}
+    bearer -- "yes, a live token" --> user
+    bearer -- "yes, a bad one" --> refused["401"]
+    bearer -- no --> cookie{"Which cookie?"}
     cookie -- "session cookie" --> logins{"token hash in<br/>the login table,<br/>used within SESSION_TTL?"}
     cookie -- "guest cookie" --> pass{"pass exists,<br/>not expired,<br/>secret matches?"}
     cookie -- none --> stranger["Stranger"]
@@ -92,6 +95,25 @@ window ends: a browser holding the `__Host-lewdex_device` cookie for that
 account, set at every login, holding the user ID, an expiry a year out and an
 HMAC tag under `link.key` with its own domain label. The cookie does nothing
 else.
+
+## App tokens
+
+A user makes a token on `/account` for a program that isn't the browser (see
+the [JSON API](api.md)). `auth/tokens.json` holds its ID, account, label,
+creation and expiry times, and the SHA-256 of the 256-bit secret, which is
+shown once ([`tokens.rs`](../crates/vaultauth/src/tokens.rs)).
+
+`Authorization: Bearer <token>` gives a request the account's own `Identity`,
+admin role included. The token decides alone: the request's cookies are
+dropped before anything reads them, and a bad token is a 401 rather than a
+stranger. That is also why such a request may skip the CSRF check. It is not
+a session, so vaultauth's own pages (`/account`, `/admin/users`,
+`/admin/passes`) don't accept it: a leaked token can't make another token,
+change the password or make accounts.
+
+A token ends when it is revoked or expires, and all of an account's end with
+"Log out everywhere", a new password (changed or set through a setup link) or
+the account.
 
 ## Guest passes
 

@@ -19,12 +19,13 @@
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use parking_lot::Mutex;
-use std::{collections::HashSet, net::IpAddr, sync::Arc};
+use std::{collections::HashSet, net::IpAddr, sync::Arc, time::Duration};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 /// Hostnames accepted on top of IP literals and `localhost`.
 #[derive(Clone, Debug, Default)]
@@ -45,6 +46,23 @@ impl Warned {
         let mut seen = self.0.lock();
         seen.len() < WARN_HOSTS && seen.insert(host.to_owned())
     }
+}
+
+/// Lets a web app on any other origin use the API with an app token. Only a
+/// request with an `Authorization` header (or the preflight asking to send
+/// one) is answered with CORS headers, and never `Allow-Credentials`: what a
+/// browser gets with its cookies stays unreadable to other origins, also
+/// from its cache.
+pub fn cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|_, req| {
+            req.method == Method::OPTIONS || req.headers.contains_key(header::AUTHORIZATION)
+        }))
+        .allow_methods([Method::GET, Method::POST, Method::PUT])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
+        .expose_headers([header::CONTENT_RANGE, header::ACCEPT_RANGES])
+        .max_age(Duration::from_secs(2 * 60 * 60))
+        .vary([header::ORIGIN])
 }
 
 impl AllowedHosts {

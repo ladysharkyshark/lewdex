@@ -27,6 +27,7 @@ STATE_DIR/                   0700, locked while the server runs
   auth/
     users.json               accounts
     passes.json              guest passes
+    tokens.json              app tokens, by hash
     sessions.bin, sessions.log   live sessions (journal)
     link.key                 HMAC key for signed media links
   sections.json              who may see each section
@@ -43,7 +44,7 @@ STATE_DIR/                   0700, locked while the server runs
 | `ids.bin` | [`mediaid::store`](../src/mediaid/store.rs) | `vaultfile` snapshot of `(path, stamp, id)`, sorted by path |
 | `features.bin` + `features.log` | [`similarity::store`](../src/similarity/store.rs) | Snapshot written only at startup; every new signature or failure is appended to the log |
 | `thumbs/*` | [`thumbs`](../src/thumbs.rs) | JPEG stills and animated WebP previews |
-| `auth/users.json`, `auth/passes.json`, `sections.json` | `vaultauth`, [`sections`](../src/sections.rs) | JSON through `statedir::JsonDoc` |
+| `auth/users.json`, `auth/passes.json`, `auth/tokens.json`, `sections.json` | `vaultauth`, [`sections`](../src/sections.rs) | JSON through `statedir::JsonDoc` |
 | `auth/sessions.*` | `vaultauth::sessions` | `vaultfile` journal |
 | `users/<id>/*` | [`userdata`](../src/userdata/mod.rs) | `vaultfile` snapshots, logs and journals |
 

@@ -22,6 +22,7 @@ use crate::{
 
 mod access;
 mod api;
+mod api_v1;
 mod files;
 mod for_you;
 mod guards;

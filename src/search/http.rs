@@ -10,7 +10,7 @@
 //! "Load more" link pages; `static/search.js` adds the date picker,
 //! facet autocomplete and infinite scroll on top.
 
-use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
+use std::{ops::Range, sync::Arc, time::Instant};
 
 use axum::{
     Json, Router,
@@ -29,10 +29,9 @@ use crate::{
         assets,
         reply::{AppError, blocking},
     },
-    index::{Cursor, Direction, SortBy},
+    index::{BadCursor, Cursor, Direction, FileId, SortBy},
     library::Kind,
-    mediaid::MediaId,
-    userdata::{history::Watch, http::UserData},
+    userdata::http::UserData,
     views::{self, Mark, controls},
 };
 
@@ -40,7 +39,7 @@ use super::{
     analyze::truncate_chars,
     doc::{Field, RecordSource, SearchDoc},
     index::{Facet, Filters, Highlighter, Request},
-    live::SearchService,
+    live::{LiveSource, SearchService},
     query::{MAX_QUERY_CHARS, Query},
     sort,
 };
@@ -62,6 +61,8 @@ pub fn routes(search: Arc<SearchService>, data: Arc<UserData>) -> Routes {
         api: Router::new()
             .route("/search/facets", get(facets))
             .route("/api/performers", get(performers))
+            .route("/api/v1/facets", get(facets))
+            .route("/api/v1/performers", get(performers))
             .with_state(search),
         ..Routes::default()
     }
@@ -141,6 +142,12 @@ impl Params {
         .with_dates(Some(&self.from), Some(&self.to))
     }
 
+    /// Where the page asked for starts, if it isn't the first.
+    pub fn cursor(&self) -> Option<Result<Cursor, BadCursor>> {
+        let after = self.after.as_deref()?;
+        Some(Cursor::decode(after, sort::order(self.sort, self.dir)))
+    }
+
     fn has_filters(&self) -> bool {
         !self.filters().is_empty()
     }
@@ -172,11 +179,24 @@ impl Params {
     }
 }
 
-/// One page of results, rendered.
-struct Results {
-    total: usize,
-    cards: Vec<Html>,
-    next: Option<String>,
+/// One page of results, each as `find`'s caller wants it.
+#[derive(Debug)]
+pub struct Results<T> {
+    /// Matches in total, across all pages.
+    pub total: usize,
+    pub items: Vec<T>,
+    /// `after` for the next page.
+    pub next: Option<String>,
+}
+
+impl<T> Default for Results<T> {
+    fn default() -> Self {
+        Results {
+            total: 0,
+            items: Vec::new(),
+            next: None,
+        }
+    }
 }
 
 async fn search_page(
@@ -184,91 +204,99 @@ async fn search_page(
     who: Principal,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, AppError> {
-    let sections = who.visible_sections();
     let params = Params::parse(raw.as_deref());
-    let query = Query::parse(&params.q);
-    // An empty query with no filters does nothing.
-    let results = if query.is_empty() && !params.has_filters() {
-        None
-    } else {
-        let p = params.clone();
-        let Some(_slot) = search.slot().await else {
-            return Err(AppError::unavailable(
-                "too many searches at once; try again",
-            ));
-        };
-        let started = Instant::now();
-        let (terms, chars) = (query.terms.len(), p.q.chars().count());
-        let worker = Arc::clone(&search);
-        let r =
-            blocking(move || run(&worker, &p, &query, sections, &data.history_of(&who))).await?;
-        let elapsed_ms = started.elapsed().as_millis();
-        if elapsed_ms >= SLOW_MS {
-            tracing::warn!(chars, terms, hits = r.total, elapsed_ms, sort = ?params.sort, "slow search");
-        } else {
-            tracing::debug!(
-                chars,
-                terms,
-                hits = r.total,
-                elapsed_ms,
-                partial = params.partial,
-                "search"
-            );
-        }
-        Some(r)
-    };
+    let viewer = who.clone();
+    let history = blocking(move || data.history_of(&viewer)).await?;
+    let results = find(&search, &params, &who, move |source, id, highlighter| {
+        let doc = source.doc(id)?;
+        let mark = Mark::of(doc.kind, source.content_id(id), &history);
+        Some(result_card(source.rel(id)?, &doc, mark, highlighter))
+    })
+    .await?
+    .map(|r| Results {
+        next: r
+            .next
+            .map(|c| format!("/search?{}", params.to_query(Some(&c), true))),
+        ..r
+    });
     if params.partial {
         return Ok(fragment(results.as_ref()).into_response());
     }
     Ok(page(&params, results.as_ref()).into_response())
 }
 
-/// One page of results; only files in `sections` (`None`: all) are found.
-/// Videos in `history` are marked.
-fn run(
-    search: &SearchService,
+/// One page of the files matching `params` that `who` may see, each made
+/// into an `item` while the index is held. An empty query with no filters
+/// does nothing: `None`. A bad cursor starts over.
+pub async fn find<T: Send + 'static>(
+    search: &Arc<SearchService>,
     params: &Params,
-    query: &Query,
-    sections: Option<Vec<String>>,
-    history: &HashMap<MediaId, Watch>,
-) -> Results {
+    who: &Principal,
+    item: impl Fn(&LiveSource, FileId, &Highlighter) -> Option<T> + Send + 'static,
+) -> Result<Option<Results<T>>, AppError> {
+    let query = Query::parse(&params.q);
+    if query.is_empty() && !params.has_filters() {
+        return Ok(None);
+    }
+    let Some(_slot) = search.slot().await else {
+        return Err(AppError::unavailable(
+            "too many searches at once; try again",
+        ));
+    };
+    let started = Instant::now();
+    let (terms, chars) = (query.terms.len(), params.q.chars().count());
     let filters = Filters {
-        sections,
+        sections: who.visible_sections(),
         ..params.filters()
     };
-    let after = params
-        .after
-        .as_deref()
-        .and_then(|a| Cursor::decode(a, sort::order(params.sort, params.dir)).ok());
-    let guard = search.read();
-    let page = guard.index.search(
-        &guard.source,
-        &Request {
-            query,
-            filters: &filters,
-            sort: params.sort,
-            dir: params.dir,
-            after: after.as_ref(),
-            limit: views::PAGE_SIZE,
-        },
-    );
-    let cards = page
-        .items
-        .iter()
-        .filter_map(|(id, _)| {
-            let rel = guard.source.rel(*id)?;
-            let doc = guard.source.doc(*id)?;
-            let mark = Mark::of(doc.kind, guard.source.content_id(*id), history);
-            Some(result_card(rel, &doc, mark, &page.highlighter))
-        })
-        .collect();
-    Results {
-        total: page.total,
-        cards,
-        next: page
-            .next
-            .map(|c| format!("/search?{}", params.to_query(Some(&c.encode()), true))),
+    let after = params.cursor().and_then(Result::ok);
+    let (sort, dir) = (params.sort, params.dir);
+    let worker = Arc::clone(search);
+    let r = blocking(move || {
+        let guard = worker.read();
+        let page = guard.index.search(
+            &guard.source,
+            &Request {
+                query: &query,
+                filters: &filters,
+                sort,
+                dir,
+                after: after.as_ref(),
+                limit: views::PAGE_SIZE,
+            },
+        );
+        Results {
+            total: page.total,
+            items: page
+                .items
+                .iter()
+                .filter_map(|(id, _)| item(&guard.source, *id, &page.highlighter))
+                .collect(),
+            next: page.next.map(|c| c.encode()),
+        }
+    })
+    .await?;
+    let elapsed_ms = started.elapsed().as_millis();
+    if elapsed_ms >= SLOW_MS {
+        tracing::warn!(
+            chars,
+            terms,
+            hits = r.total,
+            elapsed_ms,
+            ?sort,
+            "slow search"
+        );
+    } else {
+        tracing::debug!(
+            chars,
+            terms,
+            hits = r.total,
+            elapsed_ms,
+            partial = params.partial,
+            "search"
+        );
     }
+    Ok(Some(r))
 }
 
 /// `text` with the highlighted ranges in `<mark>`, all of it escaped.
@@ -332,10 +360,10 @@ fn more_link(next: Option<&String>) -> Html {
 }
 
 /// Cards plus the next sentinel, for infinite scroll.
-fn fragment(results: Option<&Results>) -> Html {
+fn fragment(results: Option<&Results<Html>>) -> Html {
     html! {
         @if let Some(r) = results {
-            @for c in &r.cards { (c) }
+            @for c in &r.items { (c) }
             (more_link(r.next.as_ref()))
         }
     }
@@ -350,7 +378,7 @@ fn head() -> Html {
     }
 }
 
-fn page(p: &Params, results: Option<&Results>) -> Html {
+fn page(p: &Params, results: Option<&Results<Html>>) -> Html {
     let title = if p.q.is_empty() {
         "Search".to_owned()
     } else {
@@ -367,7 +395,7 @@ fn page(p: &Params, results: Option<&Results>) -> Html {
                 Some(r) => {
                     p.resultcount { (r.total) @if r.total == 1 { " result" } @else { " results" } }
                     div.grid #results {
-                        @for c in &r.cards { (c) }
+                        @for c in &r.items { (c) }
                     }
                     (more_link(r.next.as_ref()))
                 }

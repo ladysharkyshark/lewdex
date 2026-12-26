@@ -12,7 +12,8 @@ For what Lewdex does and how to run it, see the [README](../README.md).
 | [Architecture](architecture.md) | The process, startup, the catalogue and its change feed, and who follows it |
 | [Storage](storage.md) | `CACHE_DIR` and `STATE_DIR`, the `vaultfile` formats, and every file Lewdex writes |
 | [HTTP](http.md) | The middleware stack, route groups and access, errors, static assets and rate limits |
-| [Authentication](auth.md) | `vaultauth`: accounts, sessions, guest passes and signed links |
+| [JSON API](api.md) | `/api/v1`, for writing another frontend: tokens, lists, files and playback |
+| [Authentication](auth.md) | `vaultauth`: accounts, sessions, app tokens, guest passes and signed links |
 | [Background work](background-work.md) | The task registry, the pass engine, ffmpeg slots, thumbnails and the janitor |
 | [Metadata](metadata.md) | Reading and writing tags, the edit pipeline, `tagpatch`, covers and content IDs |
 | [Search](search.md) | The inverted index, query parsing, matching, scoring and paging |
@@ -56,6 +57,7 @@ Matroska elements written independently of `tagpatch`.
 | Module | What it holds |
 |---|---|
 | `main.rs` | `App::open` (builds every store and pass), the router, page handlers |
+| `api` | The JSON API for other frontends, `/api/v1` |
 | `cli` | The command line: `serve`, `create-admin`, `settings` |
 | `settings` | Every environment variable, parsed once at startup |
 | `sections` | `section.toml` definitions and who may see each section |
