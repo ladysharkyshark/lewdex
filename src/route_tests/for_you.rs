@@ -45,7 +45,7 @@ fn library() -> TestApp {
 
 /// Waits until the recommender holds `n` videos and every file has its
 /// content ID: a new ID rebuilds the lists, which would restart a scroll.
-async fn loaded(app: &TestApp, n: usize) {
+pub(super) async fn loaded(app: &TestApp, n: usize) {
     eventually("every file to have a content ID", || {
         app.state.media_ids.pass().store().len() == app.state.lib.files().len()
     })

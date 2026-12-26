@@ -4,7 +4,7 @@ use std::time::SystemTime;
 
 use maud::{Html, html};
 
-use crate::{Account, sessions::Login};
+use crate::{Account, sessions::Login, tokens::Token};
 
 /// Shortest password accepted (NIST SP 800-63B's minimum).
 pub const MIN_PASSWORD: usize = 8;
@@ -193,6 +193,22 @@ pub(crate) fn message(title: &str, text: &str) -> Html {
     )
 }
 
+/// A new app token, on a page of its own: the only time it is shown.
+pub(crate) fn new_token(token: &str) -> Html {
+    card(
+        "New app token",
+        html! {
+            p { "Copy it into the app now. It won't be shown again." }
+            (field("token", "Token", html! {
+                input #token value=(token) placeholder=" " readonly autofocus;
+            }, None))
+            div.row.right-align {
+                a.button.border href="/account" { "Back to your account" }
+            }
+        },
+    )
+}
+
 /// One row of the account page's session list.
 pub(crate) struct SessionRow<'a> {
     pub handle: &'a str,
@@ -204,6 +220,7 @@ pub(crate) fn account(
     account: &Account,
     app_sections: &Html,
     sessions: &[SessionRow<'_>],
+    tokens: &[Token],
     error_text: Option<&str>,
     notice_text: Option<&str>,
 ) -> Html {
@@ -242,6 +259,41 @@ pub(crate) fn account(
             }
             form method="post" action="/account/sessions/end-all" {
                 button.border type="submit" { (icon("logout")) span { "Log out everywhere" } }
+            }
+            h2 { "App tokens" }
+            p.auth-sub { "A token lets another app use Lewdex as you, with everything you can see and do except managing accounts and guest passes. Logging out everywhere or changing your password ends them all." }
+            @if !tokens.is_empty() {
+                ul.list.border.auth-list {
+                    @for t in tokens {
+                        li {
+                            (icon("key"))
+                            div.max {
+                                div { @if t.label.is_empty() { "Unnamed" } @else { (t.label) } }
+                                div.auth-sub {
+                                    "Made " (when(vaultclock::from_unix_secs(t.created)))
+                                    @if let Some(at) = t.expires { " · expires " (when(vaultclock::from_unix_secs(at))) }
+                                }
+                            }
+                            form method="post" action="/account/tokens/revoke" {
+                                input type="hidden" name="token" value=(t.id);
+                                button.border.small type="submit" { "Revoke" }
+                            }
+                        }
+                    }
+                }
+            }
+            form.auth-form method="post" action="/account/tokens" {
+                (field("token-label", "App", html! {
+                    input #token-label name="label" placeholder=" " required maxlength="80" autocomplete="off";
+                }, Some("To tell your tokens apart")))
+                (field("token-days", "Works for", html! {
+                    select #token-days name="days" {
+                        option value="0" { "Until revoked" }
+                        option value="30" { "30 days" }
+                        option value="365" { "1 year" }
+                    }
+                }, None))
+                div.row.right-align { button type="submit" { "Make a token" } }
             }
             h2 { "Shared links" }
             p.auth-sub { "Links you made with \"Share link\" or \"Share my log\" work without a login until they expire. Logging out everywhere or changing your password ends them too." }

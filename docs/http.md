@@ -37,7 +37,12 @@ flowchart TD
   behind a trusted proxy.
 * **CSRF**: `tower-http`'s `CsrfLayer`, applied by `vaultauth`, refuses every
   non-`GET` request that is cross-site by `Sec-Fetch-Site`, or else by
-  `Origin` against `Host`.
+  `Origin` against `Host`. A request with an
+  [app token](auth.md#app-tokens) skips it.
+* **CORS** (`security::cors`, just inside the `Host` guard): only requests
+  with an `Authorization` header, and preflights, get CORS headers, for any
+  origin and without credentials. What a browser gets with its cookies stays
+  unreadable to other sites.
 * **`principal`** turns vaultauth's `Identity` into the app's `Principal`:
   who is asking, their username, and the set of sections they may see.
 
@@ -69,7 +74,7 @@ refuses its admin pages to non-admins itself.
 | `public` | `/robots.txt`, static assets, and every vaultauth route: `/login`, `/logout`, `/setup/{token}`, `/pass`, `/pass.js`, `/account/…`, `/admin/users/…`, `/admin/passes/…` (vaultauth checks those itself) |
 | `pages` | `/` (For you), `/for-you/videos`, `/for-you/photos`, `/{section}`, `/{section}/{*path}`, `/view/{*path}`, `/download/{*path}`, `/share/{*path}`, `/cover/{*path}`, `/cover-preview/{*path}`, `/search`, `/liked`, `/me/log`, `/me/history`, `/account/preferences` |
 | `media` | `/file/{*path}`, `/thumb/{*path}`, `/preview/{*path}` |
-| `api` | `/api/meta/{*path}`, `/api/cover-stage…`, `/api/cover-generate/…`, `/api/performers`, `/search/facets`, `/api/rating`, `/api/came…`, `/api/watch`, `/api/history/…` |
+| `api` | `/api/meta/{*path}`, `/api/cover-stage…`, `/api/cover-generate/…`, `/api/performers`, `/search/facets`, `/api/rating`, `/api/came…`, `/api/watch`, `/api/history/…`, and [`/api/v1/…`](api.md) |
 | `admin_pages` | `/admin/sections`, `/admin/delete`, `/admin/trash`, `/admin/trash/restore`, `/admin/trash/purge`, `/admin/trash/empty` |
 | `admin_api` | `/api/status`, `/api/status/events`, `/api/tasks/{id}/run` |
 

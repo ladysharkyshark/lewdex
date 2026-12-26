@@ -294,6 +294,12 @@ search result and count.
 log-out button for each and "Log out everywhere", and has your preferences
 and a password change.
 
+**App tokens**, on your account page, let another app use Lewdex as you:
+make one per app and paste it in. It can see and do everything you can,
+except manage accounts and guest passes. Revoke it on the same page; logging
+out everywhere or changing your password ends them all. To write an app, see
+the [JSON API](docs/api.md).
+
 Passwords are hashed with Argon2id. Failed logins are slowed down per account
 and per address (after three, a delay that starts at 1 second and doubles up
 to 15 minutes, but never a lockout), and an unknown username looks exactly

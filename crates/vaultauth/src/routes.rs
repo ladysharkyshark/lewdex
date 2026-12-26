@@ -37,6 +37,8 @@ pub(crate) fn router(auth: Auth) -> Router {
         .route("/account/sessions/end", post(end_session))
         .route("/account/sessions/end-all", post(end_all_sessions))
         .route("/account/links/revoke", post(revoke_links))
+        .route("/account/tokens", post(create_token))
+        .route("/account/tokens/revoke", post(revoke_token))
         .route("/account/password", post(change_password))
         .route("/admin/users", get(admin_page).post(admin_create))
         .route("/admin/users/{id}/reset", post(admin_reset))
@@ -442,9 +444,13 @@ async fn setup(
             })
             .await
         }
-        Setup::Account(_) => {
-            let token = token.clone();
-            blocking(move || users.redeem(&token, hashed)).await
+        Setup::Account(a) => {
+            let (token, tokens, id) = (token.clone(), auth.inner.tokens.clone(), a.id.clone());
+            blocking(move || {
+                tokens.revoke_all(&id)?;
+                users.redeem(&token, hashed)
+            })
+            .await
         }
     };
     let account = match result {
@@ -489,6 +495,7 @@ impl Auth {
                 &user.account,
                 &self.account_sections(&user.account.id),
                 &rows,
+                &self.inner.tokens.of(&user.account.id),
                 error,
                 notice,
             ),
@@ -545,13 +552,22 @@ async fn end_session(
     Redirect::to("/account").into_response()
 }
 
-/// Logs out everywhere, which ends the account's signed links too.
+/// Logs out everywhere, which ends the account's signed links and app
+/// tokens too.
 async fn end_all_sessions(State(auth): State<Auth>, session: Session) -> Response {
     let Some(user) = session.user() else {
         return to_login("/account");
     };
-    let (users, id) = (auth.users().clone(), user.account.id.clone());
-    if let Err(e) = blocking(move || users.revoke_links(&id)).await {
+    let (users, tokens, id) = (
+        auth.users().clone(),
+        auth.inner.tokens.clone(),
+        user.account.id.clone(),
+    );
+    let ended = blocking(move || {
+        tokens.revoke_all(&id)?;
+        users.revoke_links(&id)
+    });
+    if let Err(e) = ended.await {
         return auth.account_view(
             &user,
             Some(&e.to_string()),
@@ -581,6 +597,64 @@ async fn revoke_links(State(auth): State<Auth>, session: Session) -> Response {
         Err(e) => auth.account_view(
             &user,
             Some(&e.to_string()),
+            None,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenForm {
+    label: String,
+    /// How long it works; 0 for no end.
+    days: u32,
+}
+
+/// Makes an app token and shows it, once.
+async fn create_token(
+    State(auth): State<Auth>,
+    session: Session,
+    Form(form): Form<TokenForm>,
+) -> Response {
+    let Some(user) = session.user() else {
+        return to_login("/account");
+    };
+    let (tokens, id) = (auth.inner.tokens.clone(), user.account.id.clone());
+    let lifetime =
+        (form.days > 0).then(|| Duration::from_secs(u64::from(form.days) * 24 * 60 * 60));
+    match blocking(move || tokens.issue(id, &form.label, lifetime)).await {
+        Ok(token) => {
+            tracing::info!(user = %user.account.id, "app token created");
+            auth.page(StatusCode::OK, "New app token", pages::new_token(&token))
+        }
+        Err(e) => auth.account_view(
+            &user,
+            Some(&Refused::from(e).to_string()),
+            None,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct RevokeForm {
+    token: String,
+}
+
+async fn revoke_token(
+    State(auth): State<Auth>,
+    session: Session,
+    Form(form): Form<RevokeForm>,
+) -> Response {
+    let Some(user) = session.user() else {
+        return to_login("/account");
+    };
+    let (tokens, id) = (auth.inner.tokens.clone(), user.account.id.clone());
+    match blocking(move || tokens.revoke(&id, &form.token)).await {
+        Ok(()) => Redirect::to("/account").into_response(),
+        Err(e) => auth.account_view(
+            &user,
+            Some(&Refused::from(e).to_string()),
             None,
             StatusCode::INTERNAL_SERVER_ERROR,
         ),
@@ -632,8 +706,16 @@ async fn change_password(
         return auth.account_view(&user, Some(message), None, StatusCode::BAD_REQUEST);
     }
     let hashed = hash(form.password).await;
-    let (users, id) = (auth.users().clone(), user.account.id.clone());
-    let account = match blocking(move || users.set_password(&id, hashed)).await {
+    let (users, tokens, id) = (
+        auth.users().clone(),
+        auth.inner.tokens.clone(),
+        user.account.id.clone(),
+    );
+    let changed = blocking(move || {
+        tokens.revoke_all(&id)?;
+        users.set_password(&id, hashed)
+    });
+    let account = match changed.await {
         Ok(a) => a,
         Err(e) => {
             return auth.account_view(
@@ -650,7 +732,7 @@ async fn change_password(
     let page = auth.account_view(
         &user,
         None,
-        Some("Password changed. Your other sessions were logged out and your shared links stopped working."),
+        Some("Password changed. Your other sessions were logged out, and your app tokens and shared links stopped working."),
         StatusCode::OK,
     );
     with_cookies(page, cookies)

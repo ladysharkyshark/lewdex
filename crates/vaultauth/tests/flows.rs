@@ -822,3 +822,145 @@ async fn sessions_end_after_the_lifetime_idle_and_renew_while_used() {
     clock.advance(ttl + std::time::Duration::from_secs(1));
     assert_eq!(whoami(&t, &cookie).await, "Stranger");
 }
+
+fn with_token(t: &T, method: Method, uri: &str, token: &str) -> Req {
+    req(t, method, uri).header(header::AUTHORIZATION, format!("Bearer {token}"))
+}
+
+/// Makes an app token on the account page, as its user would.
+async fn app_token(t: &T, session: &str) -> String {
+    let resp = req(t, Method::POST, "/account/tokens")
+        .cookie(session)
+        .fields(&[("label", "Phone"), ("days", "0")])
+        .send()
+        .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.body);
+    let start = resp.body.find("value=\"").unwrap() + "value=\"".len();
+    let end = start + resp.body[start..].find('"').unwrap();
+    resp.body[start..end].to_owned()
+}
+
+#[tokio::test]
+async fn an_app_token_is_its_account_and_nothing_else() {
+    let t = setup();
+    let admin = first_admin(&t).await;
+    let bob = user(&t, &admin, "bob", "user").await;
+    let token = app_token(&t, &bob).await;
+    let bob_is = whoami(&t, &bob).await;
+    let r = with_token(&t, Method::GET, "/whoami", &token).send().await;
+    assert_eq!(r.body, bob_is);
+    // The token decides, even beside someone else's cookie, and a bad one
+    // never falls back to it.
+    let r = with_token(&t, Method::GET, "/whoami", &token)
+        .cookie(&admin)
+        .send()
+        .await;
+    assert_eq!(r.body, bob_is);
+    let r = with_token(&t, Method::GET, "/whoami", "wrong")
+        .cookie(&admin)
+        .send()
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.json["error"].is_string(), "{}", r.body);
+
+    // Not a session, not even an admin's: it can't make tokens or accounts.
+    let root = app_token(&t, &admin).await;
+    let r = with_token(&t, Method::POST, "/account/tokens", &root)
+        .cookie(&admin)
+        .fields(&[("label", "x"), ("days", "0")])
+        .send()
+        .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let r = with_token(&t, Method::GET, "/admin/users", &root)
+        .send()
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn app_tokens_end_when_revoked_or_with_every_session() {
+    let t = setup();
+    let admin = first_admin(&t).await;
+    let works = async |token: &str| {
+        with_token(&t, Method::GET, "/whoami", token)
+            .send()
+            .await
+            .status
+            == StatusCode::OK
+    };
+
+    // One, by its button on the account page.
+    let (a, b) = (app_token(&t, &admin).await, app_token(&t, &admin).await);
+    let page = req(&t, Method::GET, "/account").cookie(&admin).send().await;
+    assert!(page.body.contains("Phone") && !page.body.contains(&a));
+    let start =
+        page.body.find("name=\"token\" value=\"").unwrap() + "name=\"token\" value=\"".len();
+    let id = &page.body[start..start + page.body[start..].find('"').unwrap()];
+    req(&t, Method::POST, "/account/tokens/revoke")
+        .cookie(&admin)
+        .fields(&[("token", id)])
+        .send()
+        .await;
+    assert!(!works(&a).await && works(&b).await);
+
+    // All, with a password change, a used setup link, logging out
+    // everywhere, or the account.
+    let resp = req(&t, Method::POST, "/account/password")
+        .cookie(&admin)
+        .fields(&[("current", PW), ("password", PW), ("confirm", PW)])
+        .send()
+        .await;
+    let admin = session_cookie(&resp).unwrap();
+    assert!(!works(&b).await);
+
+    let bob = user(&t, &admin, "bob", "user").await;
+    let c = app_token(&t, &bob).await;
+    let id = t.auth.users().by_name("bob").unwrap().id;
+    let reset = req(&t, Method::POST, &format!("/admin/users/{id}/reset"))
+        .cookie(&admin)
+        .send()
+        .await;
+    assert!(works(&c).await, "the link isn't used yet");
+    let start = reset.body.find("/setup/").unwrap();
+    let link = &reset.body[start..start + reset.body[start..].find('"').unwrap()];
+    let resp = req(&t, Method::POST, link)
+        .fields(&[("password", PW), ("confirm", PW)])
+        .send()
+        .await;
+    let bob = session_cookie(&resp).unwrap();
+    assert!(!works(&c).await);
+
+    let d = app_token(&t, &bob).await;
+    req(&t, Method::POST, "/account/sessions/end-all")
+        .cookie(&bob)
+        .send()
+        .await;
+    assert!(!works(&d).await);
+
+    let (_, bob, _) = login(&t, "bob", PW).await;
+    let e = app_token(&t, &bob.unwrap()).await;
+    assert!(works(&e).await);
+    req(&t, Method::POST, &format!("/admin/users/{id}/remove"))
+        .cookie(&admin)
+        .send()
+        .await;
+    assert!(!works(&e).await);
+}
+
+#[tokio::test]
+async fn a_web_app_on_another_origin_can_write_with_a_token_only() {
+    let t = setup();
+    let admin = first_admin(&t).await;
+    let token = app_token(&t, &admin).await;
+    let cross = |r: Req| {
+        r.header(header::ORIGIN, "https://app.example")
+            .header("sec-fetch-site", "cross-site")
+    };
+    // `/logout` answers anyone it lets through.
+    let r = cross(with_token(&t, Method::POST, "/logout", &token));
+    assert_eq!(r.send().await.status, StatusCode::SEE_OTHER);
+    let r = cross(req(&t, Method::POST, "/logout").cookie(&admin));
+    assert_eq!(r.send().await.status, StatusCode::FORBIDDEN);
+    let r = cross(with_token(&t, Method::POST, "/logout", "wrong").cookie(&admin));
+    assert_eq!(r.send().await.status, StatusCode::UNAUTHORIZED);
+}

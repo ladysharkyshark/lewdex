@@ -153,6 +153,14 @@ pub fn routes(state: UserState, access: Access) -> Routes {
         state: state.clone(),
         access,
     };
+    let own = Router::new()
+        .route("/rating", post(rate))
+        .route("/came", post(came))
+        .route("/came/delete", post(delete_entry))
+        .route("/came/clear", post(clear_log))
+        .route("/watch", post(watch))
+        .route("/history/delete", post(delete_watch))
+        .route("/history/clear", post(clear_history));
     Routes {
         // Anyone holding a link: the handler checks it.
         public: Router::new()
@@ -160,14 +168,10 @@ pub fn routes(state: UserState, access: Access) -> Routes {
             .route_layer(no_store())
             .route_layer(middleware::map_response(reply::html_errors))
             .with_state(shared.clone()),
+        // For the pages' scripts, and for other frontends (`crate::api`).
         api: Router::new()
-            .route("/api/rating", post(rate))
-            .route("/api/came", post(came))
-            .route("/api/came/delete", post(delete_entry))
-            .route("/api/came/clear", post(clear_log))
-            .route("/api/watch", post(watch))
-            .route("/api/history/delete", post(delete_watch))
-            .route("/api/history/clear", post(clear_history))
+            .nest("/api", own.clone())
+            .nest("/api/v1", own)
             .route_layer(no_store())
             .with_state(state.clone()),
         pages: Router::new()
@@ -183,7 +187,7 @@ pub fn routes(state: UserState, access: Access) -> Routes {
 }
 
 /// The signed-in user's key; anyone else is answered 404.
-fn user_of(who: &Principal) -> Result<UserKey, AppError> {
+pub fn user_of(who: &Principal) -> Result<UserKey, AppError> {
     who.identity()
         .user_id()
         .and_then(|id| UserKey::new(id.as_str()))
@@ -231,6 +235,21 @@ fn vote_name(v: Option<Vote>) -> &'static str {
     v.map_or("none", Into::into)
 }
 
+/// `who`'s vote on the file with `id`, and its totals as they may see them.
+pub fn rating(data: &UserData, who: &Principal, id: Option<MediaId>) -> RateResponse {
+    let t = id.and_then(|id| data.ratings.totals(id, who.identity().is_admin()));
+    let vote = user_of(who)
+        .ok()
+        .zip(id)
+        .and_then(|(user, id)| data.ratings.vote_of(&user, id));
+    RateResponse {
+        vote: vote_name(vote),
+        likes: t.map(|t| t.likes),
+        dislikes: t.map(|t| t.dislikes),
+        min_votes: data.ratings.min_votes(),
+    }
+}
+
 async fn rate(
     State(state): State<UserState>,
     who: Principal,
@@ -247,16 +266,9 @@ async fn rate(
     let id = media_id(&state, &who, &req.path).await?;
     let now = state.clock.now();
     let data = Arc::clone(&state.data);
-    let admin = who.identity().is_admin();
     let done = blocking(move || {
         data.ratings.vote(&user, id, vote, now)?;
-        let t = data.ratings.totals(id, admin);
-        Ok::<_, std::io::Error>(RateResponse {
-            vote: vote_name(data.ratings.vote_of(&user, id)),
-            likes: t.map(|t| t.likes),
-            dislikes: t.map(|t| t.dislikes),
-            min_votes: data.ratings.min_votes(),
-        })
+        Ok::<_, std::io::Error>(rating(&data, &who, Some(id)))
     })
     .await??;
     Ok(Json(done))
@@ -498,7 +510,7 @@ fn minutes(secs: f64) -> String {
 
 /// Where the file with `id` is now: the first of its paths that `who` may
 /// see, if any.
-fn where_is(ids: &MediaIds, who: &Principal, id: MediaId) -> Option<String> {
+pub fn where_is(ids: &MediaIds, who: &Principal, id: MediaId) -> Option<String> {
     ids.pass()
         .store()
         .rels_of(id)
