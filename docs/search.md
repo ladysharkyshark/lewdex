@@ -44,13 +44,11 @@ tags, file name and description, each a bit in a posting's field mask.
 Studios, collections and an amateur section's performer come from the path,
 never from tags.
 
-The panel filters by kind, a release date range (a year, a month or a day)
-and four **facets**: tags, performers, studios and collections. Facet values
+The panel filters by kind, duration, resolution (the shorter side), date
+added, a release date range (a year, a month or a day) and four **facets**: tags, performers, studios and collections. Facet values
 are matched after folding. `/search/facets` returns the values of one facet
 that start with what is typed, with how many of the current results have
 each, for the panel's autocomplete.
-The [API](api.md) can also filter by duration, height and date added, and
-sort by duration; the panel doesn't offer these.
 The search is always limited to the sections the searcher may see.
 
 ## The query

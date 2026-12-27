@@ -4,7 +4,6 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use proptest::prelude::*;
-use strum::VariantArray;
 
 use crate::{
     index::{Cursor, Direction, FileId, SortBy},
@@ -425,7 +424,7 @@ fn descending_names_reverse_exactly() {
 proptest! {
     #[test]
     fn cursors_round_trip(
-        sort in prop::sample::select(SortBy::VARIANTS.to_vec()),
+        sort in prop::sample::select(SortBy::ALL.to_vec()),
         desc: bool,
         score in 0.0f32..1e6,
         name in prop::collection::vec(any::<u8>(), 0..64),
@@ -803,7 +802,7 @@ fn duration_height_and_date_added() {
 fn paging_has_no_gaps_or_duplicates_while_files_arrive() {
     let mut lib = library();
     let query = Query::parse("-zzz");
-    for &sort in SortBy::VARIANTS {
+    for sort in SortBy::ALL {
         for dir in [Direction::Asc, Direction::Desc] {
             let mut lib2 = Lib::new(lib.docs.values().cloned().collect());
             let mut seen = Vec::new();

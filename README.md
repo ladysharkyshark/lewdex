@@ -44,8 +44,8 @@ Move the files, back them up or open them in another app, and nothing is lost.
   "Start over" button.
 * **Search** titles, performers, studios, collections, tags, descriptions and
   file names, with typo tolerance, `"quoted phrases"` and `-excluded` words.
-  Narrow the results by kind, release date, tag, performer, studio or
-  collection.
+  Narrow the results by kind, duration, resolution, date added, release
+  date, tag, performer, studio or collection.
 * **For you**: a home page ranked from what you liked, disliked, logged and
   watched to the end. **More like this**: beside every video and photo,
   others like it, judged by their metadata and by how they look and sound.

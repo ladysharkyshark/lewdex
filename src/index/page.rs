@@ -16,24 +16,14 @@ use std::cmp::Ordering;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 use serde::{Deserialize, Serialize};
-use strum::{EnumMessage, EnumString, IntoStaticStr, VariantArray};
+use strum::{EnumMessage, EnumString, IntoStaticStr};
 
 use super::{Catalogue, FileId, FileRecord, Node, last_segment};
 use crate::library::{DirEntry, FileEntry, Kind};
 
 /// `?sort=` values are the lowercase names; labels are the messages.
 #[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    PartialEq,
-    Eq,
-    Hash,
-    EnumString,
-    IntoStaticStr,
-    EnumMessage,
-    VariantArray,
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, EnumString, IntoStaticStr, EnumMessage,
 )]
 #[strum(serialize_all = "lowercase")]
 pub enum SortBy {
@@ -50,8 +40,7 @@ pub enum SortBy {
     Released,
     #[strum(message = "Size")]
     Size,
-    /// Search only, and not on its page: other frontends ask for it.
-    /// Browsing treats it as [`SortBy::Name`].
+    /// Search only. Browsing treats it as [`SortBy::Name`].
     #[strum(message = "Duration")]
     Duration,
     /// Search only. Browsing treats it as [`SortBy::Name`].
@@ -67,14 +56,15 @@ impl SortBy {
         SortBy::Released,
         SortBy::Size,
     ];
-    /// The search page offers relevance too, first.
-    pub const SEARCH: [SortBy; 6] = [
+    /// Search offers relevance too, first, and duration.
+    pub const ALL: [SortBy; 7] = [
         SortBy::Relevance,
         SortBy::Name,
         SortBy::Filename,
         SortBy::Added,
         SortBy::Released,
         SortBy::Size,
+        SortBy::Duration,
     ];
 
     pub fn label(self) -> &'static str {

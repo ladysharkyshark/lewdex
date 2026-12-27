@@ -64,8 +64,9 @@ carry CORS headers. Cookies are never used across origins.
   compared with the shorter side, so 1080 finds 1080x1920 too. A file whose
   duration or size in pixels isn't known (yet) doesn't match these, and sorts
   last by `duration`. Photos have no duration.
-* `added_since` is an RFC 3339 time, and finds files added then or later.
-  Percent-encode it: a bare `+` in a query string means a space.
+* `added_since` finds files added then or later. It is an RFC 3339 time, or
+  `YYYY-MM-DD` for midnight UTC. Percent-encode it: a bare `+` in a query
+  string means a space.
 * A `search` with neither `q` nor a filter finds nothing.
 * A performer's page is `search?performer=<name>&sort=released`, a studio's
   `search?studio=<name>`.
