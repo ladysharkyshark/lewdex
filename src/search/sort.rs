@@ -9,6 +9,8 @@
 //! direction already and compared with [`COMPARE`] (ascending): that keeps
 //! the name tiebreak A to Z whichever way the primary attribute runs.
 
+use std::time::Duration;
+
 use crate::index::{Direction, FileId, FolderPlacement, Order, Position, SortBy, Tie};
 use crate::index::{newest_first, ordered_i64};
 
@@ -21,6 +23,7 @@ pub struct KeyParts<'a> {
     pub filename_key: &'a [u8],
     pub added: i64,
     pub size: u64,
+    pub duration: Option<Duration>,
     /// Start of the release period (`YYYYMMDD`).
     pub released: Option<u32>,
     pub id: FileId,
@@ -46,8 +49,8 @@ pub fn order(sort: SortBy, dir: Direction) -> Order {
 /// Where a result sits for `sort` and `dir`, compared with [`COMPARE`].
 ///
 /// The primary attribute runs in `dir`, then the name A to Z, then the id.
-/// Release-date sort puts undated files in group 1, after the dated ones
-/// whichever the direction, newest added first.
+/// Files without the attribute (undated, or of no known duration) are in
+/// group 1, after the others whichever the direction, newest added first.
 pub fn position(sort: SortBy, dir: Direction, p: &KeyParts<'_>) -> Position {
     let desc = dir == Direction::Desc;
     let directed = |bytes: &[u8]| -> Vec<u8> {
@@ -68,6 +71,10 @@ pub fn position(sort: SortBy, dir: Direction, p: &KeyParts<'_>) -> Position {
         SortBy::Size => (0, directed(&p.size.to_be_bytes())),
         SortBy::Released => match p.released {
             Some(d) => (0, directed(&d.to_be_bytes())),
+            None => (1, newest_first(p.added).to_vec()),
+        },
+        SortBy::Duration => match p.duration {
+            Some(d) => (0, directed(&d.as_nanos().to_be_bytes())),
             None => (1, newest_first(p.added).to_vec()),
         },
     };

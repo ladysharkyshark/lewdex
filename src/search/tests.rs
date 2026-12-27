@@ -1,9 +1,10 @@
 //! Search tests: pure units, ranking goldens (insta), and a model test
 //! (proptest) that checks an incrementally updated index against a rebuild.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use proptest::prelude::*;
+use strum::VariantArray;
 
 use crate::{
     index::{Cursor, Direction, FileId, SortBy},
@@ -35,6 +36,8 @@ struct TestDoc {
     date: Option<String>,
     added: i64,
     size: u64,
+    shape: Option<(u32, u32)>,
+    duration: Option<Duration>,
     /// Title, else file name, like the catalogue's display key.
     name_key: SortKey,
     filename_key: SortKey,
@@ -55,6 +58,8 @@ impl TestDoc {
             date: None,
             added: 0,
             size: 0,
+            shape: None,
+            duration: None,
             name_key: SortKey::new(filename),
             filename_key: SortKey::new(filename),
         }
@@ -96,6 +101,14 @@ impl TestDoc {
         self.size = s;
         self
     }
+    fn shape(mut self, w: u32, h: u32) -> Self {
+        self.shape = Some((w, h));
+        self
+    }
+    fn secs(mut self, s: u64) -> Self {
+        self.duration = Some(Duration::from_secs(s));
+        self
+    }
     fn photo(mut self) -> Self {
         self.kind = Kind::Photo;
         self
@@ -109,7 +122,8 @@ impl TestDoc {
             section: &self.section,
             filename: &self.filename,
             title: self.title.as_deref(),
-            shape: None,
+            shape: self.shape,
+            duration: self.duration,
             performers: v(&self.performers),
             studios: v(&self.studios),
             collections: v(&self.collections),
@@ -358,6 +372,7 @@ fn cursor_round_trip_and_rejection() {
             filename_key: b"abc.mp4",
             added: -5,
             size: 9,
+            duration: None,
             released: None,
             id: FileId(42),
         },
@@ -389,6 +404,7 @@ fn descending_names_reverse_exactly() {
             filename_key: name,
             added: 0,
             size: 0,
+            duration: None,
             released: None,
             id: FileId(0),
         };
@@ -409,18 +425,19 @@ fn descending_names_reverse_exactly() {
 proptest! {
     #[test]
     fn cursors_round_trip(
-        sort in prop::sample::select(SortBy::ALL.to_vec()),
+        sort in prop::sample::select(SortBy::VARIANTS.to_vec()),
         desc: bool,
         score in 0.0f32..1e6,
         name in prop::collection::vec(any::<u8>(), 0..64),
         filename in prop::collection::vec(any::<u8>(), 0..64),
         added: i64,
         size: u64,
+        duration: Option<Duration>,
         released in prop::option::of(10000101u32..99991231),
         id: u32,
     ) {
         let dir = if desc { Direction::Desc } else { Direction::Asc };
-        let parts = KeyParts { score, name_key: &name, filename_key: &filename, added, size, released, id: FileId(id) };
+        let parts = KeyParts { score, name_key: &name, filename_key: &filename, added, size, duration, released, id: FileId(id) };
         let order = sort::order(sort, dir);
         let c = Cursor { order, position: sort::position(sort, dir, &parts) };
         prop_assert_eq!(Cursor::decode(&c.encode(), order), Ok(c));
@@ -703,10 +720,90 @@ fn release_sort_keeps_undated_last_both_ways() {
 }
 
 #[test]
+fn duration_height_and_date_added() {
+    let lib = Lib::new(vec![
+        TestDoc::new("short.mp4")
+            .secs(60)
+            .shape(1920, 1080)
+            .added(1),
+        TestDoc::new("long.mp4")
+            .secs(3600)
+            .shape(1080, 1920)
+            .added(2),
+        TestDoc::new("small.mp4")
+            .secs(600)
+            .shape(1280, 720)
+            .added(3),
+        TestDoc::new("photo.jpg").photo().shape(4000, 3000).added(4),
+        TestDoc::new("unread.mp4").added(5),
+    ]);
+    let find = |f: Filters| lib.run("", &f, SortBy::Added, Direction::Asc);
+    let secs = |s| Some(Duration::from_secs(s));
+    let min_duration = Filters {
+        min_duration: secs(600),
+        ..Filters::default()
+    };
+    assert_eq!(find(min_duration.clone()), ["long.mp4", "small.mp4"]);
+    let max_duration = secs(600);
+    assert_eq!(
+        find(Filters {
+            max_duration,
+            ..Filters::default()
+        }),
+        ["short.mp4", "small.mp4"]
+    );
+    assert_eq!(
+        find(Filters {
+            max_duration,
+            ..min_duration
+        }),
+        ["small.mp4"]
+    );
+    // Portrait counts by its shorter side.
+    assert_eq!(
+        find(Filters {
+            min_height: Some(1080),
+            ..Filters::default()
+        }),
+        ["short.mp4", "long.mp4", "photo.jpg"]
+    );
+    assert_eq!(
+        find(Filters {
+            added_since: Some(4),
+            ..Filters::default()
+        }),
+        ["photo.jpg", "unread.mp4"]
+    );
+
+    // Of no known duration: last both ways, newest added first.
+    let sorted = |dir| lib.run("-zzz", &Filters::default(), SortBy::Duration, dir);
+    assert_eq!(
+        sorted(Direction::Asc),
+        [
+            "short.mp4",
+            "small.mp4",
+            "long.mp4",
+            "unread.mp4",
+            "photo.jpg"
+        ]
+    );
+    assert_eq!(
+        sorted(Direction::Desc),
+        [
+            "long.mp4",
+            "small.mp4",
+            "short.mp4",
+            "unread.mp4",
+            "photo.jpg"
+        ]
+    );
+}
+
+#[test]
 fn paging_has_no_gaps_or_duplicates_while_files_arrive() {
     let mut lib = library();
     let query = Query::parse("-zzz");
-    for sort in SortBy::ALL {
+    for &sort in SortBy::VARIANTS {
         for dir in [Direction::Asc, Direction::Desc] {
             let mut lib2 = Lib::new(lib.docs.values().cloned().collect());
             let mut seen = Vec::new();

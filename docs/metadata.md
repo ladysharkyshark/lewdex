@@ -187,6 +187,9 @@ payload, with the metadata left out.
 | PNG | The data of every `IDAT` and `fdAT` chunk |
 | Anything else, or a file that doesn't parse | The whole file |
 
+What is hashed is fixed: users' data and [API clients](api.md#items) keep
+these IDs, so a change to the table would orphan what they saved.
+
 Tag edits and renames keep the ID; a re-encode or remux gets a new one. Two
 files with the same payload share an ID. The `media-ids` pass hashes each
 file once and keeps the results in `CACHE_DIR/ids.bin`; a moved file with the

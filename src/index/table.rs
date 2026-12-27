@@ -10,6 +10,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 
 use crate::{
@@ -102,6 +103,11 @@ impl FileRecord {
     pub fn shape(&self) -> Option<(u32, u32)> {
         let info = &self.meta.snapshot()?.info;
         Some((info.width?, info.height?)).filter(|&(w, h)| w > 0 && h > 0)
+    }
+
+    /// How long it plays, once the metadata pass has read it.
+    pub fn duration(&self) -> Option<Duration> {
+        Duration::try_from_secs_f64(self.meta.snapshot()?.info.duration_secs?).ok()
     }
 
     /// An owned summary, for callers outside the index lock.

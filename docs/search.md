@@ -49,6 +49,8 @@ and four **facets**: tags, performers, studios and collections. Facet values
 are matched after folding. `/search/facets` returns the values of one facet
 that start with what is typed, with how many of the current results have
 each, for the panel's autocomplete.
+The [API](api.md) can also filter by duration, height and date added, and
+sort by duration; the panel doesn't offer these.
 The search is always limited to the sections the searcher may see.
 
 ## The query
@@ -101,8 +103,8 @@ panel as `search-index` while it catches up.
 Results use the catalogue's `Position` and `Cursor`
 ([`sort.rs`](../src/search/sort.rs)): every result has a key plus its file ID,
 which gives a total order, so "everything after this position" pages without
-gaps or repeats while the library changes. The order is relevance, or any of
-the sorts folder listings offer.
+gaps or repeats while the library changes. The order is relevance, duration,
+or any of the sorts folder listings offer.
 
 ## HTTP
 

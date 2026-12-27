@@ -346,6 +346,12 @@ fn params_are_lenient_and_bounded() {
         "q=x%20y&sort=size&dir=asc&kind=video&from=2024&tag=a%26b",
     ));
     assert_eq!(Params::parse(Some(&p.to_query(None, true))), p);
+    let p = Params::parse(Some(
+        "min_duration=1.5&max_duration=600&min_height=720&added_since=2026-12-20T06:00:00%2B02:00",
+    ));
+    assert_eq!(p.bad, None);
+    assert!(p.min_duration.is_some() && p.added_since.is_some());
+    assert_eq!(Params::parse(Some(&p.to_query(None, true))), p);
 }
 
 #[test]

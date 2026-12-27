@@ -130,6 +130,22 @@ async fn searching_pages_and_filters() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     let none = json_of(&app, "/api/v1/search").await;
     assert_eq!(none, json!({ "total": 0, "items": [], "next": null }));
+    for bad in [
+        "min_duration=x",
+        "max_duration=-1",
+        "min_height=1.5",
+        "added_since=2026-12-20T06:00:00+02:00",
+    ] {
+        for uri in ["/api/v1/search?q=clip", "/api/v1/facets?field=studio"] {
+            let r = app.get(&format!("{uri}&{bad}")).send().await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri} {bad}");
+        }
+    }
+    let since = |t| format!("/api/v1/search?q=clip&sort=duration&added_since={t}");
+    let all = json_of(&app, &since("2000-01-01T00:00:00Z")).await;
+    assert_eq!(all["total"], 130);
+    let none = json_of(&app, &since("9999-01-01T00:00:00Z")).await;
+    assert_eq!(none["total"], 0);
     let one_studio = json_of(&app, "/api/v1/search?studio=S&kind=photo").await;
     assert_eq!(one_studio["total"], 0);
     let r = app.get("/api/v1/facets?field=studio").send().await;
@@ -217,6 +233,72 @@ async fn a_users_own_lists_follow_what_they_do() {
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     for uri in ["/api/v1/log", "/api/v1/history"] {
         assert_eq!(json_of(&app, uri).await["items"], json!([]), "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn a_saved_id_finds_the_file_where_the_user_may_see_it() {
+    const COPY: &str = "pro/Studio One/copy.mp4";
+    const PHOTO: &str = "pro/Studio One/photo.jpg";
+    let mut app = app(&[
+        ("amateur/Jane/hidden.mp4".to_owned(), 1),
+        ("amateur/Jane/original.mp4".to_owned(), 2),
+        (COPY.to_owned(), 2),
+        (FIRST.to_owned(), 3),
+        (PHOTO.to_owned(), 4),
+    ]);
+    app.state.sections.set("pro", Visibility::Users).unwrap();
+    app.identity = Some(user(1));
+    let id_of = |rel: &str| {
+        let ids = app.state.media_ids.pass();
+        ids.ensure(rel, &app.media.join(rel)).unwrap().to_string()
+    };
+    let get = |id: &str| app.get(&format!("/api/v1/by-id/{id}")).send();
+    let hidden = id_of("amateur/Jane/hidden.mp4");
+    assert_eq!(get(&hidden).await.status, StatusCode::NOT_FOUND);
+    // Of two copies, the one the user may see.
+    let id = id_of("amateur/Jane/original.mp4");
+    assert_eq!(id_of(COPY), id);
+    let r = get(&id).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json["path"], COPY);
+    assert!(r.json["related"].is_array());
+
+    // The same goes for writing by ID.
+    let vote = |id: &str| json!({ "id": id, "vote": "like" });
+    let watched = |id: &str| json!({ "id": id, "position": 300, "duration": 1000 });
+    let r = post(&app, "/api/v1/rating", vote(&id)).await;
+    assert_eq!(r.json["vote"], "like", "{}", r.body);
+    let r = post(&app, "/api/v1/watch", watched(&id)).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(paths(&json_of(&app, "/api/v1/liked").await), [COPY]);
+    let history = json_of(&app, "/api/v1/history").await;
+    assert_eq!(history["items"][0]["id"], id);
+    let photo = id_of(PHOTO);
+    let both = json!({ "id": id, "path": COPY, "vote": "like", "position": 1, "duration": 2 });
+    let neither = json!({ "vote": "like", "position": 1, "duration": 2 });
+    for (uri, body, status) in [
+        ("/api/v1/rating", vote(&hidden), StatusCode::NOT_FOUND),
+        ("/api/v1/watch", watched(&hidden), StatusCode::NOT_FOUND),
+        ("/api/v1/watch", watched(&photo), StatusCode::NOT_FOUND),
+        ("/api/v1/rating", vote("junk"), StatusCode::BAD_REQUEST),
+        ("/api/v1/rating", both.clone(), StatusCode::BAD_REQUEST),
+        ("/api/v1/watch", both, StatusCode::BAD_REQUEST),
+        ("/api/v1/rating", neither.clone(), StatusCode::BAD_REQUEST),
+        ("/api/v1/watch", neither, StatusCode::BAD_REQUEST),
+    ] {
+        let r = post(&app, uri, body.clone()).await;
+        assert_eq!(r.status, status, "{uri} {body}");
+    }
+
+    let first = json_of(&app, &format!("/api/v1/by-id/{}", id_of(FIRST))).await;
+    assert_eq!(first["path"], FIRST);
+    for unknown in ["0123456789abcdef0123456789abcdef", "junk"] {
+        assert_eq!(
+            get(unknown).await.status,
+            StatusCode::NOT_FOUND,
+            "{unknown}"
+        );
     }
 }
 

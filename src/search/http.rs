@@ -10,7 +10,11 @@
 //! "Load more" link pages; `static/search.js` adds the date picker,
 //! facet autocomplete and infinite scroll on top.
 
-use std::{ops::Range, sync::Arc, time::Instant};
+use std::{
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json, Router,
@@ -21,6 +25,7 @@ use axum::{
 };
 use maud::{Html, html};
 use serde_json::json;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
     beer,
@@ -69,7 +74,8 @@ pub fn routes(search: Arc<SearchService>, data: Arc<UserData>) -> Routes {
 }
 
 /// The page's query string, parsed leniently: unknown keys and bad values
-/// are ignored, never an error.
+/// are ignored, never an error. The filters only other frontends send
+/// (duration, height, date added) are ignored too, but [`Params::bad`] says so.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Params {
     pub q: String,
@@ -79,6 +85,12 @@ pub struct Params {
     pub from: String,
     pub to: String,
     pub facets: Vec<(Facet, String)>,
+    pub min_duration: Option<Duration>,
+    pub max_duration: Option<Duration>,
+    pub min_height: Option<u32>,
+    pub added_since: Option<OffsetDateTime>,
+    /// What is wrong with a value of the four above, for the API to refuse.
+    pub bad: Option<&'static str>,
     pub after: Option<String>,
     pub partial: bool,
     /// Facet picker requests only.
@@ -96,6 +108,11 @@ impl Params {
             from: String::new(),
             to: String::new(),
             facets: Vec::new(),
+            min_duration: None,
+            max_duration: None,
+            min_height: None,
+            added_since: None,
+            bad: None,
             after: None,
             partial: false,
             field: None,
@@ -103,6 +120,7 @@ impl Params {
         };
         let mut dir = None;
         let clip = |v: &str| truncate_chars(v.trim(), MAX_VALUE_CHARS).to_owned();
+        let secs = |v: &str| Duration::try_from_secs_f64(v.parse().ok()?).ok();
         for (k, v) in form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
             match &*k {
                 "q" if p.q.is_empty() => p.q = truncate_chars(&v, MAX_QUERY_CHARS).to_owned(),
@@ -111,6 +129,30 @@ impl Params {
                 "kind" => p.kind = v.parse().ok(),
                 "from" => p.from = truncate_chars(v.trim(), 32).to_owned(),
                 "to" => p.to = truncate_chars(v.trim(), 32).to_owned(),
+                "min_duration" => {
+                    p.min_duration = secs(&v);
+                    if p.min_duration.is_none() {
+                        p.bad = Some("min_duration must be a number of seconds");
+                    }
+                }
+                "max_duration" => {
+                    p.max_duration = secs(&v);
+                    if p.max_duration.is_none() {
+                        p.bad = Some("max_duration must be a number of seconds");
+                    }
+                }
+                "min_height" => {
+                    p.min_height = v.parse().ok();
+                    if p.min_height.is_none() {
+                        p.bad = Some("min_height must be a number of pixels");
+                    }
+                }
+                "added_since" => {
+                    p.added_since = OffsetDateTime::parse(&v, &Rfc3339).ok();
+                    if p.added_since.is_none() {
+                        p.bad = Some("added_since must be an RFC 3339 time");
+                    }
+                }
                 "after" if v.len() <= 4096 => p.after = Some(v.into_owned()),
                 "partial" => p.partial = v == "1",
                 "field" => p.field = v.parse().ok(),
@@ -137,6 +179,14 @@ impl Params {
         Filters {
             kind: self.kind,
             facets: self.facets.clone(),
+            min_duration: self.min_duration,
+            max_duration: self.max_duration,
+            min_height: self.min_height,
+            // Nanoseconds in an i64 end in 1677 and 2262.
+            added_since: self.added_since.map(|t| {
+                let ns = t.unix_timestamp_nanos();
+                i64::try_from(ns).unwrap_or(if ns < 0 { i64::MIN } else { i64::MAX })
+            }),
             ..Filters::default()
         }
         .with_dates(Some(&self.from), Some(&self.to))
@@ -170,6 +220,18 @@ impl Params {
             }
             for (f, v) in &self.facets {
                 s.append_pair(f.param(), v);
+            }
+            if let Some(d) = self.min_duration {
+                s.append_pair("min_duration", &d.as_secs_f64().to_string());
+            }
+            if let Some(d) = self.max_duration {
+                s.append_pair("max_duration", &d.as_secs_f64().to_string());
+            }
+            if let Some(h) = self.min_height {
+                s.append_pair("min_height", &h.to_string());
+            }
+            if let Some(t) = self.added_since.and_then(|t| t.format(&Rfc3339).ok()) {
+                s.append_pair("added_since", &t);
             }
         }
         if let Some(a) = after {
@@ -459,7 +521,7 @@ fn form(p: &Params) -> Html {
             input type="hidden" name="q" value=(p.q);
             nav.searchhead.wrap {
                 h1.max { "Search" }
-                (controls::sort_select("sort", &SortBy::ALL, p.sort))
+                (controls::sort_select("sort", &SortBy::SEARCH, p.sort))
                 (controls::direction_select("dir", p.dir))
                 noscript { button type="submit" { "Apply" } }
             }
@@ -556,6 +618,9 @@ async fn facets(
     let Some(field) = params.field else {
         return Err(AppError::bad_request("which field?"));
     };
+    if let Some(bad) = params.bad {
+        return Err(AppError::bad_request(bad));
+    }
     let Some(_slot) = search.slot().await else {
         return Err(AppError::unavailable(
             "too many searches at once; try again",
