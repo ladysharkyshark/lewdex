@@ -64,6 +64,7 @@ pub fn doc_of(r: &FileRecord) -> SearchDoc<'_> {
         filename: r.name(),
         title: meta.and_then(|m| m.title.as_deref()),
         shape: r.shape(),
+        duration: r.duration(),
         performers: match meta {
             Some(m) => attrs.performers(m),
             None => attrs.performer.into_iter().collect(),
@@ -88,6 +89,7 @@ impl LiveSource {
             filename_key: r.name_key.as_bytes(),
             added: r.added,
             size: r.size,
+            duration: r.duration(),
         })
     }
 

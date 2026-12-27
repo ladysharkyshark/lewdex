@@ -953,9 +953,9 @@ fn parse_browse(
             _ => {}
         }
     }
-    // Relevance needs a query; browsing has none.
+    // Relevance needs a query, and only search sorts by duration.
     let sort = sort
-        .filter(|s| *s != index::SortBy::Relevance)
+        .filter(|s| index::SortBy::BROWSE.contains(s))
         .unwrap_or_default();
     let order = index::Order {
         sort,

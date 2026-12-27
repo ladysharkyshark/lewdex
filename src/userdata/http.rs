@@ -35,7 +35,7 @@ use crate::{
         reply::{self, AppError, blocking, no_store},
     },
     library::{Kind, Library},
-    mediaid::{MediaId, worker::MediaIds},
+    mediaid::{BadMediaId, MediaId, worker::MediaIds},
     recommend,
     views::{self, Mark},
 };
@@ -212,11 +212,43 @@ async fn media_id(state: &UserState, who: &Principal, rel: &str) -> Result<Media
     .ok_or_else(AppError::not_found)
 }
 
+/// The file a request is about, by exactly one of its path and its content
+/// ID (which an app saves, and needn't look up again as the file moves).
+#[derive(Deserialize)]
+struct Target {
+    path: Option<String>,
+    id: Option<String>,
+}
+
+impl Target {
+    /// The path to act on, and the ID if that is what was sent: then the path
+    /// is one `who` may see. A path that was sent is still to be checked, by
+    /// [`media_id`].
+    fn resolve(
+        self,
+        state: &UserState,
+        who: &Principal,
+    ) -> Result<(String, Option<MediaId>), AppError> {
+        match (self.path, self.id) {
+            (Some(rel), None) => Ok((rel, None)),
+            (None, Some(id)) => {
+                let id = id
+                    .parse()
+                    .map_err(|e: BadMediaId| AppError::bad_request(e.to_string()))?;
+                let rel = where_is(&state.ids, who, id).ok_or_else(AppError::not_found)?;
+                Ok((rel, Some(id)))
+            }
+            _ => Err(AppError::bad_request("send either path or id")),
+        }
+    }
+}
+
 // ------------------------------------------------------------------ ratings
 
 #[derive(Deserialize)]
 struct RateRequest {
-    path: String,
+    #[serde(flatten)]
+    file: Target,
     /// `like`, `dislike` or `none`.
     vote: String,
 }
@@ -263,7 +295,10 @@ async fn rate(
                 .map_err(|_| AppError::bad_request("vote must be like, dislike or none"))?,
         ),
     };
-    let id = media_id(&state, &who, &req.path).await?;
+    let id = match req.file.resolve(&state, &who)? {
+        (_, Some(id)) => id,
+        (rel, None) => media_id(&state, &who, &rel).await?,
+    };
     let now = state.clock.now();
     let data = Arc::clone(&state.data);
     let done = blocking(move || {
@@ -341,7 +376,8 @@ async fn clear_log(State(state): State<UserState>, who: Principal) -> Result<Sta
 
 #[derive(Deserialize)]
 struct WatchRequest {
-    path: String,
+    #[serde(flatten)]
+    file: Target,
     /// Where the player is, and how long the video is, in seconds.
     position: f64,
     duration: f64,
@@ -361,13 +397,17 @@ async fn watch(
             "position and duration must be seconds",
         ));
     };
-    if !Kind::from_path(Path::new(&req.path)).is_some_and(|k| k == Kind::Video) {
+    let (rel, id) = req.file.resolve(&state, &who)?;
+    if !Kind::from_path(Path::new(&rel)).is_some_and(|k| k == Kind::Video) {
         return Err(AppError::not_found());
     }
     if !state.data.prefs.get(&user).history {
         return Ok(StatusCode::NO_CONTENT);
     }
-    let id = media_id(&state, &who, &req.path).await?;
+    let id = match id {
+        Some(id) => id,
+        None => media_id(&state, &who, &rel).await?,
+    };
     let now = state.clock.now();
     let data = Arc::clone(&state.data);
     blocking(move || data.history.report(&user, id, position, duration, now)).await??;

@@ -7,6 +7,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
+    time::Duration,
 };
 
 use nucleo_matcher::{
@@ -110,6 +111,15 @@ pub struct Filters {
     pub to: Option<u32>,
     /// Facet values as shown; matched after folding.
     pub facets: Vec<(Facet, String)>,
+    /// Inclusive. A file whose duration isn't known never matches, nor does
+    /// one of unknown dimensions while `min_height` is set.
+    pub min_duration: Option<Duration>,
+    pub max_duration: Option<Duration>,
+    /// In pixels, compared with the shorter side: a portrait 1080x1920 video
+    /// is a 1080p one too.
+    pub min_height: Option<u32>,
+    /// Added then or later, in [`SearchDoc::added`]'s unit.
+    pub added_since: Option<i64>,
     /// The sections the searcher may see; `None` for all. Not a filter the
     /// panel sets, so it doesn't count for [`Filters::is_empty`]: it only
     /// narrows what the others find.
@@ -125,7 +135,14 @@ impl Filters {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.kind.is_none() && self.from.is_none() && self.to.is_none() && self.facets.is_empty()
+        self.kind.is_none()
+            && self.from.is_none()
+            && self.to.is_none()
+            && self.facets.is_empty()
+            && self.min_duration.is_none()
+            && self.max_duration.is_none()
+            && self.min_height.is_none()
+            && self.added_since.is_none()
     }
 
     /// Whether a file in `section` may be shown.
@@ -184,6 +201,9 @@ struct DocEntry {
     kind: Kind,
     section: Box<str>,
     date: Option<(u32, u32)>,
+    duration: Option<Duration>,
+    shape: Option<(u32, u32)>,
+    added: i64,
     facets: Vec<(Facet, Box<str>)>,
 }
 
@@ -294,6 +314,9 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
                 kind: doc.kind,
                 section: doc.section.into(),
                 date: doc.date.and_then(date_period),
+                duration: doc.duration,
+                shape: doc.shape,
+                added: doc.added,
                 facets,
             },
         );
@@ -456,6 +479,16 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
                 && self.docs.get(id).is_some_and(|e| {
                     filters.kind.is_none_or(|k| e.kind == k)
                         && filters.date_ok(e.date)
+                        && filters
+                            .min_duration
+                            .is_none_or(|min| e.duration.is_some_and(|d| d >= min))
+                        && filters
+                            .max_duration
+                            .is_none_or(|max| e.duration.is_some_and(|d| d <= max))
+                        && filters
+                            .min_height
+                            .is_none_or(|min| e.shape.is_some_and(|(w, h)| w.min(h) >= min))
+                        && filters.added_since.is_none_or(|t| e.added >= t)
                         && filters.section_ok(&e.section)
                 })
         };
@@ -629,6 +662,7 @@ impl<Id: DocId, S: Scorer> SearchIndex<Id, S> {
                     filename_key: f.filename_key,
                     added: f.added,
                     size: f.size,
+                    duration: f.duration,
                     released: self.docs.get(&id).and_then(|e| e.date).map(|d| d.0),
                     id: id.file_id(),
                 };

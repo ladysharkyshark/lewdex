@@ -25,8 +25,9 @@ use super::MediaId;
 
 /// Name of the store inside `CACHE_DIR`.
 pub const FILE_NAME: &str = "ids.bin";
-/// Bump the version when the records or what an ID is computed over
-/// change; an older store is then dropped and everything is hashed again.
+/// Bump the version when the records change; an older store is then dropped
+/// and everything is hashed again. What an ID is computed over must not
+/// change: see [`payload`](super::payload).
 const STORE: Store = Store::new(*b"PVIDS\0\0\0", 2);
 /// How long the ID of a vanished file is kept for a file with the same stamp.
 pub const RENAME_GRACE: Duration = Duration::from_secs(2 * 60 * 60);

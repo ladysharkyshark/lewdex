@@ -45,19 +45,28 @@ carry CORS headers. Cookies are never used across origins.
 | `me` | | The user, their playback preferences, and the sections to browse |
 | `for-you` | `kind=video` (default) or `photo` | A list of items, and `personal` and `restarted` |
 | `browse/{path}` | `sort`, `dir`, `folders`, `kind` | A list of a section's or folder's items and folders |
-| `search` | `q`, `sort`, `dir`, `kind`, `from`, `to`, `tag`, `performer`, `studio`, `collection` | A list of items, and `total` |
+| `search` | `q`, `sort`, `dir`, `kind`, `from`, `to`, `tag`, `performer`, `studio`, `collection`, `min_duration`, `max_duration`, `min_height`, `added_since` | A list of items, and `total` |
 | `facets` | `field=tag`, `performer`, `studio` or `collection`; `prefix`, and any of `search`'s | Up to 20 values: `{ "values": [{ "value", "count" }] }` |
 | `performers` | | Every performer, most files first, in the same shape |
 | `items/{path}` | | One file in full |
+| `by-id/{id}` | | The same, for the file with this content ID |
 | `liked` | | A list of the items the user likes |
 | `history` | | A list of what the user watched |
 | `log` | | A list of the user's orgasm log |
 
 * `sort` is `name`, `filename`, `added`, `released` or `size`, and for
-  `search` also `relevance` (its default). `dir` is `asc` or `desc`.
-  `folders` is `first`, `last` or `mixed`. `kind` is `video` or `photo`.
+  `search` also `duration` and `relevance` (its default). `dir` is `asc` or
+  `desc`. `folders` is `first`, `last` or `mixed`. `kind` is `video` or
+  `photo`.
 * `from` and `to` are release dates: `YYYY`, `YYYY-MM` or `YYYY-MM-DD`.
   `tag`, `performer`, `studio` and `collection` can be repeated.
+* `min_duration` and `max_duration` are seconds. `min_height` is pixels, and
+  compared with the shorter side, so 1080 finds 1080x1920 too. A file whose
+  duration or size in pixels isn't known (yet) doesn't match these, and sorts
+  last by `duration`. Photos have no duration.
+* `added_since` finds files added then or later. It is an RFC 3339 time, or
+  `YYYY-MM-DD` for midnight UTC. Percent-encode it: a bare `+` in a query
+  string means a space.
 * A `search` with neither `q` nor a filter finds nothing.
 * A performer's page is `search?performer=<name>&sort=released`, a studio's
   `search?studio=<name>`.
@@ -93,10 +102,15 @@ Every list has the same item:
 ```
 
 `type` is `video` or `photo`. `id` is the file's content, so it stays the
-same when the file moves; it is `null` until the server has read a new file,
-as are the values that come from its metadata. `title` falls back to the
-file name. `position` is where this user left off. `preview` is an animated
-WebP, for videos only.
+same when the file is moved, renamed or retagged; a re-encoded or remuxed file
+is a new one. Save it to refer to a file, and find the file again with
+`by-id/{id}`: how a file's content becomes its ID won't change. Copies of a
+file have the same ID today. What should happen to them is undecided, so don't
+rely on that, or on which copy an ID finds.
+
+`id` is `null` until the server has read a new file, as are the values that
+come from its metadata. `title` falls back to the file name. `position` is
+where this user left off. `preview` is an animated WebP, for videos only.
 
 `browse` also has folders:
 
@@ -136,13 +150,15 @@ ignores it if the user's history is off.
 
 | `POST /api/v1/…` | Body | Answer |
 |---|---|---|
-| `rating` | `{ "path", "vote": "like" \| "dislike" \| "none" }` | `{ "vote", "likes", "dislikes", "min_votes" }` |
-| `watch` | `{ "path", "position", "duration" }` | 204 |
+| `rating` | `{ "path" or "id", "vote": "like" \| "dislike" \| "none" }` | `{ "vote", "likes", "dislikes", "min_votes" }` |
+| `watch` | `{ "path" or "id", "position", "duration" }` | 204 |
 | `history/delete` | `{ "id" }` | 204 |
 | `history/clear` | | 204 |
 | `came` | `{ "path" }`: adds the file to the log, now | `{ "count" }` for that file |
 | `came/delete` | `{ "id", "at" }`, `at` being the entry's `at_ns` | 204 |
 | `came/clear` | | 204 |
+
+`rating` and `watch` take the file's `path` or its content `id`, never both.
 
 `likes` and `dislikes` are `null` until a file has `min_votes` votes, except
 for admins.

@@ -56,9 +56,10 @@ const fineness = (g) => GRANS.indexOf(g); // 0 = finest
 function setupDates() {
   const from = document.getElementById("date-from");
   const to = document.getElementById("date-to");
+  const added = document.getElementById("date-added");
   const host = document.getElementById("date-picker");
   const grans = [...document.querySelectorAll(".daterange .granularity [data-gran]")];
-  if (!from || !to) return;
+  if (!from || !to || !added) return;
 
   const parsed = () => [from, to].map((el) => (el.value ? parseDate(el.value) : null));
 
@@ -72,8 +73,12 @@ function setupDates() {
     if (a && b && period(a)[0] > period(b)[1]) {
       to.setCustomValidity("The end of the range is before its start.");
     }
+    // A day, or a time as other frontends send it.
+    added.setCustomValidity(
+      added.value && parseDate(added.value.split("T")[0])?.gran !== "days" ? "Use YYYY-MM-DD with a real date." : "",
+    );
     // Beer shows a field's error by `.invalid` and its `output.invalid`.
-    for (const el of [from, to]) {
+    for (const el of [from, to, added]) {
       const field = el.closest(".field");
       const out = field?.querySelector("output.invalid");
       field?.classList.toggle("invalid", !el.validity.valid);
@@ -179,6 +184,7 @@ function setupDates() {
     });
   }
 
+  added.addEventListener("input", validate);
   for (const el of [from, to]) {
     el.addEventListener("input", () => {
       validate();
@@ -308,6 +314,8 @@ function setupFacet(facet) {
     const params = new URLSearchParams(new FormData(form));
     params.delete("after");
     params.delete("partial");
+    // Half typed, it would be refused.
+    if (!document.getElementById("date-added")?.validity.valid) params.delete("added_since");
     params.set("field", field);
     params.set("prefix", input.value);
     try {
@@ -380,7 +388,7 @@ function setupFacet(facet) {
 
 if (form) {
   // Sort order and direction apply at once (the filters wait for Apply).
-  for (const select of form.querySelectorAll("select[data-autosubmit]")) {
+  for (const select of form.querySelectorAll(".searchhead select")) {
     select.addEventListener("change", () => form.requestSubmit());
   }
   setupDates();

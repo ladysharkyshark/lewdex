@@ -41,6 +41,9 @@ pub enum SortBy {
     #[strum(message = "Size")]
     Size,
     /// Search only. Browsing treats it as [`SortBy::Name`].
+    #[strum(message = "Duration")]
+    Duration,
+    /// Search only. Browsing treats it as [`SortBy::Name`].
     #[strum(message = "Relevance")]
     Relevance,
 }
@@ -53,14 +56,15 @@ impl SortBy {
         SortBy::Released,
         SortBy::Size,
     ];
-    /// Search offers relevance too, first.
-    pub const ALL: [SortBy; 6] = [
+    /// Search offers relevance too, first, and duration.
+    pub const ALL: [SortBy; 7] = [
         SortBy::Relevance,
         SortBy::Name,
         SortBy::Filename,
         SortBy::Added,
         SortBy::Released,
         SortBy::Size,
+        SortBy::Duration,
     ];
 
     pub fn label(self) -> &'static str {
@@ -71,7 +75,11 @@ impl SortBy {
     pub fn default_direction(self) -> Direction {
         match self {
             SortBy::Name | SortBy::Filename => Direction::Asc,
-            SortBy::Added | SortBy::Released | SortBy::Size | SortBy::Relevance => Direction::Desc,
+            SortBy::Added
+            | SortBy::Released
+            | SortBy::Size
+            | SortBy::Duration
+            | SortBy::Relevance => Direction::Desc,
         }
     }
 
@@ -83,6 +91,7 @@ impl SortBy {
             SortBy::Size => 3,
             SortBy::Relevance => 4,
             SortBy::Filename => 5,
+            SortBy::Duration => 6,
         }
     }
 }
@@ -173,7 +182,9 @@ pub(crate) fn newest_first(v: i64) -> [u8; 8] {
 
 pub(super) fn file_position(sort: SortBy, id: FileId, r: &FileRecord) -> Position {
     let (group, key) = match sort {
-        SortBy::Name | SortBy::Relevance => (0, r.display_key().as_bytes().to_vec()),
+        SortBy::Name | SortBy::Duration | SortBy::Relevance => {
+            (0, r.display_key().as_bytes().to_vec())
+        }
         SortBy::Filename => (0, r.name_key.as_bytes().to_vec()),
         SortBy::Added => (0, ordered_i64(r.added).to_vec()),
         SortBy::Size => (0, r.size.to_be_bytes().to_vec()),
@@ -201,7 +212,9 @@ fn undated_key(added: i64, name_key: &[u8]) -> Vec<u8> {
 pub(super) fn dir_position(sort: SortBy, name: &str, n: &Node) -> Position {
     let newest = n.newest.unwrap_or(i64::MIN);
     let (group, key) = match sort {
-        SortBy::Name | SortBy::Filename | SortBy::Relevance => (0, n.name_key.as_bytes().to_vec()),
+        SortBy::Name | SortBy::Filename | SortBy::Duration | SortBy::Relevance => {
+            (0, n.name_key.as_bytes().to_vec())
+        }
         SortBy::Added => (0, ordered_i64(newest).to_vec()),
         SortBy::Size => (0, n.total.to_be_bytes().to_vec()),
         SortBy::Released => (1, undated_key(newest, n.name_key.as_bytes())),
@@ -377,7 +390,7 @@ impl Catalogue {
         let sort = order.sort;
         let wanted = move |r: &FileRecord| req.kind.is_none_or(|k| r.kind == k);
         let list = match sort {
-            SortBy::Name | SortBy::Relevance => &node.by_title,
+            SortBy::Name | SortBy::Duration | SortBy::Relevance => &node.by_title,
             SortBy::Filename => &node.by_name,
             SortBy::Added => &node.by_added,
             SortBy::Size => &node.by_size,

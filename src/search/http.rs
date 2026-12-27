@@ -10,7 +10,11 @@
 //! "Load more" link pages; `static/search.js` adds the date picker,
 //! facet autocomplete and infinite scroll on top.
 
-use std::{ops::Range, sync::Arc, time::Instant};
+use std::{
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json, Router,
@@ -21,6 +25,10 @@ use axum::{
 };
 use maud::{Html, html};
 use serde_json::json;
+use time::{
+    Date, OffsetDateTime, Time,
+    format_description::well_known::{Iso8601, Rfc3339},
+};
 
 use crate::{
     beer,
@@ -69,7 +77,8 @@ pub fn routes(search: Arc<SearchService>, data: Arc<UserData>) -> Routes {
 }
 
 /// The page's query string, parsed leniently: unknown keys and bad values
-/// are ignored, never an error.
+/// are ignored, never an error. For duration, height and date added,
+/// [`Params::bad`] says so, as an app would rather know.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Params {
     pub q: String,
@@ -79,6 +88,12 @@ pub struct Params {
     pub from: String,
     pub to: String,
     pub facets: Vec<(Facet, String)>,
+    pub min_duration: Option<Duration>,
+    pub max_duration: Option<Duration>,
+    pub min_height: Option<u32>,
+    pub added_since: Option<OffsetDateTime>,
+    /// What is wrong with a value of the four above, for the API to refuse.
+    pub bad: Option<&'static str>,
     pub after: Option<String>,
     pub partial: bool,
     /// Facet picker requests only.
@@ -96,6 +111,11 @@ impl Params {
             from: String::new(),
             to: String::new(),
             facets: Vec::new(),
+            min_duration: None,
+            max_duration: None,
+            min_height: None,
+            added_since: None,
+            bad: None,
             after: None,
             partial: false,
             field: None,
@@ -103,6 +123,7 @@ impl Params {
         };
         let mut dir = None;
         let clip = |v: &str| truncate_chars(v.trim(), MAX_VALUE_CHARS).to_owned();
+        let secs = |v: &str| Duration::try_from_secs_f64(v.parse().ok()?).ok();
         for (k, v) in form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
             match &*k {
                 "q" if p.q.is_empty() => p.q = truncate_chars(&v, MAX_QUERY_CHARS).to_owned(),
@@ -111,6 +132,37 @@ impl Params {
                 "kind" => p.kind = v.parse().ok(),
                 "from" => p.from = truncate_chars(v.trim(), 32).to_owned(),
                 "to" => p.to = truncate_chars(v.trim(), 32).to_owned(),
+                // A field of the panel left empty.
+                "min_duration" | "max_duration" | "min_height" | "added_since" if v.is_empty() => {}
+                "min_duration" => {
+                    p.min_duration = secs(&v);
+                    if p.min_duration.is_none() {
+                        p.bad = Some("min_duration must be a number of seconds");
+                    }
+                }
+                "max_duration" => {
+                    p.max_duration = secs(&v);
+                    if p.max_duration.is_none() {
+                        p.bad = Some("max_duration must be a number of seconds");
+                    }
+                }
+                "min_height" => {
+                    p.min_height = v.parse().ok();
+                    if p.min_height.is_none() {
+                        p.bad = Some("min_height must be a number of pixels");
+                    }
+                }
+                "added_since" => {
+                    p.added_since = OffsetDateTime::parse(&v, &Rfc3339)
+                        .or_else(|_| {
+                            Date::parse(&v, &Iso8601::DATE)
+                                .map(|d| d.with_time(Time::MIDNIGHT).assume_utc())
+                        })
+                        .ok();
+                    if p.added_since.is_none() {
+                        p.bad = Some("added_since must be YYYY-MM-DD or an RFC 3339 time");
+                    }
+                }
                 "after" if v.len() <= 4096 => p.after = Some(v.into_owned()),
                 "partial" => p.partial = v == "1",
                 "field" => p.field = v.parse().ok(),
@@ -137,6 +189,14 @@ impl Params {
         Filters {
             kind: self.kind,
             facets: self.facets.clone(),
+            min_duration: self.min_duration,
+            max_duration: self.max_duration,
+            min_height: self.min_height,
+            // Nanoseconds in an i64 end in 1677 and 2262.
+            added_since: self.added_since.map(|t| {
+                let ns = t.unix_timestamp_nanos();
+                i64::try_from(ns).unwrap_or(if ns < 0 { i64::MIN } else { i64::MAX })
+            }),
             ..Filters::default()
         }
         .with_dates(Some(&self.from), Some(&self.to))
@@ -170,6 +230,18 @@ impl Params {
             }
             for (f, v) in &self.facets {
                 s.append_pair(f.param(), v);
+            }
+            if let Some(d) = self.min_duration {
+                s.append_pair("min_duration", &d.as_secs_f64().to_string());
+            }
+            if let Some(d) = self.max_duration {
+                s.append_pair("max_duration", &d.as_secs_f64().to_string());
+            }
+            if let Some(h) = self.min_height {
+                s.append_pair("min_height", &h.to_string());
+            }
+            if let Some(t) = self.added_since.and_then(|t| t.format(&Rfc3339).ok()) {
+                s.append_pair("added_since", &t);
             }
         }
         if let Some(a) = after {
@@ -429,23 +501,110 @@ fn picked_chip(f: Facet, v: &str) -> Html {
     }
 }
 
-/// A typed release date: a Beer outlined field with the accepted forms as
-/// helper text. `static/search.js` marks it `.invalid` and fills the error
+/// A typed date: a Beer outlined field with the accepted forms (`pattern`) as
+/// helper text (`forms`). `static/search.js` marks it `.invalid` and fills the error
 /// `output` when the value or the range is wrong.
-fn date_field(id: &str, name: &str, label: &str, value: &str) -> Html {
+fn date_field(id: &str, name: &str, label: &str, value: &str, pattern: &str, forms: &str) -> Html {
     let help = format!("{id}-help");
     html! {
         div.field.label.border.small.date-field {
             input #(id) type="text" name=(name) value=(value) inputmode="numeric" placeholder=" "
-                pattern="\\d{4}(-\\d{2}(-\\d{2})?)?" aria-describedby=(help);
+                pattern=(pattern) aria-describedby=(help);
             label for=(id) { (label) }
-            output #(help) { "YYYY, YYYY-MM or YYYY-MM-DD" }
+            output #(help) { (forms) }
             output.invalid aria-live="polite" {}
         }
     }
 }
 
+/// A select of one of the panel's limits: `choices` are values and labels,
+/// after "Any". A `current` value that isn't among them (another frontend's
+/// link) is offered as well, as `shown`.
+fn limit_select(
+    id: &str,
+    name: &str,
+    label: &str,
+    choices: &[(&str, &str)],
+    current: Option<String>,
+    shown: &str,
+) -> Html {
+    let current = current.unwrap_or_default();
+    let known = current.is_empty() || choices.iter().any(|(v, _)| *v == current);
+    let options = std::iter::once(("", "Any"))
+        .chain(choices.iter().copied())
+        .chain((!known).then_some((current.as_str(), shown)))
+        .map(|(value, text)| (value, text, value == current));
+    controls::select(id, name, label, options)
+}
+
+/// Durations the panel offers, in seconds.
+const DURATIONS: [(&str, &str); 7] = [
+    ("60", "1 minute"),
+    ("300", "5 minutes"),
+    ("600", "10 minutes"),
+    ("1200", "20 minutes"),
+    ("1800", "30 minutes"),
+    ("3600", "1 hour"),
+    ("7200", "2 hours"),
+];
+
+/// Resolutions the panel offers, by the shorter side in pixels.
+const HEIGHTS: [(&str, &str); 5] = [
+    ("480", "480p"),
+    ("720", "720p"),
+    ("1080", "1080p"),
+    ("1440", "1440p"),
+    ("2160", "4K"),
+];
+
+/// The duration, resolution and date added filters.
+fn limits(p: &Params) -> Html {
+    let duration = |id: &str, name: &str, label: &str, d: Option<Duration>| {
+        let secs = d.map(|d| d.as_secs_f64());
+        limit_select(
+            id,
+            name,
+            label,
+            &DURATIONS,
+            secs.map(|s| s.to_string()),
+            &views::fmt::duration_hms(secs.unwrap_or_default()),
+        )
+    };
+    let height = p.min_height.map(|h| h.to_string());
+    let added = p.added_since.map(|t| {
+        if t.time() == Time::MIDNIGHT && t.offset().is_utc() {
+            t.date().to_string()
+        } else {
+            t.format(&Rfc3339).unwrap_or_default()
+        }
+    });
+    html! {
+        fieldset.limits {
+            legend { "Duration, resolution and date added" }
+            div.row {
+                (duration("min-duration", "min_duration", "Duration from", p.min_duration))
+                (duration("max-duration", "max_duration", "Duration to", p.max_duration))
+                (limit_select("min-height", "min_height", "Resolution from", &HEIGHTS, height.clone(),
+                    &format!("{}p", height.as_deref().unwrap_or_default())))
+                (date_field("date-added", "added_since", "Added since", added.as_deref().unwrap_or_default(),
+                    "\\d{4}-\\d{2}-\\d{2}(T.+)?", "YYYY-MM-DD"))
+            }
+        }
+    }
+}
+
 fn form(p: &Params) -> Html {
+    let released = |id: &str, name: &str, label: &str, value: &str| {
+        let pattern = "\\d{4}(-\\d{2}(-\\d{2})?)?";
+        date_field(
+            id,
+            name,
+            label,
+            value,
+            pattern,
+            "YYYY, YYYY-MM or YYYY-MM-DD",
+        )
+    };
     let kind = |k: Option<Kind>| p.kind == k;
     let kinds = [
         (None, "", "All"),
@@ -481,11 +640,12 @@ fn form(p: &Params) -> Html {
                         }
                     }
                 }
+                (limits(p))
                 fieldset.daterange {
                     legend { "Release date" }
                     nav.dates.wrap {
-                        (date_field("date-from", "from", "From", &p.from))
-                        (date_field("date-to", "to", "To", &p.to))
+                        (released("date-from", "from", "From", &p.from))
+                        (released("date-to", "to", "To", &p.to))
                     }
                     nav.group.connected.granularity role="radiogroup" aria-label="Pick by" {
                         button.small.left-round type="button" data-gran="days" { "Day" }
@@ -556,6 +716,9 @@ async fn facets(
     let Some(field) = params.field else {
         return Err(AppError::bad_request("which field?"));
     };
+    if let Some(bad) = params.bad {
+        return Err(AppError::bad_request(bad));
+    }
     let Some(_slot) = search.slot().await else {
         return Err(AppError::unavailable(
             "too many searches at once; try again",

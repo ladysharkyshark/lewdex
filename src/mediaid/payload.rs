@@ -18,6 +18,13 @@
 //! all, is hashed whole instead. Read errors are returned, never hidden behind
 //! that fallback: a disk error must not turn into a different ID.
 //!
+//! **What is hashed must not change** for any file that can have an ID today,
+//! not even to fix a parser: likes, the log and watch history are kept by ID,
+//! and `docs/api.md` promises clients that the IDs they saved stay valid.
+//! Hashing a new format by its payload changes the IDs of files hashed whole
+//! until then, so it breaks the promise too. (Whether copies should go on
+//! sharing an ID is a separate question, #54.)
+//!
 //! The hash is XXH3-128 over the concatenated payload bytes, with no framing.
 //! It tells one's own files apart; it doesn't resist deliberate collisions.
 

@@ -346,6 +346,14 @@ fn params_are_lenient_and_bounded() {
         "q=x%20y&sort=size&dir=asc&kind=video&from=2024&tag=a%26b",
     ));
     assert_eq!(Params::parse(Some(&p.to_query(None, true))), p);
+    let p = Params::parse(Some(
+        "min_duration=1.5&max_duration=600&min_height=720&added_since=2026-12-20T06:00:00%2B02:00",
+    ));
+    assert_eq!(p.bad, None);
+    let empty = Params::parse(Some("min_duration=&max_duration=&min_height=&added_since="));
+    assert_eq!(empty, Params::parse(None), "fields left empty");
+    assert!(p.min_duration.is_some() && p.added_since.is_some());
+    assert_eq!(Params::parse(Some(&p.to_query(None, true))), p);
 }
 
 #[test]
@@ -411,6 +419,31 @@ async fn date_added_comes_from_the_store() {
         .send()
         .await;
     assert!(cards(&body)[0].ends_with("Jane_Doe-Beach.Day.mp4"));
+}
+
+#[tokio::test]
+async fn the_panel_filters_by_duration_resolution_and_date_added() {
+    let (app, _) = app();
+    // Only BEACH has been read, and added 5 ns after 1970 began.
+    let uri = "/search?q=&min_duration=300&min_height=1000&added_since=2026-12-20&sort=duration";
+    let Resp { body, .. } = Req::get(app.clone(), uri).send().await;
+    assert!(body.contains("Nothing matches."), "{body}");
+    assert!(body.contains("<option value=\"duration\" selected>"));
+    assert!(body.contains("<option value=\"300\" selected>5 minutes</option>"));
+    // Not one of the choices, but kept.
+    assert!(body.contains("<option value=\"1000\" selected>1000p</option>"));
+    assert!(body.contains("name=\"added_since\" value=\"2026-12-20\""));
+    assert!(body.contains("id=\"filters\" open"));
+
+    let uri = "/search?q=beach&min_duration=&max_duration=&min_height=&added_since=1970-01-01";
+    let Resp { body, .. } = Req::get(app, uri).send().await;
+    assert_eq!(cards(&body).len(), 1, "{body}");
+    // "Load more" keeps the filters.
+    let p = Params::parse(Some("q=x&min_duration=90.5&added_since=2026-12-20"));
+    assert!(
+        p.to_query(None, true)
+            .contains("min_duration=90.5&added_since=2026-12-20T00")
+    );
 }
 
 /// The panel's Beer controls show what the URL asked for, without JS.

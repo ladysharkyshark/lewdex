@@ -12,7 +12,7 @@ use std::{collections::HashMap, sync::Arc, time::SystemTime};
 
 use axum::{
     Json, Router,
-    extract::{RawQuery, State},
+    extract::{Path, RawQuery, State},
     routing::{any, get},
 };
 use serde::Serialize;
@@ -53,6 +53,7 @@ pub fn routes(app: AppState, search: Arc<SearchService>) -> Routes {
                     .route("/api/v1/for-you", get(for_you))
                     .route("/api/v1/browse/{*path}", get(browse))
                     .route("/api/v1/items/{*path}", get(details))
+                    .route("/api/v1/by-id/{id}", get(details_by_id))
                     .route("/api/v1/liked", get(liked))
                     .route("/api/v1/history", get(history))
                     .route("/api/v1/log", get(log))
@@ -326,6 +327,9 @@ async fn find(
     RawQuery(query): RawQuery,
 ) -> Result<Json<Found>, AppError> {
     let params = Params::parse(query.as_deref());
+    if let Some(bad) = params.bad {
+        return Err(AppError::bad_request(bad));
+    }
     // The page starts over; an app would loop.
     if let Some(Err(e)) = params.cursor() {
         return Err(AppError::bad_request(e.to_string()));
@@ -370,47 +374,62 @@ struct Details {
     related: Vec<Item>,
 }
 
+/// The file at `rel`, which `who` may see, in full. Blocking.
+fn full(app: &AppState, who: &Principal, rel: &str) -> Option<Details> {
+    // Stats the file: the catalogue may not have noticed it is gone.
+    let (_, kind, _) = app.lib.media_file(rel)?;
+    let record = app
+        .lib
+        .index()
+        .with_files(|t| t.get(t.id_of(rel)?).cloned())?;
+    let visible = who.visible_sections();
+    let (like, _) = related(
+        &app.lib,
+        &app.recommend,
+        rel,
+        kind,
+        visible.as_deref(),
+        false,
+    );
+    let doc = doc_of(&record);
+    let snapshot = record.meta.snapshot();
+    let owned = |names: Vec<&str>| names.into_iter().map(str::to_owned).collect();
+    Some(Details {
+        item: Item::of(&record, &app.user_data.history_of(who)),
+        pending: matches!(record.meta, index::MetaState::Pending),
+        description: doc.description.map(str::to_owned),
+        tags: owned(doc.tags),
+        collections: owned(doc.collections),
+        source: snapshot.and_then(|s| s.metadata.source.clone()),
+        container: snapshot.map(|s| s.info.container.clone()),
+        streams: snapshot.map_or_else(Vec::new, |s| s.info.streams.clone()),
+        rating: userdata::http::rating(&app.user_data, who, record.content_id()),
+        signed_file: who.identity().user_id().map(|user| {
+            let link = app.auth.media_links().mint(rel, user);
+            format!("{}?{}", views::url("/file", rel), link.query)
+        }),
+        related: items(app, who, like.iter().map(|f| f.rel.as_str())),
+    })
+}
+
 async fn details(
     State(app): State<AppState>,
     who: Principal,
     LibPath(rel): LibPath,
 ) -> Result<Json<Details>, AppError> {
-    let found = blocking(move || {
-        // Stats the file: the catalogue may not have noticed it is gone.
-        let (_, kind, _) = app.lib.media_file(&rel)?;
-        let record = app
-            .lib
-            .index()
-            .with_files(|t| t.get(t.id_of(&rel)?).cloned())?;
-        let visible = who.visible_sections();
-        let (like, _) = related(
-            &app.lib,
-            &app.recommend,
-            &rel,
-            kind,
-            visible.as_deref(),
-            false,
-        );
-        let doc = doc_of(&record);
-        let snapshot = record.meta.snapshot();
-        let owned = |names: Vec<&str>| names.into_iter().map(str::to_owned).collect();
-        Some(Details {
-            item: Item::of(&record, &app.user_data.history_of(&who)),
-            pending: matches!(record.meta, index::MetaState::Pending),
-            description: doc.description.map(str::to_owned),
-            tags: owned(doc.tags),
-            collections: owned(doc.collections),
-            source: snapshot.and_then(|s| s.metadata.source.clone()),
-            container: snapshot.map(|s| s.info.container.clone()),
-            streams: snapshot.map_or_else(Vec::new, |s| s.info.streams.clone()),
-            rating: userdata::http::rating(&app.user_data, &who, record.content_id()),
-            signed_file: who.identity().user_id().map(|user| {
-                let link = app.auth.media_links().mint(&rel, user);
-                format!("{}?{}", views::url("/file", &rel), link.query)
-            }),
-            related: items(&app, &who, like.iter().map(|f| f.rel.as_str())),
-        })
-    });
+    let found = blocking(move || full(&app, &who, &rel));
+    found.await?.map(Json).ok_or_else(AppError::not_found)
+}
+
+/// [`details`] of the file with this content ID, wherever it is now. The
+/// guard sees no path here: [`where_is`] checks what `who` may see.
+async fn details_by_id(
+    State(app): State<AppState>,
+    who: Principal,
+    Path(id): Path<String>,
+) -> Result<Json<Details>, AppError> {
+    let id = id.parse().map_err(|_| AppError::not_found())?;
+    let found = blocking(move || full(&app, &who, &where_is(&app.media_ids, &who, id)?));
     found.await?.map(Json).ok_or_else(AppError::not_found)
 }
 

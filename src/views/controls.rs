@@ -6,8 +6,7 @@ use crate::beer;
 use crate::index::{Direction, SortBy};
 
 /// A Beer select with a floating label. `options` are `(value, label,
-/// selected)`. `data-autosubmit` lets `static/search.js` submit the form on
-/// a change; `static/browse.js` listens on its whole form instead.
+/// selected)`.
 pub fn select<'a>(
     id: &str,
     name: &str,
@@ -16,7 +15,7 @@ pub fn select<'a>(
 ) -> Html {
     html! {
         div.field.label.suffix.border.small {
-            select id=(id) name=(name) data-autosubmit {
+            select id=(id) name=(name) {
                 @for (value, text, selected) in options {
                     option value=(value) selected[selected] { (text) }
                 }

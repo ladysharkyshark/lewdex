@@ -51,6 +51,11 @@
 .daterange .field > input { font-variant-numeric: tabular-nums; }
 .granularity { margin-block: .75rem; }
 
+/* duration, resolution and date added */
+.limits > legend { margin-block-end: 1rem; }
+.limits > .row { align-items: flex-start; flex-wrap: wrap; }
+.limits .field { margin: 0; flex: 1 1 10rem; max-inline-size: 17rem; }
+
 /* air-datepicker in Beer's colours (its CSS reads these variables) */
 #date-picker .air-datepicker {
   --adp-background-color: var(--surface-container);

@@ -3,7 +3,7 @@
 //! dictionary and facet labels, so tests can feed plain structs and the app
 //! feeds its file table.
 
-use std::{fmt::Debug, hash::Hash};
+use std::{fmt::Debug, hash::Hash, time::Duration};
 
 use crate::{index::FileId, library::Kind};
 
@@ -39,6 +39,8 @@ pub struct SearchDoc<'a> {
     pub title: Option<&'a str>,
     /// Width and height as it shows ([`crate::library::FileEntry::shape`]).
     pub shape: Option<(u32, u32)>,
+    /// `None` for photos and until the metadata has been read.
+    pub duration: Option<Duration>,
     /// Folder performer first (`amateur/<Person>`), then metadata performers.
     pub performers: Vec<&'a str>,
     /// Parent studios, outermost first (`pro/<Studio>/<Sub>/...`).
@@ -74,6 +76,7 @@ pub trait RecordSource {
             filename_key: d.filename_key,
             added: d.added,
             size: d.size,
+            duration: d.duration,
         })
     }
 }
@@ -85,6 +88,7 @@ pub struct SortFields<'a> {
     pub filename_key: &'a [u8],
     pub added: i64,
     pub size: u64,
+    pub duration: Option<Duration>,
 }
 
 /// Searchable fields. A posting records which of them a term occurs in.
