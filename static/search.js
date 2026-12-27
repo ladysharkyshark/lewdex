@@ -105,6 +105,8 @@ function setupDates() {
           view: gran,
           minView: gran,
           keyboardNav: true,
+          // The default puts the year in an `<i>`, which Beer draws as an icon.
+          navTitles: { days: "MMMM yyyy" },
           locale: {
             days: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
             daysShort: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
