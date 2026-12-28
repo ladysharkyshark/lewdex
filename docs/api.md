@@ -43,6 +43,7 @@ carry CORS headers. Cookies are never used across origins.
 | `GET /api/v1/…` | Parameters | Answer |
 |---|---|---|
 | `me` | | The user, their playback preferences, and the sections to browse |
+| `count` | | How many videos and photos there are, in all the sections the user may see: `{ "total": 1234 }` |
 | `for-you` | `kind=video` (default) or `photo` | A list of items, and `personal` and `restarted` |
 | `browse/{path}` | `sort`, `dir`, `folders`, `kind` | A list of a section's or folder's items and folders |
 | `search` | `q`, `sort`, `dir`, `kind`, `from`, `to`, `tag`, `performer`, `studio`, `collection`, `min_duration`, `max_duration`, `min_height`, `added_since` | A list of items, and `total` |
