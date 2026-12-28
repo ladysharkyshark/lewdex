@@ -50,6 +50,7 @@ pub fn routes(app: AppState, search: Arc<SearchService>) -> Routes {
             .merge(
                 Router::new()
                     .route("/api/v1/me", get(me))
+                    .route("/api/v1/count", get(count))
                     .route("/api/v1/for-you", get(for_you))
                     .route("/api/v1/browse/{*path}", get(browse))
                     .route("/api/v1/items/{*path}", get(details))
@@ -193,6 +194,19 @@ async fn me(State(app): State<AppState>, who: Principal) -> Json<Me> {
                 icon: s.icon.clone(),
             })
             .collect(),
+    })
+}
+
+#[derive(Serialize)]
+struct Count {
+    total: usize,
+}
+
+/// Videos and photos in all the sections `who` may see.
+async fn count(State(app): State<AppState>, who: Principal) -> Json<Count> {
+    let index = app.lib.index();
+    Json(Count {
+        total: who.sections().iter().map(|s| index.count(s)).sum(),
     })
 }
 

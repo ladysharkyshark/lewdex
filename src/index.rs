@@ -616,6 +616,11 @@ impl LibraryIndex {
         &self.tasks
     }
 
+    /// Videos and photos in the folder `dir`, at any depth.
+    pub fn count(&self, dir: &str) -> usize {
+        self.shared.read().nodes.get(dir).map_or(0, |n| n.count)
+    }
+
     #[cfg(test)]
     pub fn stats(&self, section: &str) -> crate::library::Stats {
         self.shared.read().stats(section)

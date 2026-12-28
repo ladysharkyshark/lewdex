@@ -2,7 +2,7 @@
 //! user's own, and a real app token end to end.
 
 use serde_json::{Value, json};
-use vaultauth::fixtures::{guest, user};
+use vaultauth::fixtures::{admin, guest, user};
 
 use super::*;
 use crate::sections::Visibility;
@@ -53,6 +53,22 @@ async fn me_lists_what_the_user_may_browse() {
     );
     assert_eq!(me["admin"], false);
     assert_eq!(me["resume"], true);
+}
+
+#[tokio::test]
+async fn count_covers_only_the_sections_the_viewer_may_see() {
+    let mut app = library();
+    assert_eq!(json_of(&app, "/api/v1/count").await, json!({ "total": 4 }));
+    let r = app.get("/api/v1/count").as_(&guest()).send().await;
+    assert_eq!((r.status, &r.json["total"]), (StatusCode::OK, &json!(0)));
+    let r = app
+        .get("/api/v1/count")
+        .as_(&Identity::Stranger)
+        .send()
+        .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    app.identity = Some(admin());
+    assert_eq!(json_of(&app, "/api/v1/count").await, json!({ "total": 5 }));
 }
 
 #[tokio::test]
